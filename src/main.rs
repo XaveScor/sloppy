@@ -1,0 +1,337 @@
+mod ast;
+mod check;
+mod lexer;
+mod parser;
+mod types;
+
+use ast::{Program, Result};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const HELP: &str = "Usage:
+  sloppy check FILE.sloppy
+  sloppy build FILE.sloppy [-o OUTPUT]
+  sloppy run FILE.sloppy [-- ARGS...]
+  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY]";
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self> {
+        let base = env::temp_dir();
+        for i in 0..100 {
+            let dir = base.join(format!("sloppy-{}-{i}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+        Err("could not create temporary build directory".into())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn source_pair(path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("expected a file name")?;
+    let stem = name
+        .strip_suffix(".test.sloppy")
+        .or_else(|| name.strip_suffix(".sloppy"))
+        .filter(|s| !s.is_empty())
+        .ok_or("expected .sloppy or .test.sloppy")?;
+    Ok((
+        path.with_file_name(format!("{stem}.sloppy")),
+        path.with_file_name(format!("{stem}.test.sloppy")),
+    ))
+}
+
+fn load(program: &mut Program, path: &Path, tests: bool) -> Result<()> {
+    let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parser::parse(program, &path.to_string_lossy(), &source, tests)
+}
+
+fn translate(path: &Path, tests: bool, binary: bool) -> Result<String> {
+    let (src, suite) = source_pair(path)?;
+    let mut program = Program::default();
+    load(&mut program, &src, false)?;
+    if tests {
+        // Test-only declarations must never hide an error in the source.
+        check::compile(&program, false)?;
+        load(&mut program, &suite, true)?;
+        if !program.functions.iter().any(|f| f.test) {
+            return Err(format!("{}: no test declarations", suite.display()));
+        }
+    }
+    check::compile(&program, binary)
+}
+
+fn native(code: &str, tests: bool, output: &Path, scratch: &Scratch) -> Result<()> {
+    let input = scratch.0.join("program.rs");
+    fs::write(&input, code).map_err(|e| e.to_string())?;
+    let mut rustc = Command::new("rustc");
+    rustc.args([
+        "--edition=2021",
+        "-C",
+        "overflow-checks=yes",
+        "-C",
+        "opt-level=2",
+    ]);
+    if tests {
+        rustc.arg("--test");
+    }
+    let status = rustc
+        .arg(input)
+        .arg("-o")
+        .arg(output)
+        .status()
+        .map_err(|e| format!("cannot start rustc: {e}"))?;
+    if !status.success() {
+        return Err(format!("native compilation failed ({status})"));
+    }
+    Ok(())
+}
+
+fn discover(dir: &Path, suites: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = entry.file_name();
+        if kind.is_dir() && name != ".git" && name != "target" {
+            discover(&entry.path(), suites)?;
+        } else if kind.is_file() && name.to_string_lossy().ends_with(".test.sloppy") {
+            suites.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn test(path: &Path) -> Result<u8> {
+    let mut suites = vec![];
+    if path.is_dir() {
+        discover(path, &mut suites).map_err(|e| format!("{}: {e}", path.display()))?;
+        suites.sort();
+    } else {
+        suites.push(source_pair(path)?.1);
+    }
+    if suites.is_empty() {
+        return Err("no .test.sloppy files found".into());
+    }
+    let mut failed = false;
+    for suite in suites {
+        println!("{}", suite.display());
+        let scratch = Scratch::new()?;
+        let output = scratch.0.join("tests");
+        native(&translate(&suite, true, false)?, true, &output, &scratch)?;
+        let status = Command::new(output)
+            .arg("--test-threads=1")
+            .status()
+            .map_err(|e| e.to_string())?;
+        failed |= !status.success();
+    }
+    Ok(u8::from(failed))
+}
+
+fn cli() -> Result<u8> {
+    let mut args = env::args_os().skip(1);
+    let cmd = args.next().ok_or(HELP)?;
+    if cmd == "--help" || cmd == "-h" {
+        println!("{HELP}");
+        return Ok(0);
+    }
+    if cmd == "test" {
+        let path = args.next().unwrap_or_else(|| ".".into());
+        if args.next().is_some() {
+            return Err(HELP.into());
+        }
+        return test(Path::new(&path));
+    }
+    let input = PathBuf::from(args.next().ok_or(HELP)?);
+    let (src, suite) = source_pair(&input)?;
+    if cmd == "check" && args.next().is_none() {
+        translate(&input, input == suite, false)?;
+        return Ok(0);
+    }
+    if input != src {
+        return Err("use 'sloppy test' for .test.sloppy files".into());
+    }
+    let scratch = Scratch::new()?;
+    if cmd == "build" {
+        let output = match args.next() {
+            None => input.with_extension(env::consts::EXE_EXTENSION),
+            Some(flag) if flag == "-o" => PathBuf::from(args.next().ok_or(HELP)?),
+            _ => return Err(HELP.into()),
+        };
+        if args.next().is_some() {
+            return Err(HELP.into());
+        }
+        if output.extension().is_some_and(|s| s == "sloppy") {
+            return Err("refusing to overwrite Sloppy source".into());
+        }
+        native(&translate(&input, false, true)?, false, &output, &scratch)?;
+        return Ok(0);
+    }
+    if cmd == "run" {
+        let output = scratch.0.join("program");
+        if args.next().is_some_and(|s| s != "--") {
+            return Err(HELP.into());
+        }
+        native(&translate(&input, false, true)?, false, &output, &scratch)?;
+        let status = Command::new(output)
+            .args(args)
+            .status()
+            .map_err(|e| e.to_string())?;
+        return Ok(status.code().unwrap_or(1) as u8);
+    }
+    Err(HELP.into())
+}
+
+fn main() -> ExitCode {
+    match cli() {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::Stdio;
+
+    #[test]
+    fn examples_with_adjacent_suites() {
+        assert_eq!(test(Path::new("examples")).unwrap(), 0);
+        assert!(source_pair(Path::new("unit.txt")).is_err());
+        let (source, suite) = source_pair(Path::new("a/b.test.sloppy")).unwrap();
+        assert_eq!(source, Path::new("a/b.sloppy"));
+        assert_eq!(suite, Path::new("a/b.test.sloppy"));
+    }
+
+    #[test]
+    fn native_panics_point_to_the_sloppy_source() {
+        let scratch = Scratch::new().unwrap();
+        let binary = scratch.0.join("errors");
+        let mut program = Program::default();
+        parser::parse(
+            &mut program,
+            "errors.sloppy",
+            r#"fn main() -> int effects(args, panic) {
+    let a: [str] = args();
+    if len(a) == 0 { panic("stop"); }
+    if a[0] == "overflow" { return -9223372036854775808 - 1; }
+    if a[0] == "index" { return a[0][9]; }
+    return 1 / 0;
+}"#,
+            false,
+        )
+        .unwrap();
+        native(
+            &check::compile(&program, true).unwrap(),
+            false,
+            &binary,
+            &scratch,
+        )
+        .unwrap();
+        for (args, line, message) in [
+            (vec![], 3, "stop"),
+            (vec!["overflow"], 4, "integer overflow"),
+            (vec!["index"], 5, "index out of bounds"),
+            (vec!["divide"], 6, "division by zero"),
+        ] {
+            let output = Command::new(&binary).args(args).output().unwrap();
+            let err = String::from_utf8(output.stderr).unwrap();
+            assert!(!output.status.success());
+            assert!(
+                err.starts_with(&format!("panic: errors.sloppy:{line}:")),
+                "{err}"
+            );
+            assert!(err.contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn native_search() {
+        let scratch = Scratch::new().unwrap();
+        let tool = scratch.0.join("srg");
+        let code = translate(Path::new("examples/srg.sloppy"), false, true).unwrap();
+        native(&code, false, &tool, &scratch).unwrap();
+
+        let root = scratch.0.join("tree");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join("src/a.txt"), b"first\nNeedle 42\nneedle.\n").unwrap();
+        fs::write(root.join("src/nested/b.txt"), b"needle 7").unwrap();
+        fs::write(root.join("src/nested/binary"), b"needle\0").unwrap();
+        fs::write(root.join("src/.hidden"), b"needle\n").unwrap();
+        fs::write(root.join("src/.gitignore"), b"*.log\n").unwrap();
+        fs::write(root.join("src/drop.log"), b"needle\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("..", root.join("src/nested/loop")).unwrap();
+
+        let run = |args: &[&str], status, stdout: &str| {
+            let output = Command::new(&tool)
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
+            assert_eq!(output.stdout, stdout.as_bytes(), "{args:?}: {output:?}");
+            assert_eq!(
+                !output.stderr.is_empty(),
+                status == 2,
+                "{args:?}: {output:?}"
+            );
+        };
+        run(
+            &["-ni", r"^needle\s+\d+$"],
+            0,
+            "src/a.txt:2:Needle 42\nsrc/nested/b.txt:1:needle 7\n",
+        );
+        run(&["-F", "needle.", "src/a.txt"], 0, "needle.\n");
+        run(
+            &["-ic", "needle", "src"],
+            0,
+            "src/a.txt:2\nsrc/nested/b.txt:1\n",
+        );
+        run(
+            &["--hidden", "--no-ignore", "-l", "needle", "src"],
+            0,
+            "src/.hidden\nsrc/a.txt\nsrc/drop.log\nsrc/nested/b.txt\n",
+        );
+        run(&["absent", "src"], 1, "");
+        run(&["[", "src"], 2, "");
+        run(
+            &["needle", "missing", "src/nested/b.txt"],
+            2,
+            "src/nested/b.txt:needle 7\n",
+        );
+        let mut child = Command::new(&tool)
+            .current_dir(&root)
+            .args(["-n", "^hit"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"skip\r\nhit\r\nhit2")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"2:hit\n3:hit2\n");
+    }
+}
