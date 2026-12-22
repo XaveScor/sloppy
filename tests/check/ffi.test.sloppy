@@ -1,0 +1,135 @@
+test a_different_standard_library_can_bind_c_and_declare_an_effect effects(io, panic) {
+    directory("sys/os");
+    check.put(
+        name: "sys/os/device.sloppy",
+        src: check.source(
+            [
+                "module device;",
+                "pub effect device_io;",
+                "extern \"C\" fn transfer(src:bytes,dst:borrow Buffer)->int32 effects(device_io);",
+                "extern \"C\" fn bump(value:uint8)->void effects(device_io);",
+                "extern \"C\" fn count()->uint8 effects(device_io);",
+                "pub resource Device cleanup dispose {unit:uint8}",
+                "fn dispose(d:borrow Device)->void effects(device_io){bump(d.unit);}",
+                "pub fn make()->Device{return new Device{unit:3};}",
+                "pub fn finish(d:Device)->void effects(device_io){release(move d);}",
+                "pub fn total()->uint8 effects(device_io){return count();}",
+                "pub fn copy(src:bytes,dst:borrow Buffer)->int32 effects(device_io){",
+                "    return transfer(src:src,dst:borrow dst);",
+                "}"
+            ]
+        )
+    );
+    check.put(name: "sys/os/device.c", src: "#error wrong target");
+    check.put(
+        name: "sys/os/device.unix.c",
+        src: check.source(
+            [
+                "#include <stdint.h>",
+                "#include <stddef.h>",
+                "#include <string.h>",
+                "static uint8_t counter;",
+                "void bump(uint8_t value) {counter += value;}",
+                "uint8_t count(void) {return counter;}",
+                "int32_t transfer(const uint8_t *src, size_t n, uint8_t *dst, size_t cap) {",
+                "    if (n > cap || src[n] != 0) return -1;",
+                "    memcpy(dst,src,n);",
+                "    return (int32_t)n;",
+                "}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import std.os.device;",
+                "fn main()->uint8 effects(device_io,panic){",
+                "    let owner:device.Device=device.make();",
+                "    let next:device.Device=move owner;",
+                "    assert(device.total()==0);",
+                "    device.finish(move next);",
+                "    assert(device.total()==3);",
+                "    let buf:Buffer=buffer(3);",
+                "    assert(device.copy(dst:borrow buf,src:\"long\")==-1);",
+                "    assert(device.copy(src:b\"\\0\\xffx\",dst:borrow buf)==3);",
+                "    assert(freeze(move buf)==b\"\\0\\xffx\");",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    assert(system(argv: ["fmt", "sys/os/device.sloppy"], code: 0) == "");
+    assert(system(argv: ["fmt", "--check", "sys/os/device.sloppy"], code: 0) == "");
+    assert(system(argv: ["run", "app.sloppy"], code: 0) == "");
+    check.put(
+        name: "app.sloppy",
+        src: "import std.os.device; fn f()->uint8{return device.total();}"
+    );
+    invalid(
+        name: "app.sloppy",
+        parts: ["missing effect 'device_io'", "std.os.device.total"]
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "import std.os.device; fn f()->uint8 effects(device_io){return device.count();}"
+    );
+    invalid(name: "app.sloppy", parts: ["private or unknown"]);
+}
+
+test native_declarations_are_restricted_and_checked_before_linking effects(io, panic) {
+    directory("sys");
+    check.rejects(src: "extern \"C\" fn raw()->int32 effects(io);", message: "E0801");
+    check.rejects(src: "pub extern \"C\" fn raw()->int32 effects(io);", message: "E0801");
+    let declarations: [bytes] = [
+        "extern \"Rust\" fn raw()->int32 effects(io);",
+        "extern \"C\" fn raw()->int32;",
+        "extern \"C\" fn raw(x:str)->int32 effects(io);",
+        "extern \"C\" fn raw(x:Buffer)->void effects(io);",
+        "extern \"C\" fn raw(x:bytes)->bytes effects(io);",
+        "extern \"C\" fn raw(x:uint32(1..3))->void effects(io);",
+        "extern \"C\" fn raw(x:size)->void effects(io);",
+        "extern \"C\" fn raw(x:int32)->void effects(io) requires(x>0);"
+    ];
+    for decl in declarations {
+        check.put(name: "sys/raw.sloppy", src: decl);
+        invalid(name: "sys/raw.sloppy", parts: ["E0801"]);
+    }
+    check.put(
+        name: "app.sloppy",
+        src: "import std.fs; fn f()->fs.Info effects(io){return fs.info(\".\");}"
+    );
+    invalid(name: "app.sloppy", parts: ["cannot import 'std.fs'"]);
+}
+
+test standard_modules_adapters_and_suites_stay_in_the_trusted_root effects(io, panic) {
+    directory("sys");
+    check.put(
+        name: "sys/api.sloppy",
+        src: check.source(
+            [
+                "module api;",
+                "extern \"C\" fn abs(n:int32)->int32 effects(io);",
+                "pub fn magnitude(n:int32)->int32 effects(io){return abs(n);}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "import std.api; fn main()->uint8 effects(io,panic){assert(api.magnitude(-3)==3);return 0;}"
+    );
+    assert(system(argv: ["run", "app.sloppy"], code: 0) == "");
+    link(target: "sys/api.sloppy", name: "api.sloppy");
+    check.put(
+        name: "api.test.sloppy",
+        src: "test inner effects(io,panic){ assert(abs(-1)==1); }"
+    );
+    invalid(name: "api.test.sloppy", parts: ["E0801"]);
+    check.put(name: "outside.c", src: "#error outside");
+    link(target: "../outside.c", name: "sys/api.c");
+    invalid(name: "app.sloppy", parts: ["native adapter outside"]);
+    check.put(name: "outside.sloppy", src: "module outside; pub fn x()->void{}");
+    link(target: "../outside.sloppy", name: "sys/outside.sloppy");
+    check.put(name: "app.sloppy", src: "import std.outside; fn f()->void{outside.x();}");
+    invalid(name: "app.sloppy", parts: ["module outside"]);
+}

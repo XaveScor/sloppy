@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "write_all.h"
 
 int32_t sl_open(const uint8_t *path, size_t length) {
     (void)length;
@@ -15,6 +16,18 @@ int32_t sl_open(const uint8_t *path, size_t length) {
     do { fd = open((const char *)path, O_RDONLY | O_CLOEXEC); }
     while (fd < 0 && errno == EINTR);
     return fd < 0 ? -errno : fd;
+}
+
+int32_t sl_write_file(const uint8_t *path, size_t length, uint8_t *data, size_t count) {
+    (void)length;
+    int fd;
+    do {
+        fd = open((const char *)path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -errno;
+    int32_t result = write_all(fd, data, count);
+    if (close(fd) < 0 && !result) return -errno;
+    return result;
 }
 
 int64_t sl_read(int32_t fd, uint8_t *data, size_t length) {

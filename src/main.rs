@@ -177,7 +177,12 @@ fn test(path: &Path) -> Result<u8> {
         let scratch = Scratch::new()?;
         let output = scratch.0.join("tests");
         native(&translate(&suite, true, false)?, true, &output, &scratch)?;
+        // A suite can run this exact compiler and create fixtures outside the source tree.
+        let fixtures = scratch.0.join("fixtures");
+        fs::create_dir(&fixtures).map_err(|e| format!("{}: {e}", fixtures.display()))?;
         let status = Command::new(output)
+            .env("SLOPPY_EXE", env::current_exe().map_err(|e| e.to_string())?)
+            .env("SLOPPY_TEST_DIR", fixtures)
             .arg("--test-threads=1")
             .status()
             .map_err(|e| e.to_string())?;
@@ -378,48 +383,34 @@ fn main() {
         assert!(out.status.success(), "{out:?}");
     }
 
+    // The public CLI does not expose the generated Rust representation.
     #[test]
-    fn native_panics_point_to_the_sloppy_source() {
-        let scratch = Scratch::new().unwrap();
-        let binary = scratch.0.join("errors");
-        let mut program = Program::default();
-        parser::parse(
-            &mut program,
-            "errors.sloppy",
-            r#"fn main() -> int64 effects(args, panic) {
-    let a: [bytes] = args();
-    if len(a) == 0 { panic("stop"); }
-    if a[0] == "overflow" { return int64(int8(120) + int8(len(a[0]))); }
-    if a[0] == "index" { return int64(a[0][9]); }
-    return 1 / (int64(len(a)) - 1);
-}"#,
-            false,
-        )
-        .unwrap();
-        native(
-            &Translation {
-                code: check::compile(&program, true).unwrap(),
-                adapters: vec![],
-            },
-            false,
-            &binary,
-            &scratch,
-        )
-        .unwrap();
-        for (args, line, message) in [
-            (vec![], 3, "stop"),
-            (vec!["overflow"], 4, "integer overflow"),
-            (vec!["index"], 5, "index out of bounds"),
-            (vec!["divide"], 6, "division by zero"),
+    fn emitted_integer_storage_widths() {
+        for (name, rust) in [
+            ("int8", "i8"),
+            ("int16", "i16"),
+            ("int32", "i32"),
+            ("int64", "i64"),
+            ("uint8", "u8"),
+            ("uint16", "u16"),
+            ("uint32", "u32"),
+            ("uint64", "u64"),
+            ("byte", "u8"),
+            ("size", "i64"),
         ] {
-            let output = Command::new(&binary).args(args).output().unwrap();
-            let err = String::from_utf8(output.stderr).unwrap();
-            assert!(!output.status.success());
-            assert!(
-                err.starts_with(&format!("panic: errors.sloppy:{line}:")),
-                "{err}"
+            let crate::integer::Interval { lo, hi } =
+                crate::integer::IntKind::parse(name).unwrap().bounds();
+            let src = format!(
+                "struct Pair {{ field: {name}({lo}..{hi}) }}
+                 fn limits() -> [{name}] {{ return [{lo}, {hi}]; }}
+                 fn identity(n: {name}) -> {name} {{ return n; }}"
             );
-            assert!(err.contains(message), "{err}");
+            let mut program = Program::default();
+            parser::parse(&mut program, "storage.sloppy", &src, false).unwrap();
+            let code = check::compile(&program, false).unwrap();
+            assert!(code.contains(&format!("m_field: {rust},")));
+            assert!(code.contains(&format!("fn f_identity(v_n: {rust},) -> {rust}")));
+            assert!(code.contains(&format!("fn f_limits() -> Rc<Vec<{rust}>>")));
         }
     }
 

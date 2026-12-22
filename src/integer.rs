@@ -186,6 +186,3 @@ impl Interval {
         Ok((valid, division_trap.unwrap_or(valid != range)))
     }
 }
-
-#[cfg(test)]
-mod tests;

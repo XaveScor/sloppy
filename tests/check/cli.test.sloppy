@@ -1,0 +1,397 @@
+test machine_diagnostics_and_interface effects(io, panic) {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import std.io;",
+                "fn bad() -> int64 {return true;}",
+                "fn top() -> void { nested(); }",
+                "fn nested() -> void effects(io,panic) { io.print(\"hello\"); }",
+                "fn unused(a: int64) -> int64 {return 0;}"
+            ]
+        )
+    );
+    includes(
+        data: invoke(argv: ["check", "app.sloppy", "--json"], code: 2, custom_std: false),
+        parts: [
+            "\"code\":\"E0100\"",
+            "\"function\":\"bad\"",
+            "\"line\":2",
+            "\"chain\":[\"top\",\"nested\",\"std.io.print\",\"std.io.stdout\"]",
+            "\"chain\":[\"top\",\"nested\",\"std.io.print\"]",
+            "\"code\":\"E0201\"",
+            "\"code\":\"E0401\"",
+            "\"suggestions\":[\""
+        ]
+    );
+    includes(data: success(["explain", "E0201"]), parts: ["effect"]);
+    let unknown: check.Output = check.run(program: check.compiler(), argv: ["explain", "E9999"]);
+    assert(unknown.code == 2);
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "struct Pair { a:str,b:str }",
+                "fn verify(pair:Pair) -> void effects(args,panic) { assert(args()[0] == bytes(pair.b)); }",
+                "fn head(s:bytes)->byte requires(len(s)>0){return s[0];}"
+            ]
+        )
+    );
+    assert(success(["check", "--json", "app.sloppy"]) == "[]\n");
+    let json: bytes = success(["inspect", "app.sloppy"]);
+    let expected: [bytes] = [
+        "{\"module\":null,\"imports\":[],\"types\":[{\"name\":\"Pair\",\"public\":false,\"fields\":[",
+        "{\"name\":\"a\",\"type\":\"str\"},{\"name\":\"b\",\"type\":\"str\"}]}],\"functions\":[",
+        "{\"name\":\"verify\",\"public\":false,\"params\":[{\"name\":\"pair\",\"type\":\"Pair\"}],",
+        "\"return\":\"void\",\"effects\":[\"args\",\"panic\"],\"requires\":[],\"ensures\":[]},",
+        "{\"name\":\"head\",\"public\":false,\"params\":[{\"name\":\"s\",\"type\":\"bytes\"}],",
+        "\"return\":\"byte\",\"effects\":[],\"requires\":[\"(len(s) > 0)\"],\"ensures\":[]}]}",
+        "\n"
+    ];
+    assert(json == byteops.join(parts: expected, separator: ""));
+}
+
+test modules_visibility_cycles_and_named_evaluation_order effects(io, panic) {
+    check.put(
+        name: "lib.sloppy",
+        src: check.source(
+            [
+                "module lib;",
+                "pub type Id = int64;",
+                "pub result Data { success { id:Id } failure { error:str } }",
+                "fn hidden_id()->Id{return Id(5);}",
+                "pub fn fetch()->Data {return new Data.success {id:hidden_id()};}",
+                "pub fn difference(a:int64,b:int64)->int64 effects(panic) {return a-b;}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "module app; import lib; import std.io;",
+                "fn trace(label:str, value:int64)->int64 effects(io,panic){ io.print(bytes(label)); return value; }",
+                "fn main()->int64 effects(io,panic){",
+                "    let data:lib.Data=lib.fetch();",
+                "    if !data.ok {return 1;}",
+                "    let id:lib.Id=data.id;",
+                "    return lib.difference(b:trace(value:2,label:\"B\"),a:trace(label:\"A\",value:int64(id)));",
+                "}"
+            ]
+        )
+    );
+    assert(invoke(argv: ["run", "app.sloppy"], code: 3, custom_std: false) == "BA");
+    check.rejects(
+        src: "module app; import lib; fn x()->lib.Id{return lib.hidden_id();}",
+        message: "private or unknown declaration"
+    );
+    check.rejects(src: "module app; import lib;", message: "unused import");
+    check.rejects(src: "module app; import lib; import lib;", message: "duplicate import");
+    check.rejects(src: "module app; fn x()->int64{return lib.unknown();}", message: "unknown module");
+    check.rejects(src: "module wrong;", message: "must match");
+    check.rejects(
+        src: "module app; type Hidden=int64; pub fn reveal()->Hidden{return Hidden(0);}",
+        message: "private type"
+    );
+    check.put(name: "lib.sloppy", src: "module lib; import app;");
+    check.put(name: "app.sloppy", src: "module app; import lib;");
+    includes(
+        data: invoke(argv: ["check", "app.sloppy", "--json"], code: 2, custom_std: false),
+        parts: ["E0601", "cyclic import", "\"file\":\"lib.sloppy\""]
+    );
+    check.put(name: "lib.sloppy", src: "pub fn f()->int64{return 1;}");
+    check.rejects(src: "module app; import lib;", message: "expected module");
+}
+
+test adjacent_tests_check_ranges_and_effects_across_modules effects(io, panic) {
+    check.put(
+        name: "levels.sloppy",
+        src: check.source(
+            [
+                "module levels; import std.io;",
+                "pub fn next(n: uint8(1..9)) -> uint8(2..10) { return n + 1; }",
+                "pub fn write(s: str) -> void effects(io, panic) { io.print(bytes(s)); }"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import levels;",
+                "struct Label { name: str, count: uint8(1..10) }",
+                "fn render(item: Label) -> str { return item.name + \" \" + text(item.count); }",
+                "fn show(n: uint8(1..9)) -> void effects(io, panic) {",
+                "    levels.write(render(new Label { name: \"level\", count: levels.next(n) }));",
+                "}"
+            ]
+        )
+    );
+    invalid_test(
+        src: "test missing effects(panic) { show(9); }",
+        code: "E0201",
+        message: "missing effect 'io' in 'missing'",
+        chain: "[\"missing\",\"show\",\"levels.write\",\"std.io.print\",\"std.io.stdout\"]"
+    );
+    invalid_test(
+        src: "test extra effects(io, args, panic) { show(1); }",
+        code: "E0202",
+        message: "unused effect 'args' in 'extra'",
+        chain: "[]"
+    );
+    invalid_test(
+        src: "test outside effects(io, panic) { show(10); }",
+        code: "E0101",
+        message: "integer out of range 1..9",
+        chain: "[]"
+    );
+    check.put(
+        name: "app.test.sloppy",
+        src: check.source(
+            [
+                "test labels effects(io, panic) {",
+                "    let item: Label = new Label { name: \"level\", count: levels.next(9) };",
+                "    assert(render(item) == \"level 10\");",
+                "    show(1);",
+                "}"
+            ]
+        )
+    );
+    includes(data: success(["test", "app.test.sloppy"]), parts: ["1 passed"]);
+}
+
+test ownership_diagnostics_include_original_locations effects(io, panic) {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import std.fs;fn bad(f:fs.File)->void effects(io){",
+                "    fs.close(move f);",
+                "    fs.close(move f);",
+                "}",
+                "fn leak(f:fs.File)->void {}",
+                "fn reader(f:borrow fs.File)->fs.Read{return fs.read_all(borrow f);}",
+                "fn top(f:borrow fs.File)->fs.Read{return reader(borrow f);}"
+            ]
+        )
+    );
+    includes(
+        data: invoke(argv: ["check", "--json", "app.sloppy"], code: 2, custom_std: false),
+        parts: [
+            "\"code\":\"E0701\"",
+            "\"code\":\"E0702\"",
+            "\"function\":\"bad\"",
+            "\"location\":{\"file\":\"app.sloppy\",\"line\":3,\"column\":14}",
+            "\"label\":\"binding\",\"location\":{\"file\":\"app.sloppy\",\"line\":1",
+            "\"label\":\"move\",\"location\":{\"file\":\"app.sloppy\",\"line\":2",
+            "\"chain\":[\"top\",\"reader\",\"std.fs.read_all\",\"std.fs.read_chunk\"]"
+        ]
+    );
+    for i in 1..8 {
+        assert(len(success(["explain", "E070" + bytes(text(i))])) > 0);
+    }
+    check.rejects(
+        src: "import std.fs; fn f(x:fs.File)->void effects(io){fs.close(move x);fs.close(move x);}",
+        message: "move at " + check.path("app.sloppy") + ":"
+    );
+    let names: [bytes] = ["open_read", "read_chunk", "read_all", "close", "OpenFile", "ReadChunk"];
+    for name in names {
+        check.accepts("fn " + name + "()->void{}");
+    }
+}
+
+test nested_modules_constants_and_opaque_records effects(io, panic) {
+    assert(
+        check.run(program: "mkdir", argv: ["-p", check.path("pkg/core")]).code == 0
+    );
+    check.put(
+        name: "pkg/core/tickets.sloppy",
+        src: check.source(
+            [
+                "module tickets;",
+                "pub const LIMIT: uint8 = 7;",
+                "const MASK:uint8=15;",
+                "type Key=uint8;",
+                "pub struct Label {visible: uint8, private key: Key}",
+                "pub resource Ticket {number:uint8}",
+                "pub fn make()->Label{return new Label{visible:LIMIT,key:Key(MASK)};}",
+                "pub fn issue(label:Label)->Ticket{return new Ticket{number:uint8(label.key)};}",
+                "pub fn use_ticket(t:Ticket)->uint8{",
+                "    let n:uint8=t.number;",
+                "    release(move t);",
+                "    return n;",
+                "}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import pkg.core.tickets;",
+                "fn main()->uint8 effects(panic){",
+                "    let label:tickets.Label=tickets.make();",
+                "    let ticket:tickets.Ticket=tickets.issue(label);",
+                "    assert(label.visible==tickets.LIMIT);",
+                "    assert(tickets.use_ticket(move ticket)==15);",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    assert(success(["run", "app.sloppy"]) == "");
+    let json: bytes = success(["inspect", "app.sloppy"]);
+    includes(
+        data: json,
+        parts: [
+            "pkg.core.tickets.LIMIT",
+            "pkg.core.tickets.Ticket",
+            "\"resource\":true",
+            "\"opaque\":true",
+            "visible"
+        ]
+    );
+    let private_names: [bytes] = ["MASK", "key", "number", "Key"];
+    for hidden in private_names {
+        assert(!contains(data: json, part: hidden));
+    }
+    check.rejects(
+        src: "import pkg.core.tickets; fn x()->tickets.Label{return new tickets.Label{visible:2};}",
+        message: "opaque type"
+    );
+    check.rejects(
+        src: "import pkg.core.tickets; fn x()->tickets.Ticket{return new tickets.Ticket{number:4};}",
+        message: "opaque type"
+    );
+    check.rejects(
+        src: "import pkg.core.tickets; fn x(t:borrow tickets.Ticket)->uint8{return t.number;}",
+        message: "private field"
+    );
+    check.rejects(
+        src: "import pkg.core.tickets; fn x(t:tickets.Ticket)->void{release(move t);}",
+        message: "only the defining module"
+    );
+    check.rejects(
+        src: "import pkg.core.tickets; fn x(a:tickets.Label)->uint8{return uint8(a.key);}",
+        message: "private field"
+    );
+    check.rejects(
+        src: "import pkg.core.tickets; fn x()->tickets.Label{var a:tickets.Label=tickets.make();a.key=1;return a;}",
+        message: "private field"
+    );
+    check.rejects(
+        src: "import pkg.core.tickets; fn x()->uint8{return tickets.MASK;}",
+        message: "private or unknown"
+    );
+    check.rejects(src: "import pkg.core.tickets; import other.tickets;", message: "duplicate import");
+}
+
+test linear_interfaces_across_modules_and_adjacent_tests effects(io, panic) {
+    check.put(name: "input", src: "abcdefgh");
+    check.put(
+        name: "files.sloppy",
+        src: check.source(
+            [
+                "module files; import std.fs;",
+                "pub result Handle{success{item:fs.File,label:str}failure{reason:str}}",
+                "pub fn wrap(r:fs.OpenFile)->Handle{",
+                "    if !r.ok{return new Handle.failure{reason:r.error};}",
+                "    return new Handle.success{item:move r.file,label:\"input\"};",
+                "}",
+                "pub fn pass(f:fs.File)->fs.File{return move f;}",
+                "pub fn chunk(f:borrow fs.File,n:size)->fs.ReadChunk effects(io){return fs.read_chunk(file: borrow f, limit: n);}",
+                "pub fn remaining(f:fs.File)->fs.Read effects(io){",
+                "    let data:fs.Read=fs.read_all(borrow f);",
+                "    fs.close(move f);",
+                "    return data;",
+                "}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import files; import std.fs;",
+                "fn open(path:bytes)->files.Handle effects(io){",
+                "    let r:fs.OpenFile=fs.open_read(path);",
+                "    return files.wrap(move r);",
+                "}",
+                "fn next(f:borrow fs.File)->fs.ReadChunk effects(io){",
+                "    return files.chunk(n:2,f:borrow f);",
+                "}",
+                "fn finish(h:files.Handle)->fs.Read effects(io,panic){",
+                "    if !h.ok {return new fs.Read.failure{error:h.reason};}",
+                "    assert(h.label==\"input\" && h.label==\"input\");",
+                "    let a:fs.ReadChunk=next(borrow h.item);",
+                "    assert(a.ok && a.data==\"ab\");",
+                "    let b:fs.ReadChunk=next(borrow h.item);",
+                "    assert(b.ok && b.data==\"cd\");",
+                "    return files.remaining(files.pass(move h.item));",
+                "}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.test.sloppy",
+        src: check.source(
+            [
+                "test success effects(io,panic){",
+                "    let data:fs.Read=finish(open(\"input\"));",
+                "    assert(data.ok && data.data==\"efgh\");",
+                "}",
+                "test failure effects(io,panic){",
+                "    let data:fs.Read=finish(open(\"absent\"));",
+                "    assert(!data.ok && len(data.error)>0);",
+                "}"
+            ]
+        )
+    );
+    assert(len(formatted("files.sloppy")) > 0);
+    assert(len(formatted("app.test.sloppy")) > 0);
+    includes(data: formatted("app.sloppy"), parts: ["f: borrow fs.File", "f: borrow f", "move h.item", "move r"]);
+    includes(
+        data: success(["inspect", "app.sloppy"]),
+        parts: [
+            "\"name\":\"files.Handle\",\"public\":true,\"linear\":true",
+            "\"type\":\"std.fs.File\",\"linear\":true,\"mode\":\"borrow\"",
+            "\"type\":\"std.fs.File\",\"linear\":true,\"mode\":\"move\"",
+            "\"type\":\"std.fs.OpenFile\",\"linear\":true,\"mode\":\"move\"",
+            "\"return\":\"files.Handle\",\"return_linear\":true",
+            "\"return\":\"std.fs.ReadChunk\",\"effects\":[\"io\"]"
+        ]
+    );
+    includes(data: success(["test", "app.sloppy"]), parts: ["2 passed"]);
+    check.put(
+        name: "app.test.sloppy",
+        src: "test leak effects(io) {let h:files.Handle=open(\"input\");if !h.ok{return;}}"
+    );
+    includes(
+        data: invoke(argv: ["check", "app.test.sloppy", "--json"], code: 2, custom_std: false),
+        parts: ["E0702", "app.test.sloppy"]
+    );
+}
+
+test formatting_is_stable_and_rejects_broken_source effects(io, panic) {
+    let unformatted: bytes = check.source(
+        [
+            "// adjacent comment",
+            "result R{success{a:int64}failure{e:str}}",
+            "fn f(success:bool)->R{if success{return new R.success{a:-(1),};} // preserves // comment",
+            "return new R.failure{e:\"x//\\\"y\"};}"
+        ]
+    );
+    let file: bytes = check.path("app.sloppy");
+    check.put(name: "app.sloppy", src: unformatted);
+    let verify: check.Output = check.run(program: check.compiler(), argv: ["fmt", "--check", file]);
+    assert(verify.code == 2 && contains(data: verify.stderr, part: "needs formatting"));
+    let before: fs.Read = fs.read(file);
+    assert(before.ok && before.data == unformatted);
+    includes(data: formatted("app.sloppy"), parts: ["// preserves // comment", "e: \"x//\\\"y\""]);
+    assert(success(["check", "app.sloppy"]) == "");
+    check.put(name: "app.sloppy", src: "fn broken (");
+    let broken: check.Output = check.run(program: check.compiler(), argv: ["fmt", file]);
+    assert(broken.code == 2 && contains(data: broken.stderr, part: "E0001"));
+    let after: fs.Read = fs.read(file);
+    assert(after.ok && after.data == "fn broken (");
+}

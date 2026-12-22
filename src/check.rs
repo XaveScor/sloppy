@@ -1569,7 +1569,3 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
         return Ok(code);
     }
 }
-
-#[cfg(test)]
-#[path = "check_tests.rs"]
-mod tests;

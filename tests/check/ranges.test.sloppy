@@ -1,0 +1,262 @@
+test integer_widths_control_storage_literals_and_overflow effects(io, panic) {
+    for t in integers() {
+        let lo: bytes = bytes(text(t.lo));
+        let hi: bytes = bytes(text(t.hi));
+        check.accepts(check.source(["struct Pair { field: " + t.name + "(" + bounds(t) + ") }", "fn limits() -> [" + t.name + "] { return [" + lo + ", " + hi + "]; }", "fn identity(n: " + t.name + ") -> " + t.name + " { return n; }"]));
+        let invalid: [bytes] = [below(t), above(t)];
+        for bad in invalid {
+            check.rejects(src: "fn f() -> " + t.name + " { return " + bad + "; }", message: "out of range");
+            check.rejects(
+                src: "type Bad = " + t.name + "(" + bad + ".." + bad + ");",
+                message: "out of range"
+            );
+        }
+        var overflow: [bytes] = [lo + " - 1", hi + " + 1", hi + " * " + hi];
+        if t.lo < 0 {
+            push(overflow, lo + " / -1");
+            push(overflow, lo + " % -1");
+        }
+        for expr in overflow {
+            check.rejects(
+                src: "fn f() -> " + t.name + " { return " + expr + "; }",
+                message: "integer overflow"
+            );
+        }
+    }
+}
+
+test integer_conversions_depend_on_both_domains effects(io, panic) {
+    for from in integers() {
+        for to in integers() {
+            let header: bytes = "fn f(x: " + from.name + ") -> " + to.name;
+            let implicit: bytes = header + " { return x; }";
+            if from.name == to.name {
+                check.accepts(implicit);
+            } else {
+                check.diagnostics(
+                    src: implicit,
+                    expected: ["E0100 expected " + to.name + ", got " + from.name]
+                );
+            }
+            let cast: bytes = " { return " + to.name + "(x); }";
+            if from.lo < to.lo || from.hi > to.hi {
+                check.needs_panic(header + " effects(panic)" + cast);
+            } else {
+                check.accepts(header + cast);
+            }
+            let input: bytes = from.name + "(" + overlap(a: from, b: to) + ")";
+            check.accepts("fn f(x: " + input + ") -> " + to.name + cast);
+            if from.lo < to.lo {
+                impossible(from: from, to: to, outside: below(to));
+            }
+            if from.hi > to.hi {
+                impossible(from: from, to: to, outside: above(to));
+            }
+        }
+    }
+}
+
+test only_comparisons_allow_mixing_size_and_int64 effects(io, panic) {
+    for a in integers() {
+        for b in integers() {
+            let left: bytes = a.name;
+            let right: bytes = b.name;
+            let header: bytes = "fn f(x: " + left + ", y: " + right + ") -> ";
+            let sum: bytes = header + left + " effects(panic) { return x + y; }";
+            let cmp: bytes = header + "bool { return x < y; }";
+            let mismatch: [bytes] = ["E0100 expected " + left + ", got " + right];
+            if left == right {
+                check.needs_panic(sum);
+            } else {
+                check.diagnostics(src: sum, expected: mismatch);
+            }
+            if left == right || (left == "size" && right == "int64") || (left == "int64" && right == "size") {
+                check.accepts(cmp);
+            } else {
+                check.diagnostics(src: cmp, expected: mismatch);
+            }
+        }
+    }
+}
+
+test inclusive_bounds_apply_at_every_destination effects(io, panic) {
+    destination(result: "int8(1..3)", body: "return x;");
+    destination(result: "int8", body: "return accept(x);");
+    destination(result: "int8", body: "let n: int8(1..3) = x; return n;");
+    destination(result: "int8", body: "var n: int8(1..3) = 2; if x != n { n = x; } return n;");
+    destination(result: "Level", body: "return Level(x);");
+    destination(result: "Item", body: "return new Item { level: x };");
+    destination(
+        result: "Item",
+        body: "var v: Item = new Item { level: 2 }; if x != v.level { v.level = x; } return v;"
+    );
+    destination(result: "Lookup", body: "return new Lookup.success { level: x };");
+    destination(result: "Lookup", body: "return new Lookup.failure { code: x };");
+    destination(result: "[int8(1..3)]", body: "return [1, x, 3];");
+    destination(result: "[int8(1..3)]", body: "var xs: [int8(1..3)] = [1]; xs[0] = x; return xs;");
+    destination(result: "[int8(1..3)]", body: "var xs: [int8(1..3)] = []; push(xs, x); return xs;");
+}
+
+test range_checks_do_not_convert_list_or_nominal_types effects(io, panic) {
+    check.diagnostics(
+        src: "fn f(xs: [int8]) -> [int8(1..3)] effects(panic) { return xs; }",
+        expected: ["E0100 expected [int8(1..3)], got [int8]"]
+    );
+    check.diagnostics(
+        src: "type A = int8(1..3); type B = int8(1..3); fn f(x: A) -> B { return x; }",
+        expected: ["E0100 expected B, got A"]
+    );
+    check.diagnostics(
+        src: "type A = int8(1..3); fn f(x: A) -> int16 { return int16(x); }",
+        expected: ["E0100 invalid conversion from A to int16"]
+    );
+    check.accepts("type A = int8(1..3); fn f(x: A) -> int16(1..3) { return int16(int8(x)); }");
+}
+
+test division_and_remainder_distinguish_impossible_and_guarded_paths effects(io, panic) {
+    let operators: [bytes] = ["/", "%"];
+    for t in integers() {
+        let ty: bytes = t.name;
+        for op in operators {
+            let header: bytes = "fn f(d: " + ty + ") -> " + ty;
+            let body: bytes = " { return 2 " + op + " d; }";
+            check.needs_panic(header + " effects(panic)" + body);
+            check.accepts(header + " requires(d != 0)" + body);
+            if t.lo >= 0 {
+                continue;
+            }
+            let src: bytes = "fn f(d: " + ty + "(-1..0)) -> " + ty + " effects(panic) { return " + bytes(text(t.lo)) + " " + op + " d; }";
+            check.diagnostics(src: src, expected: ["E0101 division by zero or integer overflow"]);
+            check.needs_panic(check.replace(src: src, old: "-1..0", value: "-1..1"));
+            check.accepts(
+                check.source(
+                    [
+                        "fn f(x: " + ty + ", d: " + ty + ") -> " + ty + " {",
+                        "    if d == 0 || d == -1 { return 0; }",
+                        "    return x " + op + " d;",
+                        "}"
+                    ]
+                )
+            );
+        }
+    }
+}
+
+test indices_exclude_the_end_but_slices_and_search_allow_it effects(io, panic) {
+    check.accepts(
+        check.source(
+            [
+                "fn last(i: uint8(0..2)) -> byte { return \"abc\"[i]; }",
+                "fn empty() -> bytes { return slice(\"abc\", 3, 3); }",
+                "fn part(a: size(0..2), b: size(2..3)) -> bytes { return slice(\"abc\", a, b); }",
+                "fn search(i: int16(0..3)) -> int64 { return find_byte(\"abc\", 'a', i); }",
+                "fn consecutive(s: bytes) -> bool {",
+                "    for i in 1..len(s) { if s[i - 1] == s[i] { return true; } }",
+                "    return false;",
+                "}"
+            ]
+        )
+    );
+    let cases: [bytes] = [
+        "fn f(i: int8(-1..0)) -> byte effects(panic) { return \"abc\"[i]; }",
+        "fn f(i: int8(2..3)) -> byte effects(panic) { return \"abc\"[i]; }",
+        "fn f(i: int8(2..3)) -> bytes effects(panic) { return slice(\"abc\", i, 2); }",
+        "fn f(i: size(3..4)) -> bytes effects(panic) { return slice(\"abc\", 0, i); }",
+        "fn f(i: uint64(3..4)) -> int64 effects(panic) { return find_byte(\"abc\", 'a', i); }"
+    ];
+    for src in cases {
+        check.needs_panic(src);
+    }
+    invalid_index(ty: "byte", expr: "\"abc\"[3]");
+    invalid_index(ty: "byte", expr: "\"abc\"[-1]");
+    invalid_index(ty: "byte", expr: "\"abc\"[uint64(18446744073709551615)]");
+    invalid_index(ty: "bytes", expr: "slice(\"abc\", 2, 1)");
+    invalid_index(ty: "bytes", expr: "slice(\"abc\", 0, 4)");
+    invalid_index(ty: "int64", expr: "find_byte(\"abc\", 'a', 4)");
+}
+
+test guards_narrow_only_while_their_evidence_holds effects(io, panic) {
+    check.accepts(
+        check.source(
+            [
+                "fn both(s: bytes, i: int64) -> bool {",
+                "    return i >= 0 && i < len(s) && s[i] == 0;",
+                "}",
+                "fn either(s: bytes, i: int64) -> bool {",
+                "    return i < 0 || i >= len(s) || s[i] == 0;",
+                "}",
+                "fn narrow(n: int16) -> uint8(1..3) {",
+                "    if n < 1 || n > 3 { return 1; }",
+                "    return uint8(n);",
+                "}",
+                "fn guarded(n: uint8) -> uint8 {",
+                "    var i: uint8 = n;",
+                "    while i < 255 { i = i + 1; }",
+                "    return i;",
+                "}"
+            ]
+        )
+    );
+    check.needs_panic(
+        check.source(
+            [
+                "fn f(repeat: bool) -> uint8 effects(panic) {",
+                "    var i: uint8 = 0;",
+                "    while repeat { i = i + 1; }",
+                "    return i;",
+                "}"
+            ]
+        )
+    );
+    check.needs_panic(
+        check.source(
+            [
+                "fn f(x: uint8, b: bool) -> uint8(0..2) effects(panic) {",
+                "    var n: uint8 = 1;",
+                "    if b { n = x; }",
+                "    return n;",
+                "}"
+            ]
+        )
+    );
+    check.needs_panic(
+        check.source(
+            [
+                "struct S { i: int8 }",
+                "fn f(s: S, n: int8) -> int8(1..3) effects(panic) {",
+                "    var copy: S = s;",
+                "    if copy.i < 1 || copy.i > 3 { return 1; }",
+                "    copy.i = n;",
+                "    return copy.i;",
+                "}"
+            ]
+        )
+    );
+    let expressions: [bytes] = ["false && 1 / 0 == 0", "true || 1 % 0 == 0"];
+    for expr in expressions {
+        check.diagnostics(
+            src: "fn f() -> bool effects(panic) { return " + expr + "; }",
+            expected: ["E0101 division by zero"]
+        );
+    }
+}
+
+test exit_code_checks_use_the_returned_range effects(io, panic) {
+    check.accepts(exit_code(range: "0..255", clause: ""));
+    check.diagnostics(
+        src: exit_code(range: "0..255", clause: "effects(panic)"),
+        expected: ["E0202 unused effect 'panic' in 'main'"]
+    );
+    let partial: [bytes] = ["-1..255", "0..256"];
+    for range in partial {
+        check.diagnostics(
+            src: exit_code(range: range, clause: ""),
+            expected: ["E0201 missing effect 'panic' in 'main'"]
+        );
+        check.accepts(exit_code(range: range, clause: "effects(panic)"));
+    }
+    check.diagnostics(
+        src: "fn main() -> uint16(256..300) effects(panic) { return 256; }",
+        expected: ["E0101 exit code must be in 0..255"]
+    );
+}

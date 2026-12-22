@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "write_all.h"
 
 int32_t sl_piped(void) {
     struct stat s;
@@ -17,18 +18,6 @@ int64_t sl_stdin(uint8_t *data, size_t length) {
     return n < 0 ? -errno : n;
 }
 
-// Keep the same borrowed byte slice across short writes and interruptions.
-int32_t sl_write_all(int32_t fd, const uint8_t *data, size_t length) {
-    while (length > 0) {
-        size_t count = length > INT32_MAX ? INT32_MAX : length;
-        ssize_t n = write(fd, data, count);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -errno;
-        }
-        if (n == 0) return -EIO;
-        data += n;
-        length -= n;
-    }
-    return 0;
+int32_t sl_write_all(int32_t fd, uint8_t *data, size_t length) {
+    return write_all(fd, data, length);
 }

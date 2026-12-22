@@ -1,0 +1,178 @@
+module arithmetic;
+import check;
+import std.lines;
+
+struct Interval {
+    lo: int32,
+    hi: int32,
+}
+
+result Calculation {
+    success {
+        value: int32,
+    }
+    failure {
+        reason: bytes,
+    }
+}
+
+// Compute in a wider type, independently of the compiler's interval rules.
+fn calculate(domain: Interval, x: int32, op: bytes, y: int32) -> Calculation effects(panic) {
+    var value: int32 = x;
+    if op == "+" {
+        value = value + y;
+    } else if op == "-" {
+        value = value - y;
+    } else if op == "*" {
+        value = value * y;
+    } else {
+        if y == 0 {
+            return new Calculation.failure { reason: "division by zero" };
+        }
+        if x == -128 && y == -1 {
+            return new Calculation.failure { reason: "integer overflow" };
+        }
+        if op == "/" {
+            value = value / y;
+        } else {
+            assert(op == "%");
+            value = value % y;
+        }
+    }
+    if value < domain.lo || value > domain.hi {
+        return new Calculation.failure { reason: "integer overflow" };
+    }
+    return new Calculation.success { value: value };
+}
+
+fn point(n: int32) -> bytes {
+    return "(" + bytes(text(n)) + ".." + bytes(text(n)) + ")";
+}
+
+// A single check covers 16 rows of the 256 x 256 table. Pin failures to the
+// operator on the corresponding line, including repetitions of the same error.
+fn constants(ty: bytes, domain: Interval, op: bytes, first: int32) -> void effects(io, panic) {
+    let file: bytes = check.path("points.sloppy");
+    var rows: [bytes] = [];
+    var errors: [bytes] = [];
+    for x in first..first + 16 {
+        for y in domain.lo..domain.hi + 1 {
+            let line: bytes = bytes(text(len(rows) + 1));
+            let answer: Calculation = calculate(domain: domain, x: x, op: op, y: y);
+            var header: bytes = "fn f" + line + "() -> " + ty;
+            if answer.ok {
+                // A wider inferred range would require an undeclared panic.
+                header = header + point(answer.value);
+            }
+            let prefix: bytes = header + " { return " + bytes(text(x)) + " ";
+            push(rows, prefix + op + " " + bytes(text(y)) + "; }");
+            if !answer.ok {
+                let column: bytes = bytes(text(len(prefix) + 1));
+                push(errors, file + ":" + line + ":" + column + ": E0101 " + answer.reason);
+            }
+        }
+    }
+    check.put(name: "points.sloppy", src: check.source(rows));
+    let out: check.Output = check.run(program: check.compiler(), argv: ["check", file]);
+    var offset: size = 0;
+    for expected in errors {
+        if offset >= len(out.stderr) {
+            panic("missing " + expected);
+        }
+        let actual: lines.Line = lines.next(data: out.stderr, start: offset);
+        if actual.data != expected {
+            panic(ty + " " + op + " from " + bytes(text(first)) + "\nexpected " + expected + "\ngot " + actual.data);
+        }
+        offset = actual.next;
+    }
+    if offset < len(out.stderr) {
+        panic(ty + " " + op + " from " + bytes(text(first)) + "\nunexpected " + lines.next(data: out.stderr, start: offset).data);
+    }
+    assert(len(out.stdout) == 0);
+    assert((len(errors) == 0 && out.code == 0) || (len(errors) > 0 && out.code == 2));
+}
+
+fn intervals(domain: Interval) -> [Interval] effects(panic) {
+    let lo: int32 = domain.lo;
+    let hi: int32 = domain.hi;
+    var ranges: [Interval] = [
+        domain,
+        new Interval { lo: lo, hi: lo },
+        new Interval { lo: hi, hi: hi },
+        new Interval { lo: lo, hi: lo + 1 },
+        new Interval { lo: hi - 1, hi: hi },
+        new Interval { lo: 0, hi: 1 },
+        new Interval { lo: 1, hi: 3 }
+    ];
+    if lo < 0 {
+        push(ranges, new Interval { lo: -1, hi: -1 });
+        push(ranges, new Interval { lo: 0, hi: 0 });
+        push(ranges, new Interval { lo: -3, hi: -1 });
+        push(ranges, new Interval { lo: -1, hi: 0 });
+        push(ranges, new Interval { lo: -2, hi: 3 });
+    }
+    return ranges;
+}
+
+fn bounds(r: Interval) -> bytes {
+    return "(" + bytes(text(r.lo)) + ".." + bytes(text(r.hi)) + ")";
+}
+
+fn interval_pair(ty: bytes, domain: Interval, op: bytes, a: Interval, b: Interval) -> void effects(io, panic) {
+    var lo: int32 = domain.hi;
+    var hi: int32 = domain.lo;
+    var trap: bool = false;
+    for x in a.lo..a.hi + 1 {
+        for y in b.lo..b.hi + 1 {
+            let answer: Calculation = calculate(domain: domain, x: x, op: op, y: y);
+            if !answer.ok {
+                trap = true;
+                continue;
+            }
+            if answer.value < lo {
+                lo = answer.value;
+            }
+            if answer.value > hi {
+                hi = answer.value;
+            }
+        }
+    }
+    let signature: bytes = "(x: " + ty + bounds(a) + ", y: " + ty + bounds(b) + ") -> " + ty;
+    let body: bytes = "return x " + op + " y; }";
+    var main: bytes = "fn f" + signature;
+    if trap {
+        main = main + " effects(panic)";
+    }
+    main = main + " { " + body;
+    if lo > hi {
+        check.rejects(src: main, message: "E0101");
+        return;
+    }
+    // The inferred interval must intersect both singleton return types and
+    // therefore cover every successful result. Only f checks the exact effect.
+    let probe: bytes = " effects(panic) { assert(true); " + body;
+    check.accepts(
+        check.source(
+            [
+                main,
+                "fn low" + signature + point(lo) + probe,
+                "fn high" + signature + point(hi) + probe
+            ]
+        )
+    );
+}
+
+fn compare(ty: bytes, domain: Interval) -> void effects(io, panic) {
+    let operators: [bytes] = ["+", "-", "*", "/", "%"];
+    let ranges: [Interval] = intervals(domain);
+    for op in operators {
+        for block in 0..16 {
+            constants(ty: ty, domain: domain, op: op, first: domain.lo + int32(block) * 16);
+        }
+        for a in ranges {
+            for b in ranges {
+                interval_pair(ty: ty, domain: domain, op: op, a: a, b: b);
+            }
+        }
+    }
+}

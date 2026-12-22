@@ -1,0 +1,69 @@
+module cli;
+import check;
+import std.fs;
+import std.byteops;
+
+pub fn contains(data: bytes, part: bytes) -> bool {
+    return byteops.contains(data: data, pattern: part);
+}
+
+pub fn includes(data: bytes, parts: [bytes]) -> void effects(panic) {
+    for part in parts {
+        if !contains(data: data, part: part) {
+            panic("missing " + part + "\nin\n" + data);
+        }
+    }
+}
+
+// Preserve relative paths in diagnostics and in programs run by the compiler.
+pub fn invoke(argv: [bytes], code: int32, custom_std: bool) -> bytes effects(io, panic) {
+    var command: [bytes] = ["-C", check.path(".")];
+    if custom_std {
+        push(command, "SLOPPY_STD=sys");
+    }
+    push(command, check.compiler());
+    for arg in argv {
+        push(command, arg);
+    }
+    let out: check.Output = check.run(program: "env", argv: command);
+    if out.code != code || len(out.stderr) > 0 {
+        panic(
+            byteops.join(parts: argv, separator: " ") + " exited " + bytes(text(out.code)) + "\n" + out.stderr + out.stdout
+        );
+    }
+    return out.stdout;
+}
+
+pub fn success(argv: [bytes]) -> bytes effects(io, panic) {
+    return invoke(argv: argv, code: 0, custom_std: false);
+}
+
+pub fn formatted(name: bytes) -> bytes effects(io, panic) {
+    assert(success(["fmt", name]) == "");
+    assert(success(["fmt", "--check", name]) == "");
+    let out: fs.Read = fs.read(check.path(name));
+    if !out.ok {
+        panic(out.error);
+    }
+    return out.data;
+}
+
+fn invalid_test(src: bytes, code: bytes, message: bytes, chain: bytes) -> void effects(io, panic) {
+    check.put(name: "app.test.sloppy", src: src);
+    let json: bytes = invoke(argv: ["check", "--json", "app.test.sloppy"], code: 2, custom_std: false);
+    let key: bytes = "\"code\":";
+    let first: int64 = byteops.find(data: json, pattern: key, start: 0);
+    assert(first >= 0);
+    assert(
+        byteops.find(data: json, pattern: key, start: size(first) + len(key)) < 0
+    );
+    includes(
+        data: json,
+        parts: [
+            key + "\"" + code + "\"",
+            "\"message\":\"" + message + "\"",
+            "\"chain\":" + chain,
+            "\"file\":\"app.test.sloppy\""
+        ]
+    );
+}

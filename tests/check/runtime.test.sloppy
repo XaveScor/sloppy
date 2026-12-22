@@ -1,0 +1,306 @@
+test native_panics_point_to_the_sloppy_source effects(io, panic) {
+    check.put(
+        name: "errors.sloppy",
+        src: check.source(
+            [
+                "fn main() -> int64 effects(args, panic) {",
+                "    let a: [bytes] = args();",
+                "    if len(a) == 0 { panic(\"stop\"); }",
+                "    if a[0] == \"overflow\" { return int64(int8(120) + int8(len(a[0]))); }",
+                "    if a[0] == \"index\" { return int64(a[0][9]); }",
+                "    return 1 / (int64(len(a)) - 1);",
+                "}"
+            ]
+        )
+    );
+    build("errors.sloppy");
+    trap(argv: [], location: "errors.sloppy:3:", reason: "stop");
+    trap(argv: ["overflow"], location: "errors.sloppy:4:", reason: "integer overflow");
+    trap(argv: ["index"], location: "errors.sloppy:5:", reason: "index out of bounds");
+    trap(argv: ["divide"], location: "errors.sloppy:6:", reason: "division by zero");
+}
+
+test contracts_and_exit_status_cannot_silently_fail effects(io, panic) {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "fn positive(x:int64)->int64 requires(x>0) {return x;}",
+                "fn promised(x:int64)->int64 effects(panic) ensures(result>0){return x;}",
+                "fn main()->int64 effects(args,panic){",
+                "    let xs:[bytes]=args();",
+                "    if len(xs)==0 {return 0;}",
+                "    if xs[0]==\"pre\" {return positive(int64(len(xs))-1);}",
+                "    if xs[0]==\"post\" {return promised(int64(len(xs))-1);}",
+                "    return int64(len(xs[0]))+255;",
+                "}"
+            ]
+        )
+    );
+    build("app.sloppy");
+    trap(argv: ["pre"], location: "app.sloppy:1:", reason: "precondition failed");
+    trap(argv: ["post"], location: "app.sloppy:2:", reason: "postcondition failed");
+    trap(argv: ["exit"], location: "app.sloppy:8:", reason: "integer out of range");
+}
+
+test fixed_width_values_and_runtime_range_guards effects(io, panic) {
+    check.put(
+        name: "limits.sloppy",
+        src: check.source(
+            [
+                "module limits;",
+                "pub type Level = int8(-2..2);",
+                "pub fn level(n: int8) -> Level effects(panic) {return Level(n);}",
+                "pub fn accept(n: uint8(1..10)) -> uint8 {return n;}",
+                "pub fn pass(n: uint8) -> uint8 effects(panic) {return accept(n);}",
+                "pub fn small(n: uint64) -> int64 effects(panic) {return int64(n);}",
+                "pub fn inc(n: uint64) -> uint64 effects(panic) {return n+1;}",
+                "pub fn negate(n: int8) -> int8 effects(panic) {return -n;}",
+                "pub fn half(n: int16) -> int16(1..10) effects(panic) {return n/2;}",
+                "pub fn rem(n: int32) -> int32 effects(panic) {return n % -1;}",
+                "pub fn previous(n: size) -> size effects(panic) {return n-1;}",
+                "pub fn append(n: byte) -> [byte(1..10)] effects(panic) {",
+                "    var xs: [byte(1..10)] = [];",
+                "    push(xs, n);",
+                "    return xs;",
+                "}",
+                "pub fn part(start: uint8, end: uint8) -> bytes effects(panic) {",
+                "    return slice(\"abc\", start, end);",
+                "}",
+                "pub fn find(start: uint8) -> int64 effects(panic) {return find_byte(\"abc\", 'a', start);}",
+                "pub fn table(n: int8) -> [int8(1..10)] effects(panic) {",
+                "    var a:[int8(1..10)] = [1];",
+                "    a[0] = n;",
+                "    return a;",
+                "}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import limits; import std.io;",
+                "fn main() -> uint8 effects(args, io, panic) {",
+                "    let max: uint64 = 18446744073709551615;",
+                "    for arg in args() {",
+                "        if arg == \"negative\" {return uint8(int8(limits.level(-3)));}",
+                "        if arg == \"argument\" {return limits.pass(11);}",
+                "        if arg == \"convert\" {return uint8(limits.small(max));}",
+                "        if arg == \"add\" {return uint8(limits.inc(max));}",
+                "        if arg == \"negate\" {return uint8(limits.negate(-128));}",
+                "        if arg == \"return\" {return uint8(limits.half(1));}",
+                "        if arg == \"rem\" {return uint8(limits.rem(-2147483648));}",
+                "        if arg == \"store\" {return uint8(limits.table(11)[0]);}",
+                "        if arg == \"push\" {return uint8(limits.append(0)[0]);}",
+                "        if arg == \"size\" {return uint8(limits.previous(0));}",
+                "        if arg == \"order\" {return uint8(len(limits.part(start:2, end:1)));}",
+                "        if arg == \"end\" {return uint8(len(limits.part(start:0, end:4)));}",
+                "        if arg == \"find\" {return uint8(limits.find(4));}",
+                "    }",
+                "    io.print(bytes(text(max) + \" \" + text(int64(-9223372036854775808))));",
+                "    io.print(bytes(\" \" + text(uint32(4294967295)) + \" \" + text(uint16(65535))));",
+                "    assert(limits.inc(max-1) == max);",
+                "    assert(limits.small(9223372036854775807) == 9223372036854775807);",
+                "    assert(int8(limits.level(-2)) == -2 && int8(limits.level(2)) == 2);",
+                "    assert(limits.pass(1) == 1 && limits.pass(10) == 10);",
+                "    assert(limits.half(20) == 10 && limits.table(1)[uint32(0)] == 1);",
+                "    assert(limits.negate(127) == -127 && limits.rem(1) == 0);",
+                "    assert(limits.previous(1) == 0 && limits.append(10)[0] == 10);",
+                "    assert(limits.part(start:3, end:3) == \"\" && limits.find(3) == -1);",
+                "    for i in max-1..max { assert(i+1 == max); }",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    cli.includes(data: cli.formatted("limits.sloppy"), parts: ["type Level = int8(-2..2);"]);
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy"]),
+        parts: [
+            "\"base\":\"int8(-2..2)\"",
+            "\"type\":\"uint8(1..10)\"",
+            "\"return\":\"[int8(1..10)]\""
+        ]
+    );
+    build("app.sloppy");
+    assert(run(argv: [], code: 0) == "18446744073709551615 -9223372036854775808 4294967295 65535");
+    trap(argv: ["negative"], location: "limits.sloppy:", reason: "integer out of range -2..2");
+    trap(argv: ["argument"], location: "limits.sloppy:", reason: "integer out of range 1..10");
+    trap(argv: ["convert"], location: "limits.sloppy:", reason: "integer out of range");
+    trap(argv: ["add"], location: "limits.sloppy:", reason: "integer overflow");
+    trap(argv: ["negate"], location: "limits.sloppy:", reason: "integer overflow");
+    trap(argv: ["return"], location: "limits.sloppy:", reason: "integer out of range 1..10");
+    trap(argv: ["rem"], location: "limits.sloppy:", reason: "integer overflow");
+    trap(argv: ["store"], location: "limits.sloppy:", reason: "integer out of range 1..10");
+    trap(argv: ["push"], location: "limits.sloppy:", reason: "integer out of range 1..10");
+    trap(argv: ["size"], location: "limits.sloppy:", reason: "integer overflow");
+    trap(argv: ["order"], location: "limits.sloppy:", reason: "slice out of bounds");
+    trap(argv: ["end"], location: "limits.sloppy:", reason: "slice out of bounds");
+    trap(argv: ["find"], location: "limits.sloppy:", reason: "start out of bounds");
+}
+
+test collection_indices_preserve_argument_order_and_check_dynamic_bounds effects(io, panic) {
+    check.put(
+        name: "indices.sloppy",
+        src: check.source(
+            [
+                "module indices;",
+                "pub fn at(data:bytes,i:$Index<data>)->byte {return data[i];}",
+                "pub fn last(i:$LastIndex<data>,data:bytes)->byte {return data[i];}",
+                "pub fn end(data:bytes)->$LastIndex<data> requires(len(data)>0){return len(data)-1;}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import indices;",
+                "import std.io;",
+                "fn value()->size effects(io,panic){ io.print(\"I\"); return 1; }",
+                "fn data()->bytes effects(io,panic){ io.print(\"D\"); return \"xy\"; }",
+                "fn main()->uint8 effects(args,io,panic){",
+                "    let xs:[bytes]=args();",
+                "    if len(xs)==0 {",
+                "        if indices.last(i:value(),data:data())!='y' {return 1;}",
+                "        if indices.at(data:data(),i:value())!='y' {return 2;}",
+                "        let s:bytes=\"abc\";",
+                "        let n:$LastIndex<s>=indices.end(s);",
+                "        if indices.at(i:n,data:s)!='c' {return 3;}",
+                "        return 0;",
+                "    }",
+                "    let s:bytes=xs[0];",
+                "    if len(xs)==1 {return uint8(indices.last(data:s,i:0));}",
+                "    if len(xs)==2 {return uint8(indices.at(i:1,data:s));}",
+                "    let n:$LastIndex<s>=1;",
+                "    return uint8(s[n]);",
+                "}"
+            ]
+        )
+    );
+    cli.includes(data: cli.formatted("indices.sloppy"), parts: ["i: $Index<data>", "-> $LastIndex<data>"]);
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy"]),
+        parts: ["\"type\":\"$Index<data>\"", "\"return\":\"$LastIndex<data>\""]
+    );
+    build("app.sloppy");
+    assert(run(argv: [], code: 0) == "IDDI");
+    assert(run(argv: ["a"], code: 97) == "");
+    assert(run(argv: ["ab", "x"], code: 98) == "");
+    assert(run(argv: ["ab", "x", "y"], code: 98) == "");
+    trap(argv: [""], location: "app.sloppy:", reason: "integer out of range");
+    trap(argv: ["ab"], location: "app.sloppy:", reason: "integer out of range");
+    trap(argv: ["a", "x"], location: "app.sloppy:", reason: "integer out of range");
+    trap(
+        argv: ["abc", "x", "y"],
+        location: "app.sloppy:",
+        reason: "integer out of range"
+    );
+}
+
+test buffer_snapshots_bits_and_shift_guards effects(io, panic) {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "const HIGH: uint8 = 128;",
+                "fn shift(n:uint8)->uint8 effects(panic){return HIGH >> n;}",
+                "fn main()->uint8 effects(args,panic){",
+                "    if len(args())>0{return shift(8);}",
+                "    let b:Buffer=buffer(2);",
+                "    let old:BufferPart=buffer_prefix(borrow b,2);",
+                "    buffer_append(borrow b,b\"\\xff\\0\");",
+                "    assert(buffer_len(borrow b)==4);",
+                "    let bad:BufferPart=buffer_prefix(borrow b,5);",
+                "    assert(!bad.ok && len(bad.error)>0);",
+                "    let data:bytes=freeze(move b);",
+                "    assert(old.ok && old.data==b\"\\0\\0\" && data==b\"\\0\\0\\xff\\0\");",
+                "    assert(shift(7)==1 && (HIGH << 1)==0 && ~HIGH==127);",
+                "    assert((HIGH | 1 ^ 6 & 3)==131);",
+                "    assert((int8(-2) >> 1)==-1);",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    assert(len(cli.formatted("app.sloppy")) > 0);
+    build("app.sloppy");
+    assert(run(argv: [], code: 0) == "");
+    trap(argv: ["bad"], location: "app.sloppy:", reason: "integer out of range 0..7");
+}
+
+test native_nested_argument_order_and_distinct_loans effects(io, panic) {
+    check.put(name: "a", src: "ABCD");
+    check.put(name: "b", src: "XY");
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import std.fs;",
+                "fn one(f:borrow fs.File)->bytes effects(io,panic){",
+                "    let r:fs.ReadChunk=fs.read_chunk(file: borrow f, limit: 1);",
+                "    assert(r.ok);",
+                "    return r.data;",
+                "}",
+                "fn pair(first:borrow fs.File,previous:bytes)->bytes effects(io,panic){",
+                "    return previous+one(borrow first);",
+                "}",
+                "fn both(first:borrow fs.File,second:borrow fs.File)->bytes effects(io,panic){",
+                "    return one(borrow first)+one(borrow second);",
+                "}",
+                "fn finish(f:fs.File)->bool effects(io){fs.close(move f);return true;}",
+                "fn main()->uint8 effects(io,panic){",
+                "    let a:fs.OpenFile=fs.open_read(\"a\");",
+                "    let b:fs.OpenFile=fs.open_read(\"b\");",
+                "    assert(a.ok && b.ok);",
+                "    assert(pair(previous:one(borrow a.file),first:borrow a.file)==\"AB\");",
+                "    assert(both(second:borrow b.file,first:borrow a.file)==\"CX\");",
+                "    let x:fs.File=move a.file;",
+                "    let y:fs.File=move b.file;",
+                "    assert(both(first:borrow x,second:borrow y)==\"DY\");",
+                "    fs.close(move x);",
+                "    fs.close(move y);",
+                "    let c:fs.OpenFile=fs.open_read(\"a\");",
+                "    assert(c.ok && finish(move c.file));",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    assert(cli.success(["run", "app.sloppy"]) == "");
+}
+
+test environment_values_distinguish_empty_missing_and_binary effects(io, panic) {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import std.process;",
+                "fn main() -> uint8 effects(io, panic) {",
+                "    let missing: process.Variable = process.env(\"SLOPPY_MISSING\");",
+                "    let empty: process.Variable = process.env(\"SLOPPY_EMPTY\");",
+                "    let binary: process.Variable = process.env(\"SLOPPY_BINARY\");",
+                "    assert(!missing.ok && len(missing.error) > 0);",
+                "    assert(empty.ok && empty.value == \"\");",
+                "    assert(binary.ok && binary.value == b\"a\\xff=b\");",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    build("app.sloppy");
+    let out: check.Output = check.run(
+        program: "env",
+        argv: [
+            "-u",
+            "SLOPPY_MISSING",
+            "SLOPPY_EMPTY=",
+            b"SLOPPY_BINARY=a\xff=b",
+            check.path("program")
+        ]
+    );
+    if out.code != 0 {
+        panic(out.stderr);
+    }
+}

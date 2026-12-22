@@ -146,6 +146,15 @@ static struct child *get_child(int64_t handle) {
 
 int32_t sl_process_current_pid(void) { return getpid(); }
 
+int64_t sl_process_env(const uint8_t *name, size_t length, uint8_t *data, size_t capacity) {
+    (void)length;
+    const char *value = getenv((const char *)name);
+    if (!value) return -ENOENT;
+    size_t n = strlen(value);
+    if (n && n <= capacity) memcpy(data, value, n);
+    return (int64_t)n;
+}
+
 int32_t sl_process_pid(int64_t handle) { return get_child(handle)->pid; }
 
 // A nonblocking probe can reap the child. Cache its status and never use
