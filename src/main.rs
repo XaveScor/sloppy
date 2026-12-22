@@ -4,7 +4,6 @@ mod diagnostic;
 mod exceptions;
 mod facts;
 mod ffi;
-mod format;
 mod generics;
 mod inspect;
 mod integer;
@@ -236,7 +235,7 @@ fn cli() -> Result<u8> {
             if cmd == "fmt" {
                 let source =
                     fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
-                let formatted = format::format(&input.to_string_lossy(), &source, tests)?;
+                let formatted = parser::format(&input.to_string_lossy(), &source, tests)?;
                 if formatted != source {
                     if verify {
                         return Err(format!("{} needs formatting", input.display()).into());

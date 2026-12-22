@@ -4,43 +4,50 @@ use std::{
     process::Command,
 };
 
+const IMPORTS: &[&str] = &[
+    "token.sloppy",
+    "lexer.sloppy",
+    "ast.sloppy",
+    "parser.sloppy",
+];
+
 fn frontend(root: &Path, compiler: &Path, out: &Path) {
-    for file in ["token.sloppy", "lexer.sloppy", "ast.sloppy"] {
+    for file in IMPORTS {
         fs::copy(root.join("compiler").join(file), out.join(file)).unwrap();
     }
     // The build command needs an executable entry point.
-    let parser = fs::read_to_string("compiler/parser.sloppy").unwrap();
+    let fmt = fs::read_to_string(root.join("compiler/fmt.sloppy")).unwrap();
     fs::write(
-        out.join("parser.sloppy"),
-        format!("{parser}\nfn main() -> uint8 {{ return 0; }}\n"),
+        out.join("fmt.sloppy"),
+        format!("{fmt}\nfn main() -> uint8 {{ return 0; }}\n"),
     )
     .unwrap();
     let status = Command::new(compiler)
         .current_dir(out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
-        .args(["build", "parser.sloppy", "-o", "unit.rs"])
+        .args(["build", "fmt.sloppy", "-o", "unit.rs"])
         .status()
         .expect("cannot run bootstrap compiler");
     assert!(
         status.success(),
-        "failed to compile parser with {}",
+        "failed to compile frontend with {}",
         compiler.display()
     );
     let unit = fs::read_to_string(out.join("unit.rs")).unwrap();
     let generated = unit
         .strip_prefix("#![allow(warnings)]\n")
         .expect("unexpected Sloppy code generation");
-    fs::write(out.join("parser.rs"), generated).unwrap();
+    fs::write(out.join("frontend.rs"), generated).unwrap();
 }
 
 fn main() {
+    for file in IMPORTS {
+        println!("cargo:rerun-if-changed=compiler/{file}");
+    }
     for path in [
         "src",
-        "compiler/ast.sloppy",
-        "compiler/parser.sloppy",
-        "compiler/lexer.sloppy",
-        "compiler/token.sloppy",
+        "compiler/fmt.sloppy",
         "std/ascii.sloppy",
         "bootstrap/rustc",
     ] {

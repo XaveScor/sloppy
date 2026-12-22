@@ -42,7 +42,7 @@ fn type_system_and_validation() {
 }
 
 #[test]
-fn compiler_reproduces_its_bootstrapped_parser() {
+fn compiler_reproduces_its_bootstrapped_frontend() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env!("OUT_DIR"));
     let project = Project::new();
@@ -51,14 +51,14 @@ fn compiler_reproduces_its_bootstrapped_parser() {
         .current_dir(&out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
-        .args(["build", "parser.sloppy", "-o"])
+        .args(["build", "fmt.sloppy", "-o"])
         .arg(&rebuilt)
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     assert!(
         fs::read(rebuilt).unwrap() == fs::read(out.join("unit.rs")).unwrap(),
-        "the seed and final compilers generated different parsers"
+        "the seed and final compilers generated different frontends"
     );
 }
 

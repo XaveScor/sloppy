@@ -1,0 +1,357 @@
+module fmt;
+import parser;
+import std.ascii;
+
+struct Part {
+    raw: bytes,
+    angle: bool,
+}
+
+fn comment(raw: bytes) -> bool {
+    return len(raw) >= 2 && raw[..2] == "//";
+}
+
+// Comments may end in Unicode whitespace, even though the lexer only
+// allows ASCII whitespace between tokens.
+fn whitespace(s: bytes) -> bool {
+    if len(s) == 1 {
+        return ascii.is_space(s[0]);
+    }
+    return match s {
+        b"\xc2\x85", b"\xc2\xa0", b"\xe1\x9a\x80", b"\xe3\x80\x80" => true,
+        b"\xe2\x80\xa8", b"\xe2\x80\xa9", b"\xe2\x80\xaf", b"\xe2\x81\x9f" => true,
+        else => len(s) == 3 && s[..2] == b"\xe2\x80" && s[2] >= 128 && s[2] <= 138,
+    };
+}
+
+fn trim_comment(raw: bytes) -> bytes {
+    var end: uint64 = len(raw);
+    while end > 0 {
+        var start: uint64 = end - 1;
+        while start > 0 && (raw[start] & 192) == 128 {
+            start -= 1;
+        }
+        if !whitespace(raw[start..end]) {
+            break;
+        }
+        end = start;
+    }
+    return raw[..end];
+}
+
+// Merge the two ordered streams by byte offset. Only the parser knows
+// which characters of >> and >= close type arguments.
+fn tokens(source: bytes, tests: bool) -> [Part] throws parser.ParseError {
+    let parsed: parser.Parsed = try parser.parse(.source, .tests, has_module: false, formatting: true);
+    var parts: [Part] = [];
+    var angle: uint64 = 0;
+    for span in parsed.spelling {
+        var start: uint64 = span.start.offset;
+        while start < span.end && angle < len(parsed.angles) && parsed.angles[angle].offset == start {
+            push(parts, new Part { raw: source[start..=start], angle: true });
+            start += 1;
+            angle += 1;
+        }
+        if start < span.end {
+            var raw: bytes = source[start..span.end];
+            if comment(raw) {
+                raw = trim_comment(raw);
+            }
+            push(parts, new Part { .raw, angle: false });
+        }
+    }
+    return parts;
+}
+
+fn following(parts: [Part], i: $Index<parts>) -> bytes {
+    if i + 1 < len(parts) {
+        return parts[i + 1].raw;
+    }
+    return "";
+}
+
+fn closes(word: bytes) -> bool {
+    return word == ")" || word == "]" || word == "}";
+}
+
+fn trailing(parts: [Part], i: $Index<parts>) -> bool {
+    return parts[i].raw == "," && closes(following(.parts, .i));
+}
+
+const INLINE: byte = 0;
+
+const BLOCK: byte = 1;
+
+const CASES: byte = 2;
+
+const FIELDS: byte = 3;
+
+const WRAPPED: byte = 4;
+
+struct Group {
+    parent: uint64,
+    kind: byte(0..=4),
+    start: uint64,
+    index: uint64,
+    action: bool,
+}
+
+fn opens(part: Part) -> bool {
+    return part.raw == "(" || part.raw == "[" || part.raw == "{" || (part.angle && part.raw == "<");
+}
+
+fn has_comma(parts: [Part], start: uint64) -> bool {
+    for i in start..len(parts) {
+        let word: bytes = parts[i].raw;
+        if word == ")" || word == "]" || word == ";" {
+            break;
+        }
+        // An optional comma must not change wrapping on the next run.
+        if word == "," && !trailing(.parts, .i) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Store groups in opening order. Parent links double as the delimiter
+// stack, with group zero representing the file.
+fn layout(parts: [Part]) -> [Group] {
+    var groups: [Group] = [new Group { parent: 0, kind: INLINE, start: 0, index: 0, action: false }];
+    var top: uint64 = 0;
+    var total: uint64 = 0;
+    var brace: byte(0..=4) = BLOCK;
+    for i, part in parts {
+        let word: bytes = part.raw;
+        if !trailing(.parts, .i) {
+            total += len(word) + 1;
+        }
+        if opens(part) {
+            var kind: byte(0..=4) = INLINE;
+            if word == "{" {
+                kind = brace;
+                brace = BLOCK;
+            }
+            push(
+                groups,
+                new Group { parent: top, .kind, start: total, index: i, action: false }
+            );
+            top = len(groups) - 1;
+        } else if closes(word) || part.angle {
+            let group: Group = groups[top];
+            let width: uint64 = total - group.start;
+            if word == "}" {
+                if group.kind == INLINE && width > 72 {
+                    groups[top].kind = FIELDS;
+                }
+            } else if !part.angle && width > 88 && has_comma(.parts, start: group.index + 1) {
+                groups[top].kind = WRAPPED;
+            }
+            top = group.parent;
+        } else if word == "struct" || word == "resource" {
+            brace = FIELDS;
+        } else if word == "new" {
+            brace = INLINE;
+        } else if word == "=>" {
+            groups[top].kind = CASES;
+        }
+    }
+    return groups;
+}
+
+// Defer line breaks until the next token, so blank lines never carry
+// indentation and the output needs no final pass to strip extra newlines.
+struct Printer {
+    out: bytes,
+    depth: uint64,
+    lines: byte(0..=2),
+}
+
+fn add(p: borrow Printer, word: bytes, space: bool) -> void {
+    if len(p.out) > 0 {
+        if p.lines > 0 {
+            if p.lines == 2 {
+                push(p.out, '\n');
+            }
+            push(p.out, '\n');
+            var indent: uint64 = p.depth * 4;
+            while indent > 0 {
+                push(p.out, ' ');
+                indent -= 1;
+            }
+        } else if space {
+            push(p.out, ' ');
+        }
+    }
+    p.lines = 0;
+    for b in word {
+        push(p.out, b);
+    }
+}
+
+fn ends_expression(word: bytes) -> bool {
+    if closes(word) {
+        return true;
+    }
+    return match word {
+        "return", "throw", "try", "await", "catch", "match", "in" => false,
+        "if", "while", "for", "else", "requires", "ensures", "move", "borrow" => false,
+        else => len(word) > 0 && (ascii.is_alnum(word[0]) || contains_byte(data: "_\"'", needle: word[0])),
+    };
+}
+
+fn spaced(prev: Part, word: bytes, prefix: bool) -> bool {
+    if prefix || (prev.angle && prev.raw == "<") {
+        return false;
+    }
+    return match prev.raw {
+        "(", "[", ".", "..", "..=" => false,
+        else => match word {
+            ")", "]", ",", ";", ":", "..", "..=" => false,
+            "." => prev.raw == "{" || prev.raw == "," || prev.raw == "borrow" || prev.raw == "move",
+            else => true,
+        },
+    };
+}
+
+fn after_brace(kind: byte, parent: byte, next: bytes) -> bool {
+    if next == "else" || next == "catch" {
+        return false;
+    }
+    if kind == BLOCK && parent != CASES {
+        return true;
+    }
+    return parent == BLOCK && match next {
+        ";", ".", ",", ")", "]", "[", "+", "-", "==", "!=" => false,
+        else => true,
+    };
+}
+
+fn render(parts: [Part]) -> bytes {
+    var groups: [Group] = layout(parts);
+    var top: uint64 = 0;
+    var opened: uint64 = 0;
+    var p: Printer = new Printer { out: [], depth: 0, lines: 0 };
+    var prev: Part = new Part { raw: "", angle: false };
+    var prefix: bool = false;
+    var contract: bool = false;
+    for i, part in parts {
+        let word: bytes = part.raw;
+        let next: bytes = following(.parts, .i);
+        if comment(word) {
+            if p.lines == 0 {
+                p.lines = 1;
+            }
+            add(borrow .p, .word, space: false);
+            p.lines = 1;
+            continue;
+        }
+        let end: bool = ends_expression(prev.raw);
+        var space: bool = spaced(.prev, .word, .prefix);
+        if opens(part) {
+            if word == "{" {
+                if contract && top == 0 {
+                    p.lines = 1;
+                    p.depth -= 1;
+                    contract = false;
+                }
+                space = true;
+            } else if part.angle || end || prev.raw == "requires" || prev.raw == "ensures" || prev.angle {
+                space = false;
+            }
+            add(borrow .p, .word, .space);
+            opened += 1;
+            top = opened;
+            if groups[top].kind != INLINE {
+                p.lines = 1;
+                p.depth += 1;
+            }
+        } else if closes(word) || part.angle {
+            let kind: byte = groups[top].kind;
+            top = groups[top].parent;
+            if kind != INLINE {
+                if (kind == FIELDS || kind == CASES) && prev.raw != "{" && prev.raw != "," {
+                    add(borrow .p, word: ",", space: false);
+                }
+                p.lines = 1;
+                p.depth -= 1;
+            }
+            add(borrow .p, .word, space: word == "}" && prev.raw != "{");
+            if word == "}" {
+                if top == 0 {
+                    p.lines = 2;
+                } else if after_brace(.kind, parent: groups[top].kind, .next) {
+                    p.lines = 1;
+                }
+            }
+        } else if word == "=>" {
+            groups[top].action = true;
+            add(borrow .p, .word, space: true);
+        } else if word == "," {
+            let group: Group = groups[top];
+            if !closes(next) || group.kind == FIELDS || group.kind == CASES {
+                add(borrow .p, .word, space: false);
+            }
+            // A comma separates alternatives until the arrow, then ends the arm.
+            if group.action || group.kind == FIELDS || group.kind == WRAPPED {
+                groups[top].action = false;
+                p.lines = 1;
+            }
+        } else if word == ";" {
+            add(borrow .p, .word, space: false);
+            if top == 0 && next != "import" {
+                p.lines = 2;
+            } else {
+                p.lines = 1;
+            }
+        } else {
+            if (word == "requires" || word == "ensures") && top == 0 {
+                p.lines = 1;
+                if !contract {
+                    p.depth += 1;
+                    contract = true;
+                }
+            }
+            add(borrow .p, .word, .space);
+        }
+        prefix = word == "!" || word == "~" || (word == "-" && !end);
+        prev = part;
+    }
+    if len(p.out) > 0 {
+        push(p.out, '\n');
+    }
+    return p.out;
+}
+
+pub struct ChangedTokens {
+}
+
+// Only optional trailing commas may differ. Comments and literal
+// spellings must survive, including their order.
+fn verify(before: [Part], after: [Part]) -> void throws ChangedTokens {
+    var j: uint64 = 0;
+    for i, part in before {
+        if trailing(parts: before, .i) {
+            continue;
+        }
+        if j < len(after) && trailing(parts: after, i: j) {
+            j += 1;
+        }
+        if j >= len(after) || part.raw != after[j].raw || part.angle != after[j].angle {
+            throw new ChangedTokens {};
+        }
+        j += 1;
+    }
+    if j != len(after) {
+        throw new ChangedTokens {};
+    }
+}
+
+pub fn format(source: bytes, tests: bool) -> bytes throws parser.ParseError | ChangedTokens {
+    let parts: [Part] = try tokens(.source, .tests);
+    let formatted: bytes = render(parts);
+    if formatted != source {
+        try verify(before: parts, after: try tokens(source: formatted, .tests));
+    }
+    return formatted;
+}

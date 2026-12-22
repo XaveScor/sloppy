@@ -1,5 +1,4 @@
-//! Adapt the Sloppy syntax tree to the mutable AST used by the Rust passes.
-//! Both the compiler and formatter enter through the same Sloppy parser.
+//! Bridge the Sloppy parser and formatter to the CLI and Rust compiler passes.
 #![allow(
     dead_code,
     non_camel_case_types,
@@ -12,11 +11,10 @@
     unused_variables,
     unreachable_code
 )]
-include!(concat!(env!("OUT_DIR"), "/parser.rs"));
+include!(concat!(env!("OUT_DIR"), "/frontend.rs"));
 
 use crate::ast::*;
 use crate::integer::{IntKind, Interval};
-use std::collections::BTreeSet;
 
 impl Str {
     fn text(&self) -> &str {
@@ -101,25 +99,12 @@ impl Source {
         }
     }
 
-    fn read(
-        &self,
-        text: &str,
-        tests: bool,
-        has_module: bool,
-        formatting: bool,
-    ) -> Result<s_Parsed> {
-        let source = Str::owned(text.as_bytes().to_vec());
-        match f_parse(source, tests, has_module, formatting) {
-            out_parse::Done(parsed) => Ok(parsed),
-            out_parse::err_ParseError(e) => {
-                let Bytes::Static(code) = e.m_code.data else {
-                    unreachable!("diagnostic code must be a literal")
-                };
-                Err(self
-                    .pos(&e.m_at)
-                    .issue(std::str::from_utf8(code).unwrap(), e.m_message.text()))
-            }
-        }
+    fn error(&self, e: sM6_parser_ParseError) -> Errors {
+        let Bytes::Static(code) = e.m_code.data else {
+            unreachable!("diagnostic code must be a literal")
+        };
+        self.pos(&e.m_at)
+            .issue(std::str::from_utf8(code).unwrap(), e.m_message.text())
     }
 
     fn bindings(&self, bindings: &[sM3_ast_Binding]) -> Vec<Binding> {
@@ -400,24 +385,22 @@ impl Source {
 
 pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Result<()> {
     let source = Source(file.into());
-    let parsed = source.read(text, tests, program.module.is_some(), false)?;
-    source.append(program, &parsed.m_file);
-    Ok(())
+    let input = Str::owned(text.as_bytes().to_vec());
+    match fM6_parser_parse(input, tests, program.module.is_some(), false) {
+        outM6_parser_parse::Done(parsed) => {
+            source.append(program, &parsed.m_file);
+            Ok(())
+        }
+        outM6_parser_parse::errM6_parser_ParseError(e) => Err(source.error(e)),
+    }
 }
 
-type Spellings<'a> = (Vec<(Pos, &'a str)>, BTreeSet<Pos>);
-
-pub fn spellings<'a>(file: &str, text: &'a str, tests: bool) -> Result<Spellings<'a>> {
-    let source = Source(file.into());
-    let parsed = source.read(text, tests, false, true)?;
-    let raw = parsed
-        .m_spelling
-        .iter()
-        .map(|span| {
-            let part = &text[span.m_start.m_offset as usize..span.m_end as usize];
-            (source.pos(&span.m_start), part)
-        })
-        .collect();
-    let angles = parsed.m_angles.iter().map(|at| source.pos(at)).collect();
-    Ok((raw, angles))
+pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
+    match f_format(Str::owned(text.as_bytes().to_vec()), tests) {
+        out_format::Done(formatted) => Ok(formatted.text().to_owned()),
+        out_format::errM6_parser_ParseError(e) => Err(Source(file.into()).error(e)),
+        out_format::err_ChangedTokens(_) => {
+            Err(format!("{file}: formatting changed tokens").into())
+        }
+    }
 }
