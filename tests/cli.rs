@@ -203,34 +203,7 @@ return new R.failure{e:"x//\"y"};}"#;
 }
 
 #[test]
-fn readme_programs_and_checked_in_examples() {
-    let project = Project::new();
-    project.put(
-        "contracts.sloppy",
-        include_str!("../examples/contracts.sloppy"),
-    );
-    let mut names = [
-        "labels",
-        "labels.test",
-        "levels",
-        "types",
-        "grid",
-        "first",
-        "bounds",
-        "demo",
-    ]
-    .into_iter();
-    for section in include_str!("../README.md").split("```sloppy\n").skip(1) {
-        let (src, _) = section.split_once("```").unwrap();
-        let file = format!(
-            "{}.sloppy",
-            names.next().expect("add a file name for the new snippet")
-        );
-        project.put(&file, src);
-        let output = project.cmd(&["check", &file, "--json"]);
-        assert!(output.status.success(), "{file}: {output:?}");
-    }
-    assert!(names.next().is_none());
+fn checked_in_examples_are_formatted() {
     for file in fs::read_dir("examples").unwrap() {
         let path = file.unwrap().path();
         if path.extension().is_some_and(|s| s == "sloppy") {
@@ -242,6 +215,70 @@ fn readme_programs_and_checked_in_examples() {
             assert!(out.status.success(), "{}: {out:?}", path.display());
         }
     }
+}
+
+#[test]
+fn adjacent_tests_check_ranges_and_effects_across_modules() {
+    let p = Project::new();
+    p.put(
+        "levels.sloppy",
+        r#"module levels;
+pub fn next(n: uint8(1..9)) -> uint8(2..10) { return n + 1; }
+pub fn write(s: str) -> void effects(io, panic) { print(s); }"#,
+    );
+    p.put(
+        "app.sloppy",
+        r#"import levels;
+struct Label { name: str, count: uint8(1..10) }
+fn render(item: Label) -> str { return item.name + " " + text(item.count); }
+fn show(n: uint8(1..9)) -> void effects(io, panic) {
+    levels.write(render(new Label { name: "level", count: levels.next(n) }));
+}"#,
+    );
+    for (test, code, message, chain) in [
+        (
+            "test missing effects(panic) { show(9); }",
+            "E0201",
+            "missing effect 'io' in 'missing'",
+            r#"["missing","show","levels.write"]"#,
+        ),
+        (
+            "test extra effects(io, fs, panic) { show(1); }",
+            "E0202",
+            "unused effect 'fs' in 'extra'",
+            "[]",
+        ),
+        (
+            "test outside effects(io, panic) { show(10); }",
+            "E0101",
+            "integer out of range 1..9",
+            "[]",
+        ),
+    ] {
+        p.put("app.test.sloppy", test);
+        let out = p.cmd(&["check", "--json", "app.test.sloppy"]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let json = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(json.matches(r#""code":"#).count(), 1, "{json}");
+        for field in [
+            format!(r#""code":"{code}""#),
+            format!(r#""message":"{message}""#),
+            format!(r#""chain":{chain}"#),
+            r#""file":"app.test.sloppy""#.into(),
+        ] {
+            assert!(json.contains(&field), "{json}");
+        }
+    }
+    p.put(
+        "app.test.sloppy",
+        r#"test labels effects(io, panic) {
+    let item: Label = new Label { name: "level", count: levels.next(9) };
+    assert(render(item) == "level 10");
+    show(1);
+}"#,
+    );
+    let out = p.cmd(&["test", "app.test.sloppy"]);
+    assert!(out.status.success(), "{out:?}");
 }
 
 #[test]
@@ -259,6 +296,16 @@ pub fn inc(n: uint64) -> uint64 effects(panic) {return n+1;}
 pub fn negate(n: int8) -> int8 effects(panic) {return -n;}
 pub fn half(n: int16) -> int16(1..10) effects(panic) {return n/2;}
 pub fn rem(n: int32) -> int32 effects(panic) {return n % -1;}
+pub fn previous(n: size) -> size effects(panic) {return n-1;}
+pub fn append(n: byte) -> [byte(1..10)] effects(panic) {
+    var xs: [byte(1..10)] = [];
+    push(xs, n);
+    return xs;
+}
+pub fn part(start: uint8, end: uint8) -> bytes effects(panic) {
+    return slice("abc", start, end);
+}
+pub fn find(start: uint8) -> int64 effects(panic) {return find_byte("abc", 'a', start);}
 pub fn table(n: int8) -> [int8(1..10)] effects(panic) {
     var a:[int8(1..10)] = [1];
     a[0] = n;
@@ -279,6 +326,11 @@ fn main() -> uint8 effects(args, io, panic) {
         if arg == "return" {return uint8(limits.half(1));}
         if arg == "rem" {return uint8(limits.rem(-2147483648));}
         if arg == "store" {return uint8(limits.table(11)[0]);}
+        if arg == "push" {return uint8(limits.append(0)[0]);}
+        if arg == "size" {return uint8(limits.previous(0));}
+        if arg == "order" {return uint8(len(limits.part(start:2, end:1)));}
+        if arg == "end" {return uint8(len(limits.part(start:0, end:4)));}
+        if arg == "find" {return uint8(limits.find(4));}
     }
     print(text(max) + " " + text(int64(-9223372036854775808)));
     print(" " + text(uint32(4294967295)) + " " + text(uint16(65535)));
@@ -288,6 +340,8 @@ fn main() -> uint8 effects(args, io, panic) {
     assert(limits.pass(1) == 1 && limits.pass(10) == 10);
     assert(limits.half(20) == 10 && limits.table(1)[uint32(0)] == 1);
     assert(limits.negate(127) == -127 && limits.rem(1) == 0);
+    assert(limits.previous(1) == 0 && limits.append(10)[0] == 10);
+    assert(limits.part(start:3, end:3) == "" && limits.find(3) == -1);
     for i in max-1..max { assert(i+1 == max); }
     return 0;
 }"#,
@@ -329,6 +383,11 @@ fn main() -> uint8 effects(args, io, panic) {
         ("return", "integer out of range 1..10"),
         ("rem", "integer overflow"),
         ("store", "integer out of range 1..10"),
+        ("push", "integer out of range 1..10"),
+        ("size", "integer overflow"),
+        ("order", "slice out of bounds"),
+        ("end", "slice out of bounds"),
+        ("find", "start out of bounds"),
     ] {
         let out = Command::new(&program).arg(arg).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);

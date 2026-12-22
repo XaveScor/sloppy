@@ -147,8 +147,14 @@ impl Interval {
                 }
                 // Both checked_div and checked_rem trap at signed MIN / -1.
                 let overflow = domain.lo < 0 && a == domain.lo && c <= -1 && d >= -1;
-                if overflow && a == b && c == d {
-                    return Err(pos.issue("E0101", "integer overflow"));
+                // For a fixed MIN dividend, neither -1 nor 0 can succeed.
+                if overflow && a == b && c == -1 && d <= 0 {
+                    let reason = if d == 0 {
+                        "division by zero or integer overflow"
+                    } else {
+                        "integer overflow"
+                    };
+                    return Err(pos.issue("E0101", reason));
                 }
                 // A guard can exclude a single divisor inside the interval.
                 division_trap =
@@ -180,3 +186,6 @@ impl Interval {
         Ok((valid, division_trap.unwrap_or(valid != range)))
     }
 }
+
+#[cfg(test)]
+mod tests;

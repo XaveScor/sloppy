@@ -15,56 +15,36 @@ fn rejects(src: &str, message: &str) {
     );
 }
 
-#[test]
-fn effects_propagate_across_recursive_calls() {
-    rejects(
-        r#"
-            fn first(s: str) -> int64 { return second(s); }
-            fn second(s: str) -> int64 effects(panic) {
-                if len(s) == 0 { return first("a"); }
-                return int64(s[1]);
-            }"#,
-        "missing effect 'panic' in 'first'",
-    );
-    rejects("fn f() -> void effects(io) { f(); }", "unused effect 'io'");
+// Compare the complete set of diagnostics without depending on source positions
+// or the order in which functions are checked.
+fn diagnostics(src: &str) -> Vec<String> {
+    let Err(errors) = check(src) else {
+        return Vec::new();
+    };
+    let mut messages: Vec<_> = errors
+        .to_string()
+        .lines()
+        .map(|line| {
+            line.split_once(": ")
+                .map_or(line, |(_, message)| message)
+                .to_owned()
+        })
+        .collect();
+    messages.sort();
+    messages
 }
 
-#[test]
-fn every_effect_is_checked() {
-    for (source, msg) in [
-        (
-            "fn f(x: int64) -> int64 { return 2 / x; }",
-            "missing effect 'panic'",
-        ),
-        (
-            "fn f() -> int64 { panic(\"stop\"); }",
-            "missing effect 'panic'",
-        ),
-        (
-            "fn f() -> size { return len(args()); }",
-            "missing effect 'args'",
-        ),
-        (
-            "fn f() -> bool { return stdin().ok; }",
-            "missing effect 'io'",
-        ),
-        (
-            "fn f() -> bool { return info(\".\").ok; }",
-            "missing effect 'fs'",
-        ),
-        (
-            "fn f() -> void effects(panic) { print(\"hi\"); }",
-            "missing effect 'io'",
-        ),
-        ("fn f() -> void effects(io, io) {}", "duplicate effect 'io'"),
-        (
-            "fn f() -> void effects(network) {}",
-            "unknown effect 'network'",
-        ),
-    ] {
-        rejects(source, msg);
+#[track_caller]
+fn accepts(src: &str) {
+    if let Err(errors) = check(src) {
+        panic!("{src}\n{errors}");
     }
 }
+
+#[path = "check_tests/effects.rs"]
+mod effects;
+#[path = "check_tests/ranges.rs"]
+mod ranges;
 
 #[test]
 fn loop_bindings_and_control_stay_inside_the_loop() {
@@ -272,7 +252,6 @@ fn constants_ranges_and_guard_invalidation() {
         ("fn f() -> size { return -1; }", "out of range"),
         ("fn f() -> void { if 1 > 2 { return; } }", "always false"),
         ("fn f() -> void { while false {} }", "always false"),
-        ("fn f() -> void effects() {}", "empty effects"),
         (
             r#"fn f(xs:[int64], k:int64) -> int64 {
             var i:int64=0; if i < len(xs) { i=k; return xs[i]; } return 0;
@@ -402,18 +381,22 @@ fn strict_types_arguments_and_liveness() {
     }
 }
 
+const INTEGER_TYPES: [(&str, &str, i128, i128); 10] = [
+    ("int8", "i8", -128, 127),
+    ("int16", "i16", -32768, 32767),
+    ("int32", "i32", -2147483648, 2147483647),
+    ("int64", "i64", -9223372036854775808, 9223372036854775807),
+    ("uint8", "u8", 0, 255),
+    ("uint16", "u16", 0, 65535),
+    ("uint32", "u32", 0, 4294967295),
+    ("uint64", "u64", 0, 18446744073709551615),
+    ("byte", "u8", 0, 255),
+    ("size", "i64", 0, 9223372036854775807),
+];
+
 #[test]
 fn integer_widths_control_storage_literals_and_overflow() {
-    for (name, rust, lo, hi) in [
-        ("int8", "i8", -128i128, 127i128),
-        ("int16", "i16", -32768, 32767),
-        ("int32", "i32", -2147483648, 2147483647),
-        ("int64", "i64", -9223372036854775808, 9223372036854775807),
-        ("uint8", "u8", 0, 255),
-        ("uint16", "u16", 0, 65535),
-        ("uint32", "u32", 0, 4294967295),
-        ("uint64", "u64", 0, 18446744073709551615),
-    ] {
+    for (name, rust, lo, hi) in INTEGER_TYPES {
         let code = check(&format!(
             "struct Pair {{ field: {name}({lo}..{hi}) }}
              fn limits() -> [{name}] {{ return [{lo}, {hi}]; }}
