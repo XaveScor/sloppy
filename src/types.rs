@@ -146,10 +146,15 @@ pub struct Signature {
 
 type Fields = Vec<(String, Type)>;
 
+pub struct Variant {
+    pub ty: Type,
+    pub indirect: bool,
+}
+
 pub struct Types {
     pub resources: BTreeMap<String, Option<String>>,
     pub private: BTreeMap<String, BTreeSet<String>>,
-    pub nominal: BTreeMap<String, Type>,
+    pub nominal: BTreeMap<String, Vec<Variant>>,
     pub records: BTreeMap<String, Fields>,
     pub signatures: BTreeMap<String, Signature>,
 }
@@ -211,18 +216,20 @@ impl Types {
         types
     }
 
-    pub fn collect(program: &Program) -> Result<Self> {
+    pub fn collect(program: &mut Program) -> Result<Self> {
         let mut types = Self::prelude();
         for n in &program.nominal {
-            n.base.validate_index(&n.pos, std::iter::empty())?;
-            if !n.base.numeric() && !n.base.string() && n.base != Type::Bool {
-                return Err(n.pos.error("nominal types require a primitive base"));
-            }
+            let variants = n
+                .variants
+                .iter()
+                .cloned()
+                .map(|ty| Variant {
+                    ty,
+                    indirect: false,
+                })
+                .collect();
             if types.records.contains_key(&n.name)
-                || types
-                    .nominal
-                    .insert(n.name.clone(), n.base.clone())
-                    .is_some()
+                || types.nominal.insert(n.name.clone(), variants).is_some()
             {
                 return Err(n.pos.error(format!("duplicate type '{}'", n.name)));
             }
@@ -263,7 +270,23 @@ impl Types {
                 }
             }
         }
-        types.validate_layouts(&program.records)?;
+        for n in &program.nominal {
+            for (i, ty) in n.variants.iter().enumerate() {
+                ty.validate_index(&n.pos, std::iter::empty())?;
+                types.validate(&n.pos, ty)?;
+                if types.resource(ty) {
+                    return Err(n
+                        .pos
+                        .issue("E0705", "a nominal type cannot contain a resource"));
+                }
+                if n.variants[..i].contains(ty) {
+                    return Err(n
+                        .pos
+                        .error(format!("duplicate alternative '{ty}' in '{}'", n.name)));
+                }
+            }
+        }
+        types.validate_layouts(program)?;
         for (name, callback) in &program.callbacks {
             types.signatures.insert(
                 name.clone(),
@@ -280,7 +303,7 @@ impl Types {
         }
         let mut symbols = BTreeSet::new();
         let mut names = BTreeSet::new();
-        for f in &program.functions {
+        for f in &mut program.functions {
             if builtin(&f.name)
                 || types.nominal.contains_key(&f.name)
                 || types.records.contains_key(&f.name)
@@ -293,10 +316,15 @@ impl Types {
                 return Err(f.pos.issue("E0202", "main must handle all exceptions"));
             }
             let mut declared = BTreeSet::new();
-            for (pos, name) in &f.throws {
-                types.exception(pos, name)?;
-                if !declared.insert(name) {
-                    return Err(pos.issue("E0202", format!("duplicate exception '{name}'")));
+            // Preserve source names for inspect, but check calls against the
+            // individual exception structures of the specialized function.
+            for (pos, ty) in std::mem::take(&mut f.throws) {
+                for case in types.exception_cases(&pos, &ty)? {
+                    let name = case.name;
+                    if !declared.insert(name.clone()) {
+                        return Err(pos.issue("E0202", format!("duplicate exception '{name}'")));
+                    }
+                    f.throws.push((pos.clone(), Type::Record(name)));
                 }
             }
             if f.test {
@@ -336,7 +364,7 @@ impl Types {
                     ensures: f.ensures.clone(),
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
                     result: f.result.clone(),
-                    throws: f.throws.iter().map(|(_, n)| n.clone()).collect(),
+                    throws: f.throws.iter().map(|(_, n)| n.to_string()).collect(),
                 },
             );
         }
@@ -363,11 +391,12 @@ impl Types {
         Ok(types)
     }
 
-    pub fn exception(&self, pos: &Pos, name: &str) -> Result<()> {
-        if !self.records.contains_key(name) || self.resources.contains_key(name) {
-            return Err(pos.issue("E0202", format!("exception must be a struct, got '{name}'")));
-        }
-        Ok(())
+    pub fn scalar_base(&self, name: &str) -> Option<&Type> {
+        let [variant] = self.nominal.get(name)?.as_slice() else {
+            return None;
+        };
+        let ty = &variant.ty;
+        (ty.numeric() || ty.string() || *ty == Type::Bool).then_some(ty)
     }
 
     pub fn resource(&self, ty: &Type) -> bool {
@@ -376,8 +405,15 @@ impl Types {
     }
 
     pub fn aggregate(&self, ty: &Type) -> bool {
-        matches!(ty, Type::List(_))
-            || matches!(ty, Type::Record(n) if self.records.contains_key(n) && !self.resources.contains_key(n))
+        match ty {
+            Type::List(_) => true,
+            Type::Record(n) if self.nominal.contains_key(n) => {
+                let variants = &self.nominal[n];
+                variants.len() > 1 || self.aggregate(&variants[0].ty)
+            }
+            Type::Record(n) => self.records.contains_key(n) && !self.resources.contains_key(n),
+            _ => false,
+        }
     }
 
     pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
@@ -390,7 +426,10 @@ impl Types {
                 if self.resource(inner) || self.aggregate(inner) {
                     Ok(())
                 } else {
-                    Err(pos.issue("E0704", "borrow requires a resource, struct or list"))
+                    Err(pos.issue(
+                        "E0704",
+                        "borrow requires a resource, struct, list or aggregate nominal type",
+                    ))
                 }
             }
             Type::List(inner) if self.resource(inner) => {
@@ -405,26 +444,20 @@ impl Types {
         }
     }
 
-    fn validate_layouts(&self, records: &[Record]) -> Result<()> {
-        fn width(ty: &Type, known: &BTreeMap<&str, usize>) -> Option<usize> {
+    fn validate_layouts(&mut self, program: &Program) -> Result<()> {
+        // Known types have both a finite representation and a finite value.
+        // A list always has the empty value, regardless of its element type.
+        fn width(ty: &Type, known: &BTreeMap<String, usize>) -> Option<usize> {
             match ty {
-                Type::Str | Type::Bytes => Some(1),
-                Type::List(inner) => Some(1 + width(inner, known)?),
-                Type::Record(n) => known.get(n.as_str()).copied(),
-                _ => Some(0),
+                Type::Record(n) => known.get(n).copied(),
+                _ => Some(1),
             }
         }
-
-        // Resolve layouts in dependency order, rejecting cycles even through lists.
-        let mut known: BTreeMap<_, _> = self
-            .nominal
-            .iter()
-            .map(|(name, ty)| (name.as_str(), usize::from(ty.string())))
-            .collect();
+        let mut known = BTreeMap::new();
         while known.len() < self.records.len() + self.nominal.len() {
             let old = known.len();
             for (name, fields) in &self.records {
-                if known.contains_key(name.as_str()) {
+                if known.contains_key(name) {
                     continue;
                 }
                 if let Some(n) = fields
@@ -435,16 +468,51 @@ impl Types {
                     if n > 4096 {
                         return Err(format!("struct '{name}' is too large").into());
                     }
-                    known.insert(name.as_str(), n);
+                    known.insert(name.clone(), n);
                 }
             }
-            if known.len() == old {
-                let r = records
+            for (name, variants) in &self.nominal {
+                if known.contains_key(name) {
+                    continue;
+                }
+                if let Some(widths) = variants
                     .iter()
-                    .find(|r| !known.contains_key(r.name.as_str()))
-                    .unwrap();
-                return Err(r.pos.error(format!("recursive layout for '{}'", r.name)));
+                    .map(|v| width(&v.ty, &known))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    known.insert(
+                        name.clone(),
+                        widths.into_iter().max().unwrap() + usize::from(variants.len() > 1),
+                    );
+                }
             }
+            if known.len() != old {
+                continue;
+            }
+            // Inline expansion stalled. A sum with a finite alternative can
+            // break a cycle. Only its unresolved payloads need indirection.
+            if let Some((name, variants)) = self.nominal.iter_mut().find(|(name, variants)| {
+                !known.contains_key(*name)
+                    && variants.iter().any(|v| width(&v.ty, &known).is_some())
+            }) {
+                let mut largest = 1;
+                for v in variants {
+                    match width(&v.ty, &known) {
+                        Some(n) => largest = largest.max(n),
+                        None => v.indirect = true,
+                    }
+                }
+                known.insert(name.clone(), largest + 1);
+                continue;
+            }
+            let (name, pos) = program
+                .records
+                .iter()
+                .map(|r| (&r.name, &r.pos))
+                .chain(program.nominal.iter().map(|n| (&n.name, &n.pos)))
+                .find(|(name, _)| !known.contains_key(*name))
+                .unwrap();
+            return Err(pos.error(format!("recursive layout for '{name}' has no finite value")));
         }
         Ok(())
     }
@@ -461,8 +529,22 @@ impl Types {
     }
 
     pub fn emit_records(&self, code: &mut String) {
-        for (name, base) in &self.nominal {
-            writeln!(code, "type {} = {};", rust_id("s", name), base.rust()).unwrap();
+        for (name, variants) in &self.nominal {
+            if crate::generics::symbolic(name) {
+                continue;
+            }
+            let eq = if self.scalar_base(name).is_some() {
+                ", PartialEq"
+            } else {
+                ""
+            };
+            writeln!(code, "#[derive(Clone{eq})] enum {} {{", rust_id("s", name)).unwrap();
+            for (i, v) in variants.iter().enumerate() {
+                let ty = v.ty.rust();
+                let payload = if v.indirect { format!("Rc<{ty}>") } else { ty };
+                writeln!(code, "V{i}({payload}),").unwrap();
+            }
+            code.push_str("}\n");
         }
         for (name, fields) in &self.records {
             if crate::generics::symbolic(name) {

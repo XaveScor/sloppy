@@ -42,6 +42,27 @@ fn type_system_and_validation() {
 }
 
 #[test]
+fn compiler_reproduces_its_bootstrapped_lexer() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(env!("OUT_DIR"));
+    let project = Project::new();
+    let rebuilt = project.0.join("rebuilt.rs");
+    let result = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .current_dir(&out)
+        .env("SLOPPY_STD", root.join("std"))
+        .env("PATH", root.join("bootstrap"))
+        .args(["build", "lexer.sloppy", "-o"])
+        .arg(&rebuilt)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        fs::read(rebuilt).unwrap() == fs::read(out.join("unit.rs")).unwrap(),
+        "the seed and final compilers generated different lexers"
+    );
+}
+
+#[test]
 fn checked_in_sources_are_formatted() {
     for file in fs::read_dir("examples")
         .unwrap()

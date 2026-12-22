@@ -188,7 +188,10 @@ impl Loader {
             exports: &self.exports,
         };
         for n in &mut unit.nominal {
-            scope.ty(&n.pos, &mut n.base, n.public)?;
+            scope.generics(&mut n.generics, n.public)?;
+            for ty in &mut n.variants {
+                scope.ty(&n.pos, ty, n.public)?;
+            }
             n.name.insert_str(0, &scope.prefix);
         }
         for r in &mut unit.records {
@@ -209,7 +212,7 @@ impl Loader {
             }
             scope.ty(&f.pos, &mut f.result, f.public)?;
             for (pos, ty) in &mut f.throws {
-                scope.name(pos, ty, f.public)?;
+                scope.ty(pos, ty, f.public)?;
             }
             for e in f.requires.iter_mut().chain(&mut f.ensures) {
                 scope.expr(e)?;
@@ -390,6 +393,15 @@ impl Scope<'_> {
         }
         Ok(())
     }
+    fn arms(&mut self, arms: &mut [Arm]) -> Result<()> {
+        for a in arms {
+            self.binding(&a.pos, &a.name)?;
+            self.ty(&a.pos, &mut a.ty, false)?;
+            self.block(&mut a.body)?;
+        }
+        Ok(())
+    }
+
     fn block(&mut self, b: &mut Block) -> Result<()> {
         use Statement::*;
         for s in b {
@@ -404,13 +416,13 @@ impl Scope<'_> {
                     self.expr(b)?;
                 }
                 Call(e) | Return(Some(e)) | Throw(e) => self.expr(e)?,
-                Try(body, catches) => {
+                Try(body, arms) => {
                     self.block(body)?;
-                    for c in catches {
-                        self.binding(&c.pos, &c.name)?;
-                        self.name(&c.pos, &mut c.ty, false)?;
-                        self.block(&mut c.body)?;
-                    }
+                    self.arms(arms)?;
+                }
+                Match(expr, arms) => {
+                    self.expr(expr)?;
+                    self.arms(arms)?;
                 }
                 If(e, yes, no) => {
                     self.expr(e)?;

@@ -1,0 +1,258 @@
+import check;
+import cli;
+import std.optional;
+
+test recursive_values_and_copies {
+    let a: Tree<str> = leaf<str>("a");
+    let b: Tree<str> = Tree<str>(new Branch<str> { left: a, right: leaf<str>("b") });
+    let tree: Tree<str> = Tree<str>(new Branch<str> { left: b, right: b });
+    var out: [str] = [];
+    flatten<str>(tree: tree, out: borrow out);
+    assert(len(out) == 4 && out[0] == "a" && out[1] == "b" && out[2] == "a" && out[3] == "b");
+    let empty: Node<size> = new Node<size> { data: 1, children: [] };
+    var root: Node<size> = new Node<size> { data: 2, children: [empty] };
+    let old: Node<size> = root;
+    root.children[0].data = 3;
+    assert(old.children[0].data == 1 && root.children[0].data == 3);
+}
+
+test nominal_lists_nested_alternatives_and_external_generics {
+    assert(names_count(NamedList("one")) == 1);
+    assert(names_count(NamedList(Names(["one", "two"]))) == 2);
+    let item: optional.Optional<size> = optional.some<size>(17);
+    match item {
+        (_: optional.None) {
+            panic("missing");
+        }
+        (present: optional.Some<size>) {
+            assert(present.value == 17);
+        }
+    }
+}
+
+test typed_arms_evaluate_once_and_can_control_loops {
+    var counter: [size] = [];
+    match pick(borrow counter) {
+        (_: int64) {
+            panic("signed");
+        }
+        (n: uint64) {
+            assert(n == 18446744073709551615);
+        }
+    }
+    assert(len(counter) == 1);
+    let values: [Number] = [Number(-1), Number(uint64(1)), Number(3)];
+    var total: int64 = 0;
+    for x in values {
+        match x {
+            (_: uint64) {
+                continue;
+            }
+            (n: int64) {
+                total = total + n;
+            }
+        }
+    }
+    assert(total == 2);
+}
+
+test grouped_exception_and_partial_forwarding {
+    try {
+        assert(recover(false) == 3);
+        panic(text(recover(true)));
+    } catch {
+        (e: Missing) {
+            assert(e.key == "name");
+        }
+    }
+    try {
+        forward(false);
+        panic("expected failure");
+    } catch {
+        (e: Problem) {
+            match e {
+                (_: Missing) {
+                    panic("wrong alternative");
+                }
+                (bad: Invalid) {
+                    assert(bad.code == 3);
+                }
+            }
+        }
+    }
+}
+
+test finite_values_and_finite_specialization_are_independent {
+    check.accepts("type Chain<T> = T | [Chain<T>];");
+    check.accepts("struct A{b:B} type B = A | bool;");
+    check.rejects(src: "type Never=Never;", message: "no finite value");
+    check.rejects(src: "struct A{b:B} type B=A|B;", message: "no finite value");
+    check.rejects(src: "type Grow<T> = T | [Grow<[T]>];", message: "recursive specialization");
+    check.rejects(
+        src: "type Mixed<T> = T | str; fn f(x:Mixed<str>)->Mixed<str>{return x;}",
+        message: "duplicate alternative"
+    );
+}
+
+test match_is_closed_and_bindings_are_local {
+    let prefix: bytes = "struct A{x:int64} struct B{} type V=A|B; fn f(v:V)->int64{";
+    check.rejects(src: prefix + "match v{(a:A){return a.x;}}}", message: "missing B");
+    check.rejects(
+        src: prefix + "match v{(_:A){return 1;}(_:A){return 2;}(_:B){return 3;}}}",
+        message: "duplicate match arm"
+    );
+    check.rejects(
+        src: prefix + "match v{(_:str){return 1;}(_:B){return 2;}}}",
+        message: "not an alternative"
+    );
+    check.rejects(src: prefix + "match v{(_:A){}(_:B){return 2;}}}", message: "without return");
+    check.rejects(
+        src: prefix + "match v{(a:A){return a.x;}(_:B){return a.x;}}}",
+        message: "unknown variable"
+    );
+    check.rejects(
+        src: prefix + "match v{(a:A){a.x=2;return a.x;}(_:B){return 0;}}}",
+        message: "immutable"
+    );
+    check.rejects(
+        src: prefix + "match v{(a:A){return 1;}(_:B){return 0;}}}",
+        message: "unused match binding"
+    );
+    check.rejects(
+        src: prefix + "match v{(_:A){return 1;}(_:B){return 0;}}return 2;}",
+        message: "unreachable"
+    );
+    check.rejects(src: prefix + "return v.x;}", message: "no field");
+    check.rejects(src: "fn f(n:int64)->void{match n{(_:int64){}}}", message: "match requires");
+    check.rejects(src: "type T=str|str;", message: "duplicate alternative");
+    check.rejects(src: "type V=str|bool; fn f()->V{return true;}", message: "expected V");
+    check.rejects(
+        src: "type V=str|bool; fn f()->V{return V(42);}",
+        message: "not a unique alternative"
+    );
+    check.rejects(src: "type V=void|str;", message: "void");
+    check.rejects(src: "type V=Buffer|int64;", message: "E0705");
+    check.rejects(
+        src: "type V=str|uint8(1..3);fn f()->V{return V(0);}",
+        message: "integer out of range"
+    );
+}
+
+test arm_ownership_and_facts_merge_only_continuing_paths {
+    let prefix: bytes = "type V=str|bool;fn run(x:V,b:Buffer)->void{";
+    check.accepts(prefix + "match x{(_:str){release(move b);}(_:bool){release(move b);}}}");
+    check.rejects(
+        src: prefix + "match x{(_:str){release(move b);}(_:bool){}}}",
+        message: "inconsistent ownership"
+    );
+    check.rejects(
+        src: prefix + "match x{(_:str){return;}(_:bool){release(move b);}}}",
+        message: "unconsumed resource"
+    );
+    check.accepts("type V=str|bool;fn f(x:V,n:int64)->int64(1..2){match x{(_:str){assert(n==1);}(_:bool){assert(n==2);}}return n;}");
+    check.rejects(
+        src: "type V=str|bool;fn f(x:V,n:int64)->int64(1..2){match x{(_:str){return 1;}(_:bool){assert(n==3);}}return n;}",
+        message: "integer out of range"
+    );
+}
+
+test exception_sets_are_checked_by_structure {
+    let prefix: bytes = "struct A{}struct B{}type E=A|B;fn fail(b:bool)->void throws E{if b{throw new A{};}throw new B{};}";
+    check.rejects(
+        src: prefix + "fn f()->void throws E|A{try fail(true);}",
+        message: "duplicate exception"
+    );
+    check.rejects(
+        src: prefix + "fn f()->void throws E{throw new A{};}",
+        message: "unused exception 'B'"
+    );
+    check.rejects(
+        src: prefix + "fn f()->void{try{fail(true);}catch{(_:E){return;}(_:B){return;}}}",
+        message: "duplicate catch"
+    );
+    check.rejects(
+        src: prefix + "fn f()->void{try{fail(true);}catch{(_:A){return;}}}",
+        message: "matching catch for B"
+    );
+    check.rejects(src: prefix + "fn f()->void throws A,B{try fail(true);}", message: "E0001");
+    check.rejects(
+        src: prefix + "fn f()->void{try{fail(true);}catch(e:E){throw e;}}",
+        message: "E0001"
+    );
+    check.rejects(
+        src: "struct A{}type Bad=A|str;fn f()->void throws Bad{}",
+        message: "exception must be a struct"
+    );
+}
+
+test generics_visibility_format_and_inspect {
+    check.put(
+        name: "values.sloppy",
+        src: "module values;pub struct Empty{} pub type Value<T>=Empty|T;"
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "import values;fn main()->uint8{let v:values.Value<uint8>=values.Value<uint8>(7);match v{(_:values.Empty){return 1;}(n:uint8){return n;}}}"
+    );
+    cli.includes(data: cli.formatted("app.sloppy"), parts: ["match v {", "(n: uint8) {"]);
+    cli.includes(data: cli.formatted("values.sloppy"), parts: ["type Value<T> = Empty | T;"]);
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy"]),
+        parts: ["\"name\":\"values.Value\"", "\"variants\":[\"values.Empty\",\"T\"]"]
+    );
+    assert(
+        cli.invoke(argv: ["run", "app.sloppy"], code: 7, custom_std: false) == ""
+    );
+    check.rejects(src: "struct Hidden{} pub type V=Hidden|bool;", message: "private type");
+}
+
+test loan_replaces_the_whole_sum_and_preserves_snapshots {
+    var tree: Tree<size> = leaf<size>(1);
+    let old: Tree<size> = tree;
+    replace(tree: borrow tree, value: 2);
+    var items: [size] = [];
+    flatten<size>(tree: old, out: borrow items);
+    flatten<size>(tree: tree, out: borrow items);
+    assert(items[0] == 1 && items[1] == 2);
+    check.rejects(
+        src: "type V=str|bool; fn set(v:borrow V)->void{v=V(true);} fn f(v:V)->void{set(borrow v);}",
+        message: "cannot borrow immutable"
+    );
+}
+
+test partial_throw_keeps_writes_visible_on_each_exit {
+    var state: [size] = [];
+    try {
+        partial_throw(problem: Problem(new Invalid { code: 1 }), state: borrow state);
+        assert(state[0] == 2);
+        partial_throw(problem: Problem(new Missing { key: "key" }), state: borrow state);
+        panic("missing exception");
+    } catch {
+        (e: Missing) {
+            assert(e.key == "key" && state[0] == 1);
+        }
+    }
+}
+
+test generic_sum_can_recur_through_a_list {
+    let tree: Chain<str> = Chain<str>([Chain<str>("first"), Chain<str>([Chain<str>("second")])]);
+    assert(height<str>(tree) == 2);
+}
+
+test generic_exception_sets_preserve_the_payload {
+    try {
+        raise<str>(x: "reason", missing: false);
+        panic("expected failure");
+    } catch {
+        (error: Failure<str>) {
+            match error {
+                (_: Missing) {
+                    panic("wrong exception");
+                }
+                (fault: Fault<str>) {
+                    assert(fault.value == "reason");
+                }
+            }
+        }
+    }
+}

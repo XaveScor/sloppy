@@ -130,6 +130,12 @@ pub fn writes(block: &Block, visit: &mut impl FnMut(&Expr)) {
                     writes(&c.body, visit);
                 }
             }
+            S::Match(expr, arms) => {
+                borrows(expr, visit);
+                for arm in arms {
+                    writes(&arm.body, visit);
+                }
+            }
             S::If(cond, yes, no) => {
                 borrows(cond, visit);
                 writes(yes, visit);

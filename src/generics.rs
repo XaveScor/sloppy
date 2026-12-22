@@ -72,7 +72,7 @@ impl Bindings {
 struct Expander<'a> {
     records: BTreeMap<&'a str, &'a Record>,
     functions: BTreeMap<&'a str, &'a Function>,
-    nominal: BTreeSet<&'a str>,
+    nominal: BTreeMap<&'a str, &'a Nominal>,
     active: BTreeMap<String, String>,
     seen: BTreeSet<String>,
     out: Program,
@@ -90,14 +90,18 @@ pub fn expand(program: &Program) -> Result<Program> {
             .iter()
             .map(|f| (f.name.as_str(), f))
             .collect(),
-        nominal: program.nominal.iter().map(|n| n.name.as_str()).collect(),
+        nominal: program
+            .nominal
+            .iter()
+            .map(|n| (n.name.as_str(), n))
+            .collect(),
         active: BTreeMap::new(),
         seen: BTreeSet::new(),
-        out: Program {
-            nominal: program.nominal.clone(),
-            ..Program::default()
-        },
+        out: Program::default(),
     };
+    for n in &program.nominal {
+        e.nominal(n, Bindings::opaque(&n.name, &n.generics), &n.pos)?;
+    }
     for r in &program.records {
         e.record(r, Bindings::opaque(&r.name, &r.generics), &r.pos)?;
     }
@@ -160,6 +164,21 @@ impl Expander<'_> {
         Ok(name)
     }
 
+    fn nominal(&mut self, n: &Nominal, env: Bindings, pos: &Pos) -> Result<String> {
+        let name = env.instance(&n.name, &n.generics);
+        if self.enter(pos, &n.name, &name)? {
+            let mut instance = n.clone();
+            instance.generics.clear();
+            instance.name = name.clone();
+            for ty in &mut instance.variants {
+                self.ty(pos, ty, &env)?;
+            }
+            self.out.nominal.push(instance);
+            self.active.remove(&n.name);
+        }
+        Ok(name)
+    }
+
     fn ty(&mut self, pos: &Pos, ty: &mut Type, env: &Bindings) -> Result<()> {
         match ty {
             Type::Param(n) => {
@@ -173,7 +192,14 @@ impl Expander<'_> {
             Type::Record(n) => {
                 if let Some(r) = self.records.get(n.as_str()) {
                     arity(pos, n, r.generics.len(), 0)?;
+                } else if let Some(t) = self.nominal.get(n.as_str()) {
+                    arity(pos, n, t.generics.len(), 0)?;
                 }
+            }
+            Type::Applied(n, args) if self.nominal.contains_key(n.as_str()) => {
+                let def = self.nominal[n.as_str()];
+                let bindings = self.bind(pos, n, &def.generics, args, env)?;
+                *ty = Type::Record(self.nominal(def, bindings, pos)?);
             }
             Type::Applied(n, args) => {
                 let r = *self
@@ -197,7 +223,7 @@ impl Expander<'_> {
                     if !r.resource {
                         return Ok(());
                     }
-                } else if self.nominal.contains(n.as_str())
+                } else if self.nominal.contains_key(n.as_str())
                     || matches!(n.as_str(), "BufferError" | "Utf8Error")
                 {
                     return Ok(());
@@ -318,6 +344,9 @@ impl Expander<'_> {
                 self.ty(&b.pos, &mut b.ty, &env)?;
             }
             self.ty(&f.pos, &mut instance.result, &env)?;
+            for (at, ty) in &mut instance.throws {
+                self.ty(at, ty, &env)?;
+            }
             for e in instance.requires.iter_mut().chain(&mut instance.ensures) {
                 self.expr(e, &env)?;
             }
@@ -338,6 +367,10 @@ impl Expander<'_> {
                     *name = target.clone();
                 } else if env.types.contains_key(name) {
                     return Err(pos.issue("E0901", format!("'{name}' is not a function parameter")));
+                } else if let Some(&n) = self.nominal.get(name.as_str()) {
+                    let bindings = self.bind(pos, name, &n.generics, types, env)?;
+                    *name = self.nominal(n, bindings, pos)?;
+                    types.clear();
                 } else if let Some(&f) = self
                     .functions
                     .get(name.as_str())
@@ -374,6 +407,14 @@ impl Expander<'_> {
         Ok(())
     }
 
+    fn arms(&mut self, arms: &mut [Arm], env: &Bindings) -> Result<()> {
+        for a in arms {
+            self.ty(&a.pos, &mut a.ty, env)?;
+            self.block(&mut a.body, env)?;
+        }
+        Ok(())
+    }
+
     fn block(&mut self, block: &mut Block, env: &Bindings) -> Result<()> {
         use Statement::*;
         for s in block {
@@ -389,9 +430,11 @@ impl Expander<'_> {
                 Call(e) | Throw(e) | Return(Some(e)) => self.expr(e, env)?,
                 Try(b, catches) => {
                     self.block(b, env)?;
-                    for c in catches {
-                        self.block(&mut c.body, env)?;
-                    }
+                    self.arms(catches, env)?;
+                }
+                Match(expr, arms) => {
+                    self.expr(expr, env)?;
+                    self.arms(arms, env)?;
                 }
                 If(e, yes, no) => {
                     self.expr(e, env)?;

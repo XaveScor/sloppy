@@ -1,19 +1,6 @@
 module lexer;
 import std.ascii;
-
-const WORD: uint8 = 0;
-
-const INTEGER: uint8 = 1;
-
-const STRING: uint8 = 2;
-
-const BYTES: uint8 = 3;
-
-const BYTE: uint8 = 4;
-
-const COMMENT: uint8 = 5;
-
-const END: uint8 = 6;
+import token;
 
 struct Cursor {
     offset: size,
@@ -23,9 +10,7 @@ struct Cursor {
 
 struct Token {
     start: Cursor,
-    kind: uint8(0..6),
-    number: uint64,
-    decoded: [byte],
+    kind: token.Kind,
 }
 
 struct LexError {
@@ -142,39 +127,36 @@ fn pair(a: byte, b: byte) -> bool {
 }
 
 // Preserve comment spans for fmt. The parser consumes only significant tokens.
-fn next(source: bytes, cursor: borrow Cursor) -> Token throws LexError, IntegerOverflow {
+fn next(source: bytes, cursor: borrow Cursor) -> Token throws LexError | IntegerOverflow {
     while cursor.offset < len(source) && contains_byte(" \t\n\r\x0c", source[cursor.offset]) {
         advance(b: source[cursor.offset], cursor: borrow cursor);
     }
     let at: Cursor = cursor;
-    var token: Token = new Token { start: at, kind: WORD, number: 0, decoded: [] };
     if at.offset == len(source) {
-        token.kind = END;
-        return token;
+        return new Token { start: at, kind: token.end() };
     }
     let first: byte = source[at.offset];
     if ascii.is_digit(first) {
-        token.kind = INTEGER;
-        token.number = try integer(source: source, cursor: borrow cursor, at: at);
-        return token;
+        let n: uint64 = try integer(source: source, cursor: borrow cursor, at: at);
+        return new Token { start: at, kind: token.integer(n) };
     }
     advance(cursor: borrow cursor, b: first);
     let more: bool = cursor.offset < len(source);
     if first == '/' && more && source[cursor.offset] == '/' {
-        token.kind = COMMENT;
         while cursor.offset < len(source) && source[cursor.offset] != '\n' {
             advance(b: source[cursor.offset], cursor: borrow cursor);
         }
+        return new Token { start: at, kind: token.comment() };
     } else if first == 'b' && more && source[cursor.offset] == '"' {
         let quote: byte = take(source: source, cursor: borrow cursor);
-        token.kind = BYTES;
-        token.decoded = try literal(source: source, cursor: borrow cursor, at: at, quote: quote);
+        let data: [byte] = try literal(source: source, cursor: borrow cursor, at: at, quote: quote);
+        return new Token { start: at, kind: token.bytes_literal(data) };
     } else if first == '"' || first == '\'' {
-        token.kind = STRING;
+        let data: [byte] = try literal(source: source, cursor: borrow cursor, at: at, quote: first);
         if first == '\'' {
-            token.kind = BYTE;
+            return new Token { start: at, kind: token.byte_literal(data[0]) };
         }
-        token.decoded = try literal(source: source, cursor: borrow cursor, at: at, quote: first);
+        return new Token { start: at, kind: token.string_literal(data) };
     } else if ascii.is_alpha(first) || first == '_' || first == '$' {
         while cursor.offset < len(source) {
             let c: byte = source[cursor.offset];
@@ -188,5 +170,5 @@ fn next(source: bytes, cursor: borrow Cursor) -> Token throws LexError, IntegerO
     } else if !contains_byte("+-*/%&|^~=!<>{}()[];,:.", first) {
         throw new LexError { at: at, message: "unexpected character" };
     }
-    return token;
+    return new Token { start: at, kind: token.word() };
 }

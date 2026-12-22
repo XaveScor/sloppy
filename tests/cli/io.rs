@@ -22,7 +22,7 @@ fn main()->uint8 {
     try {
     if io.piped() {
         try { panic(io.read_chunk(0).data); }
-        catch (e:io.ReadError) { assert(len(e.message)>0); }
+        catch { (e:io.ReadError) { assert(len(e.message)>0); } }
         let first:io.ReadChunk = io.read_chunk(2);
         assert(!first.eof && first.data == b"\0\xff");
         io.print(first.data);
@@ -36,8 +36,8 @@ fn main()->uint8 {
     assert(end.eof && end.data == "");
     assert(io.stdin() == "");
     return 0;
-    } catch (e:io.ReadError) {panic(e.message);}
-      catch (e:io.WriteError) {panic(e.message);}
+    } catch { (e:io.ReadError) {panic(e.message);}
+      (e:io.WriteError) {panic(e.message);} }
 }"#,
     );
     let empty = app.stdin(Stdio::null()).output().unwrap();
@@ -69,8 +69,8 @@ fn main()->uint8 {
     io.print(part.data);
     assert(io.stdin() == "tail");
     return 0;
-    } catch (e:io.ReadError) {panic(e.message);}
-      catch (e:io.WriteError) {panic(e.message);}
+    } catch { (e:io.ReadError) {panic(e.message);}
+      (e:io.WriteError) {panic(e.message);} }
 }"#,
     );
     // The parent sends the tail only after the child answers on stdout.
@@ -102,15 +102,15 @@ fn broken_pipe_and_wrong_descriptor_modes_return_errors_or_panic_as_requested() 
 fn main()->uint8 {
     if len(args()) > 0 {
         try { io.print("x"); }
-        catch (e:io.WriteError) { panic("stdout: " + e.message); }
+        catch { (e:io.WriteError) { panic("stdout: " + e.message); } }
         return 1;
     }
     try { panic(io.stdin()); }
-    catch (e:io.ReadError) {assert(len(e.message)>0);}
+    catch { (e:io.ReadError) {assert(len(e.message)>0);} }
     try { io.stdout("x"); return 2; }
-    catch (e:io.WriteError) {assert(len(e.message)>0);}
+    catch { (e:io.WriteError) {assert(len(e.message)>0);} }
     try { io.stderr("x"); return 3; }
-    catch (e:io.WriteError) {assert(len(e.message)>0);}
+    catch { (e:io.WriteError) {assert(len(e.message)>0);} }
     return 0;
 }"#,
     );

@@ -89,7 +89,7 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
         ),
         "E0704" => (
             "A loan must be exclusive and end with the call.",
-            &["Pass borrow explicitly on a resource, mutable struct or mutable list. Do not move or store a loan."],
+            &["Pass borrow explicitly on a resource or mutable aggregate. Do not move or store a loan."],
         ),
         "E0705" => (
             "This storage location cannot own a linear value.",

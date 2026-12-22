@@ -61,14 +61,19 @@ pub fn parse_tokens(
             });
         } else if p.eat("type") {
             let name = p.name()?;
+            let generics = p.generics(false)?;
             p.expect("=")?;
-            let base = p.ty()?;
+            let mut variants = vec![p.ty()?];
+            while p.eat("|") {
+                variants.push(p.ty()?);
+            }
             p.expect(";")?;
             program.nominal.push(Nominal {
                 pos,
-                name,
                 public,
-                base,
+                name,
+                generics,
+                variants,
             });
         } else if p.at("struct") || p.at("resource") {
             let resource = p.eat("resource");
@@ -142,8 +147,8 @@ pub fn parse_tokens(
             let mut throws = vec![];
             if p.eat("throws") {
                 loop {
-                    throws.push((p.pos(), p.qualified()?));
-                    if !p.eat(",") {
+                    throws.push((p.pos(), p.record_type()?));
+                    if !p.eat("|") {
                         break;
                     }
                 }
@@ -225,7 +230,7 @@ impl Parser {
             "false", "let", "var", "return", "test", "try", "catch", "throw", "throws", "bool",
             "str", "void", "push", "bytes", "type", "module", "import", "pub", "requires",
             "ensures", "move", "borrow", "Buffer", "resource", "private", "extern", "const",
-            "async", "await",
+            "async", "await", "match",
         ];
         if let Kind::Word(w) = &self.peek().kind {
             let b = w.as_bytes()[0];
@@ -489,34 +494,43 @@ impl Parser {
         Ok(body)
     }
 
+    fn arms(&mut self, catch: bool) -> Result<Vec<Arm>> {
+        let start = self.pos();
+        self.expect("{")?;
+        let mut arms = vec![];
+        while !self.eat("}") {
+            let pos = self.pos();
+            self.expect("(")?;
+            let Binding { name, ty, .. } = self.binding()?;
+            self.expect(")")?;
+            let body = self.block()?;
+            if catch && body.is_empty() {
+                return Err(pos.issue("E0202", "empty catch block"));
+            }
+            arms.push(Arm {
+                pos,
+                name,
+                ty,
+                body,
+            });
+        }
+        if arms.is_empty() {
+            return Err(start.issue("E0001", "expected at least one typed arm"));
+        }
+        Ok(arms)
+    }
+
     fn statement(&mut self) -> Result<Stmt> {
         let pos = self.pos();
         let kind = if self.at("try") && self.next_is("{") {
             self.expect("try")?;
             let body = self.block()?;
-            let mut catches = vec![];
-            while self.eat("catch") {
-                let pos = self.pos();
-                self.expect("(")?;
-                let name = self.name()?;
-                self.expect(":")?;
-                let ty = self.qualified()?;
-                self.expect(")")?;
-                let body = self.block()?;
-                if body.is_empty() {
-                    return Err(pos.issue("E0202", "empty catch block"));
-                }
-                catches.push(Catch {
-                    pos,
-                    name,
-                    ty,
-                    body,
-                });
-            }
-            if catches.is_empty() {
+            if !self.eat("catch") {
                 return Err(pos.issue("E0202", "try block requires a catch"));
             }
-            S::Try(body, catches)
+            S::Try(body, self.arms(true)?)
+        } else if self.eat("match") {
+            S::Match(self.expr()?, self.arms(false)?)
         } else if self.eat("if") {
             let cond = self.expr()?;
             let yes = self.block()?;

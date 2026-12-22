@@ -12,7 +12,7 @@ fn main()->uint8{ try {
     let path:str="input.bin";
     let opened:fs.File=fs.open_read(bytes(path));
     try { panic(fs.read_chunk(file: borrow opened, limit: 0).data); }
-    catch (e:fs.FileError) {assert(len(e.message)>0);}
+    catch { (e:fs.FileError) {assert(len(e.message)>0);} }
     let first:fs.ReadChunk=fs.read_chunk(file: borrow opened, limit: 2);
     assert(!first.eof && first.data==b"\x00\xff");
     let file:fs.File=move opened;
@@ -37,7 +37,7 @@ fn main()->uint8{ try {
     assert(e.eof && e.data=="");
     fs.close(move empty);
     return 0;
-    } catch (e:fs.FileError) {panic(e.message);}
+    } catch { (e:fs.FileError) {panic(e.message);} }
 }"#,
     );
     let out = p.cmd(&["run", "app.sloppy"]);
@@ -68,19 +68,19 @@ fn main()->uint8 { try {
             io.print(part.data);
         }
         fs.close(move f);
-        } catch (e:fs.FileError) {
+        } catch { (e:fs.FileError) {
             assert(len(e.message)>0 && (path=="missing" || path=="bad\0path"));
-        }
+        } }
     }
-    } catch (e:io.WriteError) { panic(e.message); }
+    } catch { (e:io.WriteError) { panic(e.message); } }
     try {
         let dir:fs.File=fs.open_read(".");
         try { panic(fs.read_chunk(file:borrow dir,limit:2).data); }
-        catch (e:fs.FileError) {assert(len(e.message)>0);}
+        catch { (e:fs.FileError) {assert(len(e.message)>0);} }
         try { panic(fs.read_all(borrow dir)); }
-        catch (e:fs.FileError) {assert(len(e.message)>0);}
+        catch { (e:fs.FileError) {assert(len(e.message)>0);} }
         fs.close(move dir);
-    } catch (e:fs.FileError) {assert(len(e.message)>0);}
+    } catch { (e:fs.FileError) {assert(len(e.message)>0);} }
     return 0;
 }"#,
     );
@@ -105,13 +105,13 @@ fn byte_paths_are_not_converted_to_utf8() {
         r#"import std.fs;
 fn main()->uint8{ try {
     try { fs.close(fs.open_read(b"raw-\xff")); panic("opened invalid path"); }
-    catch (e:fs.FileError) {assert(len(e.message)>0);}
+    catch { (e:fs.FileError) {assert(len(e.message)>0);} }
     let r:fs.File=fs.open_read(b"raw-\xef\xbf\xbd");
     let data:bytes=fs.read_all(borrow r);
     fs.close(move r);
     assert(data==b"\x80\x00");
     return 0;
-    } catch (e:fs.FileError) {panic(e.message);}
+    } catch { (e:fs.FileError) {panic(e.message);} }
 }"#,
     );
     let out = p.cmd(&["run", "app.sloppy"]);

@@ -116,6 +116,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                         | "try"
                         | "await"
                         | "catch"
+                        | "match"
                         | "in"
                         | "if"
                         | "while"

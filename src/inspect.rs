@@ -103,7 +103,7 @@ pub fn json(program: &Program, env: &Types) -> String {
             generics(&f.generics, env),
             fields(&f.params, env),
             quote(&f.result.to_string()),
-            strings(&f.throws.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>()),
+            strings(&f.throws.iter().map(|(_, n)| n.to_string()).collect::<Vec<_>>()),
             contracts(&f.requires),
             contracts(&f.ensures)
         ));
@@ -113,11 +113,21 @@ pub fn json(program: &Program, env: &Types) -> String {
         if !n.public && n.name.contains('.') {
             continue;
         }
+        let variants = n
+            .variants
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let definition = if let [base] = variants.as_slice() {
+            format!("\"base\":{}", quote(base))
+        } else {
+            format!("\"variants\":{}", strings(&variants))
+        };
         types.push(format!(
-            "{{\"name\":{},\"public\":{},\"base\":{}}}",
+            "{{\"name\":{},\"public\":{}{},{definition}}}",
             quote(&n.name),
             n.public,
-            quote(&n.base.to_string())
+            generics(&n.generics, env)
         ));
     }
     for r in &program.records {
@@ -174,7 +184,7 @@ pub fn json(program: &Program, env: &Types) -> String {
             &program
                 .imports
                 .iter()
-                .map(|(_, n)| n.clone())
+                .map(|(_, n)| n.to_string())
                 .collect::<Vec<_>>()
         ),
         types.join(","),

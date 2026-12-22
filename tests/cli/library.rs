@@ -21,13 +21,13 @@ fn main()->uint8 {
         assert(len(data)==131073 && data[131072]==255);
         assert(fs.read("items/a0")=="");
         try { panic(fs.read("items/broken")); }
-        catch (e:fs.FileError) { assert(e.missing && len(e.message)>0); }
+        catch { (e:fs.FileError) { assert(e.missing && len(e.message)>0); } }
         try { panic(text(len(fs.list_dir("items/A")))); }
-        catch (e:fs.FileError) { assert(len(e.message)>0); }
+        catch { (e:fs.FileError) { assert(len(e.message)>0); } }
         let file:fs.Info=fs.info("items/A");
         assert(file.file && !file.link && !file.dir);
         return 0;
-    } catch (e:fs.FileError) { panic(e.message); }
+    } catch { (e:fs.FileError) { panic(e.message); } }
 }"#);
     let out = p.cmd(&["run", "app.sloppy"]);
     assert!(out.status.success(), "{out:?}");
@@ -53,14 +53,14 @@ fn process_run_inherits_stdio_cwd_and_environment_without_implicit_shell() {
         r#"import std.process;
 fn main()->uint8{
     try { panic(text(process.run(program:"./plain",args:[]).code)); }
-    catch (e:process.ProcessError) {assert(len(e.message)>0);}
+    catch { (e:process.ProcessError) {assert(len(e.message)>0);} }
     try { panic(process.output(program:"plain",args:[]).stdout); }
-    catch (e:process.ProcessError) {assert(len(e.message)>0);}
+    catch { (e:process.ProcessError) {assert(len(e.message)>0);} }
     try {
         let done:process.Status=process.run(program:"command",args:[]);
         assert(done.code==23 && done.signal==0);
         return 0;
-    } catch (e:process.ProcessError) {panic(e.message);}
+    } catch { (e:process.ProcessError) {panic(e.message);} }
 }"#,
     );
     let out = p.cmd(&["build", "app.sloppy", "-o", "app"]);
@@ -93,8 +93,8 @@ async fn main()->uint8 {
         let res:http.Response=await http.get(utf8(args()[0]));
         assert(res.status==404 && res.body==b"a\0\xff200");
         return 0;
-    } catch(e:http.Error){panic(e.message);}
-      catch(e:Utf8Error){panic(e.message);}
+    } catch { (e:http.Error){panic(e.message);}
+      (e:Utf8Error){panic(e.message);} }
 }"#,
     );
     let out = p.cmd(&["build", "app.sloppy", "-o", "app"]);

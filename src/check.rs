@@ -106,6 +106,14 @@ struct Place {
     ty: Type,
 }
 
+fn arm_binding(arm: &Arm) -> String {
+    if arm.name == "_" {
+        "_".into()
+    } else {
+        format!("v_{}", arm.name)
+    }
+}
+
 struct Checker<'a> {
     types: &'a Types,
     f: &'a Function,
@@ -117,7 +125,7 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn exceptional(&mut self, env: &Env, pos: &Pos) {
-        for target in self.exceptions.routes.get(pos).into_iter().flatten() {
+        for target in self.exceptions.routes.handlers(pos) {
             let (outer, entry) = self.handlers.get_mut(target).unwrap();
             if let Some(previous) = entry {
                 previous.intersect(&self.facts);
@@ -318,9 +326,10 @@ impl Checker<'_> {
     fn borrow(&mut self, env: &Env, place: &Expr) -> Result<Value> {
         let Place { setup, target, ty } = self.place(env, place, true)?;
         if !self.types.resource(&ty) && !self.types.aggregate(&ty) {
-            return Err(place
-                .pos
-                .issue("E0704", "borrow requires a resource, struct or list"));
+            return Err(place.pos.issue(
+                "E0704",
+                "borrow requires a resource, struct, list or aggregate nominal type",
+            ));
         }
         Ok(Value::new(
             format!("{{ {setup} {target} }}"),
@@ -562,7 +571,7 @@ impl Checker<'_> {
                         if a.ty.numeric()
                             || a.ty.string()
                             || a.ty == Bool
-                            || matches!(&a.ty, Record(n) if self.types.nominal.contains_key(n)) =>
+                            || matches!(&a.ty, Record(n) if self.types.scalar_base(n).is_some()) =>
                     {
                         Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
                     }
@@ -706,11 +715,55 @@ impl Checker<'_> {
             let v = self.integer_value(env, &args[0].value)?;
             return Ok(Value::new(format!("f_text({})", v.code), Str));
         }
-        if let Some(base) = self.types.nominal.get(name) {
+        if let Some(variants) = self.types.nominal.get(name) {
             arity(1)?;
-            let mut v = self.typed(env, &args[0].value, base)?;
-            v.ty = Record(name.into());
-            return Ok(v);
+            let expr = &args[0].value;
+            // Only a unique contextual type can give a literal its width or
+            // element type. Otherwise use the ordinary expression type.
+            let mut candidates = variants.iter().filter(|v| match expr.kind {
+                E::List(_) => matches!(v.ty, List(_)),
+                E::Int(_) => v.ty.numeric(),
+                E::Str(_) => v.ty.string(),
+                _ => variants.len() == 1,
+            });
+            let hint = candidates
+                .next()
+                .filter(|_| candidates.next().is_none())
+                .map(|v| &v.ty);
+            let value = self.expr(env, expr, hint)?;
+            let index = variants
+                .iter()
+                .position(|v| v.ty == value.ty)
+                .or_else(|| {
+                    let mut possible = variants
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.ty.base() == value.ty.base());
+                    possible
+                        .next()
+                        .filter(|_| possible.next().is_none())
+                        .map(|(i, _)| i)
+                })
+                .ok_or_else(|| {
+                    pos.error(format!(
+                        "'{}' is not a unique alternative of '{name}'",
+                        value.ty
+                    ))
+                })?;
+            let variant = &variants[index];
+            let v = self.fit(expr, value, &variant.ty, None)?;
+            let payload = if variant.indirect {
+                format!("Rc::new({})", v.code)
+            } else {
+                v.code
+            };
+            let ty = Record(name.into());
+            return Ok(Value {
+                code: format!("{}::V{index}({payload})", ty.rust()),
+                ty,
+                range: if variants.len() == 1 { v.range } else { None },
+                index: None,
+            });
         }
         let conversion = match name {
             "bytes" => Some(Bytes),
@@ -723,8 +776,10 @@ impl Checker<'_> {
             let e = &args[0].value;
             let mut v = self.expr(env, e, target.numeric().then_some(&target))?;
             if let Record(n) = &v.ty {
-                if let Some(base) = self.types.nominal.get(n) {
+                if let Some(base) = self.types.scalar_base(n) {
                     if base.base() == target {
+                        v.code =
+                            format!("{{ let {}::V0(value) = {}; value }}", v.ty.rust(), v.code);
                         v.ty = base.clone();
                         v.range = v.range.or_else(|| base.bounds());
                         return Ok(v);
@@ -1103,6 +1158,37 @@ impl Checker<'_> {
         Ok(value.code)
     }
 
+    fn arm(
+        &mut self,
+        env: &mut Env,
+        arm: &Arm,
+        depth: usize,
+        after: &mut Option<Facts>,
+    ) -> Result<(String, bool)> {
+        if arm.name == "result" && !self.f.ensures.is_empty() {
+            return Err(arm
+                .pos
+                .issue("E0501", "result is reserved in postconditions"));
+        }
+        if arm.name != "_" {
+            define(env, &arm.pos, &arm.name, arm.ty.clone(), false)?;
+            self.facts.declare(&arm.name, &arm.ty);
+        }
+        let (body, continues) = self.block(env, &arm.body, depth)?;
+        if arm.name != "_" {
+            env.pop();
+            self.facts.forget(&arm.name);
+        }
+        if continues {
+            if let Some(join) = after {
+                join.intersect(&self.facts);
+            } else {
+                *after = Some(self.facts.clone());
+            }
+        }
+        Ok((body, continues))
+    }
+
     fn block(&mut self, env: &mut Env, block: &Block, depth: usize) -> Result<(String, bool)> {
         let size = env.len();
         let mut code = String::from("{\n");
@@ -1163,25 +1249,81 @@ impl Checker<'_> {
                 }
                 S::Throw(e) => {
                     let v = self.expr(env, e, None)?;
-                    let Type::Record(name) = &v.ty else {
-                        return Err(pos.issue(
-                            "E0202",
-                            format!("exception must be a struct, got '{}'", v.ty),
-                        ));
-                    };
-                    self.types.exception(pos, name)?;
-                    let jump = self.exceptions.raise(self.f, pos, name, &v.code, None)?;
+                    let jump = self
+                        .exceptions
+                        .throw(self.types, self.f, pos, &v.ty, &v.code)?;
                     self.exceptional(env, pos);
                     writeln!(code, "{jump};").unwrap();
                     falls = false;
                 }
+                S::Match(expr, arms) => {
+                    let value = self.expr(env, expr, None)?;
+                    let variants = match &value.ty {
+                        Type::Record(name) => self.types.nominal.get(name),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        pos.error(format!("match requires a nominal type, got '{}'", value.ty))
+                    })?;
+                    let mut seen = BTreeSet::new();
+                    let initial = self.facts.clone();
+                    let mut after = None;
+                    writeln!(code, "match {} {{", value.code).unwrap();
+                    for arm in arms {
+                        let index =
+                            variants
+                                .iter()
+                                .position(|v| v.ty == arm.ty)
+                                .ok_or_else(|| {
+                                    arm.pos.error(format!(
+                                        "'{}' is not an alternative of '{}'",
+                                        arm.ty, value.ty
+                                    ))
+                                })?;
+                        if !seen.insert(index) {
+                            return Err(arm
+                                .pos
+                                .error(format!("duplicate match arm for '{}'", arm.ty)));
+                        }
+                        self.facts.clone_from(&initial);
+                        let (body, _) = self.arm(env, arm, depth, &mut after)?;
+                        let binding = if variants[index].indirect {
+                            "Rc::unwrap_or_clone(payload)"
+                        } else {
+                            "payload"
+                        };
+                        writeln!(
+                            code,
+                            "{}::V{index}(payload) => {{ let {} = {binding}; {body} }},",
+                            value.ty.rust(),
+                            arm_binding(arm)
+                        )
+                        .unwrap();
+                    }
+                    let missing = variants
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !seen.contains(i))
+                        .map(|(_, v)| v.ty.to_string())
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        return Err(pos.error(format!(
+                            "non-exhaustive match on '{}', missing {}",
+                            value.ty,
+                            missing.join(", ")
+                        )));
+                    }
+                    code.push_str("}\n");
+                    falls = after.is_some();
+                    self.facts = after.unwrap_or_default();
+                }
                 S::Try(body, catches) => {
-                    self.exceptions.enter(self.types, catches)?;
+                    let outer = self.exceptions.enter(self.types, catches)?;
                     for c in catches {
                         self.handlers.insert(c.pos.clone(), (env.len(), None));
                     }
                     let (body, normal) = self.block(env, body, depth)?;
-                    self.exceptions.leave(catches);
+                    self.exceptions.leave(outer);
                     let mut after = normal.then(|| self.facts.clone());
 
                     // Each catch is a separate labeled block. This keeps moves
@@ -1191,9 +1333,9 @@ impl Checker<'_> {
                     for c in catches.iter().rev() {
                         writeln!(
                             code,
-                            "let v_{}: {} = {}: {{",
-                            c.name,
-                            rust_id("s", &c.ty),
+                            "let {}: {} = {}: {{",
+                            arm_binding(c),
+                            c.ty.rust(),
                             exceptions::label(&c.pos)
                         )
                         .unwrap();
@@ -1208,23 +1350,10 @@ impl Checker<'_> {
                             c.pos
                                 .issue("E0202", format!("unreachable catch for '{}'", c.ty))
                         })?;
-                        if c.name == "result" && !self.f.ensures.is_empty() {
-                            return Err(c
-                                .pos
-                                .issue("E0501", "result is reserved in postconditions"));
-                        }
-                        define(env, &c.pos, &c.name, Type::Record(c.ty.clone()), false)?;
-                        let (handler, continues) = self.block(env, &c.body, depth)?;
-                        env.pop();
-                        self.facts.forget(&c.name);
+                        let (handler, continues) = self.arm(env, c, depth, &mut after)?;
                         writeln!(code, "}}; {handler}").unwrap();
                         if continues {
                             writeln!(code, "break {end};").unwrap();
-                            if let Some(join) = &mut after {
-                                join.intersect(&self.facts);
-                            } else {
-                                after = Some(self.facts.clone());
-                            }
                         }
                     }
                     code.push_str("}\n");
@@ -1432,7 +1561,7 @@ impl Checker<'_> {
                     writeln!(
                         code,
                         "{out}::{}(_) => panic!(\"uncaught {ty}\"),",
-                        rust_id("err", ty)
+                        rust_id("err", &ty.to_string())
                     )
                     .unwrap();
                 }
@@ -1581,11 +1710,11 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
 
 pub fn checked(program: &Program, executable: bool) -> Result<(String, Types)> {
     crate::generics::expand(program)
-        .and_then(|expanded| check_instances(&expanded, executable))
+        .and_then(|mut expanded| check_instances(&mut expanded, executable))
         .map_err(Errors::source_names)
 }
 
-fn check_instances(program: &Program, executable: bool) -> Result<(String, Types)> {
+fn check_instances(program: &mut Program, executable: bool) -> Result<(String, Types)> {
     let types = Types::collect(program)?;
     if executable && !types.signatures.contains_key("main") {
         return Err("expected fn main() with an integer result".into());
@@ -1610,7 +1739,11 @@ fn check_instances(program: &Program, executable: bool) -> Result<(String, Types
             continue;
         }
         if f.test {
-            let throws = f.throws.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>();
+            let throws = f
+                .throws
+                .iter()
+                .map(|(_, n)| n.to_string())
+                .collect::<Vec<_>>();
             exceptions::emit(&mut code, &f.name, &f.result, &throws);
         }
         let mut checker = Checker {

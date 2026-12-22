@@ -6,11 +6,22 @@ use crate::types::{rust_id, Types};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-pub type Routes = BTreeMap<Pos, Vec<Pos>>;
+// One throw (or call) can have both local and escaping alternatives.
+#[derive(Default)]
+pub struct Routes {
+    local: BTreeMap<Pos, BTreeSet<Pos>>,
+    pub escapes: BTreeSet<Pos>,
+}
+
+impl Routes {
+    pub fn handlers(&self, pos: &Pos) -> impl Iterator<Item = &Pos> {
+        self.local.get(pos).into_iter().flatten()
+    }
+}
 
 #[derive(Default)]
 pub struct Exceptions {
-    handlers: Vec<(String, Pos)>,
+    handlers: Vec<(ExceptionCase, Pos)>,
     pub routes: Routes,
     // Only uncaught sources contribute to the function's throws clause.
     sources: Vec<(String, Option<String>)>,
@@ -20,34 +31,128 @@ pub fn label(pos: &Pos) -> String {
     format!("'handler_{}_{}", pos.line, pos.column)
 }
 
-impl Exceptions {
-    pub fn enter(&mut self, types: &Types, catches: &[Catch]) -> Result<()> {
-        let mut seen = BTreeSet::new();
-        for c in catches {
-            types.exception(&c.pos, &c.ty)?;
-            if !seen.insert(&c.ty) {
-                return Err(c
-                    .pos
-                    .issue("E0202", format!("duplicate catch for '{}'", c.ty)));
-            }
-            self.handlers.push((c.ty.clone(), c.pos.clone()));
-        }
-        Ok(())
-    }
+// An exception set is a name for its leaf structures. Keep the injection
+// path so a grouped catch can bind the original nominal value.
+pub struct ExceptionCase {
+    pub name: String,
+    path: Vec<(String, bool)>,
+}
 
-    pub fn leave(&mut self, catches: &[Catch]) {
-        self.handlers.truncate(self.handlers.len() - catches.len());
-    }
-
-    fn handler(&self, ty: &str) -> Option<&Pos> {
-        self.handlers
+impl ExceptionCase {
+    fn wrap(&self, value: &str) -> String {
+        self.path
             .iter()
             .rev()
-            .find(|(t, _)| t == ty)
-            .map(|(_, p)| p)
+            .fold(value.to_owned(), |v, (tag, indirect)| {
+                if *indirect {
+                    format!("{tag}(Rc::new({v}))")
+                } else {
+                    format!("{tag}({v})")
+                }
+            })
+    }
+}
+
+impl Types {
+    pub fn exception_cases(&self, pos: &Pos, ty: &Type) -> Result<Vec<ExceptionCase>> {
+        let mut cases = vec![];
+        let mut pending = vec![(ty, vec![])];
+        let mut seen = BTreeSet::new();
+        while let Some((current, path)) = pending.pop() {
+            let Type::Record(name) = current else {
+                return Err(pos.issue(
+                    "E0202",
+                    format!("exception must be a struct, got '{current}'"),
+                ));
+            };
+            if !seen.insert(name) {
+                return Err(pos.issue("E0202", format!("duplicate exception '{name}' in '{ty}'")));
+            }
+            if let Some(variants) = self.nominal.get(name) {
+                for (i, v) in variants.iter().enumerate().rev() {
+                    let mut next = path.clone();
+                    next.push((format!("{}::V{i}", current.rust()), v.indirect));
+                    pending.push((&v.ty, next));
+                }
+            } else if self.records.contains_key(name) && !self.resources.contains_key(name) {
+                cases.push(ExceptionCase {
+                    name: name.clone(),
+                    path,
+                });
+            } else {
+                return Err(pos.issue("E0202", format!("exception must be a struct, got '{name}'")));
+            }
+        }
+        Ok(cases)
+    }
+}
+
+impl Exceptions {
+    pub fn enter(&mut self, types: &Types, catches: &[Arm]) -> Result<usize> {
+        let outer = self.handlers.len();
+        let mut seen = BTreeSet::new();
+        for c in catches {
+            for case in types.exception_cases(&c.pos, &c.ty)? {
+                if !seen.insert(case.name.clone()) {
+                    return Err(c
+                        .pos
+                        .issue("E0202", format!("duplicate catch for '{}'", case.name)));
+                }
+                self.handlers.push((case, c.pos.clone()));
+            }
+        }
+        Ok(outer)
     }
 
-    pub fn raise(
+    pub fn leave(&mut self, outer: usize) {
+        self.handlers.truncate(outer);
+    }
+
+    fn handler(&self, ty: &str) -> Option<&(ExceptionCase, Pos)> {
+        self.handlers.iter().rev().find(|(case, _)| case.name == ty)
+    }
+
+    pub fn throw(
+        &mut self,
+        types: &Types,
+        f: &Function,
+        pos: &Pos,
+        ty: &Type,
+        value: &str,
+    ) -> Result<String> {
+        types.exception_cases(pos, ty)?;
+        self.throw_value(types, f, pos, ty, value)
+    }
+
+    fn throw_value(
+        &mut self,
+        types: &Types,
+        f: &Function,
+        pos: &Pos,
+        ty: &Type,
+        value: &str,
+    ) -> Result<String> {
+        let Type::Record(name) = ty else {
+            unreachable!()
+        };
+        let Some(variants) = types.nominal.get(name) else {
+            return self.raise(f, pos, name, value, None);
+        };
+        let mut code = format!("match {value} {{");
+        for (i, v) in variants.iter().enumerate() {
+            let inner = if v.indirect {
+                "Rc::unwrap_or_clone(error)"
+            } else {
+                "error"
+            };
+            let jump = self.throw_value(types, f, pos, &v.ty, inner)?;
+            write!(code, "{}::V{i}(error) => {jump},", ty.rust()).unwrap();
+        }
+        code.push('}');
+        Ok(code)
+    }
+
+    fn raise(
         &mut self,
         f: &Function,
         pos: &Pos,
@@ -55,12 +160,21 @@ impl Exceptions {
         value: &str,
         callee: Option<&str>,
     ) -> Result<String> {
-        if let Some(target) = self.handler(ty).cloned() {
-            let jump = format!("break {} ({value})", label(&target));
-            self.routes.entry(pos.clone()).or_default().push(target);
+        if let Some((case, target)) = self.handler(ty) {
+            let jump = format!("break {} ({})", label(target), case.wrap(value));
+            let target = target.clone();
+            self.routes
+                .local
+                .entry(pos.clone())
+                .or_default()
+                .insert(target);
             return Ok(jump);
         }
-        if !f.throws.iter().any(|(_, n)| n == ty) {
+        if !f
+            .throws
+            .iter()
+            .any(|(_, n)| matches!(n, Type::Record(name) if name == ty))
+        {
             let mut error = pos.issue(
                 "E0201",
                 format!("unhandled exception '{ty}' in '{}'", f.name),
@@ -70,6 +184,7 @@ impl Exceptions {
             }
             return Err(error);
         }
+        self.routes.escapes.insert(pos.clone());
         self.sources.push((ty.into(), callee.map(String::from)));
         Ok(format!(
             "return {}::{}({value})",
@@ -145,6 +260,7 @@ pub fn validate(functions: &[(&Function, Exceptions)]) -> Vec<Errors> {
     let mut errors = vec![];
     for (f, _) in functions {
         for (pos, ty) in &f.throws {
+            let Type::Record(ty) = ty else { unreachable!() };
             if !known.contains(&(&f.name, ty)) {
                 errors.push(
                     pos.issue("E0202", format!("unused exception '{ty}' in '{}'", f.name))

@@ -169,9 +169,9 @@ test one_byte_reads throws fs.FileError {
     let r: fs.File = try fs.open_read("raw");
     let f: fs.File = move r;
     try { panic(lines.read_batch(file: borrow f, tail: "", limit: 0).data); }
-    catch (e:fs.FileError) {assert(len(e.message)>0);}
+    catch { (e:fs.FileError) {assert(len(e.message)>0);} }
     try { panic(lines.read_batch(file: borrow f, tail: "bad\n", limit: 1).data); }
-    catch (e:fs.FileError) {assert(len(e.message)>0);}
+    catch { (e:fs.FileError) {assert(len(e.message)>0);} }
     let first: lines.Batch = try lines.read_batch(file: borrow f, tail: "", limit: 1);
     assert(first.data == "a\r\n" && first.tail == "");
     let second: lines.Batch = try lines.read_batch(file: borrow f, tail: first.tail, limit: 1);

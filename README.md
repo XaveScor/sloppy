@@ -14,8 +14,10 @@ fn main() -> uint8 {
     try {
         greet();
         return 0;
-    } catch (_: io.WriteError) {
-        return 1;
+    } catch {
+        (_: io.WriteError) {
+            return 1;
+        }
     }
 }
 ```

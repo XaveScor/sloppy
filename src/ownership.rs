@@ -88,7 +88,7 @@ impl Flow<'_> {
     }
 
     fn exceptional(&mut self, pos: &Pos) -> Result<()> {
-        for target in self.routes.get(pos).into_iter().flatten() {
+        for target in self.routes.handlers(pos) {
             let (count, entry) = self.handlers.get_mut(target).unwrap();
             let outer = &self.slots[..*count];
             if let Some(prev) = entry {
@@ -246,6 +246,19 @@ impl Flow<'_> {
                         let (_, incoming) = self.handlers.remove(&c.pos).unwrap();
                         self.slots = incoming.expect("reachable catch");
                         if self.block(&c.body, edges)? {
+                            self.join(&mut after, pos)?;
+                        }
+                    }
+                    let Some(state) = after else { return Ok(false) };
+                    self.slots = state;
+                }
+                S::Match(expr, arms) => {
+                    self.expr(expr)?;
+                    let before = self.slots.clone();
+                    let mut after = None;
+                    for arm in arms {
+                        self.slots.clone_from(&before);
+                        if self.block(&arm.body, edges)? {
                             self.join(&mut after, pos)?;
                         }
                     }

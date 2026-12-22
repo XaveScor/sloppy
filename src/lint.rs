@@ -48,7 +48,7 @@ struct Analysis<'a> {
 
 impl Analysis<'_> {
     fn exceptional(&self, live: &mut Live, pos: &Pos) {
-        for target in self.routes.get(pos).into_iter().flatten() {
+        for target in self.routes.handlers(pos) {
             live.branch(&self.handlers[target]);
         }
     }
@@ -70,11 +70,9 @@ impl Analysis<'_> {
                     self.expr(live, x);
                 }
             }
-            Call(name, _, args, _) => {
+            Call(_, _, args, _) => {
                 self.exceptional(live, &e.pos);
-                if self.types.signatures.get(name).is_some_and(|sig| {
-                    sig.throws.len() > self.routes.get(&e.pos).map_or(0, Vec::len)
-                }) {
+                if self.routes.escapes.contains(&e.pos) {
                     live.branch(&self.outputs);
                 }
                 for a in args {
@@ -176,10 +174,10 @@ impl Analysis<'_> {
                     self.expr(&mut live, e);
                 }
                 Throw(e) => {
-                    live = if self.routes.contains_key(pos) {
-                        Live::default()
-                    } else {
+                    live = if self.routes.escapes.contains(pos) {
                         self.outputs.clone()
+                    } else {
+                        Live::default()
                     };
                     self.exceptional(&mut live, pos);
                     self.expr(&mut live, e);
@@ -187,7 +185,9 @@ impl Analysis<'_> {
                 Try(body, catches) => {
                     for c in catches {
                         let mut handler = self.block(&c.body, live.clone(), edges);
-                        handler.kill(&c.name);
+                        if c.name != "_" {
+                            handler.kill(&c.name);
+                        }
                         self.handlers.insert(c.pos.clone(), handler);
                     }
                     live = self.block(body, live, edges);
@@ -200,6 +200,25 @@ impl Analysis<'_> {
                     if let Some(e) = e {
                         self.expr(&mut live, e);
                     }
+                }
+                Match(expr, arms) => {
+                    let mut before = Live::default();
+                    for a in arms {
+                        let mut branch = self.block(&a.body, live.clone(), edges);
+                        if a.name != "_" {
+                            self.binding(
+                                &mut branch,
+                                &a.pos,
+                                &a.name,
+                                "match binding",
+                                false,
+                                Some(&a.ty),
+                            );
+                        }
+                        before.branch(&branch);
+                    }
+                    live = before;
+                    self.expr(&mut live, expr);
                 }
                 If(cond, yes, no) => {
                     let other = self.block(no, live.clone(), edges);

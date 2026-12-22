@@ -110,10 +110,11 @@ pub struct Constant {
 
 #[derive(Clone)]
 pub struct Nominal {
+    pub generics: Vec<Generic>,
     pub pos: Pos,
     pub public: bool,
     pub name: String,
-    pub base: Type,
+    pub variants: Vec<Type>,
 }
 
 #[derive(Clone)]
@@ -176,7 +177,7 @@ pub struct Function {
     pub name: String,
     pub params: Vec<Binding>,
     pub result: Type,
-    pub throws: Vec<(Pos, String)>,
+    pub throws: Vec<(Pos, Type)>,
     pub body: Block,
     pub test: bool,
 }
@@ -190,17 +191,18 @@ pub struct Stmt {
 }
 
 #[derive(Clone)]
-pub struct Catch {
+pub struct Arm {
     pub pos: Pos,
     pub name: String,
-    pub ty: String,
+    pub ty: Type,
     pub body: Block,
 }
 
 #[derive(Clone)]
 pub enum Statement {
     Throw(Expr),
-    Try(Block, Vec<Catch>),
+    Try(Block, Vec<Arm>),
+    Match(Expr, Vec<Arm>),
     Bind(bool, String, Type, Expr),
     Assign(Expr, Expr),
     Push(Expr, Expr),
