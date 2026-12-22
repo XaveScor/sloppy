@@ -348,6 +348,48 @@ fn main()->uint8 effects(io,panic) {
 
 #[cfg(unix)]
 #[test]
+fn process_run_inherits_stdio_cwd_and_environment_without_implicit_shell() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = Project::new();
+    p.put("input", "from stdin\n");
+    p.put("plain", "exit 42\n");
+    p.put(
+        "command",
+        "#!/bin/sh\nread -r line\nprintf '%s' \"$line\"\nprintf '%s' \"$SLOPPY_CHILD\" >&2\nexit 23\n",
+    );
+    for name in ["plain", "command"] {
+        fs::set_permissions(p.0.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    p.put(
+        "app.sloppy",
+        r#"import std.process;
+fn main()->uint8 effects(io,panic){
+    let plain:process.Wait=process.run(program:"./plain",args:[]);
+    assert(!plain.ok && len(plain.error)>0);
+    let found:process.Output=process.output(program:"plain",args:[]);
+    assert(!found.ok && len(found.error)>0);
+    let done:process.Wait=process.run(program:"command",args:[]);
+    assert(done.ok && done.status.code==23 && done.status.signal==0);
+    return 0;
+}"#,
+    );
+    let out = p.cmd(&["build", "app.sloppy", "-o", "app"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = Command::new(p.0.join("app"))
+        .current_dir(&p.0)
+        .env("PATH", "missing:.:/usr/bin:/bin")
+        .env("SLOPPY_CHILD", "from env")
+        .stdin(fs::File::open(p.0.join("input")).unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"from stdin");
+    assert_eq!(out.stderr, b"from env");
+}
+
+#[cfg(unix)]
+#[test]
 fn standard_modules_adapters_and_suites_stay_in_the_trusted_root() {
     use std::os::unix::fs::symlink;
     let p = Project::new();

@@ -167,6 +167,33 @@ fn standard_streams_require_an_import_and_checked_results() {
 }
 
 #[test]
+fn child_processes_are_opaque_and_have_one_owner_until_wait() {
+    accepts(
+        r#"import std.process;
+        fn run(program:bytes,args:[bytes])->process.Wait effects(io){
+            let started:process.Spawn=process.spawn(program:program,args:args);
+            if !started.ok {return new process.Wait.failure{error:started.error};}
+            let child:process.Child=move started.child;
+            return process.wait(move child);
+        }"#,
+    );
+    for (body, error) in [
+        ("fn f()->process.Child{return new process.Child{handle:1};}", "opaque type"),
+        ("fn f(c:borrow process.Child)->int64{return c.handle;}", "private field"),
+        ("fn f(c:process.Child)->void{release(move c);}", "only the defining module"),
+        ("fn f()->int32{return process.current_pid();}", "missing effect 'io'"),
+        (r#"fn f()->process.Wait{return process.run(program:"true",args:[]);}"#, "missing effect 'io'"),
+        (r#"fn f()->void effects(io){let s:process.Spawn=process.spawn(program:"true",args:[]);if !s.ok{return;}}"#, "E0702"),
+        ("fn f(c:borrow process.Child)->process.Wait effects(io){return process.wait(move c);}", "E0704"),
+        ("fn f(c:process.Child)->bool effects(io){let r:process.Wait=process.wait(move c);return process.kill(borrow c).ok && r.ok;}", "E0701"),
+        ("fn f(c:process.Child)->void effects(io){let r:process.Wait=process.wait(move c);}", "unchecked result"),
+        (r#"fn f()->bytes effects(io){return process.output(program:"true",args:[]).stdout;}"#, "unchecked result field"),
+    ] {
+        rejects(&format!("import std.process; {body}"), error);
+    }
+}
+
+#[test]
 fn custom_effect_declarations_are_checked() {
     rejects("fn f()->void effects(log){}", "unknown effect");
     rejects("effect log; effect log;", "duplicate effect");

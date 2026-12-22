@@ -1,0 +1,93 @@
+test invalid_arguments_never_reach_exec effects(io, panic) {
+    let empty: Spawn = spawn(program: "", args: []);
+    assert(!empty.ok && len(empty.error) > 0);
+    let program: Spawn = spawn(program: b"/bin/sh\0other", args: ["-c", "exit 0"]);
+    assert(!program.ok && len(program.error) > 0);
+    let arg: Output = output(program: "printf", args: ["%s", b"first\0last"]);
+    assert(!arg.ok && len(arg.error) > 0);
+}
+
+test failed_launch_differs_from_nonzero_exit effects(io, panic) {
+    let missing: Wait = run(program: "/dev/null/absent", args: []);
+    assert(!missing.ok && len(missing.error) > 0);
+    let failed: Output = output(program: "/dev/null/absent", args: []);
+    assert(!failed.ok && len(failed.error) > 0);
+    let done: Wait = run(program: "/bin/sh", args: ["-c", "exit 127"]);
+    assert(done.ok && done.status.code == 127 && done.status.signal == 0);
+    let success: Wait = run(program: "true", args: []);
+    assert(success.ok && success.status.code == 0 && success.status.signal == 0);
+}
+
+test path_search_and_literal_byte_arguments effects(io, panic) {
+    let out: Output = output(
+        program: "printf",
+        args: ["<%s>", "", "a b", "*", "$HOME", "a;echo b", b"\xff", ""]
+    );
+    assert(out.ok && out.status.code == 0 && out.status.signal == 0);
+    assert(out.stdout == b"<><a b><*><$HOME><a;echo b><\xff><>" && out.stderr == "");
+}
+
+test output_provides_eof_and_separate_binary_streams effects(io, panic) {
+    let out: Output = output(
+        program: "/bin/sh",
+        args: [
+            "-c",
+            "if read line; then exit 1; fi; printf 'a\\000b'; printf 'e\\000r' >&2; exit 255"
+        ]
+    );
+    assert(out.ok && out.status.code == 255 && out.status.signal == 0);
+    assert(out.stdout == b"a\0b" && out.stderr == b"e\0r");
+}
+
+test both_streams_can_exceed_pipe_capacity effects(io, panic) {
+    let out: Output = output(
+        program: "/bin/sh",
+        args: ["-c", "head -c 262145 /dev/zero >&2 && head -c 262147 /dev/zero && printf end >&2"]
+    );
+    assert(out.ok && out.status.code == 0);
+    assert(len(out.stdout) == 262147 && len(out.stderr) == 262148);
+    assert(slice(out.stderr, 262145, 262148) == "end");
+}
+
+test terminate_preserves_the_child_until_wait effects(io, panic) {
+    let started: Spawn = spawn(program: "/bin/sleep", args: ["30"]);
+    assert(started.ok);
+    let id: int32 = pid(borrow started.child);
+    assert(id > 0 && current_pid() > 0 && id != current_pid());
+    let state: Running = running(borrow started.child);
+    assert(state.ok && state.value);
+    assert(terminate(borrow started.child).ok);
+    let done: Wait = wait(move started.child);
+    assert(done.ok && done.status.code == -1 && done.status.signal == 15);
+}
+
+test polling_keeps_status_and_disallows_signals_after_exit effects(io, panic) {
+    let started: Spawn = spawn(program: "/bin/sleep", args: ["30"]);
+    assert(started.ok);
+    assert(kill(borrow started.child).ok);
+    while true {
+        let state: Running = running(borrow started.child);
+        assert(state.ok);
+        if !state.value {
+            break;
+        }
+    }
+    let again: Running = running(borrow started.child);
+    assert(again.ok && !again.value);
+    let late: Action = kill(borrow started.child);
+    assert(!late.ok && len(late.error) > 0);
+    let done: Wait = wait(move started.child);
+    assert(done.ok && done.status.code == -1 && done.status.signal == 9);
+}
+
+test cleanup_reaps_an_unfinished_child effects(io, panic) {
+    let started: Spawn = spawn(program: "/bin/sleep", args: ["30"]);
+    assert(started.ok);
+    let id: bytes = bytes(text(pid(borrow started.child)));
+    let live: Output = output(program: "/bin/kill", args: ["-0", id]);
+    assert(live.ok && live.status.code == 0);
+    // Exercise the cleanup used on panic, bypassing the public wait API.
+    release(move started.child);
+    let gone: Output = output(program: "/bin/kill", args: ["-0", id]);
+    assert(gone.ok && gone.status.code > 0);
+}

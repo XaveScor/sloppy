@@ -1,0 +1,238 @@
+module process;
+import std.errno;
+
+const BLOCK: size = 65536;
+
+extern "C" fn sl_process_spawn(argv: bytes, capture: int32) -> int64 effects(io);
+
+extern "C" fn sl_process_dispose(handle: int64) -> void effects(io);
+
+extern "C" fn sl_process_pid(handle: int64) -> int32 effects(io);
+
+extern "C" fn sl_process_current_pid() -> int32 effects(io);
+
+extern "C" fn sl_process_wait(handle: int64, block: int32) -> int32 effects(io);
+
+extern "C" fn sl_process_code(handle: int64) -> int32 effects(io);
+
+extern "C" fn sl_process_signal(handle: int64) -> int32 effects(io);
+
+extern "C" fn sl_process_stop(handle: int64, force: int32) -> int32 effects(io);
+
+extern "C" fn sl_process_ready(handle: int64) -> int32 effects(io);
+
+extern "C" fn sl_process_read(handle: int64, stream: int32, data: borrow Buffer) -> int64 effects(io);
+
+pub resource Child cleanup dispose_child {
+    handle: int64,
+}
+
+pub result Spawn {
+    success {
+        child: Child,
+    }
+    failure {
+        error: str,
+    }
+}
+
+// Normal exit has code 0..255 and signal 0. Death by signal has code -1.
+pub struct Status {
+    code: int32(-1..255),
+    signal: int32,
+}
+
+pub result Wait {
+    success {
+        status: Status,
+    }
+    failure {
+        error: str,
+    }
+}
+
+pub result Running {
+    success {
+        value: bool,
+    }
+    failure {
+        error: str,
+    }
+}
+
+pub result Action {
+    success {
+    }
+    failure {
+        error: str,
+    }
+}
+
+pub result Output {
+    success {
+        status: Status,
+        stdout: bytes,
+        stderr: bytes,
+    }
+    failure {
+        error: str,
+    }
+}
+
+// Unwinding or a capture failure must not leave a live child or a zombie.
+fn dispose_child(child: borrow Child) -> void effects(io) {
+    sl_process_dispose(child.handle);
+}
+
+fn start(program: bytes, args: [bytes], capture: int32(0..1)) -> Spawn effects(io) {
+    if len(program) == 0 {
+        return new Spawn.failure { error: "empty program" };
+    }
+    if contains_byte(program, 0) {
+        return new Spawn.failure { error: "zero byte in program" };
+    }
+    // The C adapter gets one NUL-delimited argv, including argv[0].
+    let argv: Buffer = buffer(0);
+    buffer_append(borrow argv, program);
+    for arg in args {
+        if contains_byte(arg, 0) {
+            release(move argv);
+            return new Spawn.failure { error: "zero byte in argument" };
+        }
+        buffer_append(borrow argv, b"\0");
+        buffer_append(borrow argv, arg);
+    }
+    let handle: int64 = sl_process_spawn(argv: freeze(move argv), capture: capture);
+    if handle < 0 {
+        return new Spawn.failure { error: errno.message(handle) };
+    }
+    return new Spawn.success { child: new Child { handle: handle } };
+}
+
+// Search PATH for a bare program name. Inherit cwd, environment and stdio.
+pub fn spawn(program: bytes, args: [bytes]) -> Spawn effects(io) {
+    return start(program: program, args: args, capture: 0);
+}
+
+pub fn current_pid() -> int32 effects(io) {
+    return sl_process_current_pid();
+}
+
+pub fn pid(child: borrow Child) -> int32 effects(io) {
+    return sl_process_pid(child.handle);
+}
+
+// A completed child's status remains available to wait.
+pub fn running(child: borrow Child) -> Running effects(io) {
+    let state: int32 = sl_process_wait(handle: child.handle, block: 0);
+    if state < 0 {
+        return new Running.failure { error: errno.message(int64(state)) };
+    }
+    return new Running.success { value: state == 0 };
+}
+
+// Consume the handle even if waiting fails. Every exit code is a valid status.
+pub fn wait(child: Child) -> Wait effects(io) {
+    let state: int32 = sl_process_wait(handle: child.handle, block: 1);
+    if state < 0 {
+        release(move child);
+        return new Wait.failure { error: errno.message(int64(state)) };
+    }
+    let code: int32 = sl_process_code(child.handle);
+    let signal: int32 = sl_process_signal(child.handle);
+    release(move child);
+    if code < -1 || code > 255 || (code == -1) != (signal > 0) {
+        return new Wait.failure { error: "invalid process status" };
+    }
+    return new Wait.success { status: new Status { code: code, signal: signal } };
+}
+
+fn stop(child: borrow Child, force: int32(0..1)) -> Action effects(io) {
+    let code: int32 = sl_process_stop(handle: child.handle, force: force);
+    if code < 0 {
+        return new Action.failure { error: errno.message(int64(code)) };
+    }
+    return new Action.success {};
+}
+
+// Request termination of the direct child with SIGTERM. Follow with wait.
+pub fn terminate(child: borrow Child) -> Action effects(io) {
+    return stop(child: borrow child, force: 0);
+}
+
+// Force termination of the direct child with SIGKILL. Follow with wait.
+pub fn kill(child: borrow Child) -> Action effects(io) {
+    return stop(child: borrow child, force: 1);
+}
+
+pub fn run(program: bytes, args: [bytes]) -> Wait effects(io) {
+    let started: Spawn = spawn(program: program, args: args);
+    if !started.ok {
+        return new Wait.failure { error: started.error };
+    }
+    return wait(move started.child);
+}
+
+// Drain both pipes as data arrives. Waiting first or reading one to EOF
+// before the other can block a writer on a full pipe.
+fn drain(child: borrow Child, stdout: borrow Buffer, stderr: borrow Buffer) -> Action effects(io) {
+    let buf: Buffer = buffer(BLOCK);
+    while true {
+        let stream: int32 = sl_process_ready(child.handle);
+        if stream < 0 {
+            release(move buf);
+            return new Action.failure { error: errno.message(int64(stream)) };
+        }
+        if stream == 0 {
+            break;
+        }
+        let n: int64 = sl_process_read(handle: child.handle, stream: stream, data: borrow buf);
+        if n < 0 {
+            release(move buf);
+            return new Action.failure { error: errno.message(n) };
+        }
+        if n == 0 {
+            continue;
+        }
+        let part: BufferPart = buffer_prefix(borrow buf, size(n));
+        if !part.ok {
+            release(move buf);
+            return new Action.failure { error: part.error };
+        }
+        if stream == 1 {
+            buffer_append(borrow stdout, part.data);
+        } else {
+            buffer_append(borrow stderr, part.data);
+        }
+    }
+    release(move buf);
+    return new Action.success {};
+}
+
+// Give stdin EOF and collect the complete, separate byte streams in memory.
+pub fn output(program: bytes, args: [bytes]) -> Output effects(io) {
+    let started: Spawn = start(program: program, args: args, capture: 1);
+    if !started.ok {
+        return new Output.failure { error: started.error };
+    }
+    let stdout: Buffer = buffer(0);
+    let stderr: Buffer = buffer(0);
+    let read: Action = drain(child: borrow started.child, stdout: borrow stdout, stderr: borrow stderr);
+    if !read.ok {
+        release(move started.child);
+        release(move stdout);
+        release(move stderr);
+        return new Output.failure { error: read.error };
+    }
+    let done: Wait = wait(move started.child);
+    if !done.ok {
+        release(move stdout);
+        release(move stderr);
+        return new Output.failure { error: done.error };
+    }
+    return new Output.success {
+        status: done.status,
+        stdout: freeze(move stdout),
+        stderr: freeze(move stderr),
+    };
+}
