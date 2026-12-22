@@ -70,7 +70,7 @@ impl Analysis<'_> {
                     self.expr(live, x);
                 }
             }
-            Call(name, args, _) => {
+            Call(name, _, args, _) => {
                 self.exceptional(live, &e.pos);
                 if self.types.signatures.get(name).is_some_and(|sig| {
                     sig.throws.len() > self.routes.get(&e.pos).map_or(0, Vec::len)

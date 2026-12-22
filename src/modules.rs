@@ -183,6 +183,7 @@ impl Loader {
             locals,
             public: &public,
             imports,
+            generics: BTreeSet::new(),
             used: BTreeSet::new(),
             exports: &self.exports,
         };
@@ -191,6 +192,7 @@ impl Loader {
             n.name.insert_str(0, &scope.prefix);
         }
         for r in &mut unit.records {
+            scope.generics(&mut r.generics, r.public)?;
             for field in &mut r.fields {
                 scope.ty(&field.pos, &mut field.ty, r.public && !field.private)?;
             }
@@ -200,6 +202,7 @@ impl Loader {
             r.name.insert_str(0, &scope.prefix);
         }
         for f in &mut unit.functions {
+            scope.generics(&mut f.generics, f.public)?;
             for p in &mut f.params {
                 scope.binding(&p.pos, &p.name)?;
                 scope.ty(&p.pos, &mut p.ty, f.public)?;
@@ -234,6 +237,7 @@ impl Loader {
 }
 
 struct Scope<'a> {
+    generics: BTreeSet<String>,
     prefix: String,
     locals: BTreeSet<String>,
     public: &'a BTreeSet<String>,
@@ -244,7 +248,39 @@ struct Scope<'a> {
 }
 
 impl Scope<'_> {
+    fn generics(&mut self, params: &mut [Generic], public: bool) -> Result<()> {
+        self.generics.clear();
+        for param in params.iter() {
+            let n = &param.name;
+            if self.locals.contains(n)
+                || self.imports.contains_key(n)
+                || crate::types::builtin(n)
+                || !self.generics.insert(n.clone())
+            {
+                return Err(param.pos.issue(
+                    "E0901",
+                    format!("duplicate or reserved generic parameter '{n}'"),
+                ));
+            }
+        }
+        for param in params {
+            if let Some(callback) = &mut param.callback {
+                for b in &mut callback.params {
+                    self.ty(&b.pos, &mut b.ty, public)?;
+                }
+                self.ty(&param.pos, &mut callback.result, public)?;
+            }
+        }
+        Ok(())
+    }
+
     fn binding(&self, pos: &Pos, name: &str) -> Result<()> {
+        if self.generics.contains(name) {
+            return Err(pos.issue(
+                "E0901",
+                format!("binding shadows generic parameter '{name}'"),
+            ));
+        }
         if self
             .constants
             .contains_key(&format!("{}{name}", self.prefix))
@@ -284,6 +320,17 @@ impl Scope<'_> {
     }
     fn ty(&mut self, pos: &Pos, ty: &mut Type, public: bool) -> Result<()> {
         match ty {
+            Type::Record(n) if self.generics.contains(n) => {
+                *ty = Type::Param(n.clone());
+                Ok(())
+            }
+            Type::Applied(n, args) => {
+                self.name(pos, n, public)?;
+                for arg in args {
+                    self.ty(pos, arg, public)?;
+                }
+                Ok(())
+            }
             Type::Record(n) => self.name(pos, n, public),
             Type::List(t) | Type::Borrow(t) => self.ty(pos, t, public),
             _ => Ok(()),
@@ -312,14 +359,19 @@ impl Scope<'_> {
             return Ok(());
         }
         match &mut e.kind {
-            Call(n, args, _) => {
-                self.name(&e.pos, n, false)?;
+            Call(n, types, args, _) => {
+                if !self.generics.contains(n) {
+                    self.name(&e.pos, n, false)?;
+                }
+                for ty in types {
+                    self.ty(&e.pos, ty, false)?;
+                }
                 for a in args {
                     self.expr(&mut a.value)?;
                 }
             }
-            New(n, fields) => {
-                self.name(&e.pos, n, false)?;
+            New(ty, fields) => {
+                self.ty(&e.pos, ty, false)?;
                 for (_, value) in fields {
                     self.expr(value)?;
                 }

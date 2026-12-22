@@ -107,6 +107,10 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
             "External functions require a trusted system module and a supported C ABI.",
             &["Declare a private external function in the configured standard library."],
         ),
+        "E0901" => (
+            "The generic declaration or specialization is invalid.",
+            &["Supply explicit value types and matching synchronous callbacks without loans, preconditions or exceptions."],
+        ),
         _ => return None,
     })
 }
@@ -150,7 +154,35 @@ impl Errors {
         self
     }
     pub fn collect(errors: Vec<Self>) -> Self {
-        Self(errors.into_iter().flat_map(|e| e.0).collect())
+        // A broken template can be reached through many specializations.
+        // Report its own diagnostic once at the declaration site.
+        let mut all: Vec<_> = errors.into_iter().flat_map(|e| e.0).collect();
+        let template =
+            |d: &Diagnostic| d.function.as_deref().is_some_and(crate::generics::symbolic);
+        all.sort_by_key(|d| !template(d));
+        let mut seen = std::collections::BTreeSet::new();
+        all.retain(|d| {
+            let site = (d.pos.clone(), d.code);
+            if template(d) {
+                seen.insert(site)
+            } else {
+                !seen.contains(&site)
+            }
+        });
+        Self(all)
+    }
+    pub fn source_names(mut self) -> Self {
+        for d in &mut self.0 {
+            for text in d
+                .function
+                .iter_mut()
+                .chain(&mut d.chain)
+                .chain(std::iter::once(&mut d.message))
+            {
+                crate::generics::source_names(text);
+            }
+        }
+        self
     }
     pub fn json(&self) -> String {
         let entries = self.0.iter().map(|d| {

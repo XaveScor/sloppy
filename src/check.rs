@@ -278,7 +278,10 @@ impl Checker<'_> {
     }
 
     fn local_type(&self, name: &str) -> bool {
-        name.rsplit_once('.').map(|(m, _)| m) == self.f.name.rsplit_once('.').map(|(m, _)| m)
+        fn module(name: &str) -> Option<&str> {
+            name.split('<').next()?.rsplit_once('.').map(|(m, _)| m)
+        }
+        module(name) == module(&self.f.name)
     }
 
     fn field(&self, pos: &Pos, ty: &Type, name: &str) -> Result<Type> {
@@ -384,14 +387,19 @@ impl Checker<'_> {
                 code.push_str("])");
                 Value::new(code, List(item.clone()))
             }
-            E::New(name, fields) => {
-                let ty = Record(name.clone());
-                self.types.validate(pos, &ty)?;
+            E::New(ty, fields) => {
+                let Record(name) = ty else {
+                    return Err(pos.issue(
+                        "E0901",
+                        format!("cannot construct generic parameter '{ty}'"),
+                    ));
+                };
+                self.types.validate(pos, ty)?;
                 let Some(decl) = self.types.records.get(name) else {
                     return Err(pos.error("use an explicit conversion for nominal types"));
                 };
                 if !self.local_type(name)
-                    && (self.types.resource(&ty) || self.types.private.contains_key(name))
+                    && (self.types.resource(ty) || self.types.private.contains_key(name))
                 {
                     return Err(pos.issue(
                         "E0601",
@@ -404,7 +412,7 @@ impl Checker<'_> {
                     if !seen.insert(key) {
                         return Err(expr.pos.error(format!("duplicate field '{key}'")));
                     }
-                    let field = self.types.field(&expr.pos, &ty, key)?;
+                    let field = self.types.field(&expr.pos, ty, key)?;
                     let v = self.typed(env, expr, &field)?;
                     write!(code, "m_{key}: {},", v.code).unwrap();
                 }
@@ -414,7 +422,7 @@ impl Checker<'_> {
                     }
                 }
                 code.push('}');
-                Value::new(code, ty)
+                Value::new(code, ty.clone())
             }
             E::Field(base, name) => {
                 if let E::Var(n) = &base.kind {
@@ -568,7 +576,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            E::Call(name, args, mode) => {
+            E::Call(name, _, args, mode) => {
                 let sig = self.types.signatures.get(name);
                 let asynchronous = sig.is_some_and(|s| s.asynchronous);
                 if mode.awaited && !self.f.asynchronous {
@@ -914,7 +922,7 @@ impl Checker<'_> {
     }
 
     fn assume_postconditions(&mut self, e: &Expr, result: Option<&str>) -> Result<()> {
-        let E::Call(n, args, _) = &e.kind else {
+        let E::Call(n, _, args, _) = &e.kind else {
             return Ok(());
         };
         let Some(sig) = self.types.signatures.get(n) else {
@@ -1142,7 +1150,7 @@ impl Checker<'_> {
                 )
                 .unwrap(),
                 S::Call(expr) => {
-                    let E::Call(name, args, _) = &expr.kind else {
+                    let E::Call(name, _, args, _) = &expr.kind else {
                         return Err(pos.error("expected a call or assignment"));
                     };
                     let v = self.typed(env, expr, &Type::Void)?;
@@ -1568,6 +1576,16 @@ fn entry_call(name: &str, asynchronous: bool) -> String {
 }
 
 pub fn compile(program: &Program, executable: bool) -> Result<String> {
+    checked(program, executable).map(|(code, _)| code)
+}
+
+pub fn checked(program: &Program, executable: bool) -> Result<(String, Types)> {
+    crate::generics::expand(program)
+        .and_then(|expanded| check_instances(&expanded, executable))
+        .map_err(Errors::source_names)
+}
+
+fn check_instances(program: &Program, executable: bool) -> Result<(String, Types)> {
     let types = Types::collect(program)?;
     if executable && !types.signatures.contains_key("main") {
         return Err("expected fn main() with an integer result".into());
@@ -1579,6 +1597,9 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
     }
     types.emit_records(&mut code);
     for (name, sig) in &types.signatures {
+        if crate::generics::symbolic(name) {
+            continue;
+        }
         exceptions::emit(&mut code, name, &sig.result, &sig.throws);
     }
     let mut errors = vec![];
@@ -1600,7 +1621,8 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
             facts: Facts::default(),
         };
         match checker.function() {
-            Ok(body) => code.push_str(&body),
+            Ok(body) if !crate::generics::symbolic(&f.name) => code.push_str(&body),
+            Ok(_) => (),
             Err(e) => {
                 errors.push(e.in_function(&f.name));
                 continue;
@@ -1633,5 +1655,5 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
         )
         .unwrap();
     }
-    Ok(code)
+    Ok((code, types))
 }

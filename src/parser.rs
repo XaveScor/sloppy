@@ -1,12 +1,23 @@
 use crate::ast::*;
 use crate::integer::{IntKind, Interval};
 use crate::lexer::{lex, Kind, Token};
+use std::collections::BTreeSet;
 use Expression as E;
 use Statement as S;
 
 pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Result<()> {
+    parse_with_angles(program, file, text, tests).map(drop)
+}
+
+pub fn parse_with_angles(
+    program: &mut Program,
+    file: &str,
+    text: &str,
+    tests: bool,
+) -> Result<BTreeSet<Pos>> {
     let mut p = Parser {
         tokens: lex(file, text)?.into_iter().rev().collect(),
+        angles: BTreeSet::new(),
     };
     let pos = p.pos();
     if p.eat("module") {
@@ -66,6 +77,10 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 p.expect("struct")?;
             }
             let name = p.name()?;
+            let generics = p.generics(false)?;
+            if resource && !generics.is_empty() {
+                return Err(pos.issue("E0901", "resources cannot be generic"));
+            }
             let cleanup = if resource && p.eat("cleanup") {
                 Some(p.name()?)
             } else {
@@ -79,6 +94,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 }
             }
             program.records.push(Record {
+                generics,
                 resource,
                 cleanup,
                 pos,
@@ -109,6 +125,13 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 p.expect("fn")?;
             }
             let name = p.name()?;
+            let generics = p.generics(true)?;
+            if !generics.is_empty() && (test || external || name == "main") {
+                return Err(pos.issue(
+                    "E0901",
+                    "main, tests and external functions cannot be generic",
+                ));
+            }
             let (params, result) = if test {
                 (Vec::new(), Type::Void)
             } else {
@@ -149,6 +172,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 p.block()?
             };
             program.functions.push(Function {
+                generics,
                 asynchronous,
                 external,
                 pos,
@@ -164,11 +188,12 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
             });
         }
     }
-    Ok(())
+    Ok(p.angles)
 }
 
 struct Parser {
     tokens: Vec<Token>,
+    angles: BTreeSet<Pos>,
 }
 
 impl Parser {
@@ -266,11 +291,97 @@ impl Parser {
         })
     }
 
+    fn open_angle(&mut self) -> Result<()> {
+        self.angles.insert(self.pos());
+        self.expect("<")
+    }
+
+    // A closing angle can share a token with another close or an assignment.
+    fn close_angle(&mut self) -> Result<()> {
+        self.angles.insert(self.pos());
+        if self.at(">>") || self.at(">=") {
+            let token = self.tokens.last_mut().unwrap();
+            let Kind::Word(word) = &mut token.kind else {
+                unreachable!()
+            };
+            word.remove(0);
+            token.pos.column += 1;
+            Ok(())
+        } else {
+            self.expect(">")
+        }
+    }
+
+    fn angle_list<T>(&mut self, mut parse: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        if !self.at("<") {
+            return Ok(vec![]);
+        }
+        self.open_angle()?;
+        let mut items = vec![parse(self)?];
+        while self.eat(",") && !self.at(">") && !self.at(">>") && !self.at(">=") {
+            items.push(parse(self)?);
+        }
+        self.close_angle()?;
+        Ok(items)
+    }
+
+    fn generics(&mut self, functions: bool) -> Result<Vec<Generic>> {
+        self.angle_list(|p| {
+            let pos = p.pos();
+            let name = p.name()?;
+            let callback = if p.eat(":") {
+                if !functions {
+                    return Err(pos.issue("E0901", "structs accept only type parameters"));
+                }
+                p.expect("fn")?;
+                p.expect("(")?;
+                let params = p.comma_list(")", |p| {
+                    if p.next_is(":") {
+                        return p.binding();
+                    }
+                    Ok(Binding {
+                        pos: p.pos(),
+                        name: String::new(),
+                        ty: p.ty()?,
+                        private: false,
+                    })
+                })?;
+                if params.len() > 1 && params.iter().any(|b| b.name.is_empty()) {
+                    return Err(
+                        pos.issue("E0901", "callbacks with multiple parameters require labels")
+                    );
+                }
+                p.expect("->")?;
+                Some(Prototype {
+                    params,
+                    result: p.ty()?,
+                })
+            } else {
+                None
+            };
+            Ok(Generic {
+                pos,
+                name,
+                callback,
+            })
+        })
+    }
+
     fn index_source(&mut self) -> Result<String> {
-        self.expect("<")?;
+        self.open_angle()?;
         let name = self.name()?;
-        self.expect(">")?;
+        self.close_angle()?;
         Ok(name)
+    }
+
+    fn record_type(&mut self) -> Result<Type> {
+        let name = self.qualified()?;
+        let args = self.angle_list(Parser::ty)?;
+        Ok(if args.is_empty() {
+            Type::Record(name)
+        } else {
+            Type::Applied(name, args)
+        })
     }
 
     fn ty(&mut self) -> Result<Type> {
@@ -318,7 +429,7 @@ impl Parser {
             self.expect("]")?;
             Type::List(Box::new(item))
         } else {
-            Type::Record(self.qualified()?)
+            self.record_type()?
         })
     }
 
@@ -511,6 +622,48 @@ impl Parser {
         Ok(left)
     }
 
+    // In expressions only a balanced <...> immediately followed by '('
+    // introduces a specialization. Comparisons and shifts stay operators.
+    fn starts_call(&self) -> bool {
+        if !self.at("<") {
+            return self.at("(");
+        }
+        let mut depth = 0;
+        let mut tokens = self.tokens.iter().rev();
+        while let Some(token) = tokens.next() {
+            match &token.kind {
+                Kind::Word(w) => match w.as_str() {
+                    "<" => depth += 1,
+                    ">" => depth -= 1,
+                    ">>" => depth -= 2,
+                    "[" | "]" | "." | "," | "(" | ")" | "-" | ".." => (),
+                    _ if w
+                        .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$') => {
+                    }
+                    _ => return false,
+                },
+                Kind::Int(_) => (),
+                _ => return false,
+            }
+            if depth <= 0 {
+                return depth == 0
+                    && matches!(tokens.next().map(|t| &t.kind), Some(Kind::Word(w)) if w=="(");
+            }
+        }
+        false
+    }
+
+    fn call(&mut self, name: String, mode: CallMode) -> Result<Expression> {
+        let types = self.angle_list(Parser::ty)?;
+        self.expect("(")?;
+        Ok(E::Call(
+            name,
+            types,
+            self.comma_list(")", Parser::arg)?,
+            mode,
+        ))
+    }
+
     fn prefix(&mut self) -> Result<Expr> {
         let pos = self.pos();
         if self.eat("move") {
@@ -553,8 +706,7 @@ impl Parser {
                 awaited: self.eat("await"),
             };
             let name = self.qualified()?;
-            self.expect("(")?;
-            E::Call(name, self.comma_list(")", Parser::arg)?, mode)
+            self.call(name, mode)?
         } else if self.eat("(") {
             let expr = self.expr()?;
             self.expect(")")?;
@@ -566,7 +718,7 @@ impl Parser {
         } else if self.eat("[") {
             E::List(self.comma_list("]", Parser::expr)?)
         } else if self.eat("new") {
-            let name = self.qualified()?;
+            let name = self.record_type()?;
             self.expect("{")?;
             E::New(
                 name,
@@ -606,8 +758,8 @@ impl Parser {
             } else {
                 self.name()?
             };
-            if self.eat("(") {
-                E::Call(name, self.comma_list(")", Parser::arg)?, CallMode::PLAIN)
+            if self.starts_call() {
+                self.call(name, CallMode::PLAIN)?
             } else {
                 E::Var(name)
             }
@@ -617,15 +769,11 @@ impl Parser {
             let pos = self.pos();
             let kind = if self.eat(".") {
                 let field = self.name()?;
-                if self.eat("(") {
+                if self.starts_call() {
                     let E::Var(module) = expr.kind else {
                         return Err(pos.issue("E0001", "expected a module name"));
                     };
-                    E::Call(
-                        format!("{module}.{field}"),
-                        self.comma_list(")", Parser::arg)?,
-                        CallMode::PLAIN,
-                    )
+                    self.call(format!("{module}.{field}"), CallMode::PLAIN)?
                 } else {
                     E::Field(Box::new(expr), field)
                 }

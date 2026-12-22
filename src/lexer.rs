@@ -1,4 +1,5 @@
 use crate::ast::{Pos, Result};
+use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq)]
 pub enum Kind {
@@ -18,7 +19,6 @@ pub struct Token {
 struct Lexer<'a> {
     rest: &'a [u8],
     pos: Pos,
-    index_type: bool,
 }
 
 impl Lexer<'_> {
@@ -109,13 +109,6 @@ impl Lexer<'_> {
                     {
                         self.take();
                     }
-                    if b == b'$' {
-                        self.index_type = true;
-                    }
-                } else if b == b'>' && self.index_type {
-                    // In `i: $Index<xs>=0`, the closing angle and assignment
-                    // are separate tokens, not a comparison.
-                    self.index_type = false;
                 } else if b.is_ascii_digit() {
                     while self.rest.first().is_some_and(u8::is_ascii_digit) {
                         self.take();
@@ -157,7 +150,6 @@ impl Lexer<'_> {
 pub fn lex(file: &str, source: &str) -> Result<Vec<Token>> {
     let mut lexer = Lexer {
         rest: source.as_bytes(),
-        index_type: false,
         pos: Pos {
             file: file.into(),
             line: 1,
@@ -176,10 +168,13 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>> {
 }
 
 // Keep literal spellings and line comments for the formatter.
-pub fn spellings<'a>(file: &str, source: &'a str) -> Result<Vec<&'a str>> {
+pub fn spellings<'a>(
+    file: &str,
+    source: &'a str,
+    angles: &BTreeSet<Pos>,
+) -> Result<(Vec<&'a str>, BTreeSet<usize>)> {
     let mut lexer = Lexer {
         rest: source.as_bytes(),
-        index_type: false,
         pos: Pos {
             file: file.into(),
             line: 1,
@@ -187,13 +182,17 @@ pub fn spellings<'a>(file: &str, source: &'a str) -> Result<Vec<&'a str>> {
         },
     };
     let mut parts = vec![];
+    let mut brackets = BTreeSet::new();
     while let Some(b) = lexer.rest.first() {
         if b.is_ascii_whitespace() {
             lexer.take();
             continue;
         }
         let start = source.len() - lexer.rest.len();
-        if lexer.rest.starts_with(b"//") {
+        if angles.contains(&lexer.pos) {
+            brackets.insert(parts.len());
+            lexer.take();
+        } else if lexer.rest.starts_with(b"//") {
             while !matches!(lexer.rest.first(), None | Some(b'\n')) {
                 lexer.take();
             }
@@ -202,5 +201,5 @@ pub fn spellings<'a>(file: &str, source: &'a str) -> Result<Vec<&'a str>> {
         }
         parts.push(source[start..source.len() - lexer.rest.len()].trim_end());
     }
-    Ok(parts)
+    Ok((parts, brackets))
 }

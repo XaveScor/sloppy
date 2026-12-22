@@ -5,6 +5,7 @@ mod exceptions;
 mod facts;
 mod ffi;
 mod format;
+mod generics;
 mod inspect;
 mod integer;
 mod lexer;
@@ -245,9 +246,9 @@ fn cli() -> Result<u8> {
                 }
             } else {
                 let program = program(input, tests)?;
-                check::compile(&program, false)?;
+                let (_, types) = check::checked(&program, false)?;
                 if cmd == "inspect" {
-                    println!("{}", inspect::json(&program)?);
+                    println!("{}", inspect::json(&program, &types));
                 }
             }
             Ok(())
@@ -384,6 +385,35 @@ fn main() {
     }
 
     // The public CLI does not expose the generated Rust representation.
+    #[test]
+    fn emits_only_concrete_specializations_once() {
+        let mut program = Program::default();
+        parser::parse(
+            &mut program,
+            "specialize.sloppy",
+            r#"
+struct Box<T> { value: T }
+fn wrap<T>(x: T) -> Box<T> { return new Box<T> { value: x }; }
+fn unused<T>(x: T) -> T { return x; }
+fn one(x: str) -> str { return wrap<str>(wrap<str>(x).value).value; }
+fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }
+"#,
+            false,
+        )
+        .unwrap();
+        let program = modules::resolve(program, Path::new("specialize.sloppy")).unwrap();
+        let code = check::compile(&program, false).unwrap();
+        // str and bytes share storage but have distinct Sloppy identities.
+        for ty in ["str", "bytes"] {
+            let function = crate::types::rust_id("f", &format!("wrap<{ty}>"));
+            let record = crate::types::rust_id("s", &format!("Box<{ty}>"));
+            assert_eq!(code.matches(&format!("fn {function}(")).count(), 1);
+            assert_eq!(code.matches(&format!("struct {record} ")).count(), 1);
+        }
+        assert_eq!(code.matches("fn fG").count(), 2);
+        assert_eq!(code.matches("struct sG").count(), 2);
+    }
+
     #[test]
     fn emitted_integer_storage_widths() {
         for (name, rust) in [

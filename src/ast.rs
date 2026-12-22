@@ -48,6 +48,8 @@ pub enum Type {
     Borrow(Box<Type>),
     List(Box<Type>),
     Record(String),
+    Applied(String, Vec<Type>),
+    Param(String),
 }
 
 impl fmt::Display for Type {
@@ -70,12 +72,25 @@ impl fmt::Display for Type {
             Self::Borrow(t) => write!(f, "borrow {t}"),
             Self::List(t) => write!(f, "[{t}]"),
             Self::Record(name) => write!(f, "{name}"),
+            Self::Param(name) => f.write_str(name),
+            Self::Applied(name, args) => {
+                write!(f, "{name}<")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(">")
+            }
         }
     }
 }
 
 #[derive(Default)]
 pub struct Program {
+    // Signatures of static callbacks while checking unspecialized bodies.
+    pub callbacks: std::collections::BTreeMap<String, Prototype>,
     pub module: Option<(Pos, String)>,
     pub imports: Vec<(Pos, String)>,
     pub constants: Vec<Constant>,
@@ -93,6 +108,7 @@ pub struct Constant {
     pub value: i128,
 }
 
+#[derive(Clone)]
 pub struct Nominal {
     pub pos: Pos,
     pub public: bool,
@@ -100,7 +116,38 @@ pub struct Nominal {
     pub base: Type,
 }
 
+#[derive(Clone)]
+pub struct Generic {
+    pub pos: Pos,
+    pub name: String,
+    pub callback: Option<Prototype>,
+}
+
+#[derive(Clone)]
+pub struct Prototype {
+    pub params: Vec<Binding>,
+    pub result: Type,
+}
+
+impl fmt::Display for Prototype {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("fn(")?;
+        for (i, p) in self.params.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            if !p.name.is_empty() {
+                write!(f, "{}: ", p.name)?;
+            }
+            write!(f, "{}", p.ty)?;
+        }
+        write!(f, ") -> {}", self.result)
+    }
+}
+
+#[derive(Clone)]
 pub struct Record {
+    pub generics: Vec<Generic>,
     pub resource: bool,
     pub cleanup: Option<String>,
     pub public: bool,
@@ -117,7 +164,9 @@ pub struct Binding {
     pub ty: Type,
 }
 
+#[derive(Clone)]
 pub struct Function {
+    pub generics: Vec<Generic>,
     pub asynchronous: bool,
     pub external: bool,
     pub public: bool,
@@ -134,11 +183,13 @@ pub struct Function {
 
 pub type Block = Vec<Stmt>;
 
+#[derive(Clone)]
 pub struct Stmt {
     pub pos: Pos,
     pub kind: Statement,
 }
 
+#[derive(Clone)]
 pub struct Catch {
     pub pos: Pos,
     pub name: String,
@@ -146,6 +197,7 @@ pub struct Catch {
     pub body: Block,
 }
 
+#[derive(Clone)]
 pub enum Statement {
     Throw(Expr),
     Try(Block, Vec<Catch>),
@@ -198,8 +250,8 @@ pub enum Expression {
     Var(String),
     Move(Box<Expr>),
     Borrow(Box<Expr>),
-    New(String, Vec<(String, Expr)>),
-    Call(String, Vec<Arg>, CallMode),
+    New(Type, Vec<(String, Expr)>),
+    Call(String, Vec<Type>, Vec<Arg>, CallMode),
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Unary(String, Box<Expr>),

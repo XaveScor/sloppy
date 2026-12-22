@@ -66,15 +66,18 @@ fn lengths(tokens: &[&str]) -> Vec<usize> {
 }
 
 pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
-    parser::parse(&mut Program::default(), file, source, tests)?;
-    let parts = lexer::spellings(file, source)?;
+    let tokens = |s| {
+        let angles = parser::parse_with_angles(&mut Program::default(), file, s, tests)?;
+        lexer::spellings(file, s, &angles)
+    };
+    let (parts, angles) = tokens(source)?;
     let widths = lengths(&parts);
     let mut p = Printer::default();
     let mut prev = "";
     let mut prefix = false;
     let mut decl = false;
     let mut contract = false;
-    let mut index_type = false;
+    let mut prev_angle = false;
     let mut new = false;
     let mut groups = vec![];
     for (i, &t) in parts.iter().enumerate() {
@@ -107,16 +110,21 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                         | "borrow"
                 ));
         let unary = t == "!" || t == "~" || (t == "-" && !expr_end);
+        let angle = angles.contains(&i);
         let space = !prefix
-            && !index_type
+            && !angle
+            && !(prev_angle && prev == "<")
             && !matches!(prev, "(" | "[" | "." | "..")
             && !matches!(t, ")" | "]" | "," | ";" | ":" | "." | "..");
-        if matches!(t, "$Index" | "$LastIndex") {
-            index_type = true;
-        } else if t == ">" {
-            index_type = false;
-        }
         match t {
+            "<" if angle => {
+                groups.push(Group::Inline);
+                p.add(t, false);
+            }
+            ">" if angle => {
+                groups.pop();
+                p.add(t, false);
+            }
             "{" => {
                 if contract && groups.is_empty() {
                     p.flush();
@@ -144,7 +152,10 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                 }
             }
             "(" | "[" => {
-                let adjacent = expr_end || prev == "requires" || prev == "ensures";
+                let adjacent = expr_end
+                    || prev == "requires"
+                    || prev == "ensures"
+                    || (prev_angle && prev == ">");
                 p.add(t, space && !adjacent);
                 let wrap = widths[i] > 88
                     && parts[i + 1..]
@@ -218,6 +229,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
             }
         }
         prev = t;
+        prev_angle = angle;
         prefix = unary;
     }
     p.flush();
@@ -227,19 +239,16 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
         format!("{}\n", p.out.trim_end())
     };
     // Never write a transformation that changes the token stream beyond optional commas.
-    let normalize = |s: &str| -> Result<Vec<String>> {
-        let parts: Vec<_> = lexer::spellings(file, s)?
-            .into_iter()
-            .filter(|t| !t.starts_with("//"))
-            .collect();
-        Ok(parts
+    let normalize = |raw: Vec<&str>| -> Vec<String> {
+        let parts: Vec<_> = raw.into_iter().filter(|t| !t.starts_with("//")).collect();
+        parts
             .iter()
             .enumerate()
             .filter(|(i, t)| **t != "," || !matches!(parts.get(i + 1), Some(&")" | &"]" | &"}")))
             .map(|(_, t)| t.to_string())
-            .collect())
+            .collect()
     };
-    if normalize(&formatted)? != normalize(source)? {
+    if normalize(tokens(&formatted)?.0) != normalize(parts) {
         return Err(format!("{file}: formatting changed tokens").into());
     }
     Ok(formatted)

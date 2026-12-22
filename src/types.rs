@@ -4,6 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub fn rust_id(prefix: &str, name: &str) -> String {
+    if name.contains('<') {
+        // Separate namespace, including the complete qualified specialization.
+        let mut out = format!("{prefix}G");
+        for byte in name.bytes() {
+            write!(out, "{byte:02x}").unwrap();
+        }
+        return out;
+    }
     match name.rsplit_once('.') {
         Some((module, member)) => {
             let mut out = prefix.to_string();
@@ -120,6 +128,8 @@ impl Type {
             Self::Str | Self::Bytes => "Str".into(),
             Self::List(item) => format!("Rc<Vec<{}>>", item.rust()),
             Self::Record(n) => rust_id("s", n),
+            Self::Param(_) => "_".into(), // Only used while checking a template.
+            Self::Applied(..) => unreachable!("unexpanded generic type"),
         }
     }
 }
@@ -254,6 +264,20 @@ impl Types {
             }
         }
         types.validate_layouts(&program.records)?;
+        for (name, callback) in &program.callbacks {
+            types.signatures.insert(
+                name.clone(),
+                Signature {
+                    asynchronous: false,
+                    labels: callback.params.iter().map(|p| p.name.clone()).collect(),
+                    requires: vec![],
+                    ensures: vec![],
+                    params: callback.params.iter().map(|p| p.ty.clone()).collect(),
+                    result: callback.result.clone(),
+                    throws: vec![],
+                },
+            );
+        }
         let mut symbols = BTreeSet::new();
         let mut names = BTreeSet::new();
         for f in &program.functions {
@@ -441,6 +465,9 @@ impl Types {
             writeln!(code, "type {} = {};", rust_id("s", name), base.rust()).unwrap();
         }
         for (name, fields) in &self.records {
+            if crate::generics::symbolic(name) {
+                continue;
+            }
             if !self.resources.contains_key(name) {
                 writeln!(code, "#[derive(Clone)]").unwrap();
             }

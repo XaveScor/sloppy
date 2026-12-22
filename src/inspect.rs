@@ -28,7 +28,7 @@ fn contract(e: &Expr) -> String {
         Field(a, k) => format!("{}.{k}", contract(a)),
         Unary(op, a) => format!("{op}({})", contract(a)),
         Binary(op, a, b) => format!("({} {op} {})", contract(a), contract(b)),
-        Call(_, args, _) => format!("len({})", contract(&args[0].value)),
+        Call(_, _, args, _) => format!("len({})", contract(&args[0].value)),
         _ => unreachable!("contract already validated"),
     }
 }
@@ -55,8 +55,31 @@ fn fields(items: &[Binding], env: &Types) -> String {
     format!("[{}]", entries.join(","))
 }
 
-pub fn json(program: &Program) -> Result<String> {
-    let env = Types::collect(program)?;
+fn generics(params: &[Generic], env: &Types) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let entries = params
+        .iter()
+        .map(|p| {
+            let extra = p
+                .callback
+                .as_ref()
+                .map(|proto| {
+                    format!(
+                        ",\"params\":{},\"return\":{}",
+                        fields(&proto.params, env),
+                        quote(&proto.result.to_string())
+                    )
+                })
+                .unwrap_or_default();
+            format!("{{\"name\":{}{extra}}}", quote(&p.name))
+        })
+        .collect::<Vec<_>>();
+    format!(",\"generics\":[{}]", entries.join(","))
+}
+
+pub fn json(program: &Program, env: &Types) -> String {
     let mut functions = vec![];
     for f in &program.functions {
         if f.test || f.external || (!f.public && f.name.contains('.')) {
@@ -74,10 +97,11 @@ pub fn json(program: &Program) -> Result<String> {
             ""
         };
         functions.push(format!(
-            "{{\"name\":{},\"public\":{}{asynchronous},\"params\":{},\"return\":{}{linear},\"throws\":{},\"requires\":{},\"ensures\":{}}}",
+            "{{\"name\":{},\"public\":{}{asynchronous}{},\"params\":{},\"return\":{}{linear},\"throws\":{},\"requires\":{},\"ensures\":{}}}",
             quote(&f.name),
             f.public,
-            fields(&f.params, &env),
+            generics(&f.generics, env),
+            fields(&f.params, env),
             quote(&f.result.to_string()),
             strings(&f.throws.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>()),
             contracts(&f.requires),
@@ -114,12 +138,13 @@ pub fn json(program: &Program) -> Result<String> {
             } else {
                 ""
             };
-            format!("{opaque}\"fields\":{}", fields(&visible, &env))
+            format!("{opaque}\"fields\":{}", fields(&visible, env))
         };
         types.push(format!(
-            "{{\"name\":{},\"public\":{},{properties}}}",
+            "{{\"name\":{},\"public\":{}{},{properties}}}",
             quote(&r.name),
-            r.public
+            r.public,
+            generics(&r.generics, env)
         ));
     }
     let mut extra = String::new();
@@ -139,7 +164,7 @@ pub fn json(program: &Program) -> Result<String> {
             .collect::<Vec<_>>();
         write!(extra, ",\"constants\":[{}]", constants.join(",")).unwrap();
     }
-    Ok(format!(
+    format!(
         "{{\"module\":{},\"imports\":{},\"types\":[{}],\"functions\":[{}]{extra}}}",
         program
             .module
@@ -154,5 +179,5 @@ pub fn json(program: &Program) -> Result<String> {
         ),
         types.join(","),
         functions.join(",")
-    ))
+    )
 }
