@@ -8,13 +8,9 @@ mod format;
 mod generics;
 mod inspect;
 mod integer;
-#[cfg(sloppy_seed)]
-#[path = "../bootstrap/lexer.rs"]
-mod lexer;
 mod lint;
 mod modules;
 mod ownership;
-#[cfg_attr(sloppy_seed, path = "../bootstrap/parser.rs")]
 mod parser;
 mod types;
 

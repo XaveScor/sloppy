@@ -83,9 +83,9 @@ fn literal(lit: &sM3_ast_Literal) -> Expression {
     match lit {
         V0(n) => Expression::Int(integer(n)),
         V1(b) => Expression::Bool(*b),
-        V2(s) => Expression::Str(s.m_decoded.to_vec()),
-        V3(b) => Expression::Bytes(b.m_decoded.to_vec()),
-        V4(b) => Expression::Byte(b.m_value),
+        V2(s) => Expression::Str(s.to_vec()),
+        V3(b) => Expression::Bytes(b.to_vec()),
+        V4(b) => Expression::Byte(*b),
     }
 }
 
