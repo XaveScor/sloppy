@@ -1,5 +1,5 @@
-use crate::ast::{Program, Result};
-use crate::{lexer, parser};
+use crate::ast::Result;
+use crate::parser;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -68,9 +68,7 @@ fn lengths(tokens: &[&str]) -> Vec<usize> {
 
 pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
     let tokens = |s| -> Result<_> {
-        let mut raw = vec![];
-        let tokens = lexer::lex(file, s, |pos, part| raw.push((pos.clone(), part)))?;
-        let angles = parser::parse_tokens(&mut Program::default(), tokens, tests)?;
+        let (raw, angles) = parser::spellings(file, s, tests)?;
         let mut parts = vec![];
         let mut brackets = BTreeSet::new();
         for (mut pos, mut part) in raw {

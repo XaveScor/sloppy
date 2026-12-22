@@ -1,0 +1,199 @@
+import std.byteops;
+
+fn read(source: bytes) -> Parsed throws ParseError {
+    return try parse(source: source, tests: false, has_module: false, formatting: true);
+}
+
+fn rejected(source: bytes) -> ParseError {
+    try {
+        let parsed: Parsed = read(source);
+        panic(text(len(parsed.file.functions)));
+    } catch {
+        (e: ParseError) {
+            return e;
+        }
+    }
+}
+
+fn expression(source: bytes) -> ast.Expr throws ParseError {
+    var spans: [Span] = [];
+    var p: Parser = try scan(source: source, formatting: false, spelling: borrow spans);
+    let value: ast.Expr = try expr(borrow p);
+    assert(at(p: p, word: "") && len(spans) == 0);
+    return value;
+}
+
+fn pair(e: ast.Expr) -> ast.Binary {
+    match e.kind {
+        (b: ast.Binary) {
+            return b;
+        }
+        (_: ast.Literal) {
+        }
+        (_: ast.Variable) {
+        }
+        (_: [ast.Expr]) {
+        }
+        (_: ast.Move) {
+        }
+        (_: ast.Borrow) {
+        }
+        (_: ast.Construct) {
+        }
+        (_: ast.Call) {
+        }
+        (_: ast.Field) {
+        }
+        (_: ast.Subscript) {
+        }
+        (_: ast.Unary) {
+        }
+    }
+    panic("expected binary expression");
+}
+
+test precedence_and_left_associativity throws ParseError {
+    let tree: ast.Expr = try expression("a-b-c*d");
+    let root: ast.Binary = pair(tree);
+    assert(root.op == "-" && tree.at.column == 4);
+    assert(pair(root.left).op == "-" && root.left.at.column == 2);
+    assert(pair(root.right).op == "*" && root.right.at.column == 6);
+    let ops: [bytes] = ["||", "&&", "==", "<", "|", "^", "&", ">>", "+", "%"];
+    for i in 1..len(ops) {
+        let low: bytes = ops[i - 1];
+        let high: bytes = ops[i];
+        let first: ast.Binary = pair(try expression(b"a " + low + " b " + high + " c"));
+        let second: ast.Binary = pair(try expression(b"a " + high + " b " + low + " c"));
+        assert(first.op == low && pair(first.right).op == high);
+        assert(second.op == low && pair(second.left).op == high);
+    }
+    let grouped: ast.Binary = pair(try expression("(a + b) * -c"));
+    assert(grouped.op == "*" && pair(grouped.left).op == "+");
+}
+
+test type_closers_and_operators_have_distinct_spans throws ParseError {
+    let code: bytes = "// λ\r\nfn f()->bool{let x:A<B<C>>=id<A<B<C>>>(a);let y:A<B>=x;return y>>1>=0&&a<b;}";
+    let parsed: Parsed = try read(code);
+    let comment: Span = parsed.spelling[0];
+    assert(slice(code, comment.start.offset, comment.end) == "// λ\r");
+    let expected: bytes = "<<>><<<>>><>";
+    assert(len(parsed.angles) == len(expected));
+    for i, pos in parsed.angles {
+        assert(code[pos.offset] == expected[i] && pos.line == 2);
+        if i > 0 {
+            assert(parsed.angles[i - 1].offset < pos.offset);
+        }
+    }
+    let shift: ast.Binary = pair(try expression("x>>1>=0"));
+    assert(shift.op == ">=" && pair(shift.left).op == ">>");
+}
+
+test declarations_and_contracts throws ParseError {
+    let src: bytes = byteops.join(
+        separator: "\n",
+        parts: [
+            "module demo;import std.io;pub type Value<T>=T|Missing;struct Missing{}",
+            "resource F cleanup close {fd:int32}extern \"\\x43\" fn read_fd(n:int32)->void;",
+            "pub async fn use_it<T,op:fn(T)->T>(xs:borrow [T],i:$Index<xs>)->T throws A|io.WriteError ",
+            "requires(len(xs)>0) ensures(result==xs[i]) {return try await lib.get<T>(x:xs[i]);}"
+        ]
+    );
+    let unit: ast.File = (try read(src)).file;
+    assert(unit.imports[0].name == "std.io" && unit.nominal[0].public);
+    assert(len(unit.nominal[0].variants) == 2 && unit.records[1].linear);
+    assert(unit.records[1].cleanup == "close" && unit.records[1].fields[0].hidden);
+    assert(unit.functions[0].external);
+    let f: ast.Function = unit.functions[1];
+    assert(f.name == "use_it" && f.public && f.asynchronous && !f.testing);
+    assert(len(f.generics) == 2 && len(f.params) == 2 && len(f.exceptions) == 2);
+    assert(f.exceptions[1].ty.name == "io.WriteError");
+    assert(len(f.pre) == 1 && len(f.post) == 1 && len(f.body) == 1);
+    match f.generics[1].callback {
+        (_: ast.Absent) {
+            panic("missing callback");
+        }
+        (proto: ast.Prototype) {
+            assert(len(proto.params) == 1 && proto.params[0].name == "");
+        }
+    }
+}
+
+test adjacent_suites_share_the_source_module throws ParseError {
+    let suite: Parsed = try parse(
+        source: "async test sample {return;}",
+        tests: true,
+        has_module: true,
+        formatting: false
+    );
+    assert(suite.file.functions[0].testing && suite.file.functions[0].asynchronous);
+    assert(len(suite.spelling) == 0);
+    assert(rejected("test sample {}").code == "E0001");
+    try {
+        let invalid: Parsed = parse(source: "module demo;", tests: true, has_module: true, formatting: false);
+        panic(text(len(invalid.spelling)));
+    } catch {
+        (e: ParseError) {
+            assert(e.message == "unexpected module header");
+        }
+    }
+}
+
+test signed_magnitudes_preserve_integer_extremes throws ParseError {
+    let src: bytes = byteops.join(
+        separator: "\n",
+        parts: [
+            "const LOW:int64=-9223372036854775808;const HIGH:uint64=18446744073709551615;",
+            "const ZERO:size=-0;type I=int64(-9223372036854775808..9223372036854775807);"
+        ]
+    );
+    let unit: ast.File = (try read(src)).file;
+    let low: ast.Integer = unit.constants[0].value;
+    let high: ast.Integer = unit.constants[1].value;
+    assert(low.negative && low.magnitude == 9223372036854775808);
+    assert(!high.negative && high.magnitude == 18446744073709551615);
+    assert(!unit.constants[2].value.negative);
+    assert(rejected("const N:int64=-9223372036854775809;").message == "constant out of range");
+    assert(rejected("const N:uint64=-1;").code == "E0101");
+    assert(rejected("type N=int8(-1..-2);").message == "range lower bound exceeds upper bound");
+    assert(rejected("type N=int8(-129..0);").message == "bounds -129..0 out of range for int8");
+    assert(rejected("type N=size(0..9223372036854775808);").code == "E0101");
+}
+
+test decoded_strings_must_be_utf8_but_bytes_may_be_arbitrary throws ParseError {
+    let prefix: bytes = "fn f()->str{return \"";
+    let bad: [bytes] = [
+        "\\x80",
+        "\\xc0\\x80",
+        "\\xe0\\x9f\\xbf",
+        "\\xed\\xa0\\x80",
+        "\\xf0\\x80\\x80\\x80",
+        "\\xf4\\x90\\x80\\x80",
+        "\\xf5\\x80\\x80\\x80",
+        "\\xe1\\x80",
+        "\\xc2A"
+    ];
+    for data in bad {
+        let e: ParseError = rejected(prefix + data + "\";}");
+        assert(e.code == "E0001" && e.at.column == 20 && e.message == "invalid UTF-8 in str, use a byte string");
+    }
+    let valid: Parsed = try read(prefix + "éλ中🐈\\x00\\xf4\\x8f\\xbf\\xbf\";}fn b()->bytes{return b\"\\xff\";}");
+    assert(len(valid.file.functions) == 2);
+}
+
+test malformed_input_reports_the_first_relevant_byte {
+    let err: ParseError = rejected("// λ\r\nfn f(){");
+    assert(err.at.line == 2 && err.at.column == 7 && err.message == "expected '->'");
+    let remaining: ParseError = rejected("fn f(x:A<B>=v)->void{}");
+    assert(remaining.at.column == 12 && remaining.message == "expected ','");
+    let missing: ParseError = rejected("fn f()->void{\n  p(\"λ\" true);\n}");
+    assert(missing.message == "expected ','" && missing.at.line == 2 && missing.at.column == 10);
+    let eof: ParseError = rejected("fn f()->void{\n// unfinished\n");
+    assert(eof.at.line == 3 && eof.at.column == 1 && eof.message == "expected '}'");
+    let lexical: ParseError = rejected("fn (\n@");
+    assert(lexical.at.line == 2 && lexical.message == "unexpected character");
+    assert(rejected("fn b\"x\"()->void{}").message == "expected identifier");
+    assert(rejected("fn f()->void{match x{}}").message == "expected at least one typed arm");
+    assert(rejected("fn f()->void{try{}catch{(_:E){}}}").code == "E0202");
+    assert(rejected("fn f()->void{a.b.c();}").message == "expected a module name");
+    assert(rejected("fn f<T,op:fn(T,T)->T>()->void{}").code == "E0901");
+}

@@ -22,22 +22,6 @@ mod compiled {
 
     use super::{Kind, Pos, Result, Token};
 
-    // Only fmt consumes comments, via the spelling callback.
-    #[cfg(not(sloppy_seed))]
-    fn convert(raw: &str, kind: sM5_token_Kind) -> Option<Kind> {
-        use sM5_token_Kind::*;
-        Some(match kind {
-            V0(sM5_token_Word {}) => Kind::Word(raw.into()),
-            V1(sM5_token_Integer { m_value }) => Kind::Int(m_value),
-            V2(sM5_token_StringLiteral { m_decoded }) => Kind::Str(Rc::unwrap_or_clone(m_decoded)),
-            V3(sM5_token_BytesLiteral { m_decoded }) => Kind::Bytes(Rc::unwrap_or_clone(m_decoded)),
-            V4(sM5_token_ByteLiteral { m_value }) => Kind::Byte(m_value),
-            V5(sM5_token_Comment {}) => return None,
-            V6(sM5_token_End {}) => Kind::End,
-        })
-    }
-
-    #[cfg(sloppy_seed)]
     fn convert(raw: &str, kind: sM5_token_Kind) -> Option<Kind> {
         Some(match kind.m_tag {
             0 => Kind::Word(raw.into()),

@@ -1,0 +1,1118 @@
+module parser;
+import ast;
+import lexer;
+import token;
+import std.ascii;
+
+struct ParseError {
+    at: lexer.Cursor,
+    code: str,
+    message: bytes,
+}
+
+fn issue(at: lexer.Cursor, code: str, message: bytes) -> ParseError {
+    return new ParseError { at: at, code: code, message: message };
+}
+
+fn syntax(at: lexer.Cursor, message: bytes) -> ParseError {
+    return issue(at: at, code: "E0001", message: message);
+}
+
+struct Part {
+    at: lexer.Cursor,
+    raw: bytes,
+    identifier: bool,
+    kind: token.Kind,
+}
+
+struct Span {
+    start: lexer.Cursor,
+    end: size,
+}
+
+struct Parser {
+    items: [Part],
+    index: size,
+    formatting: bool,
+    angles: [lexer.Cursor],
+}
+
+struct Parsed {
+    file: ast.File,
+    spelling: [Span],
+    angles: [lexer.Cursor],
+}
+
+// Lex the entire file first so lexical errors take precedence. The final
+// empty spelling is the end marker and is never consumed.
+fn scan(source: bytes, formatting: bool, spelling: borrow [Span]) -> Parser throws ParseError {
+    var cursor: lexer.Cursor = lexer.start();
+    var items: [Part] = [];
+    try {
+        while true {
+            let t: lexer.Token = lexer.next(source: source, cursor: borrow cursor);
+            let raw: bytes = slice(source, t.start.offset, cursor.offset);
+            if formatting && len(raw) > 0 {
+                push(spelling, new Span { start: t.start, end: cursor.offset });
+            }
+            var identifier: bool = false;
+            match t.kind {
+                (_: token.Comment) {
+                    continue;
+                }
+                (_: token.Word) {
+                    identifier = ascii.is_alpha(raw[0]) || raw[0] == '_';
+                }
+                (_: token.Integer) {
+                }
+                (_: token.StringLiteral) {
+                }
+                (_: token.BytesLiteral) {
+                }
+                (_: token.ByteLiteral) {
+                }
+                (_: token.End) {
+                }
+            }
+            push(
+                items,
+                new Part {
+                    at: t.start,
+                    raw: raw,
+                    identifier: identifier,
+                    kind: t.kind,
+                }
+            );
+            if len(raw) == 0 {
+                break;
+            }
+        }
+    } catch {
+        (e: lexer.LexError) {
+            throw syntax(at: e.at, message: bytes(e.message));
+        }
+        (e: lexer.IntegerOverflow) {
+            throw issue(at: e.at, code: "E0101", message: "integer out of range");
+        }
+    }
+    return new Parser { items: items, index: 0, formatting: formatting, angles: [] };
+}
+
+fn peek(p: Parser) -> Part
+    requires(p.index < len(p.items))
+{
+    return p.items[p.index];
+}
+
+fn at(p: Parser, word: bytes) -> bool {
+    return peek(p).raw == word;
+}
+
+fn next_is(p: Parser, word: bytes) -> bool {
+    return p.index + 1 < len(p.items) && p.items[p.index + 1].raw == word;
+}
+
+fn advance(p: borrow Parser) -> void
+    ensures(p.index < len(p.items))
+{
+    p.index = p.index + 1;
+}
+
+fn eat(p: borrow Parser, word: bytes) -> bool {
+    if !at(p: p, word: word) {
+        return false;
+    }
+    advance(borrow p);
+    return true;
+}
+
+fn expect(p: borrow Parser, word: bytes) -> void throws ParseError {
+    if !eat(p: borrow p, word: word) {
+        throw syntax(at: peek(p).at, message: b"expected '" + word + "'");
+    }
+}
+
+// Called after each element. A comma before the closing delimiter is optional.
+fn separator(p: borrow Parser, end: bytes) -> void throws ParseError {
+    if !at(p: p, word: end) {
+        try expect(p: borrow p, word: ",");
+    }
+}
+
+// Zero distinguishes other words from integer types.
+fn maximum(word: bytes) -> uint64 {
+    if word == "int8" {
+        return 127;
+    }
+    if word == "int16" {
+        return 32767;
+    }
+    if word == "int32" {
+        return 2147483647;
+    }
+    if word == "int64" || word == "size" {
+        return 9223372036854775807;
+    }
+    if word == "byte" || word == "uint8" {
+        return 255;
+    }
+    if word == "uint16" {
+        return 65535;
+    }
+    if word == "uint32" {
+        return 4294967295;
+    }
+    if word == "uint64" {
+        return 18446744073709551615;
+    }
+    return 0;
+}
+
+fn fits(base: bytes, n: ast.Integer) -> bool
+    requires(len(base) > 0)
+{
+    if n.negative {
+        return base[0] == 'i' && n.magnitude <= maximum(base) + 1;
+    }
+    return n.magnitude <= maximum(base);
+}
+
+fn less(a: ast.Integer, b: ast.Integer) -> bool {
+    if a.negative != b.negative {
+        return a.negative;
+    }
+    if a.negative {
+        return a.magnitude > b.magnitude;
+    }
+    return a.magnitude < b.magnitude;
+}
+
+fn decimal(n: ast.Integer) -> bytes {
+    if n.negative {
+        return b"-" + bytes(text(n.magnitude));
+    }
+    return bytes(text(n.magnitude));
+}
+
+// Keep these comparisons allocation-free. Every identifier passes through here.
+fn reserved(word: bytes) -> bool {
+    if word == "fn" || word == "struct" || word == "resource" || word == "type" || word == "const" {
+        return true;
+    }
+    if word == "module" || word == "import" || word == "pub" || word == "private" || word == "extern" {
+        return true;
+    }
+    if word == "let" || word == "var" || word == "new" || word == "move" || word == "borrow" {
+        return true;
+    }
+    if word == "if" || word == "else" || word == "for" || word == "in" || word == "while" {
+        return true;
+    }
+    if word == "break" || word == "continue" || word == "return" || word == "match" {
+        return true;
+    }
+    if word == "try" || word == "catch" || word == "throw" || word == "throws" {
+        return true;
+    }
+    if word == "true" || word == "false" || word == "bool" || word == "void" {
+        return true;
+    }
+    if word == "str" || word == "bytes" || word == "Buffer" || word == "push" {
+        return true;
+    }
+    if word == "test" || word == "requires" || word == "ensures" || word == "async" || word == "await" {
+        return true;
+    }
+    return maximum(word) != 0;
+}
+
+fn name(p: borrow Parser) -> bytes throws ParseError {
+    let t: Part = peek(p);
+    if !t.identifier || reserved(t.raw) {
+        throw syntax(at: t.at, message: "expected identifier");
+    }
+    advance(borrow p);
+    return t.raw;
+}
+
+fn qualified(p: borrow Parser) -> bytes throws ParseError {
+    let first: bytes = try name(borrow p);
+    if eat(p: borrow p, word: ".") {
+        return first + "." + try name(borrow p);
+    }
+    return first;
+}
+
+fn endpoint(p: borrow Parser) -> ast.Integer throws ParseError {
+    let negative: bool = eat(p: borrow p, word: "-");
+    let t: Part = peek(p);
+    match t.kind {
+        (n: token.Integer) {
+            advance(borrow p);
+            return new ast.Integer { negative: negative && n.value != 0, magnitude: n.value };
+        }
+        (_: token.Word) {
+        }
+        (_: token.StringLiteral) {
+        }
+        (_: token.BytesLiteral) {
+        }
+        (_: token.ByteLiteral) {
+        }
+        (_: token.Comment) {
+        }
+        (_: token.End) {
+        }
+    }
+    throw syntax(at: t.at, message: "expected integer literal as range bound");
+}
+
+fn open_angle(p: borrow Parser) -> void throws ParseError {
+    if p.formatting {
+        push(p.angles, peek(p).at);
+    }
+    try expect(p: borrow p, word: "<");
+}
+
+fn closing(p: Parser) -> bool {
+    let word: bytes = peek(p).raw;
+    return word == ">" || word == ">>" || word == ">=";
+}
+
+// Consume just one '>' and leave the other half of >> or >= for the caller.
+fn close_angle(p: borrow Parser) -> void throws ParseError {
+    let t: Part = peek(p);
+    if p.formatting {
+        push(p.angles, t.at);
+    }
+    if t.raw == ">>" || t.raw == ">=" {
+        var rest: Part = t;
+        rest.at.offset = t.at.offset + 1;
+        rest.at.column = t.at.column + 1;
+        rest.raw = slice(t.raw, 1, 2);
+        p.items[p.index] = rest;
+    } else {
+        try expect(p: borrow p, word: ">");
+    }
+}
+
+fn type_args(p: borrow Parser) -> [ast.Type] throws ParseError {
+    var args: [ast.Type] = [];
+    if at(p: p, word: "<") {
+        try open_angle(borrow p);
+        push(args, try ty(borrow p));
+        while eat(p: borrow p, word: ",") && !closing(p) {
+            push(args, try ty(borrow p));
+        }
+        try close_angle(borrow p);
+    }
+    return args;
+}
+
+fn named(p: borrow Parser) -> ast.Named throws ParseError {
+    let id: bytes = try qualified(borrow p);
+    return new ast.Named { name: id, args: try type_args(borrow p) };
+}
+
+fn primitive(word: bytes) -> ast.Type {
+    return ast.Type(new ast.Primitive { name: word });
+}
+
+fn ty(p: borrow Parser) -> ast.Type throws ParseError {
+    let t: Part = peek(p);
+    let word: bytes = t.raw;
+    if word == "$Index" || word == "$LastIndex" {
+        advance(borrow p);
+        try open_angle(borrow p);
+        let source: bytes = try name(borrow p);
+        try close_angle(borrow p);
+        return ast.Type(new ast.Index { last: word == "$LastIndex", source: source });
+    }
+    if maximum(word) != 0 {
+        advance(borrow p);
+        if !eat(p: borrow p, word: "(") {
+            return primitive(word);
+        }
+        let lo: ast.Integer = try endpoint(borrow p);
+        try expect(p: borrow p, word: "..");
+        let hi: ast.Integer = try endpoint(borrow p);
+        try expect(p: borrow p, word: ")");
+        if less(a: hi, b: lo) {
+            throw issue(at: t.at, code: "E0101", message: "range lower bound exceeds upper bound");
+        }
+        if !fits(base: word, n: lo) || !fits(base: word, n: hi) {
+            throw issue(
+                at: t.at,
+                code: "E0101",
+                message: b"bounds " + decimal(lo) + ".." + decimal(hi) + " out of range for " + word
+            );
+        }
+        return ast.Type(new ast.Range { name: word, lo: lo, hi: hi });
+    }
+    if word == "Buffer" || word == "bytes" || word == "str" || word == "bool" || word == "void" {
+        advance(borrow p);
+        return primitive(word);
+    }
+    if word == "borrow" {
+        throw issue(
+            at: t.at,
+            code: "E0704",
+            message: "borrow types are only allowed on parameters"
+        );
+    }
+    if eat(p: borrow p, word: "[") {
+        let item: ast.Type = try ty(borrow p);
+        try expect(p: borrow p, word: "]");
+        return ast.Type(new ast.List { item: item });
+    }
+    return ast.Type(try named(borrow p));
+}
+
+fn binding(p: borrow Parser, parameter: bool) -> ast.Binding throws ParseError {
+    let pos: lexer.Cursor = peek(p).at;
+    let id: bytes = try name(borrow p);
+    try expect(p: borrow p, word: ":");
+    let borrowed: bool = parameter && eat(p: borrow p, word: "borrow");
+    var item: ast.Type = try ty(borrow p);
+    if borrowed {
+        item = ast.Type(new ast.Loan { target: item });
+    }
+    return new ast.Binding { at: pos, name: id, ty: item, hidden: false };
+}
+
+fn prototype(p: borrow Parser, pos: lexer.Cursor) -> ast.Prototype throws ParseError {
+    try expect(p: borrow p, word: "fn");
+    try expect(p: borrow p, word: "(");
+    var params: [ast.Binding] = [];
+    while !eat(p: borrow p, word: ")") {
+        if next_is(p: p, word: ":") {
+            push(params, try binding(p: borrow p, parameter: false));
+        } else {
+            let start: lexer.Cursor = peek(p).at;
+            push(
+                params,
+                new ast.Binding { at: start, name: "", ty: try ty(borrow p), hidden: false }
+            );
+        }
+        try separator(p: borrow p, end: ")");
+    }
+    if len(params) > 1 {
+        for param in params {
+            if len(param.name) == 0 {
+                throw issue(
+                    at: pos,
+                    code: "E0901",
+                    message: "callbacks with multiple parameters require labels"
+                );
+            }
+        }
+    }
+    try expect(p: borrow p, word: "->");
+    return new ast.Prototype { params: params, output: try ty(borrow p) };
+}
+
+fn generics(p: borrow Parser, functions: bool) -> [ast.Generic] throws ParseError {
+    var items: [ast.Generic] = [];
+    if !at(p: p, word: "<") {
+        return items;
+    }
+    try open_angle(borrow p);
+    while true {
+        let pos: lexer.Cursor = peek(p).at;
+        let id: bytes = try name(borrow p);
+        var callback: ast.Callback = ast.Callback(new ast.Absent {});
+        if eat(p: borrow p, word: ":") {
+            if !functions {
+                throw issue(at: pos, code: "E0901", message: "structs accept only type parameters");
+            }
+            callback = ast.Callback(try prototype(p: borrow p, pos: pos));
+        }
+        push(items, new ast.Generic { at: pos, name: id, callback: callback });
+        if !eat(p: borrow p, word: ",") || closing(p) {
+            break;
+        }
+    }
+    try close_angle(borrow p);
+    return items;
+}
+
+fn precedence(op: bytes) -> uint8(0..10) {
+    if op == "||" {
+        return 1;
+    }
+    if op == "&&" {
+        return 2;
+    }
+    if op == "==" || op == "!=" {
+        return 3;
+    }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" {
+        return 4;
+    }
+    if op == "|" {
+        return 5;
+    }
+    if op == "^" {
+        return 6;
+    }
+    if op == "&" {
+        return 7;
+    }
+    if op == "<<" || op == ">>" {
+        return 8;
+    }
+    if op == "+" || op == "-" {
+        return 9;
+    }
+    if op == "*" || op == "/" || op == "%" {
+        return 10;
+    }
+    return 0;
+}
+
+fn expr(p: borrow Parser) -> ast.Expr throws ParseError {
+    return try binary(p: borrow p, minimum: 1);
+}
+
+fn binary(p: borrow Parser, minimum: uint8(1..11)) -> ast.Expr throws ParseError {
+    var left: ast.Expr = try prefix(borrow p);
+    while true {
+        let t: Part = peek(p);
+        let level: uint8 = precedence(t.raw);
+        if level < minimum {
+            break;
+        }
+        advance(borrow p);
+        let right: ast.Expr = try binary(p: borrow p, minimum: level + 1);
+        let pair: ast.Binary = new ast.Binary { op: t.raw, left: left, right: right };
+        left = new ast.Expr { at: t.at, kind: ast.Expression(pair) };
+    }
+    return left;
+}
+
+// A balanced type argument list followed by '(' starts a specialization.
+// Look ahead without consuming comparison or shift operators.
+fn starts_call(p: Parser) -> bool {
+    if !at(p: p, word: "<") {
+        return at(p: p, word: "(");
+    }
+    var depth: int64 = 0;
+    for i in p.index..len(p.items) {
+        let part: Part = p.items[i];
+        let word: bytes = part.raw;
+        if word == "<" {
+            depth = depth + 1;
+        } else if word == ">" {
+            depth = depth - 1;
+        } else if word == ">>" {
+            depth = depth - 2;
+        } else if word == "[" || word == "]" || word == "." || word == "," || word == "(" || word == ")" || word == "-" || word == ".." {
+            continue;
+        } else if len(word) == 0 || !(part.identifier || ascii.is_digit(word[0]) || word[0] == '$') {
+            return false;
+        }
+        if depth <= 0 {
+            return depth == 0 && i + 1 < len(p.items) && p.items[i + 1].raw == "(";
+        }
+    }
+    return false;
+}
+
+fn arguments(p: borrow Parser, fields: bool) -> [ast.Arg] throws ParseError {
+    var end: bytes = ")";
+    if fields {
+        try expect(p: borrow p, word: "{");
+        end = "}";
+    } else {
+        try expect(p: borrow p, word: "(");
+    }
+    var args: [ast.Arg] = [];
+    while !eat(p: borrow p, word: end) {
+        var label: bytes = "";
+        if fields || next_is(p: p, word: ":") {
+            label = try name(borrow p);
+            try expect(p: borrow p, word: ":");
+        }
+        push(args, new ast.Arg { label: label, value: try expr(borrow p) });
+        try separator(p: borrow p, end: end);
+    }
+    return args;
+}
+
+fn call(p: borrow Parser, id: bytes, propagate: bool, awaited: bool) -> ast.Expression throws ParseError {
+    let types: [ast.Type] = try type_args(borrow p);
+    let args: [ast.Arg] = try arguments(p: borrow p, fields: false);
+    return ast.Expression(
+        new ast.Call {
+            name: id,
+            types: types,
+            args: args,
+            propagate: propagate,
+            awaited: awaited,
+        }
+    );
+}
+
+// Escapes can produce invalid UTF-8 even in a well-formed source file.
+// The lexer keeps decoded literals as byte lists, including arbitrary bytes.
+fn valid_string(data: [byte]) -> bool {
+    var remaining: size = 0;
+    var low: byte = 128;
+    var high: byte = 191;
+    for b in data {
+        if remaining != 0 {
+            if b < low || b > high {
+                return false;
+            }
+            remaining = remaining - 1;
+            low = 128;
+            high = 191;
+        } else if b < 128 {
+            continue;
+        } else if b < 194 || b > 244 {
+            return false;
+        } else if b < 224 {
+            remaining = 1;
+        } else if b < 240 {
+            remaining = 2;
+            if b == 224 {
+                low = 160;
+            }
+            if b == 237 {
+                high = 159;
+            }
+        } else {
+            remaining = 3;
+            if b == 240 {
+                low = 144;
+            }
+            if b == 244 {
+                high = 143;
+            }
+        }
+    }
+    return remaining == 0;
+}
+
+fn primary(p: borrow Parser) -> ast.Expression throws ParseError {
+    let t: Part = peek(p);
+    if t.raw == "try" || t.raw == "await" {
+        let propagate: bool = eat(p: borrow p, word: "try");
+        let awaited: bool = eat(p: borrow p, word: "await");
+        let id: bytes = try qualified(borrow p);
+        return try call(p: borrow p, id: id, propagate: propagate, awaited: awaited);
+    }
+    if eat(p: borrow p, word: "(") {
+        let value: ast.Expr = try expr(borrow p);
+        try expect(p: borrow p, word: ")");
+        return value.kind;
+    }
+    if t.raw == "true" || t.raw == "false" {
+        advance(borrow p);
+        return ast.Expression(ast.Literal(t.raw == "true"));
+    }
+    if eat(p: borrow p, word: "[") {
+        var items: [ast.Expr] = [];
+        while !eat(p: borrow p, word: "]") {
+            push(items, try expr(borrow p));
+            try separator(p: borrow p, end: "]");
+        }
+        return ast.Expression(items);
+    }
+    if eat(p: borrow p, word: "new") {
+        let target: ast.Named = try named(borrow p);
+        let fields: [ast.Arg] = try arguments(p: borrow p, fields: true);
+        return ast.Expression(new ast.Construct { ty: target, fields: fields });
+    }
+    match t.kind {
+        (n: token.Integer) {
+            advance(borrow p);
+            return ast.Expression(ast.Literal(new ast.Integer { negative: false, magnitude: n.value }));
+        }
+        (s: token.StringLiteral) {
+            if !valid_string(s.decoded) {
+                throw syntax(at: t.at, message: "invalid UTF-8 in str, use a byte string");
+            }
+            advance(borrow p);
+            return ast.Expression(ast.Literal(s));
+        }
+        (s: token.BytesLiteral) {
+            advance(borrow p);
+            return ast.Expression(ast.Literal(s));
+        }
+        (b: token.ByteLiteral) {
+            advance(borrow p);
+            return ast.Expression(ast.Literal(b));
+        }
+        (_: token.Word) {
+        }
+        (_: token.Comment) {
+        }
+        (_: token.End) {
+        }
+    }
+    if next_is(p: p, word: "(") && (maximum(t.raw) != 0 || t.raw == "bytes" || t.raw == "str" || t.raw == "bool") {
+        advance(borrow p);
+        return try call(p: borrow p, id: t.raw, propagate: false, awaited: false);
+    }
+    let id: bytes = try name(borrow p);
+    if starts_call(p) {
+        return try call(p: borrow p, id: id, propagate: false, awaited: false);
+    }
+    return ast.Expression(new ast.Variable { name: id });
+}
+
+fn module_name(base: ast.Expr, pos: lexer.Cursor) -> bytes throws ParseError {
+    match base.kind {
+        (v: ast.Variable) {
+            return v.name;
+        }
+        (_: ast.Literal) {
+        }
+        (_: [ast.Expr]) {
+        }
+        (_: ast.Move) {
+        }
+        (_: ast.Borrow) {
+        }
+        (_: ast.Construct) {
+        }
+        (_: ast.Call) {
+        }
+        (_: ast.Field) {
+        }
+        (_: ast.Subscript) {
+        }
+        (_: ast.Unary) {
+        }
+        (_: ast.Binary) {
+        }
+    }
+    throw syntax(at: pos, message: "expected a module name");
+}
+
+fn prefix(p: borrow Parser) -> ast.Expr throws ParseError {
+    let t: Part = peek(p);
+    if eat(p: borrow p, word: "move") {
+        let moved: ast.Move = new ast.Move { value: try prefix(borrow p) };
+        return new ast.Expr { at: t.at, kind: ast.Expression(moved) };
+    }
+    if eat(p: borrow p, word: "borrow") {
+        let loan: ast.Borrow = new ast.Borrow { value: try prefix(borrow p) };
+        return new ast.Expr { at: t.at, kind: ast.Expression(loan) };
+    }
+    if t.raw == "-" || t.raw == "!" || t.raw == "~" {
+        let after: bytes = p.items[p.index + 1].raw;
+        if t.raw == "-" && len(after) > 0 && ascii.is_digit(after[0]) {
+            let n: ast.Integer = try endpoint(borrow p);
+            return new ast.Expr { at: t.at, kind: ast.Expression(ast.Literal(n)) };
+        }
+        advance(borrow p);
+        let unary: ast.Unary = new ast.Unary { op: t.raw, value: try prefix(borrow p) };
+        return new ast.Expr { at: t.at, kind: ast.Expression(unary) };
+    }
+    var value: ast.Expr = new ast.Expr { at: t.at, kind: try primary(borrow p) };
+    while true {
+        let pos: lexer.Cursor = peek(p).at;
+        if eat(p: borrow p, word: ".") {
+            let field: bytes = try name(borrow p);
+            if starts_call(p) {
+                let path: bytes = try module_name(base: value, pos: pos) + "." + field;
+                let invoked: ast.Expression = try call(p: borrow p, id: path, propagate: false, awaited: false);
+                value = new ast.Expr { at: pos, kind: invoked };
+            } else {
+                let access: ast.Field = new ast.Field { base: value, name: field };
+                value = new ast.Expr { at: pos, kind: ast.Expression(access) };
+            }
+        } else if eat(p: borrow p, word: "[") {
+            let index: ast.Expr = try expr(borrow p);
+            try expect(p: borrow p, word: "]");
+            let subscript: ast.Subscript = new ast.Subscript { base: value, index: index };
+            value = new ast.Expr { at: pos, kind: ast.Expression(subscript) };
+        } else {
+            break;
+        }
+    }
+    return value;
+}
+
+fn block(p: borrow Parser) -> [ast.Stmt] throws ParseError {
+    try expect(p: borrow p, word: "{");
+    var body: [ast.Stmt] = [];
+    while !eat(p: borrow p, word: "}") {
+        if at(p: p, word: "") {
+            throw syntax(at: peek(p).at, message: "expected '}'");
+        }
+        push(body, try statement(borrow p));
+    }
+    return body;
+}
+
+fn arms(p: borrow Parser, catching: bool) -> [ast.Arm] throws ParseError {
+    let start: lexer.Cursor = peek(p).at;
+    try expect(p: borrow p, word: "{");
+    var items: [ast.Arm] = [];
+    while !eat(p: borrow p, word: "}") {
+        let pos: lexer.Cursor = peek(p).at;
+        try expect(p: borrow p, word: "(");
+        let b: ast.Binding = try binding(p: borrow p, parameter: false);
+        try expect(p: borrow p, word: ")");
+        let body: [ast.Stmt] = try block(borrow p);
+        if catching && len(body) == 0 {
+            throw issue(at: pos, code: "E0202", message: "empty catch block");
+        }
+        push(items, new ast.Arm { at: pos, name: b.name, ty: b.ty, body: body });
+    }
+    if len(items) == 0 {
+        throw syntax(at: start, message: "expected at least one typed arm");
+    }
+    return items;
+}
+
+fn simple(p: borrow Parser) -> ast.Statement throws ParseError {
+    if at(p: p, word: "var") || at(p: p, word: "let") {
+        let mutable: bool = at(p: p, word: "var");
+        advance(borrow p);
+        let b: ast.Binding = try binding(p: borrow p, parameter: false);
+        try expect(p: borrow p, word: "=");
+        return ast.Statement(
+            new ast.Bind {
+                mutable: mutable,
+                name: b.name,
+                ty: b.ty,
+                value: try expr(borrow p),
+            }
+        );
+    }
+    if eat(p: borrow p, word: "throw") {
+        return ast.Statement(new ast.Throw { value: try expr(borrow p) });
+    }
+    if eat(p: borrow p, word: "return") {
+        var result_value: ast.OptionalExpr = ast.OptionalExpr(new ast.Absent {});
+        if !at(p: p, word: ";") {
+            result_value = ast.OptionalExpr(try expr(borrow p));
+        }
+        return ast.Statement(new ast.Return { value: result_value });
+    }
+    if eat(p: borrow p, word: "break") {
+        return ast.Statement(new ast.Break {});
+    }
+    if eat(p: borrow p, word: "continue") {
+        return ast.Statement(new ast.Continue {});
+    }
+    if eat(p: borrow p, word: "push") {
+        try expect(p: borrow p, word: "(");
+        let target: ast.Expr = try expr(borrow p);
+        try expect(p: borrow p, word: ",");
+        let item: ast.Expr = try expr(borrow p);
+        try expect(p: borrow p, word: ")");
+        return ast.Statement(new ast.Push { target: target, item: item });
+    }
+    let value: ast.Expr = try expr(borrow p);
+    if eat(p: borrow p, word: "=") {
+        return ast.Statement(new ast.Assign { target: value, value: try expr(borrow p) });
+    }
+    return ast.Statement(new ast.Invoke { value: value });
+}
+
+fn statement_kind(p: borrow Parser, pos: lexer.Cursor) -> ast.Statement throws ParseError {
+    if at(p: p, word: "try") && next_is(p: p, word: "{") {
+        advance(borrow p);
+        let body: [ast.Stmt] = try block(borrow p);
+        if !eat(p: borrow p, word: "catch") {
+            throw issue(at: pos, code: "E0202", message: "try block requires a catch");
+        }
+        return ast.Statement(new ast.Try { body: body, arms: try arms(p: borrow p, catching: true) });
+    }
+    if eat(p: borrow p, word: "match") {
+        let value: ast.Expr = try expr(borrow p);
+        return ast.Statement(
+            new ast.Match { value: value, arms: try arms(p: borrow p, catching: false) }
+        );
+    }
+    if eat(p: borrow p, word: "if") {
+        let condition: ast.Expr = try expr(borrow p);
+        let yes: [ast.Stmt] = try block(borrow p);
+        var no: [ast.Stmt] = [];
+        if eat(p: borrow p, word: "else") {
+            if at(p: p, word: "if") {
+                push(no, try statement(borrow p));
+            } else {
+                no = try block(borrow p);
+            }
+        }
+        return ast.Statement(new ast.If { condition: condition, yes: yes, no: no });
+    }
+    if eat(p: borrow p, word: "while") {
+        let condition: ast.Expr = try expr(borrow p);
+        return ast.Statement(new ast.While { condition: condition, body: try block(borrow p) });
+    }
+    if eat(p: borrow p, word: "for") {
+        var id: bytes = try name(borrow p);
+        var index: bytes = "";
+        if eat(p: borrow p, word: ",") {
+            index = id;
+            id = try name(borrow p);
+        }
+        try expect(p: borrow p, word: "in");
+        let value: ast.Expr = try expr(borrow p);
+        var end: ast.OptionalExpr = ast.OptionalExpr(new ast.Absent {});
+        if eat(p: borrow p, word: "..") {
+            end = ast.OptionalExpr(try expr(borrow p));
+        }
+        return ast.Statement(
+            new ast.For {
+                index: index,
+                name: id,
+                value: value,
+                end: end,
+                body: try block(borrow p),
+            }
+        );
+    }
+    let item: ast.Statement = try simple(borrow p);
+    try expect(p: borrow p, word: ";");
+    return item;
+}
+
+fn statement(p: borrow Parser) -> ast.Stmt throws ParseError {
+    let pos: lexer.Cursor = peek(p).at;
+    return new ast.Stmt { at: pos, kind: try statement_kind(p: borrow p, pos: pos) };
+}
+
+fn constant(p: borrow Parser, pos: lexer.Cursor, public: bool) -> ast.Constant throws ParseError {
+    let id: bytes = try name(borrow p);
+    try expect(p: borrow p, word: ":");
+    let declared: ast.Type = try ty(borrow p);
+    match declared {
+        (primitive_type: ast.Primitive) {
+            let base: bytes = primitive_type.name;
+            if maximum(base) != 0 {
+                try expect(p: borrow p, word: "=");
+                let n: ast.Integer = try endpoint(borrow p);
+                if !fits(base: base, n: n) {
+                    throw issue(at: pos, code: "E0101", message: "constant out of range");
+                }
+                try expect(p: borrow p, word: ";");
+                return new ast.Constant { at: pos, public: public, name: id, base: base, value: n };
+            }
+        }
+        (_: ast.Range) {
+        }
+        (_: ast.Index) {
+        }
+        (_: ast.List) {
+        }
+        (_: ast.Named) {
+        }
+        (_: ast.Loan) {
+        }
+    }
+    throw issue(at: pos, code: "E0100", message: "constants require an integer base type");
+}
+
+fn nominal(p: borrow Parser, pos: lexer.Cursor, public: bool) -> ast.Nominal throws ParseError {
+    let id: bytes = try name(borrow p);
+    let params: [ast.Generic] = try generics(p: borrow p, functions: false);
+    try expect(p: borrow p, word: "=");
+    var variants: [ast.Type] = [try ty(borrow p)];
+    while eat(p: borrow p, word: "|") {
+        push(variants, try ty(borrow p));
+    }
+    try expect(p: borrow p, word: ";");
+    return new ast.Nominal {
+        at: pos,
+        public: public,
+        name: id,
+        generics: params,
+        variants: variants,
+    };
+}
+
+fn record(p: borrow Parser, pos: lexer.Cursor, public: bool) -> ast.Record throws ParseError {
+    let linear: bool = at(p: p, word: "resource");
+    advance(borrow p);
+    let id: bytes = try name(borrow p);
+    let params: [ast.Generic] = try generics(p: borrow p, functions: false);
+    if linear && len(params) != 0 {
+        throw issue(at: pos, code: "E0901", message: "resources cannot be generic");
+    }
+    var cleanup: bytes = "";
+    if linear && eat(p: borrow p, word: "cleanup") {
+        cleanup = try name(borrow p);
+    }
+    try expect(p: borrow p, word: "{");
+    var fields: [ast.Binding] = [];
+    while !eat(p: borrow p, word: "}") {
+        let hidden: bool = eat(p: borrow p, word: "private");
+        var field: ast.Binding = try binding(p: borrow p, parameter: false);
+        field.hidden = hidden || linear;
+        push(fields, field);
+        try separator(p: borrow p, end: "}");
+    }
+    return new ast.Record {
+        at: pos,
+        public: public,
+        name: id,
+        generics: params,
+        linear: linear,
+        cleanup: cleanup,
+        fields: fields,
+    };
+}
+
+fn c_abi(t: Part) -> bool {
+    match t.kind {
+        (s: token.StringLiteral) {
+            return len(s.decoded) == 1 && s.decoded[0] == 'C';
+        }
+        (_: token.Word) {
+        }
+        (_: token.Integer) {
+        }
+        (_: token.BytesLiteral) {
+        }
+        (_: token.ByteLiteral) {
+        }
+        (_: token.Comment) {
+        }
+        (_: token.End) {
+        }
+    }
+    return false;
+}
+
+fn function(p: borrow Parser, pos: lexer.Cursor, public: bool, tests: bool) -> ast.Function throws ParseError {
+    let external: bool = eat(p: borrow p, word: "extern");
+    if external {
+        if public || tests || !c_abi(peek(p)) {
+            throw issue(
+                at: pos,
+                code: "E0801",
+                message: "expected a private extern \"C\" declaration in a system module"
+            );
+        }
+        advance(borrow p);
+    }
+    let asynchronous: bool = eat(p: borrow p, word: "async");
+    let testing: bool = !external && eat(p: borrow p, word: "test");
+    if testing && (!tests || public) {
+        throw syntax(at: pos, message: "private tests belong in the adjacent .test.sloppy file");
+    }
+    if !testing {
+        try expect(p: borrow p, word: "fn");
+    }
+    let id: bytes = try name(borrow p);
+    let parameters: [ast.Generic] = try generics(p: borrow p, functions: true);
+    if len(parameters) != 0 && (testing || external || id == "main") {
+        throw issue(
+            at: pos,
+            code: "E0901",
+            message: "main, tests and external functions cannot be generic"
+        );
+    }
+    var params: [ast.Binding] = [];
+    var output: ast.Type = primitive("void");
+    if !testing {
+        try expect(p: borrow p, word: "(");
+        while !eat(p: borrow p, word: ")") {
+            push(params, try binding(p: borrow p, parameter: true));
+            try separator(p: borrow p, end: ")");
+        }
+        try expect(p: borrow p, word: "->");
+        output = try ty(borrow p);
+    }
+    var exceptions: [ast.Exception] = [];
+    if eat(p: borrow p, word: "throws") {
+        while true {
+            let start: lexer.Cursor = peek(p).at;
+            push(exceptions, new ast.Exception { at: start, ty: try named(borrow p) });
+            if !eat(p: borrow p, word: "|") {
+                break;
+            }
+        }
+    }
+    var pre: [ast.Expr] = [];
+    var post: [ast.Expr] = [];
+    while !testing && (at(p: p, word: "requires") || at(p: p, word: "ensures")) {
+        let before: bool = at(p: p, word: "requires");
+        advance(borrow p);
+        try expect(p: borrow p, word: "(");
+        let contract: ast.Expr = try expr(borrow p);
+        try expect(p: borrow p, word: ")");
+        if before {
+            push(pre, contract);
+        } else {
+            push(post, contract);
+        }
+    }
+    var body: [ast.Stmt] = [];
+    if external {
+        try expect(p: borrow p, word: ";");
+    } else {
+        body = try block(borrow p);
+    }
+    return new ast.Function {
+        at: pos,
+        public: public,
+        name: id,
+        generics: parameters,
+        external: external,
+        asynchronous: asynchronous,
+        testing: testing,
+        params: params,
+        output: output,
+        exceptions: exceptions,
+        pre: pre,
+        post: post,
+        body: body,
+    };
+}
+
+fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> Parsed throws ParseError {
+    var spelling: [Span] = [];
+    var p: Parser = try scan(source: source, formatting: formatting, spelling: borrow spelling);
+    var file: ast.File = new ast.File {
+        header: ast.Module(new ast.Absent {}),
+        imports: [],
+        constants: [],
+        nominal: [],
+        records: [],
+        functions: [],
+    };
+    let start: lexer.Cursor = peek(p).at;
+    if eat(p: borrow p, word: "module") {
+        if tests || has_module {
+            throw syntax(at: start, message: "unexpected module header");
+        }
+        file.header = ast.Module(new ast.Header { at: start, name: try name(borrow p) });
+        try expect(p: borrow p, word: ";");
+    }
+    while at(p: p, word: "import") {
+        let pos: lexer.Cursor = peek(p).at;
+        advance(borrow p);
+        var path: bytes = try name(borrow p);
+        while eat(p: borrow p, word: ".") {
+            path = path + "." + try name(borrow p);
+        }
+        push(file.imports, new ast.Header { at: pos, name: path });
+        try expect(p: borrow p, word: ";");
+    }
+    while !at(p: p, word: "") {
+        let pos: lexer.Cursor = peek(p).at;
+        let public: bool = eat(p: borrow p, word: "pub");
+        if eat(p: borrow p, word: "const") {
+            push(file.constants, try constant(p: borrow p, pos: pos, public: public));
+        } else if eat(p: borrow p, word: "type") {
+            push(file.nominal, try nominal(p: borrow p, pos: pos, public: public));
+        } else if at(p: p, word: "struct") || at(p: p, word: "resource") {
+            push(file.records, try record(p: borrow p, pos: pos, public: public));
+        } else {
+            push(
+                file.functions,
+                try function(p: borrow p, pos: pos, public: public, tests: tests)
+            );
+        }
+    }
+    return new Parsed { file: file, spelling: spelling, angles: p.angles };
+}

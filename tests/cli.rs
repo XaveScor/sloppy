@@ -42,7 +42,7 @@ fn type_system_and_validation() {
 }
 
 #[test]
-fn compiler_reproduces_its_bootstrapped_lexer() {
+fn compiler_reproduces_its_bootstrapped_parser() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env!("OUT_DIR"));
     let project = Project::new();
@@ -51,14 +51,14 @@ fn compiler_reproduces_its_bootstrapped_lexer() {
         .current_dir(&out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
-        .args(["build", "lexer.sloppy", "-o"])
+        .args(["build", "parser.sloppy", "-o"])
         .arg(&rebuilt)
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     assert!(
         fs::read(rebuilt).unwrap() == fs::read(out.join("unit.rs")).unwrap(),
-        "the seed and final compilers generated different lexers"
+        "the seed and final compilers generated different parsers"
     );
 }
 
