@@ -75,6 +75,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
     let mut decl = false;
     let mut result = false;
     let mut contract = false;
+    let mut index_type = false;
     let mut new = false;
     let mut groups = vec![];
     for (i, &t) in parts.iter().enumerate() {
@@ -104,8 +105,14 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                 ));
         let unary = t == "!" || t == "~" || (t == "-" && !expr_end);
         let space = !prefix
+            && !index_type
             && !matches!(prev, "(" | "[" | "." | "..")
             && !matches!(t, ")" | "]" | "," | ";" | ":" | "." | "..");
+        if matches!(t, "$Index" | "$LastIndex") {
+            index_type = true;
+        } else if t == ">" {
+            index_type = false;
+        }
         match t {
             "{" => {
                 if contract && groups.is_empty() {

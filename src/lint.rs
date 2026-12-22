@@ -3,7 +3,7 @@
 use crate::ast::*;
 use crate::facts::{path, root};
 use crate::types::Types;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Live {
@@ -17,6 +17,12 @@ fn part_of(p: &str, base: &str) -> bool {
 }
 
 impl Live {
+    fn read_bound(&mut self, ty: &Type) {
+        if let Some(name) = ty.index_source() {
+            self.reads.insert(name.into());
+        }
+    }
+
     fn branch(&mut self, other: &Self) {
         self.reads.extend(other.reads.iter().cloned());
         self.mutations.extend(other.mutations.iter().cloned());
@@ -73,6 +79,7 @@ impl Live {
 struct Analysis<'a> {
     types: &'a Types,
     errors: Vec<Errors>,
+    index_sources: BTreeMap<String, String>,
 }
 
 impl Analysis<'_> {
@@ -113,11 +120,20 @@ impl Analysis<'_> {
 
     fn block(&mut self, block: &Block, mut live: Live, edges: Option<(&Live, &Live)>) -> Live {
         use Statement::*;
+        // A reassignment to a dependent index reads the current collection
+        // length, even when the right hand side never names the collection.
+        for stmt in block {
+            if let Bind(true, name, Type::Index(_, source), _) = &stmt.kind {
+                self.index_sources.insert(name.clone(), source.clone());
+            }
+        }
         for stmt in block.iter().rev() {
             let pos = &stmt.pos;
             match &stmt.kind {
                 Bind(mutable, name, ty, e) => {
+                    self.index_sources.remove(name);
                     self.binding(&mut live, pos, name, "binding", *mutable, Some(ty));
+                    live.read_bound(ty);
                     live.expr(e);
                 }
                 Assign(place, e) | Push(place, e) => {
@@ -135,6 +151,9 @@ impl Analysis<'_> {
                     live.mutations.insert(name.into());
                     if let (Some(p), Assign(..)) = (target, &stmt.kind) {
                         live.kill(&p);
+                        if let Some(source) = self.index_sources.get(&p) {
+                            live.reads.insert(source.clone());
+                        }
                     } else {
                         live.expr(place);
                     }
@@ -198,8 +217,13 @@ pub fn check(f: &Function, types: &Types) -> Vec<Errors> {
     let mut analysis = Analysis {
         types,
         errors: vec![],
+        index_sources: BTreeMap::new(),
     };
     let mut live = analysis.block(&f.body, Live::default(), None);
+    live.read_bound(&f.result);
+    for p in &f.params {
+        live.read_bound(&p.ty);
+    }
     for contract in f.requires.iter().chain(&f.ensures) {
         live.expr(contract);
     }

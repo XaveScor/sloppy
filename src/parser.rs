@@ -281,8 +281,19 @@ impl Parser {
         })
     }
 
+    fn index_source(&mut self) -> Result<String> {
+        self.expect("<")?;
+        let name = self.name()?;
+        self.expect(">")?;
+        Ok(name)
+    }
+
     fn ty(&mut self) -> Result<Type> {
-        Ok(if let Some(kind) = self.integer_kind() {
+        Ok(if self.eat("$Index") {
+            Type::Index(IndexKind::Index, self.index_source()?)
+        } else if self.eat("$LastIndex") {
+            Type::Index(IndexKind::LastIndex, self.index_source()?)
+        } else if let Some(kind) = self.integer_kind() {
             let pos = self.tokens.pop().unwrap().pos;
             if self.eat("(") {
                 let lo = self.endpoint()?;

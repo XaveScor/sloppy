@@ -4,7 +4,7 @@ import std.byteops;
 
 struct Inst {
     op: byte,
-    arg: int64,
+    arg: size,
 }
 
 pub struct Regex {
@@ -24,12 +24,12 @@ pub result Compiled {
 }
 
 struct Group {
-    start: int64,
-    branch: int64,
-    tail: int64,
+    start: size,
+    branch: size,
+    tail: size,
 }
 
-fn inst(op: byte, arg: int64) -> Inst {
+fn inst(op: byte, arg: size) -> Inst {
     return new Inst { op: op, arg: arg };
 }
 
@@ -51,79 +51,84 @@ fn category(op: byte, b: byte) -> bool {
     return ascii.is_space(b) == (op == 's');
 }
 
-fn after_backslash(b: byte) -> Inst {
+struct Atom {
+    op: byte,
+    arg: byte,
+    next: size,
+}
+
+fn after_backslash(b: byte, next: size) -> Atom {
     if b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S' || b == 'b' || b == 'B' {
-        return inst(op: b, arg: 0);
+        return new Atom { op: b, arg: 0, next: next };
     }
     if b == 't' {
-        return inst(op: '=', arg: int64('\t'));
+        return new Atom { op: '=', arg: '\t', next: next };
     }
     if b == 'r' {
-        return inst(op: '=', arg: int64('\r'));
+        return new Atom { op: '=', arg: '\r', next: next };
     }
     if b == 'n' {
-        return inst(op: '=', arg: int64('\n'));
+        return new Atom { op: '=', arg: '\n', next: next };
     }
     if ascii.is_alnum(b) {
-        return inst(op: '!', arg: 0);
+        return new Atom { op: '!', arg: 0, next: next };
     }
-    return inst(op: '=', arg: int64(b));
+    return new Atom { op: '=', arg: b, next: next };
 }
 
 struct ByteSet {
     bits: [bool],
-    end: int64,
+    end: size,
 }
 
-fn set_atom(p: bytes, i: int64) -> Inst effects(panic) {
+fn set_atom(p: bytes, i: $Index<p>) -> Atom {
+    let next: size = i + 1;
     if p[i] != '\\' {
-        return inst(op: '=', arg: int64(p[i]));
+        return new Atom { op: '=', arg: p[i], next: next };
     }
-    if i + 1 == len(p) {
-        return inst(op: '!', arg: 0);
+    if next >= len(p) {
+        return new Atom { op: '!', arg: 0, next: next };
     }
-    return after_backslash(p[i + 1]);
+    return after_backslash(b: p[next], next: next + 1);
 }
 
-fn parse_set(p: bytes, start: int64, insensitive: bool) -> ByteSet effects(panic) {
-    var i: int64 = start + 1;
-    let negated: bool = i < len(p) && p[i] == '^';
-    if negated {
+fn parse_set(p: bytes, start: $Index<p>, insensitive: bool) -> ByteSet {
+    var i: size = start + 1;
+    var negated: bool = false;
+    if i < len(p) && p[i] == '^' {
+        negated = true;
         i = i + 1;
+    }
+    // A successful class always consumes a closing bracket, so end > 0.
+    let bad: ByteSet = new ByteSet { bits: [], end: 0 };
+    if i >= len(p) || p[i] == ']' {
+        return bad;
     }
     var bits: [bool] = [];
     while len(bits) < 256 {
         push(bits, negated);
     }
-    let bad: ByteSet = new ByteSet { bits: [], end: -1 };
-    if i == len(p) || p[i] == ']' {
-        return bad;
-    }
-    while i < len(p) && p[i] != ']' {
-        let a: Inst = set_atom(p: p, i: i);
-        if p[i] == '\\' {
-            i = i + 1;
+    while i < len(p) {
+        if p[i] == ']' {
+            return new ByteSet { bits: bits, end: i + 1 };
         }
-        i = i + 1;
+        let a: Atom = set_atom(p: p, i: i);
         if a.op == '!' || a.op == 'b' || a.op == 'B' {
             return bad;
         }
+        i = a.next;
         if a.op == '=' {
-            var last: int64 = a.arg;
-            if i + 1 < len(p) && p[i] == '-' && p[i + 1] != ']' {
-                i = i + 1;
-                let b: Inst = set_atom(p: p, i: i);
+            var last: byte = a.arg;
+            if i < len(p) && p[i] == '-' && i + 1 < len(p) && p[i + 1] != ']' {
+                let b: Atom = set_atom(p: p, i: i + 1);
                 if b.op != '=' || b.arg < a.arg {
                     return bad;
                 }
                 last = b.arg;
-                if p[i] == '\\' {
-                    i = i + 1;
-                }
-                i = i + 1;
+                i = b.next;
             }
-            var j: int64 = a.arg;
-            while j <= last {
+            var j: size = size(a.arg);
+            while j <= size(last) {
                 bits[j] = !negated;
                 if insensitive {
                     bits[ascii.to_lower(byte(j))] = !negated;
@@ -131,19 +136,14 @@ fn parse_set(p: bytes, start: int64, insensitive: bool) -> ByteSet effects(panic
                 j = j + 1;
             }
         } else {
-            var b: int64 = 0;
-            while b < 256 {
+            for b in 0..256 {
                 if category(op: a.op, b: byte(b)) {
                     bits[b] = !negated;
                 }
-                b = b + 1;
             }
         }
     }
-    if i == len(p) {
-        return bad;
-    }
-    return new ByteSet { bits: bits, end: i + 1 };
+    return bad;
 }
 
 fn is_literal(p: bytes) -> bool {
@@ -158,7 +158,7 @@ fn is_literal(p: bytes) -> bool {
 // '>' jumps, '|' forks to both the next instruction and arg, '#' accepts.
 // Reserve a jump before each atom so a later quantifier can skip it.
 // A group's unfinished branches form a linked list of jumps to patch.
-pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled effects(panic) {
+pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
     if fixed || is_literal(pattern) {
         var value: bytes = pattern;
         if insensitive {
@@ -168,83 +168,108 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled effec
             re: new Regex { insensitive: insensitive, literal: value, code: [], sets: [] },
         };
     }
-    var code: [Inst] = [inst(op: '>', arg: 1)];
+    // A ':' falls through. A quantifier or alternative can replace it
+    // with a fork once both targets are known. Slot zero belongs to the
+    // outer group, so zero also terminates the list of unfinished jumps.
+    let pass: Inst = inst(op: ':', arg: 0);
+    var code: [Inst] = [pass];
     var sets: [[bool]] = [];
-    var groups: [Group] = [new Group { start: 0, branch: 0, tail: -1 }];
-    var depth: int64 = 0;
-    var atom: int64 = -1;
-    var i: int64 = 0;
-    while i <= len(pattern) {
-        let end: bool = i == len(pattern);
-        var c: byte = ')';
-        if !end {
-            c = pattern[i];
+    var groups: [Group] = [new Group { start: 0, branch: 0, tail: 0 }];
+    var depth: size = 0;
+    var atom: size = 0;
+    var i: size = 0;
+    while true {
+        if depth >= len(groups) {
+            return invalid("unbalanced parentheses");
         }
-        i = i + 1;
-        if c == '(' {
-            let start: int64 = int64(len(code));
-            push(code, inst(op: '>', arg: start + 1));
-            push(code, inst(op: '>', arg: start + 2));
-            let group: Group = new Group { start: start, branch: start + 1, tail: -1 };
-            depth = depth + 1;
-            if depth == len(groups) {
-                push(groups, group);
-            } else {
-                groups[depth] = group;
-            }
-            atom = -1;
-        } else if c == ')' {
-            if end != (depth == 0) {
-                return invalid("unbalanced parentheses");
-            }
-            let group: Group = groups[depth];
-            var tail: int64 = group.tail;
-            while tail >= 0 {
-                let next: int64 = code[tail].arg;
-                code[tail] = inst(op: '>', arg: int64(len(code)));
+        let level: $Index<groups> = depth;
+        // End of input closes the implicit outer group.
+        if i >= len(pattern) || pattern[i] == ')' {
+            let group: Group = groups[level];
+            var tail: size = group.tail;
+            while tail != 0 {
+                if tail >= len(code) {
+                    return invalid("invalid alternation target");
+                }
+                let next: size = code[tail].arg;
+                code[tail] = inst(op: '>', arg: len(code));
                 tail = next;
+            }
+            if i >= len(pattern) {
+                if depth != 0 {
+                    return invalid("unbalanced parentheses");
+                }
+                break;
+            }
+            if depth == 0 {
+                return invalid("unbalanced parentheses");
             }
             depth = depth - 1;
             atom = group.start;
+            i = i + 1;
+            continue;
+        }
+        let pos: $Index<pattern> = i;
+        var c: byte = pattern[pos];
+        i = pos + 1;
+        if c == '(' {
+            let start: size = len(code);
+            push(code, pass);
+            let branch: size = len(code);
+            push(code, pass);
+            let group: Group = new Group { start: start, branch: branch, tail: 0 };
+            depth = level + 1;
+            if depth < len(groups) {
+                groups[depth] = group;
+            } else {
+                push(groups, group);
+            }
+            atom = 0;
         } else if c == '|' {
-            code[groups[depth].branch] = inst(op: '|', arg: int64(len(code)) + 1);
-            push(code, inst(op: '>', arg: groups[depth].tail));
-            groups[depth].tail = int64(len(code)) - 1;
-            groups[depth].branch = int64(len(code));
-            push(code, inst(op: '>', arg: int64(len(code)) + 1));
-            atom = -1;
+            let branch: size = groups[level].branch;
+            let tail: size = len(code);
+            push(code, inst(op: '>', arg: groups[level].tail));
+            if branch >= len(code) {
+                return invalid("invalid alternation target");
+            }
+            code[branch] = inst(op: '|', arg: len(code));
+            groups[level].tail = tail;
+            groups[level].branch = len(code);
+            push(code, pass);
+            atom = 0;
         } else if c == '*' || c == '+' || c == '?' {
-            if atom < 0 {
+            if atom == 0 || atom >= len(code) {
                 return invalid("repetition needs a preceding atom");
             }
             if c != '?' {
                 push(code, inst(op: '|', arg: atom + 1));
             }
             if c != '+' {
-                code[atom] = inst(op: '|', arg: int64(len(code)));
+                code[atom] = inst(op: '|', arg: len(code));
             }
-            atom = -1;
+            atom = 0;
         } else {
-            atom = int64(len(code));
-            push(code, inst(op: '>', arg: atom + 1));
+            atom = len(code);
+            push(code, pass);
             if c == '[' {
-                let set: ByteSet = parse_set(p: pattern, start: i - 1, insensitive: insensitive);
-                if set.end < 0 {
+                let set: ByteSet = parse_set(p: pattern, start: pos, insensitive: insensitive);
+                if set.end == 0 {
                     return invalid("invalid character class");
                 }
-                push(code, inst(op: '[', arg: int64(len(sets))));
+                push(code, inst(op: '[', arg: len(sets)));
                 push(sets, set.bits);
                 i = set.end;
+                continue;
             } else if c == '\\' {
-                if i == len(pattern) {
+                if i >= len(pattern) {
                     return invalid("trailing backslash");
                 }
-                let op: Inst = after_backslash(pattern[i]);
+                let op: Atom = after_backslash(b: pattern[i], next: i + 1);
                 if op.op == '!' {
                     return invalid("unsupported backslash sequence");
                 }
-                push(code, op);
-                i = i + 1;
+                push(code, inst(op: op.op, arg: size(op.arg)));
+                i = op.next;
             } else if c == '.' || c == '^' || c == '$' {
                 push(code, inst(op: c, arg: 0));
             } else if c == '{' || c == '}' {
@@ -253,7 +278,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled effec
                 if insensitive {
                     c = ascii.to_lower(c);
                 }
-                push(code, inst(op: '=', arg: int64(c)));
+                push(code, inst(op: '=', arg: size(c)));
             }
         }
     }
@@ -263,80 +288,108 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled effec
     };
 }
 
-pub fn matches(re: Regex, line: bytes) -> bool effects(panic) {
+pub fn matches(re: Regex, line: bytes) -> bool {
     if re.insensitive {
         return search(re: re, line: lower(line));
     }
     return search(re: re, line: line);
 }
 
-fn accepts(re: Regex, ins: Inst, b: byte) -> bool effects(panic) {
+fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
     if ins.op == '=' {
-        return int64(b) == ins.arg;
+        return size(b) == ins.arg;
     }
     if ins.op == '.' {
         return true;
     }
     if ins.op == '[' {
-        return re.sets[ins.arg][int64(b)];
+        if ins.arg >= len(sets) {
+            return false;
+        }
+        let bits: [bool] = sets[ins.arg];
+        return size(b) < len(bits) && bits[b];
     }
     return category(op: ins.op, b: b);
 }
 
 // Each instruction is visited at most once per byte, even with nested empty loops.
-fn search(re: Regex, line: bytes) -> bool effects(panic) {
-    if len(re.code) == 0 {
+fn search(re: Regex, line: bytes) -> bool {
+    let code: [Inst] = re.code;
+    if len(code) == 0 {
         return byteops.contains(data: line, pattern: re.literal);
     }
+    let sets: [[bool]] = re.sets;
     var seen: [int64] = [];
-    var queue: [int64] = [0];
-    // At most one incoming state and two outgoing edges per instruction,
-    // plus the initial state. Reuse the same buffers for the whole line.
-    while len(seen) < len(re.code) {
+    while len(seen) < len(code) {
         push(seen, -1);
-        push(queue, 0);
-        push(queue, 0);
-        push(queue, 0);
     }
-    var count: int64 = 0;
-    var i: int64 = 0;
+    // Reuse queue slots across bytes. The front holds
+    // consuming edges for the next byte, the back grows during this step.
+    var queue: [size] = [];
+    var count: size = 0;
+    var i: size = 0;
     while i <= len(line) {
-        queue[count] = 0;
-        count = count + 1;
-        var next: int64 = 0;
-        var j: int64 = 0;
-        while j < count {
-            let pc: int64 = queue[j];
+        if count < len(queue) {
+            queue[count] = 0;
+            count = count + 1;
+        } else {
+            push(queue, 0);
+            count = len(queue);
+        }
+        var next: size = 0;
+        var j: size = 0;
+        while j < count && j < len(queue) {
+            var pc: size = queue[j];
             j = j + 1;
-            if seen[pc] == i {
-                continue;
+            // Follow jumps and fall-through edges in place. Only forks
+            // need a second queue entry. Mark before following any cycle.
+            while pc < len(code) && pc < len(seen) && seen[pc] != i {
+                seen[pc] = int64(i);
+                let ins: Inst = code[pc];
+                let op: byte = ins.op;
+                if op == '#' {
+                    return true;
+                }
+                if op == '>' {
+                    pc = ins.arg;
+                    continue;
+                }
+                if op == '|' {
+                    if count < len(queue) {
+                        queue[count] = ins.arg;
+                        count = count + 1;
+                    } else {
+                        push(queue, ins.arg);
+                        count = len(queue);
+                    }
+                } else if op == '^' || op == '$' {
+                    if (op == '^' && i != 0) || (op == '$' && i != len(line)) {
+                        break;
+                    }
+                } else if op == 'b' || op == 'B' {
+                    let left: bool = i > 0 && word(line[i - 1]);
+                    let right: bool = i < len(line) && word(line[i]);
+                    if (left != right) != (op == 'b') {
+                        break;
+                    }
+                } else if op != ':' {
+                    if i < len(line) && accepts(sets: sets, ins: ins, b: line[i]) {
+                        // One consuming edge at most per entry already read.
+                        if next < len(queue) {
+                            queue[next] = pc + 1;
+                            next = next + 1;
+                        } else {
+                            push(queue, pc + 1);
+                            next = len(queue);
+                        }
+                    }
+                    break;
+                }
+                pc = pc + 1;
             }
-            seen[pc] = i;
-            let ins: Inst = re.code[pc];
-            let op: byte = ins.op;
-            if op == '#' {
-                return true;
-            }
-            var advance: bool = false;
-            if op == '>' || op == '|' {
-                queue[count] = ins.arg;
-                count = count + 1;
-                advance = op == '|';
-            } else if op == '^' || op == '$' {
-                advance = (op == '^' && i == 0) || (op == '$' && i == len(line));
-            } else if op == 'b' || op == 'B' {
-                let left: bool = i > 0 && word(line[i - 1]);
-                let right: bool = i < len(line) && word(line[i]);
-                advance = (left != right) == (op == 'b');
-            } else if i < len(line) && accepts(re: re, ins: ins, b: line[i]) {
-                // A consuming edge can reuse a slot already read (next < j).
-                queue[next] = pc + 1;
-                next = next + 1;
-            }
-            if advance {
-                queue[count] = pc + 1;
-                count = count + 1;
-            }
+        }
+        if i >= len(line) {
+            break;
         }
         count = next;
         i = i + 1;

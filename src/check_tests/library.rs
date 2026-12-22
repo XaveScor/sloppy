@@ -176,3 +176,44 @@ fn custom_effect_declarations_are_checked() {
         "unused effect",
     );
 }
+
+#[test]
+fn search_and_line_processing_do_not_require_panic() {
+    accepts(
+        r#"
+        import std.byteops;
+        import std.fs;
+        import std.glob;
+        import std.lines;
+        import std.regex;
+        fn find(data:bytes,pattern:bytes,start:size)->int64 requires(start<=len(data)) {
+            return byteops.find(data:data, pattern:pattern, start:start);
+        }
+        fn search(pattern:bytes,s:bytes)->bool {
+            let c:regex.Compiled=regex.compile(pattern:pattern,fixed:false,insensitive:false);
+            if !c.ok {return false;}
+            return regex.matches(re:c.re,line:s) || glob.matches(pattern:pattern,path:s)
+                || byteops.contains(data:s,pattern:pattern);
+        }
+        fn read(s:bytes,start:$Index<s>)->lines.Line {
+            return lines.next(data:s,start:start);
+        }
+        fn complete(s:bytes)->bytes {
+            let end:size=lines.complete_prefix(s);
+            return slice(s,0,end);
+        }
+        fn batch(f:borrow fs.File)->lines.Batch effects(io) {
+            return lines.read_batch(file:borrow f,tail:"",limit:64);
+        }
+        fn until(f:borrow fs.File)->lines.Batch effects(io) {
+            return lines.read_batch_until(file:borrow f,tail:"",limit:64,stop:0);
+        }
+    "#,
+    );
+    for src in [
+        "import std.lines; fn f(s:bytes,n:size)->lines.Line{return lines.next(data:s,start:n);}",
+        "import std.byteops; fn f(s:bytes,n:size)->int64{return byteops.find(data:s,pattern:s,start:n);}",
+    ] {
+        rejects(src, "missing effect 'panic' in 'f'");
+    }
+}

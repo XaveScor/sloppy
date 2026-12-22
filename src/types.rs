@@ -51,12 +51,13 @@ impl Type {
     pub const SIZE: Self = IntKind::Size.ty();
 
     pub fn numeric(&self) -> bool {
-        matches!(self, Self::Number(..))
+        matches!(self, Self::Number(..) | Self::Index(..))
     }
 
     pub fn base(&self) -> Self {
         match self {
             Self::Number(kind, _) => kind.ty(),
+            Self::Index(..) => Self::SIZE,
             _ => self.clone(),
         }
     }
@@ -64,9 +65,44 @@ impl Type {
     pub fn string(&self) -> bool {
         matches!(self, Self::Str | Self::Bytes)
     }
+
+    pub fn indexable(&self) -> bool {
+        self.string() || matches!(self, Self::List(_))
+    }
+
+    pub fn index_source(&self) -> Option<&str> {
+        match self {
+            Self::Index(_, collection) => Some(collection),
+            _ => None,
+        }
+    }
+
+    pub fn validate_index<'a>(
+        &self,
+        pos: &Pos,
+        mut bindings: impl Iterator<Item = (&'a str, &'a Type)>,
+    ) -> Result<()> {
+        if let Some(name) = self.index_source() {
+            match bindings.find(|(n, _)| *n == name) {
+                None => return Err(pos.error(format!("unknown collection '{name}' in {self}"))),
+                Some((_, ty)) if !ty.indexable() => {
+                    return Err(pos.error(format!("{self} requires a list, bytes or str, got {ty}")))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // Only the numeric envelope is invariant. Relations with a particular
+    // collection belong in Facts and can expire when that collection changes.
     pub fn bounds(&self) -> Option<Interval> {
         match self {
             Self::Number(kind, bounds) => Some(bounds.unwrap_or_else(|| kind.bounds())),
+            Self::Index(..) => Some(Interval {
+                lo: 0,
+                hi: IntKind::Size.bounds().hi - 1,
+            }),
             _ => None,
         }
     }
@@ -74,6 +110,7 @@ impl Type {
     pub fn rust(&self) -> String {
         match self {
             Self::Number(kind, _) => kind.rust().into(),
+            Self::Index(..) => IntKind::Size.rust().into(),
             Self::Bool => "bool".into(),
             Self::Void => "()".into(),
             Self::Buffer => "Buffer".into(),
@@ -172,6 +209,7 @@ impl Types {
     pub fn collect(program: &Program) -> Result<Self> {
         let mut types = Self::prelude();
         for n in &program.nominal {
+            n.base.validate_index(&n.pos, std::iter::empty())?;
             if !n.base.numeric() && !n.base.string() && n.base != Type::Bool {
                 return Err(n.pos.error("nominal types require a primitive base"));
             }
@@ -216,6 +254,7 @@ impl Types {
         for r in &program.records {
             let mut has_resource = false;
             for (index, field) in r.fields.iter().enumerate() {
+                field.ty.validate_index(&field.pos, std::iter::empty())?;
                 types.validate(&field.pos, &field.ty)?;
                 if types.resource(&field.ty) {
                     if has_resource || !r.split.is_some_and(|split| index < split) {
@@ -270,6 +309,7 @@ impl Types {
                 }
             }
             let mut params = BTreeSet::new();
+            let bindings = || f.params.iter().map(|p| (p.name.as_str(), &p.ty));
             for p in &f.params {
                 if !params.insert(&p.name) {
                     return Err(p.pos.error(format!("duplicate binding '{}'", p.name)));
@@ -278,9 +318,11 @@ impl Types {
                     return Err(p.pos.issue("E0501", "result is reserved in postconditions"));
                 }
                 types.validate(&p.pos, &p.ty)?;
+                p.ty.validate_index(&p.pos, bindings())?;
             }
             if f.result != Type::Void {
                 types.validate(&f.pos, &f.result)?;
+                f.result.validate_index(&f.pos, bindings())?;
             }
             if f.name == "main" && (!f.params.is_empty() || !f.result.numeric()) {
                 return Err(f.pos.error("expected fn main() with an integer result"));
@@ -349,6 +391,9 @@ impl Types {
 
     pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
         match ty {
+            Type::List(inner) if inner.index_source().is_some() => {
+                Err(pos.error("collection-dependent indices cannot be list elements"))
+            }
             Type::Borrow(inner) if !self.resource(inner) => {
                 Err(pos.issue("E0704", "only resources can be borrowed"))
             }

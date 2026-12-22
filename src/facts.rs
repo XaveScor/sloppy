@@ -15,6 +15,29 @@ pub enum Key {
 }
 use Key::*;
 
+impl Key {
+    fn depends_on(&self, name: &str) -> bool {
+        match self {
+            Path(p) | Len(p) => p.split('.').next() == Some(name),
+            Offset(k, _) => k.depends_on(name),
+            Num(_) => false,
+        }
+    }
+
+    pub fn last_index(&self) -> Self {
+        match self {
+            Num(n) => Num(n - 1),
+            _ => Offset(Box::new(self.clone()), -1),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct IndexFact {
+    pub kind: IndexKind,
+    pub length: Key,
+}
+
 pub fn path(e: &Expr) -> Option<String> {
     match &e.kind {
         E::Var(n) => Some(n.clone()),
@@ -41,6 +64,12 @@ pub fn length(e: &Expr) -> Option<Key> {
 
 pub fn key(e: &Expr) -> Option<Key> {
     match &e.kind {
+        // Substitution in a postcondition can expose a freshly constructed
+        // record. Only reuse fields whose initializer itself has a stable key.
+        E::Field(base, name) => match &base.kind {
+            E::New(_, _, fields) => key(&fields.iter().find(|(n, _)| n == name)?.1),
+            _ => path(e).map(Path),
+        },
         E::Int(n) | E::Constant(_, n) => Some(Num(*n)),
         E::Bool(b) => Some(Num(*b as i128)),
         E::Byte(b) => Some(Num(*b as i128)),
@@ -107,15 +136,30 @@ impl Facts {
     }
 
     pub fn forget(&mut self, name: &str) {
-        fn depends(k: &Key, name: &str) -> bool {
-            match k {
-                Path(p) | Len(p) => p.split('.').next() == Some(name),
-                Offset(k, _) => depends(k, name),
-                Num(_) => false,
-            }
-        }
         self.0
-            .retain(|(a, _, b)| !depends(a, name) && !depends(b, name));
+            .retain(|(a, _, b)| !a.depends_on(name) && !b.depends_on(name));
+    }
+
+    // Appending preserves existing indices, but invalidates the old last
+    // index's equality with len(xs) - 1. The previous end is now in bounds.
+    pub fn append(&mut self, target: &Expr) {
+        let E::Var(name) = &target.kind else {
+            return self.write(target);
+        };
+        let len = Len(name.clone());
+        let kept: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(a, op, b)| {
+                *b == len && matches!(op.as_str(), "<" | "<=" | "==") && !a.depends_on(name)
+            })
+            .map(|(a, _, _)| a.clone())
+            .collect();
+        self.forget(name);
+        self.add(Num(0), "<", len.clone());
+        for k in kept {
+            self.add(k, "<", len.clone());
+        }
     }
 
     pub fn write(&mut self, target: &Expr) {
@@ -172,6 +216,47 @@ impl Facts {
         }
     }
 
+    // Install the relation only when the value was checked. Reading its
+    // declared type again must not revive it after a collection replacement.
+    pub fn add_index(&mut self, name: &str, index: Option<IndexFact>) {
+        if let Some(IndexFact { kind, length }) = index {
+            let key = Path(name.into());
+            self.add(key.clone(), "<", length.clone());
+            let end = Offset(Box::new(key.clone()), 1);
+            if kind == IndexKind::LastIndex {
+                self.add(key, "==", length.last_index());
+                self.add(end, "==", length);
+            } else {
+                self.add(end, "<=", length);
+            }
+        }
+    }
+
+    pub fn index_fact(&self, key: &Key, source: &str) -> Option<IndexFact> {
+        let length = Len(source.into());
+        if !self.has(key, "<", &length) {
+            return None;
+        }
+        let kind = if self.has(key, "==", &length.last_index()) {
+            IndexKind::LastIndex
+        } else {
+            IndexKind::Index
+        };
+        Some(IndexFact { kind, length })
+    }
+
+    pub fn declare_index(&mut self, name: &str, ty: &Type) {
+        if let Type::Index(kind, source) = ty {
+            self.add_index(
+                name,
+                Some(IndexFact {
+                    kind: *kind,
+                    length: Len(source.clone()),
+                }),
+            );
+        }
+    }
+
     pub fn restrict(&mut self, name: &str, range: Interval) {
         self.add(Path(name.into()), ">=", Num(range.lo));
         self.add(Path(name.into()), "<=", Num(range.hi));
@@ -179,6 +264,16 @@ impl Facts {
 
     pub fn bind(&mut self, name: &str, ty: &Type, value: &Expr) {
         self.declare(name, ty);
+        // A failed search returns -1, which is also strictly below the
+        // length. The caller still has to prove nonnegativity before indexing.
+        if let E::Call(n, args) = &value.kind {
+            if n == "find_byte" {
+                self.add(Path(name.into()), ">=", Num(-1));
+                if let Some(len) = length(&args[0].value) {
+                    self.add(Path(name.into()), "<", len);
+                }
+            }
+        }
         // Moving a result preserves the branch proof under its new name.
         if let E::Move(place) = &value.kind {
             if let E::Var(old) = &place.kind {
@@ -244,6 +339,17 @@ impl Facts {
     pub fn proves(&self, a: &Key, op: &str, b: &Key) -> bool {
         if let Offset(base, delta) = a {
             if *delta < 0 && matches!(op, "<" | "<=") && self.proves(base, "<=", b) {
+                return true;
+            }
+            if *delta == 1 && op == "<=" && self.proves(base, "<", b) {
+                return true;
+            }
+        }
+        if let Offset(base, delta) = b {
+            if *delta > 0 && matches!(op, "<" | "<=") && self.proves(a, "<=", base) {
+                return true;
+            }
+            if *delta == -1 && op == "<=" && self.proves(a, "<", base) {
                 return true;
             }
         }

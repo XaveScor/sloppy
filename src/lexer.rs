@@ -18,6 +18,7 @@ pub struct Token {
 struct Lexer<'a> {
     rest: &'a [u8],
     pos: Pos,
+    index_type: bool,
 }
 
 impl Lexer<'_> {
@@ -100,7 +101,7 @@ impl Lexer<'_> {
             } else if b == b'"' || b == b'\'' {
                 self.literal(b, &pos)?
             } else {
-                if b.is_ascii_alphabetic() || b == b'_' {
+                if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') {
                     while self
                         .rest
                         .first()
@@ -108,6 +109,13 @@ impl Lexer<'_> {
                     {
                         self.take();
                     }
+                    if b == b'$' {
+                        self.index_type = true;
+                    }
+                } else if b == b'>' && self.index_type {
+                    // In `i: $Index<xs>=0`, the closing angle and assignment
+                    // are separate tokens, not a comparison.
+                    self.index_type = false;
                 } else if b.is_ascii_digit() {
                     while self.rest.first().is_some_and(u8::is_ascii_digit) {
                         self.take();
@@ -149,6 +157,7 @@ impl Lexer<'_> {
 pub fn lex(file: &str, source: &str) -> Result<Vec<Token>> {
     let mut lexer = Lexer {
         rest: source.as_bytes(),
+        index_type: false,
         pos: Pos {
             file: file.into(),
             line: 1,
@@ -170,6 +179,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>> {
 pub fn spellings<'a>(file: &str, source: &'a str) -> Result<Vec<&'a str>> {
     let mut lexer = Lexer {
         rest: source.as_bytes(),
+        index_type: false,
         pos: Pos {
             file: file.into(),
             line: 1,

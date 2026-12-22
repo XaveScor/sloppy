@@ -44,6 +44,8 @@ fn accepts(src: &str) {
 
 #[path = "check_tests/effects.rs"]
 mod effects;
+#[path = "check_tests/indices.rs"]
+mod indices;
 #[path = "check_tests/ranges.rs"]
 mod ranges;
 

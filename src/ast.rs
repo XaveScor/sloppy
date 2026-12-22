@@ -29,9 +29,16 @@ impl Pos {
 
 pub type Result<T> = std::result::Result<T, Errors>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IndexKind {
+    Index,
+    LastIndex,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Type {
     Number(IntKind, Option<Interval>),
+    Index(IndexKind, String),
     Bytes,
     Bool,
     Str,
@@ -53,6 +60,8 @@ impl fmt::Display for Type {
                 }
                 Ok(())
             }
+            Self::Index(IndexKind::Index, name) => write!(f, "$Index<{name}>"),
+            Self::Index(IndexKind::LastIndex, name) => write!(f, "$LastIndex<{name}>"),
             Self::Bytes => write!(f, "bytes"),
             Self::Bool => write!(f, "bool"),
             Self::Str => write!(f, "str"),

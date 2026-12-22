@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::facts::{self, key, length, number, Facts, Key};
+use crate::facts::{self, key, length, number, Facts, IndexFact, Key};
 use crate::integer::{IntKind, Interval};
 use crate::types::{rust_id, Types};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +14,8 @@ struct Value {
     code: String,
     ty: Type,
     range: Option<Interval>,
+    // Keep a returned index tied to the actual collection in the caller.
+    index: Option<IndexFact>,
 }
 
 impl Value {
@@ -21,12 +23,24 @@ impl Value {
         Self {
             code,
             range: ty.bounds(),
+            index: None,
             ty,
         }
     }
 
     fn bounds(&self) -> Interval {
         self.range.expect("integer value")
+    }
+
+    fn bound(&self, expr: &Expr) -> Bound {
+        Bound {
+            key: key(expr).or_else(|| {
+                let index = self.index.as_ref()?;
+                (index.kind == IndexKind::LastIndex).then(|| index.length.last_index())
+            }),
+            range: self.bounds(),
+            index: self.index.clone(),
+        }
     }
 
     fn expect_base(&self, pos: &Pos, ty: &Type) -> Result<()> {
@@ -43,6 +57,20 @@ impl Value {
 struct Bound {
     key: Option<Key>,
     range: Interval,
+    index: Option<IndexFact>,
+}
+
+impl Bound {
+    fn indices(&self, kind: IndexKind) -> Interval {
+        let lo = match kind {
+            IndexKind::Index => 0,
+            IndexKind::LastIndex => (self.range.lo - 1).max(0),
+        };
+        Interval {
+            lo,
+            hi: self.range.hi - 1,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -111,14 +139,54 @@ impl Checker<'_> {
 
     fn typed(&mut self, env: &Env, expr: &Expr, ty: &Type) -> Result<Value> {
         let value = self.expr(env, expr, Some(ty))?;
-        self.fit(&expr.pos, value, ty)
+        self.fit(expr, value, ty, None)
     }
 
     // Every destination, including list elements and function arguments, uses
     // the same check. Only an explicit conversion can change the integer kind.
-    fn fit(&mut self, pos: &Pos, mut value: Value, ty: &Type) -> Result<Value> {
+    fn fit(
+        &mut self,
+        expr: &Expr,
+        mut value: Value,
+        ty: &Type,
+        len_arg: Option<(&Expr, usize)>,
+    ) -> Result<Value> {
+        let pos = &expr.pos;
         value.expect_base(pos, ty)?;
-        if let Some(bounds) = ty.bounds() {
+        if let Type::Index(kind, name) = ty {
+            let (len_key, source) = match len_arg {
+                Some((actual, j)) => (length(actual), format!("arg_{j}")),
+                None => (Some(Key::Len(name.clone())), format!("v_{name}")),
+            };
+            let limit = self.length_bound(len_key);
+            let proof = self.prove_index(*kind, &value.bound(expr), &limit);
+            let allowed = limit.indices(*kind);
+            let Some(valid) = value
+                .bounds()
+                .intersect(allowed)
+                .filter(|_| proof != Some(false))
+            else {
+                return Err(pos.issue("E0101", format!("integer out of range for {ty}")));
+            };
+            if proof.is_none() {
+                self.effect(pos, "panic");
+                let lo = if *kind == IndexKind::LastIndex {
+                    "end"
+                } else {
+                    "0"
+                };
+                value.code = format!(
+                    "{{ let end = {source}.len() as i128 - 1; bounded({}, {lo}, end, {:?}) }}",
+                    value.code,
+                    pos.to_string()
+                );
+            }
+            value.range = Some(valid);
+            value.index = limit.key.map(|length| IndexFact {
+                kind: *kind,
+                length,
+            });
+        } else if let Some(bounds) = ty.bounds() {
             self.restrict(pos, &mut value, bounds)?;
         }
         value.ty = ty.clone();
@@ -160,32 +228,55 @@ impl Checker<'_> {
             v.code,
             expr.pos.site("index out of bounds")
         );
-        Ok((
-            code,
-            Bound {
-                key: key(expr),
-                range,
-            },
-        ))
+        Ok((code, v.bound(expr)))
     }
 
-    fn length_bound(&self, base: &Expr) -> Bound {
-        let key = length(base);
+    fn length_bound(&self, key: Option<Key>) -> Bound {
         let range = key
             .as_ref()
             .map_or_else(|| IntKind::Size.bounds(), |k| self.facts.bounds(k));
-        Bound { key, range }
+        Bound {
+            key,
+            range,
+            index: None,
+        }
+    }
+
+    fn compare_bounds(&self, a: &Bound, op: &str, b: &Bound) -> Option<bool> {
+        let fits = |x, y| if op == "<" { x < y } else { x <= y };
+        if fits(a.range.hi, b.range.lo) {
+            return Some(true);
+        }
+        if !fits(a.range.lo, b.range.hi) {
+            return Some(false);
+        }
+        if let (Some(index), Some(limit)) = (&a.index, &b.key) {
+            if self.facts.proves(&index.length, "<=", limit) {
+                return Some(true);
+            }
+        }
+        self.facts.compare(a.key.clone(), op, b.key.clone())
+    }
+
+    fn prove_index(&self, kind: IndexKind, value: &Bound, length: &Bound) -> Option<bool> {
+        let within = self.compare_bounds(value, "<", length);
+        if kind == IndexKind::Index || within == Some(false) {
+            return within;
+        }
+        // Only an exact length fixes the last index. A length in 0..1
+        // does not prove that zero is valid.
+        if length.range.lo == length.range.hi && value.range.lo == value.range.hi {
+            return Some(value.range.lo == length.range.hi - 1);
+        }
+        self.facts.compare(
+            value.key.clone(),
+            "==",
+            length.key.as_ref().map(Key::last_index),
+        )
     }
 
     fn require_bound(&mut self, pos: &Pos, a: &Bound, op: &str, b: &Bound) -> Result<()> {
-        let fits = |x, y| if op == "<" { x < y } else { x <= y };
-        if fits(a.range.hi, b.range.lo) {
-            return Ok(());
-        }
-        if !fits(a.range.lo, b.range.hi) {
-            return Err(pos.issue("E0101", "index out of bounds"));
-        }
-        match self.facts.compare(a.key.clone(), op, b.key.clone()) {
+        match self.compare_bounds(a, op, b) {
             Some(false) => Err(pos.issue("E0101", "index out of bounds")),
             None => {
                 self.effect(pos, "panic");
@@ -197,7 +288,7 @@ impl Checker<'_> {
 
     fn index(&mut self, env: &Env, pos: &Pos, base: &Expr, idx: &Expr) -> Result<String> {
         let (code, i) = self.index_value(env, idx)?;
-        self.require_bound(pos, &i, "<", &self.length_bound(base))?;
+        self.require_bound(pos, &i, "<", &self.length_bound(length(base)))?;
         Ok(code)
     }
 
@@ -464,7 +555,7 @@ impl Checker<'_> {
             }
             E::Unary(_, arg) => {
                 let v = self.expr(env, arg, expected)?;
-                let Number(kind, _) = v.ty else {
+                let Number(kind, _) = v.ty.base() else {
                     return Err(pos.error("negation requires a signed integer"));
                 };
                 let min = kind.bounds().lo;
@@ -485,6 +576,7 @@ impl Checker<'_> {
                         pos.site("integer overflow")
                     ),
                     ty: kind.ty(),
+                    index: None,
                     range: Some(Interval {
                         lo: -hi,
                         hi: -lo.max(min + 1),
@@ -534,7 +626,7 @@ impl Checker<'_> {
                         }
                         let mut b = b;
                         if matches!(op.as_str(), "<<" | ">>") {
-                            let Type::Number(kind, _) = a.ty else {
+                            let Type::Number(kind, _) = a.ty.base() else {
                                 unreachable!()
                             };
                             let width = (kind.bounds().hi - kind.bounds().lo + 1).ilog2();
@@ -579,6 +671,14 @@ impl Checker<'_> {
             if let Key::Path(path) = &k {
                 if matches!(expr.kind, E::Var(_) | E::Field(..)) {
                     self.facts.declare(path, &value.ty);
+                    // Loop analysis forgets mutable indices. Every write was
+                    // checked, so an immutable source still justifies the type.
+                    if let Type::Index(_, source) = &value.ty {
+                        if !lookup(env, pos, source)?.mutable {
+                            self.facts.declare_index(path, &value.ty);
+                        }
+                        value.index = self.facts.index_fact(&k, source);
+                    }
                 }
             }
             if let Some(valid) = bounds.intersect(self.facts.bounds(&k)) {
@@ -589,7 +689,7 @@ impl Checker<'_> {
     }
 
     fn arithmetic(&mut self, pos: &Pos, op: &str, rhs: &Expr, a: Value, b: Value) -> Result<Value> {
-        let Type::Number(kind, _) = a.ty else {
+        let Type::Number(kind, _) = a.ty.base() else {
             unreachable!()
         };
         let division = matches!(op, "/" | "%");
@@ -620,6 +720,7 @@ impl Checker<'_> {
             code,
             ty: kind.ty(),
             range: Some(range),
+            index: None,
         })
     }
 
@@ -722,7 +823,7 @@ impl Checker<'_> {
             })?;
             let base = &args[0].value;
             let v = self.expr(env, base, None)?;
-            if name == "len" && (v.ty.string() || matches!(v.ty, List(_))) {
+            if name == "len" && v.ty.indexable() {
                 return Ok(Value::new(
                     format!("(({}).len() as i64)", v.code),
                     Type::SIZE,
@@ -742,7 +843,7 @@ impl Checker<'_> {
                     let (a, lo) = self.index_value(env, start)?;
                     let (b, hi) = self.index_value(env, end)?;
                     self.require_bound(pos, &lo, "<=", &hi)?;
-                    self.require_bound(pos, &hi, "<=", &self.length_bound(base))?;
+                    self.require_bound(pos, &hi, "<=", &self.length_bound(length(base)))?;
                     Value::new(format!("f_slice({}, {a}, {b}, {site:?})", v.code), Bytes)
                 }
                 "find_byte" | "contains_byte" => {
@@ -752,7 +853,7 @@ impl Checker<'_> {
                     } else {
                         let start = &args[2].value;
                         let (i, bound) = self.index_value(env, start)?;
-                        self.require_bound(pos, &bound, "<=", &self.length_bound(base))?;
+                        self.require_bound(pos, &bound, "<=", &self.length_bound(length(base)))?;
                         Value::new(
                             format!("f_find_byte({}, {byte}, {i}, {site:?})", v.code),
                             Type::INT64,
@@ -768,13 +869,21 @@ impl Checker<'_> {
             .get(name)
             .ok_or_else(|| pos.error(format!("unknown function '{name}'")))?;
         let order = argument_order(pos, name, args, sig)?;
+        // Resolve the collection through the formal parameter, even if a
+        // different local has the same name in the caller.
+        let len_arg = |name: &str| {
+            let i = sig.labels.iter().position(|n| n == name).unwrap();
+            let j = order[i];
+            (&args[j].value, j)
+        };
         let mut values = Vec::new();
         let mut bindings = BTreeMap::new();
         let mut arguments = Facts::default();
         let mut temporaries = vec![String::new(); args.len()];
+        let mut range_checks = String::new();
         for (i, &j) in order.iter().enumerate() {
             let e = &args[j].value;
-            let v = if matches!(sig.params[i], Borrow(_)) {
+            let mut v = if matches!(sig.params[i], Borrow(_)) {
                 let E::Borrow(place) = &e.kind else {
                     return Err(e.pos.issue("E0704", "expected an explicit borrow argument"));
                 };
@@ -782,18 +891,33 @@ impl Checker<'_> {
             } else {
                 self.expr(env, e, Some(&sig.params[i]))?
             };
-            let v = self.fit(&e.pos, v, &sig.params[i])?;
-            if args.len() > 1 {
-                temporaries[j] = format!("let arg_{j} = {};", v.code);
-                values.push(format!("arg_{j}"));
+            let param = &sig.params[i];
+            if let Some(source) = param.index_source() {
+                // Both arguments must be evaluated exactly once, in source
+                // order, before checking the length and moving the collection.
+                let temp = format!("arg_{j}");
+                temporaries[j] = format!("let {temp} = {};", v.code);
+                v.code = temp.clone();
+                v = self.fit(e, v, param, Some(len_arg(source)))?;
+                if v.code != temp {
+                    write!(range_checks, "{};", v.code).unwrap();
+                }
+                values.push(temp);
             } else {
-                values.push(v.code);
+                v = self.fit(e, v, param, None)?;
+                if args.len() > 1 {
+                    temporaries[j] = format!("let arg_{j} = {};", v.code);
+                    values.push(format!("arg_{j}"));
+                } else {
+                    values.push(v.code);
+                }
             }
             if let Some(label) = sig.labels.get(i) {
                 bindings.insert(label.clone(), e);
                 if !sig.requires.is_empty() {
                     if let Some(range) = v.range {
                         arguments.restrict(label, range);
+                        arguments.declare_index(label, param);
                     }
                 }
             }
@@ -834,9 +958,22 @@ impl Checker<'_> {
             format!("{}({})", rust_id("f", name), values.join(", "))
         };
         if args.len() > 1 {
-            code = format!("{{ {} {code} }}", temporaries.join(" "));
+            code = format!("{{ {} {range_checks} {code} }}", temporaries.join(" "));
         }
-        Ok(Value::new(code, sig.result.clone()))
+        let mut result = Value::new(code, sig.result.clone());
+        if let Type::Index(kind, source) = &sig.result {
+            let limit = self.length_bound(length(len_arg(source).0));
+            let range = limit.indices(*kind);
+            if range.hi < range.lo {
+                return Err(pos.issue("E0101", format!("empty return range for {}", sig.result)));
+            }
+            result.range = Some(range);
+            result.index = limit.key.map(|length| IndexFact {
+                kind: *kind,
+                length,
+            });
+        }
+        Ok(result)
     }
 
     fn bind_facts(&mut self, name: &str, ty: &Type, e: &Expr) -> Result<()> {
@@ -912,9 +1049,16 @@ impl Checker<'_> {
             ty = *item;
         }
         let v = self.typed(env, rhs, &ty)?;
-        self.facts.write(lhs);
+        if push {
+            self.facts.append(lhs);
+        } else {
+            self.facts.write(lhs);
+        }
         self.facts.declare(name, &local.ty);
         if !push {
+            if projections.is_empty() {
+                self.facts.add_index(name, v.index);
+            }
             if let (Some(bounds), Some(path)) = (v.range, facts::path(lhs)) {
                 self.facts.restrict(&path, bounds);
             }
@@ -948,6 +1092,7 @@ impl Checker<'_> {
         if let Some((e, v)) = value {
             define(&mut params, &e.pos, "result", self.f.result.clone(), false)?;
             self.facts.bind("result", &self.f.result, e);
+            self.facts.add_index("result", v.index.clone());
             if let Some(range) = v.range {
                 self.facts.restrict("result", range);
             }
@@ -994,6 +1139,7 @@ impl Checker<'_> {
             match &stmt.kind {
                 S::Bind(mutable, name, ty, init) => {
                     self.types.validate(pos, ty)?;
+                    ty.validate_index(pos, env.iter().map(|l| (l.name.as_str(), &l.ty)))?;
                     if *mutable && self.types.is_linear(ty) {
                         return Err(pos.issue("E0705", "linear bindings require let"));
                     }
@@ -1006,6 +1152,7 @@ impl Checker<'_> {
                     let value = self.typed(env, init, ty)?;
                     define(env, pos, name, ty.clone(), *mutable)?;
                     self.bind_facts(name, ty, init)?;
+                    self.facts.add_index(name, value.index);
                     if self.types.is_result(ty) && self.types.is_linear(ty) {
                         let ok = Key::Path(format!("{name}.ok"));
                         if let E::New(_, Some(success), _) = init.kind {
@@ -1094,6 +1241,13 @@ impl Checker<'_> {
                     writeln!(code, "if ({condition}) {yes} else {no}").unwrap();
                 }
                 S::While(cond, body) => {
+                    fn exits_early(block: &Block) -> bool {
+                        block.iter().any(|stmt| match &stmt.kind {
+                            S::Break => true,
+                            S::If(_, yes, no) => exits_early(yes) || exits_early(no),
+                            _ => false, // A nested loop owns its own breaks.
+                        })
+                    }
                     if self.facts.truth(cond) == Some(false) {
                         return Err(cond
                             .pos
@@ -1103,9 +1257,12 @@ impl Checker<'_> {
                     let condition = self.condition(env, cond)?;
                     let after = self.facts.clone();
                     self.facts.assume(cond, true);
-                    let (body, _) = self.block(env, body, true)?;
+                    let (body_code, _) = self.block(env, body, true)?;
                     self.facts = after;
-                    writeln!(code, "while ({condition}) {body}").unwrap();
+                    if !exits_early(body) {
+                        self.facts.assume(cond, false);
+                    }
+                    writeln!(code, "while ({condition}) {body_code}").unwrap();
                 }
                 S::For(index, item, start, end, body) => {
                     if !self.f.ensures.is_empty()
@@ -1207,6 +1364,7 @@ impl Checker<'_> {
         for p in &f.params {
             define(&mut env, &p.pos, &p.name, p.ty.clone(), false)?;
             self.facts.declare(&p.name, &p.ty);
+            self.facts.declare_index(&p.name, &p.ty);
             if self.types.is_linear(&p.ty) {
                 code.push_str("mut ");
             }

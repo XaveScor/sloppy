@@ -412,3 +412,80 @@ mod srg;
 
 #[path = "cli/library.rs"]
 mod library;
+
+#[test]
+fn collection_indices_preserve_argument_order_and_check_dynamic_bounds() {
+    let p = Project::new();
+    p.put(
+        "indices.sloppy",
+        r#"module indices;
+pub fn at(data:bytes,i:$Index<data>)->byte {return data[i];}
+pub fn last(i:$LastIndex<data>,data:bytes)->byte {return data[i];}
+pub fn end(data:bytes)->$LastIndex<data> requires(len(data)>0){return len(data)-1;}"#,
+    );
+    let out = p.cmd(&["fmt", "indices.sloppy"]);
+    assert!(out.status.success(), "{out:?}");
+    let formatted = fs::read_to_string(p.0.join("indices.sloppy")).unwrap();
+    assert!(formatted.contains("i: $Index<data>"), "{formatted}");
+    assert!(formatted.contains("-> $LastIndex<data>"), "{formatted}");
+    assert!(p
+        .cmd(&["fmt", "--check", "indices.sloppy"])
+        .status
+        .success());
+    p.put(
+        "app.sloppy",
+        r#"import indices;
+import std.io;
+fn value()->size effects(io,panic){ io.print("I"); return 1; }
+fn data()->bytes effects(io,panic){ io.print("D"); return "xy"; }
+fn main()->uint8 effects(args,io,panic){
+    let xs:[bytes]=args();
+    if len(xs)==0 {
+        if indices.last(i:value(),data:data())!='y' {return 1;}
+        if indices.at(data:data(),i:value())!='y' {return 2;}
+        let s:bytes="abc";
+        let n:$LastIndex<s>=indices.end(s);
+        if indices.at(i:n,data:s)!='c' {return 3;}
+        return 0;
+    }
+    let s:bytes=xs[0];
+    if len(xs)==1 {return uint8(indices.last(data:s,i:0));}
+    if len(xs)==2 {return uint8(indices.at(i:1,data:s));}
+    let n:$LastIndex<s>=1;
+    return uint8(s[n]);
+}"#,
+    );
+    let out = p.cmd(&["inspect", "app.sloppy"]);
+    assert!(out.status.success(), "{out:?}");
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(json.contains(r#""type":"$Index<data>""#), "{json}");
+    assert!(json.contains(r#""return":"$LastIndex<data>""#), "{json}");
+    let out = p.cmd(&["build", "app.sloppy", "-o", "program"]);
+    assert!(out.status.success(), "{out:?}");
+    let program = p.0.join("program");
+    let out = Command::new(&program).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"IDDI");
+    for (args, expected) in [
+        (vec!["a"], Some(97)),
+        (vec![""], None),
+        (vec!["ab"], None),
+        (vec!["a", "x"], None),
+        (vec!["ab", "x"], Some(98)),
+        (vec!["abc", "x", "y"], None),
+        (vec!["ab", "x", "y"], Some(98)),
+    ] {
+        let out = Command::new(&program).args(&args).output().unwrap();
+        if let Some(code) = expected {
+            assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success()
+                    && err.contains("app.sloppy:")
+                    && err.contains("integer out of range"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+}
