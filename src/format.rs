@@ -73,7 +73,6 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
     let mut prev = "";
     let mut prefix = false;
     let mut decl = false;
-    let mut result = false;
     let mut contract = false;
     let mut index_type = false;
     let mut new = false;
@@ -93,6 +92,9 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                 }) && !matches!(
                     prev,
                     "return"
+                        | "throw"
+                        | "try"
+                        | "catch"
                         | "in"
                         | "if"
                         | "while"
@@ -141,8 +143,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                 }
             }
             "(" | "[" => {
-                let adjacent =
-                    expr_end || prev == "effects" || prev == "requires" || prev == "ensures";
+                let adjacent = expr_end || prev == "requires" || prev == "ensures";
                 p.add(t, space && !adjacent);
                 let wrap = widths[i] > 88
                     && parts[i + 1..]
@@ -173,10 +174,9 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                                 next,
                                 ";" | "." | "," | ")" | "]" | "[" | "+" | "-" | "==" | "!="
                             ))
-                    && next != "else"
+                    && !matches!(next, "else" | "catch")
                 {
                     if groups.is_empty() {
-                        result = false;
                         p.gap();
                     } else {
                         p.flush();
@@ -200,9 +200,6 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                 }
             }
             _ => {
-                if t == "result" && groups.is_empty() && matches!(prev, "" | "pub" | "}" | ";") {
-                    result = true;
-                }
                 if matches!(t, "requires" | "ensures") && groups.is_empty() {
                     p.flush();
                     if !contract {
@@ -210,14 +207,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                         contract = true;
                     }
                 }
-                if t == "struct"
-                    || t == "resource"
-                    || (result
-                        && matches!(t, "success" | "failure")
-                        && next == "{"
-                        && !new
-                        && groups.last() == Some(&Group::Block))
-                {
+                if matches!(t, "struct" | "resource") {
                     decl = true;
                 }
                 if t == "new" {

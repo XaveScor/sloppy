@@ -8,38 +8,36 @@ fn cursor_moves_reborrows_chunks_and_eof() {
     p.put(
         "app.sloppy",
         r#"import std.fs;
-fn main()->uint8 effects(io,panic){
+fn main()->uint8{ try {
     let path:str="input.bin";
-    let opened:fs.OpenFile=fs.open_read(bytes(path));
-    if !opened.ok {panic(opened.error);}
-    let zero:fs.ReadChunk=fs.read_chunk(file: borrow opened.file, limit: 0);
-    assert(!zero.ok && len(zero.error)>0);
-    let first:fs.ReadChunk=fs.read_chunk(file: borrow opened.file, limit: 2);
-    assert(first.ok && !first.eof && first.data==b"\x00\xff");
-    let file:fs.File=move opened.file;
+    let opened:fs.File=fs.open_read(bytes(path));
+    try { panic(fs.read_chunk(file: borrow opened, limit: 0).data); }
+    catch (e:fs.FileError) {assert(len(e.message)>0);}
+    let first:fs.ReadChunk=fs.read_chunk(file: borrow opened, limit: 2);
+    assert(!first.eof && first.data==b"\x00\xff");
+    let file:fs.File=move opened;
     let second:fs.ReadChunk=fs.read_chunk(file: borrow file, limit: 2);
-    assert(second.ok && !second.eof && second.data==b"\x01\x02");
+    assert(!second.eof && second.data==b"\x01\x02");
     let next:fs.File=move file;
-    let tail:fs.Read=fs.read_all(borrow next);
-    assert(tail.ok && tail.data==b"\x03\x04\x05");
-    let again:fs.Read=fs.read_all(borrow next);
-    assert(again.ok && len(again.data)==0);
+    let tail:bytes=fs.read_all(borrow next);
+    assert(tail==b"\x03\x04\x05");
+    let again:bytes=fs.read_all(borrow next);
+    assert(len(again)==0);
     let end:fs.ReadChunk=fs.read_chunk(file: borrow next, limit: 1);
-    assert(end.ok && end.eof && len(end.data)==0);
+    assert(end.eof && len(end.data)==0);
     fs.close(move next);
     assert(first.data==b"\x00\xff");
 
-    let reopened:fs.OpenFile=fs.open_read(bytes(path));
-    assert(reopened.ok);
-    let whole:fs.ReadChunk=fs.read_chunk(file: borrow reopened.file, limit: 9223372036854775807);
-    fs.close(move reopened.file);
-    assert(whole.ok && !whole.eof && len(whole.data)==7);
-    let empty:fs.OpenFile=fs.open_read("empty");
-    assert(empty.ok);
-    let e:fs.ReadChunk=fs.read_chunk(file: borrow empty.file, limit: 8192);
-    assert(e.ok && e.eof && e.data=="");
-    fs.close(move empty.file);
+    let reopened:fs.File=fs.open_read(bytes(path));
+    let whole:fs.ReadChunk=fs.read_chunk(file: borrow reopened, limit: 9223372036854775807);
+    fs.close(move reopened);
+    assert(!whole.eof && len(whole.data)==7);
+    let empty:fs.File=fs.open_read("empty");
+    let e:fs.ReadChunk=fs.read_chunk(file: borrow empty, limit: 8192);
+    assert(e.eof && e.data=="");
+    fs.close(move empty);
     return 0;
+    } catch (e:fs.FileError) {panic(e.message);}
 }"#,
     );
     let out = p.cmd(&["run", "app.sloppy"]);
@@ -55,18 +53,13 @@ fn stream_with_multiple_files_short_final_chunk_and_io_errors() {
     p.put(
         "app.sloppy",
         r#"import std.fs; import std.io;
-fn main()->uint8 effects(io,panic) {
+fn main()->uint8 { try {
     let paths:[bytes]=["missing","blob","exact","bad\0path"];
     for path in paths {
-        let r:fs.OpenFile=fs.open_read(path);
-        if !r.ok {
-            assert(len(r.error)>0 && (path=="missing" || path=="bad\0path"));
-            continue;
-        }
-        let f:fs.File=move r.file;
+        try {
+        let f:fs.File=fs.open_read(path);
         while true {
             let part:fs.ReadChunk=fs.read_chunk(file: borrow f, limit: 4096);
-            if !part.ok {panic(part.error);}
             if part.eof {
                 assert(len(part.data)==0);
                 break;
@@ -75,17 +68,19 @@ fn main()->uint8 effects(io,panic) {
             io.print(part.data);
         }
         fs.close(move f);
+        } catch (e:fs.FileError) {
+            assert(len(e.message)>0 && (path=="missing" || path=="bad\0path"));
+        }
     }
-    let dir:fs.OpenFile=fs.open_read(".");
-    if dir.ok {
-        let chunk:fs.ReadChunk=fs.read_chunk(file: borrow dir.file, limit: 2);
-        assert(!chunk.ok && len(chunk.error)>0);
-        let all:fs.Read=fs.read_all(borrow dir.file);
-        assert(!all.ok && len(all.error)>0);
-        fs.close(move dir.file);
-    } else {
-        assert(len(dir.error)>0);
-    }
+    } catch (e:io.WriteError) { panic(e.message); }
+    try {
+        let dir:fs.File=fs.open_read(".");
+        try { panic(fs.read_chunk(file:borrow dir,limit:2).data); }
+        catch (e:fs.FileError) {assert(len(e.message)>0);}
+        try { panic(fs.read_all(borrow dir)); }
+        catch (e:fs.FileError) {assert(len(e.message)>0);}
+        fs.close(move dir);
+    } catch (e:fs.FileError) {assert(len(e.message)>0);}
     return 0;
 }"#,
     );
@@ -108,15 +103,15 @@ fn byte_paths_are_not_converted_to_utf8() {
     p.put(
         "app.sloppy",
         r#"import std.fs;
-fn main()->uint8 effects(io,panic){
-    let invalid:fs.OpenFile=fs.open_read(b"raw-\xff");
-    assert(!invalid.ok && len(invalid.error)>0);
-    let r:fs.OpenFile=fs.open_read(b"raw-\xef\xbf\xbd");
-    assert(r.ok);
-    let data:fs.Read=fs.read_all(borrow r.file);
-    fs.close(move r.file);
-    assert(data.ok && data.data==b"\x80\x00");
+fn main()->uint8{ try {
+    try { fs.close(fs.open_read(b"raw-\xff")); panic("opened invalid path"); }
+    catch (e:fs.FileError) {assert(len(e.message)>0);}
+    let r:fs.File=fs.open_read(b"raw-\xef\xbf\xbd");
+    let data:bytes=fs.read_all(borrow r);
+    fs.close(move r);
+    assert(data==b"\x80\x00");
     return 0;
+    } catch (e:fs.FileError) {panic(e.message);}
 }"#,
     );
     let out = p.cmd(&["run", "app.sloppy"]);

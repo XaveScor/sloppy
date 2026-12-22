@@ -67,14 +67,16 @@ pub fn key(e: &Expr) -> Option<Key> {
         // Substitution in a postcondition can expose a freshly constructed
         // record. Only reuse fields whose initializer itself has a stable key.
         E::Field(base, name) => match &base.kind {
-            E::New(_, _, fields) => key(&fields.iter().find(|(n, _)| n == name)?.1),
+            E::New(_, fields) => key(&fields.iter().find(|(n, _)| n == name)?.1),
             _ => path(e).map(Path),
         },
         E::Int(n) | E::Constant(_, n) => Some(Num(*n)),
         E::Bool(b) => Some(Num(*b as i128)),
         E::Byte(b) => Some(Num(*b as i128)),
-        E::Call(n, args) if n == "len" && args.len() == 1 => length(&args[0].value),
-        E::Call(n, args) if IntKind::parse(n).is_some() && args.len() == 1 => key(&args[0].value),
+        E::Call(n, args, false) if n == "len" && args.len() == 1 => length(&args[0].value),
+        E::Call(n, args, false) if IntKind::parse(n).is_some() && args.len() == 1 => {
+            key(&args[0].value)
+        }
         E::Unary(op, x) if op == "-" => number(x)?.checked_neg().map(Num),
         E::Binary(op, a, b) => {
             let (base, b) = (key(a)?, number(b)?);
@@ -178,6 +180,12 @@ impl Facts {
                 S::Push(e, _) | S::Assign(e, _) => {
                     self.write(e);
                 }
+                S::Try(body, catches) => {
+                    self.forget_writes(body);
+                    for c in catches {
+                        self.forget_writes(&c.body);
+                    }
+                }
                 S::If(_, yes, no) => {
                     self.forget_writes(yes);
                     self.forget_writes(no);
@@ -266,20 +274,11 @@ impl Facts {
         self.declare(name, ty);
         // A failed search returns -1, which is also strictly below the
         // length. The caller still has to prove nonnegativity before indexing.
-        if let E::Call(n, args) = &value.kind {
+        if let E::Call(n, args, false) = &value.kind {
             if n == "find_byte" {
                 self.add(Path(name.into()), ">=", Num(-1));
                 if let Some(len) = length(&args[0].value) {
                     self.add(Path(name.into()), "<", len);
-                }
-            }
-        }
-        // Moving a result preserves the branch proof under its new name.
-        if let E::Move(place) = &value.kind {
-            if let E::Var(old) = &place.kind {
-                let old_ok = Path(format!("{old}.ok"));
-                if let Some(ok) = self.compare(Some(old_ok), "==", Some(Num(1))) {
-                    self.add(Path(format!("{name}.ok")), "==", Num(ok as i128));
                 }
             }
         }
@@ -449,7 +448,7 @@ pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
             **a = substitute(a, values)?;
             **b = substitute(b, values)?;
         }
-        E::Call(n, args) if n == "len" && args.len() == 1 => {
+        E::Call(n, args, false) if n == "len" && args.len() == 1 => {
             args[0].value = substitute(&args[0].value, values)?;
         }
         E::Int(_) | E::Constant(..) | E::Byte(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) => {}

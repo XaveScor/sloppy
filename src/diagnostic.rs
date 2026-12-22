@@ -48,19 +48,12 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
             &["Use each parameter name exactly once for calls with multiple arguments."],
         ),
         "E0201" => (
-            "An operation or callee requires an undeclared effect.",
-            &[
-                "Check the call chain and prove bounds where applicable.",
-                "Declare the effect if it is intended.",
-            ],
+            "A checked exception is not handled explicitly.",
+            &["Catch the exception or use try at the call and declare the type in throws."],
         ),
         "E0202" => (
-            "The declared effect set is not exact.",
-            &["Remove unknown, duplicate or unused effects and omit empty clauses."],
-        ),
-        "E0301" => (
-            "The selected result branch is not established.",
-            &["Check .ok on the same immutable binding, or forward the result."],
+            "The exception declaration or handler is invalid.",
+            &["Use distinct struct types and remove unused throws, redundant try or unreachable handlers."],
         ),
         "E0401" => (
             "A binding or write has no observable use.",
@@ -84,11 +77,11 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
         ),
         "E0702" => (
             "A normal exit can leave a resource without an owner.",
-            &["Check the result and close or transfer the resource on every normal path."],
+            &["Close or transfer the resource on every normal path."],
         ),
         "E0703" => (
             "Linear values cannot be copied and ordinary values cannot be moved.",
-            &["Use move on a linear binding or its resource field, or borrow a resource for one call."],
+            &["Use move on a linear binding or borrow a resource for one call."],
         ),
         "E0704" => (
             "A resource loan must be exclusive and end with the call.",
@@ -96,7 +89,7 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
         ),
         "E0705" => (
             "This storage location cannot own a linear value.",
-            &["Use let or a single resource field in the success branch of a result."],
+            &["Use let for an owned resource and pass it directly."],
         ),
         "E0706" => (
             "Continuing branches disagree about resource ownership.",
@@ -108,7 +101,7 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
         ),
         "E0801" => (
             "External functions require a trusted system module and a supported C ABI.",
-            &["Declare a private external function with explicit effects in the configured standard library."],
+            &["Declare a private external function in the configured standard library."],
         ),
         _ => return None,
     })

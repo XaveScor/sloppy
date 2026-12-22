@@ -1,11 +1,10 @@
-test resource_types_are_nominal_linear_and_not_specific_to_files effects(io, panic) {
+test resource_types_are_nominal_linear_and_not_specific_to_files {
     check.accepts(
         check.source(
             [
                 "resource Ticket {number:uint16}",
-                "result Issue {success{ticket:Ticket} failure{reason:str}}",
                 "fn number(t:borrow Ticket)->uint16{return t.number;}",
-                "fn issue()->Issue{return new Issue.success{ticket:new Ticket{number:12}};}",
+                "fn issue()->Ticket{return new Ticket{number:12};}",
                 "fn redeem(t:Ticket)->uint16{",
                 "    let id:uint16=number(borrow t);",
                 "    release(move t);",
@@ -28,22 +27,18 @@ test resource_types_are_nominal_linear_and_not_specific_to_files effects(io, pan
     invalid_resource(src: "fn f(x:borrow A)->void{release(borrow x);}", message: "E0704");
 }
 
-test cleanup_is_checked_and_contributes_effects_to_release effects(io, panic) {
-    let src: bytes = "resource R cleanup finish {id:uint8} fn finish(r:borrow R)->void effects(args){if len(args())==size(r.id){return;}}";
-    check.accepts(src + " fn consume(r:R)->void effects(args){release(move r);}");
+test cleanup_is_private_and_cannot_throw {
+    let src: bytes = "resource R cleanup finish {id:uint8} fn finish(r:borrow R)->void{if len(args())==size(r.id){return;}}";
+    check.accepts(src + " fn consume(r:R)->void{release(move r);}");
     check.rejects(
-        src: src + " fn consume(r:R)->void{release(move r);}",
-        message: "via consume -> finish"
-    );
-    check.rejects(
-        src: src + " fn consume(r:borrow R)->void effects(args){finish(borrow r);}",
+        src: src + " fn consume(r:borrow R)->void{finish(borrow r);}",
         message: "only by resource release"
     );
     let cases: [bytes] = [
         "",
         "fn finish(r:R)->void{release(move r);}",
         "fn finish(r:borrow R)->bool{return r.id==0;}",
-        "fn finish(r:borrow R)->void effects(panic){assert(r.id==1);}",
+        "fn finish(r:borrow R)->void throws Utf8Error {panic(try utf8(bytes(text(r.id))));}",
         "pub fn finish(r:borrow R)->void{if r.id==1{return;}}"
     ];
     for cleanup in cases {
@@ -51,7 +46,7 @@ test cleanup_is_checked_and_contributes_effects_to_release effects(io, panic) {
     }
 }
 
-test constants_and_bitwise_operators_are_width_checked effects(io, panic) {
+test constants_and_bitwise_operators_are_width_checked {
     check.accepts(
         check.source(
             [
@@ -60,7 +55,7 @@ test constants_and_bitwise_operators_are_width_checked effects(io, panic) {
                 "fn flag()->uint8(8..8){return FLAG;}",
                 "fn low()->int16(-32768..-32768){return LOW;}",
                 "fn bit(n:uint8(0..7))->uint8{return 1 << n;}",
-                "fn checked(n:uint8)->uint8 effects(panic){return FLAG >> n;}",
+                "fn checked(n:uint8)->uint8{return FLAG >> n;}",
                 "fn invert(x:int32)->int32{return ~x;}",
                 "fn require(x:uint8)->uint8 requires(x==FLAG){return x;}",
                 "fn test_flag()->uint8{return require(FLAG);}"
@@ -75,13 +70,13 @@ test constants_and_bitwise_operators_are_width_checked effects(io, panic) {
     check.rejects(src: "const X: int32 = 0; fn f()->uint8{return X;}", message: "expected uint8");
     check.rejects(src: "fn f(x:uint8)->uint8{return x << 8;}", message: "E0101");
     check.rejects(src: "fn f(x:int8)->int8{return x >> -1;}", message: "E0101");
-    check.rejects(src: "fn f(x:uint8)->uint8{return 1 << x;}", message: "missing effect 'panic'");
+    check.accepts("fn f(x:uint8)->uint8{return 1 << x;}");
     check.rejects(src: "fn f(x:uint8,y:uint16)->uint8{return x & y;}", message: "expected uint8");
     check.rejects(src: "fn f(x:size)->size{return ~x;}", message: "fixed-width");
     check.rejects(src: "fn f(x:bool)->bool{return x | true;}", message: "fixed-width");
 }
 
-test buffers_require_exclusive_access_and_one_consumer effects(io, panic) {
+test buffers_require_exclusive_access_and_one_consumer {
     check.rejects(src: "fn f(b:Buffer)->bytes{return freeze(b);}", message: "E0703");
     check.rejects(src: "fn f(b:Buffer)->void{release(move b);release(move b);}", message: "E0701");
     check.rejects(
@@ -90,19 +85,19 @@ test buffers_require_exclusive_access_and_one_consumer effects(io, panic) {
     );
     check.rejects(src: "fn f(b:Buffer)->size{return buffer_len(borrow b);}", message: "E0702");
     check.rejects(
-        src: "fn f(b:borrow Buffer)->bytes{return buffer_prefix(borrow b,1).data;}",
-        message: "E0301"
+        src: "fn f(b:borrow Buffer)->bytes{return buffer_prefix(borrow b,1);}",
+        message: "E0201"
     );
     check.rejects(src: "fn f(b:[Buffer])->void{}", message: "E0705");
 }
 
-test file_types_and_operations_require_an_import effects(io, panic) {
+test file_types_and_operations_require_an_import {
     check.accepts("struct File{} struct Read{} fn read()->void{} fn close()->void{}");
     check.rejects(src: "fn f()->File{return new File{};}", message: "unknown type");
-    check.rejects(src: "fn f()->bool{return read(\"x\").ok;}", message: "unknown function");
+    check.rejects(src: "fn f()->bytes{return read(\"x\");}", message: "unknown function");
 }
 
-test standard_streams_require_an_import_and_checked_results effects(io, panic) {
+test standard_streams_require_an_import_and_checked_exceptions {
     check.accepts("struct Input{} fn stdin()->void{} fn piped()->void{} fn print()->void{} fn eprint()->void{}");
     check.rejects(src: "fn f(x:Input)->void{}", message: "unknown type");
     let cases: [bytes] = ["stdin()", "piped()", "print(\"x\")", "eprint(\"x\")"];
@@ -111,33 +106,19 @@ test standard_streams_require_an_import_and_checked_results effects(io, panic) {
     }
     invalid_api(name: "io", src: "fn f()->void{io.sl_piped();}", message: "private or unknown");
     invalid_api(name: "io", src: "fn f(s:str)->void{io.print(s);}", message: "expected bytes");
-    invalid_api(
-        name: "io",
-        src: "fn f()->bool{return io.read_chunk(1).eof;}",
-        message: "unchecked result field"
-    );
-    invalid_api(
-        name: "io",
-        src: "fn f()->void{let out:io.Write=io.stdout(\"x\");}",
-        message: "unchecked result"
-    );
-    invalid_api(
-        name: "io",
-        src: "fn f()->str{return io.stderr(\"x\").error;}",
-        message: "unchecked result field"
-    );
+    invalid_api(name: "io", src: "fn f()->bool{return io.read_chunk(1).eof;}", message: "E0201");
+    invalid_api(name: "io", src: "fn f()->void{io.stdout(\"x\");}", message: "E0201");
+    invalid_api(name: "io", src: "fn f()->str{return io.stderr(\"x\").error;}", message: "E0201");
 }
 
-test child_processes_are_opaque_and_have_one_owner_until_wait effects(io, panic) {
+test child_processes_are_opaque_and_have_one_owner_until_wait {
     check.accepts(
         check.source(
             [
                 "import std.process;",
-                "fn run(program:bytes,args:[bytes])->process.Wait effects(io){",
-                "    let started:process.Spawn=process.spawn(program:program,args:args);",
-                "    if !started.ok {return new process.Wait.failure{error:started.error};}",
-                "    let child:process.Child=move started.child;",
-                "    return process.wait(move child);",
+                "fn run(program:bytes,args:[bytes])->process.Status throws process.ProcessError {",
+                "    let child:process.Child=try process.spawn(program:program,args:args);",
+                "    return try process.wait(move child);",
                 "}"
             ]
         )
@@ -157,51 +138,40 @@ test child_processes_are_opaque_and_have_one_owner_until_wait effects(io, panic)
         src: "fn f(c:process.Child)->void{release(move c);}",
         message: "only the defining module"
     );
+    check.accepts("import std.process; fn f()->int32{return process.current_pid();}");
     invalid_api(
         name: "process",
-        src: "fn f()->int32{return process.current_pid();}",
-        message: "missing effect 'io'"
+        src: "fn f()->process.Status{return process.run(program:\"true\",args:[]);}",
+        message: "E0201"
     );
     invalid_api(
         name: "process",
-        src: "fn f()->process.Wait{return process.run(program:\"true\",args:[]);}",
-        message: "missing effect 'io'"
-    );
-    invalid_api(
-        name: "process",
-        src: "fn f()->void effects(io){let s:process.Spawn=process.spawn(program:\"true\",args:[]);if !s.ok{return;}}",
+        src: "fn f()->void throws process.ProcessError {let s:process.Child=try process.spawn(program:\"true\",args:[]);}",
         message: "E0702"
     );
     invalid_api(
         name: "process",
-        src: "fn f(c:borrow process.Child)->process.Wait effects(io){return process.wait(move c);}",
+        src: "fn f(c:borrow process.Child)->process.Status{return process.wait(move c);}",
         message: "E0704"
     );
     invalid_api(
         name: "process",
-        src: "fn f(c:process.Child)->bool effects(io){let r:process.Wait=process.wait(move c);return process.kill(borrow c).ok && r.ok;}",
+        src: "fn f(c:process.Child)->void throws process.ProcessError {let r:process.Status=try process.wait(move c);try process.kill(borrow c);assert(r.code==0);}",
         message: "E0701"
     );
     invalid_api(
         name: "process",
-        src: "fn f(c:process.Child)->void effects(io){let r:process.Wait=process.wait(move c);}",
-        message: "unchecked result"
+        src: "fn f(c:process.Child)->void{let r:process.Status=process.wait(move c);}",
+        message: "E0201"
     );
     invalid_api(
         name: "process",
-        src: "fn f()->bytes effects(io){return process.output(program:\"true\",args:[]).stdout;}",
-        message: "unchecked result field"
+        src: "fn f()->bytes{return process.output(program:\"true\",args:[]).stdout;}",
+        message: "E0201"
     );
 }
 
-test custom_effect_declarations_are_checked effects(io, panic) {
-    check.rejects(src: "fn f()->void effects(log){}", message: "unknown effect");
-    check.rejects(src: "effect log; effect log;", message: "duplicate effect");
-    check.rejects(src: "effect panic;", message: "duplicate effect");
-    check.rejects(src: "effect custom; fn f()->void effects(custom){}", message: "unused effect");
-}
-
-test search_and_line_processing_do_not_require_panic effects(io, panic) {
+test search_and_line_processing_signatures {
     check.accepts(
         check.source(
             [
@@ -213,10 +183,9 @@ test search_and_line_processing_do_not_require_panic effects(io, panic) {
                 "fn find(data:bytes,pattern:bytes,start:size)->int64 requires(start<=len(data)) {",
                 "    return byteops.find(data:data, pattern:pattern, start:start);",
                 "}",
-                "fn search(pattern:bytes,s:bytes)->bool {",
-                "    let c:regex.Compiled=regex.compile(pattern:pattern,fixed:false,insensitive:false);",
-                "    if !c.ok {return false;}",
-                "    return regex.matches(re:c.re,line:s) || glob.matches(pattern:pattern,path:s)",
+                "fn search(pattern:bytes,s:bytes)->bool throws regex.RegexError {",
+                "    let c:regex.Regex=try regex.compile(pattern:pattern,fixed:false,insensitive:false);",
+                "    return regex.matches(re:c,line:s) || glob.matches(pattern:pattern,path:s)",
                 "    || byteops.contains(data:s,pattern:pattern);",
                 "}",
                 "fn read(s:bytes,start:$Index<s>)->lines.Line {",
@@ -226,11 +195,11 @@ test search_and_line_processing_do_not_require_panic effects(io, panic) {
                 "    let end:size=lines.complete_prefix(s);",
                 "    return slice(s,0,end);",
                 "}",
-                "fn batch(f:borrow fs.File)->lines.Batch effects(io) {",
-                "    return lines.read_batch(file:borrow f,tail:\"\",limit:64);",
+                "fn batch(f:borrow fs.File)->lines.Batch throws fs.FileError {",
+                "    return try lines.read_batch(file:borrow f,tail:\"\",limit:64);",
                 "}",
-                "fn until(f:borrow fs.File)->lines.Batch effects(io) {",
-                "    return lines.read_batch_until(file:borrow f,tail:\"\",limit:64,stop:0);",
+                "fn until(f:borrow fs.File)->lines.Batch throws fs.FileError {",
+                "    return try lines.read_batch_until(file:borrow f,tail:\"\",limit:64,stop:0);",
                 "}"
             ]
         )
@@ -240,26 +209,23 @@ test search_and_line_processing_do_not_require_panic effects(io, panic) {
         "import std.byteops; fn f(s:bytes,n:size)->int64{return byteops.find(data:s,pattern:s,start:n);}"
     ];
     for src in cases {
-        check.rejects(src: src, message: "missing effect 'panic' in 'f'");
+        check.accepts(src);
     }
 }
 
-test search_library_enforces_public_contracts effects(io, panic) {
+test search_library_enforces_public_contracts {
     check.rejects(
         src: check.source(
             [
                 "import std.byteops;",
-                "fn f()->int64 effects(panic){return byteops.find(data:\"a\",pattern:\"a\",start:2);}"
+                "fn f()->int64{return byteops.find(data:\"a\",pattern:\"a\",start:2);}"
             ]
         ),
         message: "precondition of 'std.byteops.find' is false"
     );
     check.rejects(
         src: check.source(
-            [
-                "import std.lines;",
-                "fn f()->lines.Line effects(panic){return lines.next(data:\"a\",start:1);}"
-            ]
+            ["import std.lines;", "fn f()->lines.Line{return lines.next(data:\"a\",start:1);}"]
         ),
         message: "precondition of 'std.lines.next' is false"
     );
@@ -279,16 +245,16 @@ test search_library_enforces_public_contracts effects(io, panic) {
         src: check.source(
             [
                 "import std.regex;",
-                "fn f()->regex.Regex effects(panic){",
-                "    return regex.compile(pattern:\"a\",fixed:false,insensitive:false).re;",
+                "fn f()->regex.Regex{",
+                "    return regex.compile(pattern:\"a\",fixed:false,insensitive:false);",
                 "}"
             ]
         ),
-        message: "E0301"
+        message: "E0201"
     );
 }
 
-test file_api_rejects_private_access_and_bad_arguments effects(io, panic) {
+test file_api_rejects_private_access_and_bad_arguments {
     check.rejects(
         src: "import std.fs; fn fake()->fs.File{return new fs.File{fd:0};}",
         message: "opaque type"
@@ -298,7 +264,7 @@ test file_api_rejects_private_access_and_bad_arguments effects(io, panic) {
         message: "private field"
     );
     check.rejects(
-        src: "import std.fs; fn x()->int32 effects(io){return fs.sl_open(\".\");}",
+        src: "import std.fs; fn x()->int32{return fs.sl_open(\".\");}",
         message: "private or unknown"
     );
     check.rejects(
@@ -306,11 +272,11 @@ test file_api_rejects_private_access_and_bad_arguments effects(io, panic) {
         message: "only the defining module"
     );
     check.rejects(
-        src: "import std.fs; fn bad(path:str)->fs.Read effects(io){return fs.read(path);}",
+        src: "import std.fs; fn bad(path:str)->bytes{return fs.read(path);}",
         message: "expected bytes"
     );
     check.rejects(
-        src: "import std.fs; fn bad(f:borrow fs.File)->fs.ReadChunk effects(io){return fs.read_chunk(borrow f,2);}",
+        src: "import std.fs; fn bad(f:borrow fs.File)->fs.ReadChunk{return fs.read_chunk(borrow f,2);}",
         message: "named arguments"
     );
 }

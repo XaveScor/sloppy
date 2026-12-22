@@ -149,56 +149,52 @@ fn batch_reader_leaves_later_blocks_unread() {
 import std.fs;
 import std.lines;
 
-test cursor effects(io, panic) {
-    let r: fs.OpenFile = fs.open_read("input");
-    assert(r.ok);
-    let f: fs.File = move r.file;
-    let first: lines.Batch = lines.read_batch(file: borrow f, tail: "", limit: 65536);
-    assert(first.ok && !first.eof && len(first.data) == 65532 && first.tail == "need");
-    let next: fs.ReadChunk = fs.read_chunk(file: borrow f, limit: 2);
-    assert(next.ok && next.data == "le");
-    let second: lines.Batch = lines.read_batch(file: borrow f, tail: first.tail + next.data, limit: 65536);
-    assert(second.ok && !second.eof && second.data == "needle\nnext\n" && second.tail == "last");
-    let final: lines.Batch = lines.read_batch(file: borrow f, tail: second.tail, limit: 65536);
-    assert(final.ok && !final.eof && final.data == "last" && final.tail == "");
-    let end: lines.Batch = lines.read_batch(file: borrow f, tail: final.tail, limit: 65536);
-    assert(end.ok && end.eof && end.data == "" && end.tail == "");
+test cursor throws fs.FileError {
+    let r: fs.File = try fs.open_read("input");
+    let f: fs.File = move r;
+    let first: lines.Batch = try lines.read_batch(file: borrow f, tail: "", limit: 65536);
+    assert(!first.eof && len(first.data) == 65532 && first.tail == "need");
+    let next: fs.ReadChunk = try fs.read_chunk(file: borrow f, limit: 2);
+    assert(next.data == "le");
+    let second: lines.Batch = try lines.read_batch(file: borrow f, tail: first.tail + next.data, limit: 65536);
+    assert(!second.eof && second.data == "needle\nnext\n" && second.tail == "last");
+    let final: lines.Batch = try lines.read_batch(file: borrow f, tail: second.tail, limit: 65536);
+    assert(!final.eof && final.data == "last" && final.tail == "");
+    let end: lines.Batch = try lines.read_batch(file: borrow f, tail: final.tail, limit: 65536);
+    assert(end.eof && end.data == "" && end.tail == "");
     fs.close(move f);
 }
 
-test one_byte_reads effects(io, panic) {
-    let r: fs.OpenFile = fs.open_read("raw");
-    assert(r.ok);
-    let f: fs.File = move r.file;
-    let zero: lines.Batch = lines.read_batch(file: borrow f, tail: "", limit: 0);
-    assert(!zero.ok && len(zero.error) > 0);
-    let bad: lines.Batch = lines.read_batch(file: borrow f, tail: "bad\n", limit: 1);
-    assert(!bad.ok && len(bad.error) > 0);
-    let first: lines.Batch = lines.read_batch(file: borrow f, tail: "", limit: 1);
-    assert(first.ok && first.data == "a\r\n" && first.tail == "");
-    let second: lines.Batch = lines.read_batch(file: borrow f, tail: first.tail, limit: 1);
-    assert(second.ok && second.data == b"\xff\0\n" && second.tail == "");
-    let last: lines.Batch = lines.read_batch(file: borrow f, tail: second.tail, limit: 1);
+test one_byte_reads throws fs.FileError {
+    let r: fs.File = try fs.open_read("raw");
+    let f: fs.File = move r;
+    try { panic(lines.read_batch(file: borrow f, tail: "", limit: 0).data); }
+    catch (e:fs.FileError) {assert(len(e.message)>0);}
+    try { panic(lines.read_batch(file: borrow f, tail: "bad\n", limit: 1).data); }
+    catch (e:fs.FileError) {assert(len(e.message)>0);}
+    let first: lines.Batch = try lines.read_batch(file: borrow f, tail: "", limit: 1);
+    assert(first.data == "a\r\n" && first.tail == "");
+    let second: lines.Batch = try lines.read_batch(file: borrow f, tail: first.tail, limit: 1);
+    assert(second.data == b"\xff\0\n" && second.tail == "");
+    let last: lines.Batch = try lines.read_batch(file: borrow f, tail: second.tail, limit: 1);
     fs.close(move f);
-    assert(last.ok && !last.eof && last.data == "x" && last.tail == "");
+    assert(!last.eof && last.data == "x" && last.tail == "");
 }
 
-test empty_file effects(io, panic) {
-    let r: fs.OpenFile = fs.open_read("empty");
-    assert(r.ok);
-    let end: lines.Batch = lines.read_batch(file: borrow r.file, tail: "", limit: 1);
-    fs.close(move r.file);
-    assert(end.ok && end.eof && end.data == "" && end.tail == "");
+test empty_file throws fs.FileError {
+    let r: fs.File = try fs.open_read("empty");
+    let end: lines.Batch = try lines.read_batch(file: borrow r, tail: "", limit: 1);
+    fs.close(move r);
+    assert(end.eof && end.data == "" && end.tail == "");
 }
 
-test stop_mid_line_and_resume effects(io, panic) {
-    let r: fs.OpenFile = fs.open_read("early");
-    assert(r.ok);
-    let f: fs.File = move r.file;
-    let first: lines.Batch = lines.read_batch_until(file: borrow f, tail: "", limit: 3, stop: 0);
-    assert(first.ok && !first.eof && first.data == "" && first.tail == b"abcd\0x");
-    let second: lines.Batch = lines.read_batch_until(file: borrow f, tail: first.tail, limit: 3, stop: 0);
-    assert(second.ok && !second.eof && second.data == b"abcd\0xend\n" && second.tail == "");
+test stop_mid_line_and_resume throws fs.FileError {
+    let r: fs.File = try fs.open_read("early");
+    let f: fs.File = move r;
+    let first: lines.Batch = try lines.read_batch_until(file: borrow f, tail: "", limit: 3, stop: 0);
+    assert(!first.eof && first.data == "" && first.tail == b"abcd\0x");
+    let second: lines.Batch = try lines.read_batch_until(file: borrow f, tail: first.tail, limit: 3, stop: 0);
+    assert(!second.eof && second.data == b"abcd\0xend\n" && second.tail == "");
     fs.close(move f);
 }"#,
     );

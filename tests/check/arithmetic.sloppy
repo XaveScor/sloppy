@@ -7,17 +7,12 @@ struct Interval {
     hi: int32,
 }
 
-result Calculation {
-    success {
-        value: int32,
-    }
-    failure {
-        reason: bytes,
-    }
+struct ArithmeticError {
+    reason: bytes,
 }
 
 // Compute in a wider type, independently of the compiler's interval rules.
-fn calculate(domain: Interval, x: int32, op: bytes, y: int32) -> Calculation effects(panic) {
+fn calculate(domain: Interval, x: int32, op: bytes, y: int32) -> int32 throws ArithmeticError {
     var value: int32 = x;
     if op == "+" {
         value = value + y;
@@ -27,10 +22,10 @@ fn calculate(domain: Interval, x: int32, op: bytes, y: int32) -> Calculation eff
         value = value * y;
     } else {
         if y == 0 {
-            return new Calculation.failure { reason: "division by zero" };
+            throw new ArithmeticError { reason: "division by zero" };
         }
         if x == -128 && y == -1 {
-            return new Calculation.failure { reason: "integer overflow" };
+            throw new ArithmeticError { reason: "integer overflow" };
         }
         if op == "/" {
             value = value / y;
@@ -40,9 +35,9 @@ fn calculate(domain: Interval, x: int32, op: bytes, y: int32) -> Calculation eff
         }
     }
     if value < domain.lo || value > domain.hi {
-        return new Calculation.failure { reason: "integer overflow" };
+        throw new ArithmeticError { reason: "integer overflow" };
     }
-    return new Calculation.success { value: value };
+    return value;
 }
 
 fn point(n: int32) -> bytes {
@@ -51,24 +46,24 @@ fn point(n: int32) -> bytes {
 
 // A single check covers 16 rows of the 256 x 256 table. Pin failures to the
 // operator on the corresponding line, including repetitions of the same error.
-fn constants(ty: bytes, domain: Interval, op: bytes, first: int32) -> void effects(io, panic) {
+fn constants(ty: bytes, domain: Interval, op: bytes, first: int32) -> void {
     let file: bytes = check.path("points.sloppy");
     var rows: [bytes] = [];
     var errors: [bytes] = [];
     for x in first..first + 16 {
         for y in domain.lo..domain.hi + 1 {
             let line: bytes = bytes(text(len(rows) + 1));
-            let answer: Calculation = calculate(domain: domain, x: x, op: op, y: y);
-            var header: bytes = "fn f" + line + "() -> " + ty;
-            if answer.ok {
-                // A wider inferred range would require an undeclared panic.
-                header = header + point(answer.value);
-            }
-            let prefix: bytes = header + " { return " + bytes(text(x)) + " ";
-            push(rows, prefix + op + " " + bytes(text(y)) + "; }");
-            if !answer.ok {
+            let header: bytes = "fn f" + line + "() -> " + ty;
+            let expression: bytes = " { return " + bytes(text(x)) + " ";
+            let suffix: bytes = op + " " + bytes(text(y)) + "; }";
+            try {
+                let answer: int32 = calculate(domain: domain, x: x, op: op, y: y);
+                push(rows, header + point(answer) + expression + suffix);
+            } catch (error: ArithmeticError) {
+                let prefix: bytes = header + expression;
+                push(rows, prefix + suffix);
                 let column: bytes = bytes(text(len(prefix) + 1));
-                push(errors, file + ":" + line + ":" + column + ": E0101 " + answer.reason);
+                push(errors, file + ":" + line + ":" + column + ": E0101 " + error.reason);
             }
         }
     }
@@ -92,7 +87,7 @@ fn constants(ty: bytes, domain: Interval, op: bytes, first: int32) -> void effec
     assert((len(errors) == 0 && out.code == 0) || (len(errors) > 0 && out.code == 2));
 }
 
-fn intervals(domain: Interval) -> [Interval] effects(panic) {
+fn intervals(domain: Interval) -> [Interval] {
     let lo: int32 = domain.lo;
     let hi: int32 = domain.hi;
     var ranges: [Interval] = [
@@ -118,39 +113,34 @@ fn bounds(r: Interval) -> bytes {
     return "(" + bytes(text(r.lo)) + ".." + bytes(text(r.hi)) + ")";
 }
 
-fn interval_pair(ty: bytes, domain: Interval, op: bytes, a: Interval, b: Interval) -> void effects(io, panic) {
+fn interval_pair(ty: bytes, domain: Interval, op: bytes, a: Interval, b: Interval) -> void {
     var lo: int32 = domain.hi;
     var hi: int32 = domain.lo;
-    var trap: bool = false;
     for x in a.lo..a.hi + 1 {
         for y in b.lo..b.hi + 1 {
-            let answer: Calculation = calculate(domain: domain, x: x, op: op, y: y);
-            if !answer.ok {
-                trap = true;
+            try {
+                let answer: int32 = calculate(domain: domain, x: x, op: op, y: y);
+                if answer < lo {
+                    lo = answer;
+                }
+                if answer > hi {
+                    hi = answer;
+                }
+            } catch (_: ArithmeticError) {
                 continue;
-            }
-            if answer.value < lo {
-                lo = answer.value;
-            }
-            if answer.value > hi {
-                hi = answer.value;
             }
         }
     }
     let signature: bytes = "(x: " + ty + bounds(a) + ", y: " + ty + bounds(b) + ") -> " + ty;
     let body: bytes = "return x " + op + " y; }";
-    var main: bytes = "fn f" + signature;
-    if trap {
-        main = main + " effects(panic)";
-    }
-    main = main + " { " + body;
+    let main: bytes = "fn f" + signature + " { " + body;
     if lo > hi {
         check.rejects(src: main, message: "E0101");
         return;
     }
     // The inferred interval must intersect both singleton return types and
-    // therefore cover every successful result. Only f checks the exact effect.
-    let probe: bytes = " effects(panic) { assert(true); " + body;
+    // therefore cover every successful result.
+    let probe: bytes = " { " + body;
     check.accepts(
         check.source(
             [
@@ -162,7 +152,7 @@ fn interval_pair(ty: bytes, domain: Interval, op: bytes, a: Interval, b: Interva
     );
 }
 
-fn compare(ty: bytes, domain: Interval) -> void effects(io, panic) {
+fn compare(ty: bytes, domain: Interval) -> void {
     let operators: [bytes] = ["+", "-", "*", "/", "%"];
     let ranges: [Interval] = intervals(domain);
     for op in operators {

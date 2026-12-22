@@ -39,14 +39,14 @@ pub fn symbol(f: &Function) -> &str {
 pub fn validate(f: &Function) -> Result<()> {
     let scalar = |ty: &Type| matches!(ty, Type::Number(k, None) if *k != IntKind::Size);
     if f.public
-        || f.effects.is_empty()
+        || !f.throws.is_empty()
         || !f.requires.is_empty()
         || !f.ensures.is_empty()
         || symbol(f) == "main"
     {
         return Err(f.pos.issue(
             "E0801",
-            "extern functions need explicit effects and no contracts or public visibility",
+            "extern functions must be private and cannot declare throws or contracts",
         ));
     }
     if !scalar(&f.result) && f.result != Type::Void {

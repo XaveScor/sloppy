@@ -109,19 +109,11 @@ impl Interval {
         }
     }
 
-    // Return the possible results on successful paths and whether a trap is possible.
-    pub fn arithmetic(
-        self,
-        pos: &Pos,
-        op: &str,
-        rhs: Self,
-        kind: IntKind,
-        possible: impl Fn(i128) -> bool,
-    ) -> Result<(Self, bool)> {
+    // Return the possible results on successful paths.
+    pub fn arithmetic(self, pos: &Pos, op: &str, rhs: Self, kind: IntKind) -> Result<Self> {
         let Self { lo: a, hi: b } = self;
         let Self { lo: c, hi: d } = rhs;
         let domain = kind.bounds();
-        let mut division_trap = None;
         let range = match op {
             "+" => Self {
                 lo: a + c,
@@ -156,9 +148,6 @@ impl Interval {
                     };
                     return Err(pos.issue("E0101", reason));
                 }
-                // A guard can exclude a single divisor inside the interval.
-                division_trap =
-                    Some((overflow && possible(-1)) || (c <= 0 && d >= 0 && possible(0)));
                 if op == "/" {
                     // Extreme quotients use an endpoint or a divisor nearest zero.
                     let mut ends = Vec::new();
@@ -183,6 +172,6 @@ impl Interval {
         let valid = range
             .intersect(domain)
             .ok_or_else(|| pos.issue("E0101", "integer overflow"))?;
-        Ok((valid, division_trap.unwrap_or(valid != range)))
+        Ok(valid)
     }
 }

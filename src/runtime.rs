@@ -25,18 +25,11 @@ struct Str {
     end: usize,
 }
 
-fn f_utf8(bytes: Str) -> s_Decode {
+fn f_utf8(bytes: Str) -> out_utf8 {
     if std::str::from_utf8(bytes.bytes()).is_ok() {
-        s_Decode {
-            m_ok: true,
-            m_data: Some(bytes),
-            ..Default::default()
-        }
+        out_utf8::Done(bytes)
     } else {
-        s_Decode {
-            m_error: Some(Str::literal(b"invalid UTF-8")),
-            ..Default::default()
-        }
+        out_utf8::err_Utf8Error(s_Utf8Error { m_message: Str::literal(b"invalid UTF-8") })
     }
 }
 
@@ -142,17 +135,12 @@ fn f_buffer_len(buffer: &mut Buffer) -> i64 {
     buffer.0.len() as i64
 }
 
-fn f_buffer_prefix(buffer: &mut Buffer, length: i64) -> s_BufferPart {
+fn f_buffer_prefix(buffer: &mut Buffer, length: i64) -> out_buffer_prefix {
     match usize::try_from(length).ok().and_then(|n| buffer.0.get(..n)) {
-        Some(data) => s_BufferPart {
-            m_ok: true,
-            m_data: Some(Str::owned(data.to_vec())),
-            m_error: None,
-        },
-        None => s_BufferPart {
-            m_error: Some(Str::literal(b"buffer length out of bounds")),
-            ..Default::default()
-        },
+        Some(data) => out_buffer_prefix::Done(Str::owned(data.to_vec())),
+        None => out_buffer_prefix::err_BufferError(s_BufferError {
+            m_message: Str::literal(b"buffer length out of bounds"),
+        }),
     }
 }
 

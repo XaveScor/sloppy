@@ -10,24 +10,24 @@ fn files_are_a_library_and_paths_preserve_byte_order_and_links() {
     std::os::unix::fs::symlink("absent", p.0.join("items/broken")).unwrap();
     std::os::unix::fs::symlink("A", p.0.join("items/link")).unwrap();
     p.put("app.sloppy",r#"import std.fs;
-fn main()->uint8 effects(io,panic) {
-    let entries:fs.Directory=fs.list_dir("items");
-    assert(entries.ok && len(entries.names)==5);
-    let names:[bytes]=entries.names;
-    assert(names[0]=="A" && names[1]=="a0" && names[2]=="broken" && names[3]=="link" && names[4]=="sub");
-    let meta:fs.Info=fs.info("items/broken");
-    assert(meta.ok && meta.link && !meta.file && !meta.dir);
-    let data:fs.Read=fs.read("items/link");
-    assert(data.ok && len(data.data)==131073 && data.data[131072]==255);
-    let empty:fs.Read=fs.read("items/a0");
-    assert(empty.ok && empty.data=="");
-    let missing:fs.Read=fs.read("items/broken");
-    assert(!missing.ok && len(missing.error)>0);
-    let bad:fs.Directory=fs.list_dir("items/A");
-    assert(!bad.ok && len(bad.error)>0);
-    let file:fs.Info=fs.info("items/A");
-    assert(file.ok && file.file && !file.link && !file.dir);
-    return 0;
+fn main()->uint8 {
+    try {
+        let names:[bytes]=fs.list_dir("items");
+        assert(len(names)==5);
+        assert(names[0]=="A" && names[1]=="a0" && names[2]=="broken" && names[3]=="link" && names[4]=="sub");
+        let meta:fs.Info=fs.info("items/broken");
+        assert(meta.link && !meta.file && !meta.dir);
+        let data:bytes=fs.read("items/link");
+        assert(len(data)==131073 && data[131072]==255);
+        assert(fs.read("items/a0")=="");
+        try { panic(fs.read("items/broken")); }
+        catch (e:fs.FileError) { assert(e.missing && len(e.message)>0); }
+        try { panic(text(len(fs.list_dir("items/A")))); }
+        catch (e:fs.FileError) { assert(len(e.message)>0); }
+        let file:fs.Info=fs.info("items/A");
+        assert(file.file && !file.link && !file.dir);
+        return 0;
+    } catch (e:fs.FileError) { panic(e.message); }
 }"#);
     let out = p.cmd(&["run", "app.sloppy"]);
     assert!(out.status.success(), "{out:?}");
@@ -51,14 +51,16 @@ fn process_run_inherits_stdio_cwd_and_environment_without_implicit_shell() {
     p.put(
         "app.sloppy",
         r#"import std.process;
-fn main()->uint8 effects(io,panic){
-    let plain:process.Wait=process.run(program:"./plain",args:[]);
-    assert(!plain.ok && len(plain.error)>0);
-    let found:process.Output=process.output(program:"plain",args:[]);
-    assert(!found.ok && len(found.error)>0);
-    let done:process.Wait=process.run(program:"command",args:[]);
-    assert(done.ok && done.status.code==23 && done.status.signal==0);
-    return 0;
+fn main()->uint8{
+    try { panic(text(process.run(program:"./plain",args:[]).code)); }
+    catch (e:process.ProcessError) {assert(len(e.message)>0);}
+    try { panic(process.output(program:"plain",args:[]).stdout); }
+    catch (e:process.ProcessError) {assert(len(e.message)>0);}
+    try {
+        let done:process.Status=process.run(program:"command",args:[]);
+        assert(done.code==23 && done.signal==0);
+        return 0;
+    } catch (e:process.ProcessError) {panic(e.message);}
 }"#,
     );
     let out = p.cmd(&["build", "app.sloppy", "-o", "app"]);

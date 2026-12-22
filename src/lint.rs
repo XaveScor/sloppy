@@ -1,6 +1,7 @@
-//! Backwards liveness. A write must reach a read on some path. A result
-//! must be examined or passed on on every path, including early returns.
+//! Backwards liveness. A write must reach a read on some path, including
+//! jumps to a handler before a later assignment on the normal path.
 use crate::ast::*;
+use crate::exceptions::Routes;
 use crate::facts::{path, root};
 use crate::types::Types;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Live {
     reads: BTreeSet<String>,
-    must: BTreeSet<String>,
     mutations: BTreeSet<String>,
 }
 
@@ -26,7 +26,6 @@ impl Live {
     fn branch(&mut self, other: &Self) {
         self.reads.extend(other.reads.iter().cloned());
         self.mutations.extend(other.mutations.iter().cloned());
-        self.must.retain(|n| other.must.contains(n));
     }
     fn used(&self, name: &str) -> bool {
         self.reads
@@ -35,54 +34,56 @@ impl Live {
     }
     fn kill(&mut self, name: &str) {
         self.reads.retain(|r| !part_of(r, name));
-        self.must.remove(name);
-    }
-    fn expr(&mut self, e: &Expr) {
-        use Expression::*;
-        if let Some(p) = path(e) {
-            self.must.insert(root(e).unwrap().into());
-            self.reads.insert(p);
-            return;
-        }
-        match &e.kind {
-            List(xs) => {
-                for x in xs {
-                    self.expr(x);
-                }
-            }
-            New(_, _, fields) => {
-                for (_, x) in fields {
-                    self.expr(x);
-                }
-            }
-            Call(_, args) => {
-                for a in args {
-                    self.expr(&a.value);
-                }
-            }
-            Field(x, _) | Unary(_, x) | Move(x) | Borrow(x) => self.expr(x),
-            Binary(op, x, y) if op == "&&" || op == "||" => {
-                self.expr(x);
-                let mut rhs = self.clone();
-                rhs.expr(y);
-                self.branch(&rhs);
-            }
-            Binary(_, x, y) | Index(x, y) => {
-                self.expr(x);
-                self.expr(y);
-            }
-            _ => {}
-        }
     }
 }
 
 struct Analysis<'a> {
     types: &'a Types,
+    routes: &'a Routes,
+    handlers: BTreeMap<Pos, Live>,
     errors: Vec<Errors>,
     index_sources: BTreeMap<String, String>,
 }
 
 impl Analysis<'_> {
+    fn exceptional(&self, live: &mut Live, pos: &Pos) {
+        for target in self.routes.get(pos).into_iter().flatten() {
+            live.branch(&self.handlers[target]);
+        }
+    }
+
+    fn expr(&self, live: &mut Live, e: &Expr) {
+        use Expression::*;
+        if let Some(p) = path(e) {
+            live.reads.insert(p);
+            return;
+        }
+        match &e.kind {
+            List(xs) => {
+                for x in xs {
+                    self.expr(live, x);
+                }
+            }
+            New(_, fields) => {
+                for (_, x) in fields {
+                    self.expr(live, x);
+                }
+            }
+            Call(_, args, _) => {
+                self.exceptional(live, &e.pos);
+                for a in args {
+                    self.expr(live, &a.value);
+                }
+            }
+            Field(x, _) | Unary(_, x) | Move(x) | Borrow(x) => self.expr(live, x),
+            Binary(_, x, y) | Index(x, y) => {
+                self.expr(live, x);
+                self.expr(live, y);
+            }
+            _ => {}
+        }
+    }
+
     fn binding(
         &mut self,
         live: &mut Live,
@@ -94,14 +95,11 @@ impl Analysis<'_> {
     ) {
         // The forward pass checks linear bindings on every normal exit.
         // Unwinding consumes their owners even without a source-level read.
-        if ty.is_some_and(|t| self.types.is_linear(t)) {
+        if ty.is_some_and(|t| self.types.resource(t)) {
             live.kill(name);
             return;
         }
-        if ty.is_some_and(|t| self.types.is_result(t)) && !live.must.contains(name) {
-            self.errors
-                .push(pos.issue("E0301", format!("unchecked result '{name}' on some path")));
-        } else if !live.used(name) {
+        if !live.used(name) {
             let message = if live.mutations.contains(name) {
                 format!("unread initial value of '{name}'")
             } else {
@@ -134,7 +132,7 @@ impl Analysis<'_> {
                     self.index_sources.remove(name);
                     self.binding(&mut live, pos, name, "binding", *mutable, Some(ty));
                     live.read_bound(ty);
-                    live.expr(e);
+                    self.expr(&mut live, e);
                 }
                 Assign(place, e) | Push(place, e) => {
                     let name = root(place).unwrap();
@@ -155,27 +153,43 @@ impl Analysis<'_> {
                             live.reads.insert(source.clone());
                         }
                     } else {
-                        live.expr(place);
+                        self.expr(&mut live, place);
                     }
-                    live.expr(e);
+                    self.expr(&mut live, e);
                 }
                 Call(e) => {
-                    if matches!(&e.kind, Expression::Call(n,_) if n=="panic") {
+                    if matches!(&e.kind, Expression::Call(n,..) if n=="panic") {
                         live = Live::default();
                     }
-                    live.expr(e);
+                    self.expr(&mut live, e);
+                }
+                Throw(e) => {
+                    live = Live::default();
+                    self.exceptional(&mut live, pos);
+                    self.expr(&mut live, e);
+                }
+                Try(body, catches) => {
+                    for c in catches {
+                        let mut handler = self.block(&c.body, live.clone(), edges);
+                        handler.kill(&c.name);
+                        self.handlers.insert(c.pos.clone(), handler);
+                    }
+                    live = self.block(body, live, edges);
+                    for c in catches {
+                        self.handlers.remove(&c.pos);
+                    }
                 }
                 Return(e) => {
                     live = Live::default();
                     if let Some(e) = e {
-                        live.expr(e);
+                        self.expr(&mut live, e);
                     }
                 }
                 If(cond, yes, no) => {
                     let other = self.block(no, live.clone(), edges);
                     live = self.block(yes, live, edges);
                     live.branch(&other);
-                    live.expr(cond);
+                    self.expr(&mut live, cond);
                 }
                 While(cond, body) | For(_, _, cond, _, body) => {
                     let after = live.clone();
@@ -190,7 +204,7 @@ impl Analysis<'_> {
                         }
                         before.branch(&after);
                         if matches!(stmt.kind, While(..)) {
-                            before.expr(cond);
+                            self.expr(&mut before, cond);
                         }
                         if before == live {
                             break;
@@ -199,9 +213,9 @@ impl Analysis<'_> {
                         live = before;
                     }
                     if let For(_, _, _, end, _) = &stmt.kind {
-                        live.expr(cond);
+                        self.expr(&mut live, cond);
                         if let Some(end) = end {
-                            live.expr(end);
+                            self.expr(&mut live, end);
                         }
                     }
                 }
@@ -213,9 +227,11 @@ impl Analysis<'_> {
     }
 }
 
-pub fn check(f: &Function, types: &Types) -> Vec<Errors> {
+pub fn check(f: &Function, types: &Types, routes: &Routes) -> Vec<Errors> {
     let mut analysis = Analysis {
         types,
+        routes,
+        handlers: BTreeMap::new(),
         errors: vec![],
         index_sources: BTreeMap::new(),
     };
@@ -225,7 +241,7 @@ pub fn check(f: &Function, types: &Types) -> Vec<Errors> {
         live.read_bound(&p.ty);
     }
     for contract in f.requires.iter().chain(&f.ensures) {
-        live.expr(contract);
+        analysis.expr(&mut live, contract);
     }
     for p in &f.params {
         analysis.binding(&mut live, &p.pos, &p.name, "parameter", false, Some(&p.ty));

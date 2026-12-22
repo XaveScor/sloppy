@@ -9,23 +9,23 @@ const DIRECTORY: int32 = 2;
 
 const LINK: int32 = 4;
 
-extern "C" fn sl_open(path: bytes) -> int32 effects(io);
+extern "C" fn sl_open(path: bytes) -> int32;
 
-extern "C" fn sl_write_file(path: bytes, data: bytes) -> int32 effects(io);
+extern "C" fn sl_write_file(path: bytes, data: bytes) -> int32;
 
-extern "C" fn sl_read(fd: int32, data: borrow Buffer) -> int64 effects(io);
+extern "C" fn sl_read(fd: int32, data: borrow Buffer) -> int64;
 
-extern "C" fn sl_close(fd: int32) -> void effects(io);
+extern "C" fn sl_close(fd: int32) -> void;
 
-extern "C" fn sl_lstat(path: bytes) -> int32 effects(io);
+extern "C" fn sl_lstat(path: bytes) -> int32;
 
-extern "C" fn sl_enoent() -> int32 effects(io);
+extern "C" fn sl_enoent() -> int32;
 
-extern "C" fn sl_opendir(path: bytes) -> int64 effects(io);
+extern "C" fn sl_opendir(path: bytes) -> int64;
 
-extern "C" fn sl_readdir(handle: int64, data: borrow Buffer) -> int64 effects(io);
+extern "C" fn sl_readdir(handle: int64, data: borrow Buffer) -> int64;
 
-extern "C" fn sl_closedir(handle: int64) -> void effects(io);
+extern "C" fn sl_closedir(handle: int64) -> void;
 
 pub resource File cleanup dispose_file {
     fd: int32,
@@ -35,91 +35,65 @@ resource Dir cleanup dispose_dir {
     handle: int64,
 }
 
-pub result OpenFile {
-    success {
-        file: File,
-    }
-    failure {
-        error: str,
+pub struct FileError {
+    missing: bool,
+    message: str,
+}
+
+pub struct ReadChunk {
+    data: bytes,
+    eof: bool,
+}
+
+pub struct Info {
+    file: bool,
+    dir: bool,
+    link: bool,
+}
+
+fn os_error(code: int64) -> FileError {
+    return new FileError {
+        missing: code == int64(sl_enoent()),
+        message: errno.message(code),
+    };
+}
+
+fn prefix(buf: borrow Buffer, n: size) -> bytes throws FileError {
+    try {
+        return buffer_prefix(borrow buf, n);
+    } catch (e: BufferError) {
+        throw new FileError { missing: false, message: e.message };
     }
 }
 
-pub result Read {
-    success {
-        data: bytes,
-    }
-    failure {
-        error: str,
-    }
-}
-
-pub result Write {
-    success {
-    }
-    failure {
-        error: str,
-    }
-}
-
-pub result ReadChunk {
-    success {
-        data: bytes,
-        eof: bool,
-    }
-    failure {
-        error: str,
-    }
-}
-
-pub result Info {
-    success {
-        file: bool,
-        dir: bool,
-        link: bool,
-    }
-    failure {
-        missing: bool,
-        error: str,
-    }
-}
-
-pub result Directory {
-    success {
-        names: [bytes],
-    }
-    failure {
-        error: str,
-    }
-}
-
-fn dispose_file(file: borrow File) -> void effects(io) {
+fn dispose_file(file: borrow File) -> void {
     sl_close(file.fd);
 }
 
-fn dispose_dir(dir: borrow Dir) -> void effects(io) {
+fn dispose_dir(dir: borrow Dir) -> void {
     sl_closedir(dir.handle);
 }
 
-pub fn close(file: File) -> void effects(io) {
+pub fn close(file: File) -> void {
     release(move file);
 }
 
-pub fn open_read(path: bytes) -> OpenFile effects(io) {
+pub fn open_read(path: bytes) -> File throws FileError {
     if contains_byte(path, 0) {
-        return new OpenFile.failure { error: "zero byte in path" };
+        throw new FileError { missing: false, message: "zero byte in path" };
     }
     let fd: int32 = sl_open(path);
     if fd < 0 {
-        return new OpenFile.failure { error: errno.message(int64(fd)) };
+        throw os_error(int64(fd));
     }
-    return new OpenFile.success { file: new File { fd: fd } };
+    return new File { fd: fd };
 }
 
 // A short successful system read does not imply EOF. Grow with actual
 // input even when the requested limit is the maximum value of size.
-pub fn read_chunk(file: borrow File, limit: size) -> ReadChunk effects(io) {
+pub fn read_chunk(file: borrow File, limit: size) -> ReadChunk throws FileError {
     if limit == 0 {
-        return new ReadChunk.failure { error: "chunk size must be positive" };
+        throw new FileError { missing: false, message: "chunk size must be positive" };
     }
     let output: Buffer = buffer(0);
     var remaining: size = limit;
@@ -131,9 +105,7 @@ pub fn read_chunk(file: borrow File, limit: size) -> ReadChunk effects(io) {
         let buf: Buffer = buffer(capacity);
         let n: int64 = sl_read(fd: file.fd, data: borrow buf);
         if n < 0 {
-            release(move buf);
-            release(move output);
-            return new ReadChunk.failure { error: errno.message(n) };
+            throw os_error(n);
         }
         if n == 0 {
             release(move buf);
@@ -143,17 +115,13 @@ pub fn read_chunk(file: borrow File, limit: size) -> ReadChunk effects(io) {
             // A complete single-block request can transfer its storage directly.
             if n == limit {
                 release(move output);
-                return new ReadChunk.success { data: freeze(move buf), eof: false };
+                return new ReadChunk { data: freeze(move buf), eof: false };
             }
             buffer_append(borrow output, freeze(move buf));
         } else {
-            let part: BufferPart = buffer_prefix(borrow buf, size(n));
+            let part: bytes = try prefix(buf: borrow buf, n: size(n));
             release(move buf);
-            if !part.ok {
-                release(move output);
-                return new ReadChunk.failure { error: part.error };
-            }
-            buffer_append(borrow output, part.data);
+            buffer_append(borrow output, part);
         }
         let left: int64 = int64(remaining) - n;
         if left <= 0 {
@@ -162,51 +130,40 @@ pub fn read_chunk(file: borrow File, limit: size) -> ReadChunk effects(io) {
         remaining = size(left);
     }
     let data: bytes = freeze(move output);
-    return new ReadChunk.success { data: data, eof: len(data) == 0 };
+    return new ReadChunk { data: data, eof: len(data) == 0 };
 }
 
-pub fn read_all(file: borrow File) -> Read effects(io) {
-    let chunk: ReadChunk = read_chunk(file: borrow file, limit: 9223372036854775807);
-    if !chunk.ok {
-        return new Read.failure { error: chunk.error };
-    }
-    return new Read.success { data: chunk.data };
+pub fn read_all(file: borrow File) -> bytes throws FileError {
+    return try read_chunk(file: borrow file, limit: 9223372036854775807).data;
 }
 
-pub fn read(path: bytes) -> Read effects(io) {
-    let opened: OpenFile = open_read(path);
-    if !opened.ok {
-        return new Read.failure { error: opened.error };
-    }
-    let data: Read = read_all(borrow opened.file);
-    close(move opened.file);
+pub fn read(path: bytes) -> bytes throws FileError {
+    let file: File = try open_read(path);
+    let data: bytes = try read_all(borrow file);
+    close(move file);
     return data;
 }
 
 // Create or truncate the file. A failure can leave a partial write.
-pub fn write(path: bytes, data: bytes) -> Write effects(io) {
+pub fn write(path: bytes, data: bytes) -> void throws FileError {
     if contains_byte(path, 0) {
-        return new Write.failure { error: "zero byte in path" };
+        throw new FileError { missing: false, message: "zero byte in path" };
     }
     let code: int32 = sl_write_file(path: path, data: data);
     if code < 0 {
-        return new Write.failure { error: errno.message(int64(code)) };
+        throw os_error(int64(code));
     }
-    return new Write.success {};
 }
 
-pub fn info(path: bytes) -> Info effects(io) {
+pub fn info(path: bytes) -> Info throws FileError {
     if contains_byte(path, 0) {
-        return new Info.failure { missing: false, error: "zero byte in path" };
+        throw new FileError { missing: false, message: "zero byte in path" };
     }
     let flags: int32 = sl_lstat(path);
     if flags < 0 {
-        return new Info.failure {
-            missing: flags == sl_enoent(),
-            error: errno.message(int64(flags)),
-        };
+        throw os_error(int64(flags));
     }
-    return new Info.success {
+    return new Info {
         file: (flags & REGULAR) != 0,
         dir: (flags & DIRECTORY) != 0,
         link: (flags & LINK) != 0,
@@ -260,13 +217,13 @@ fn ordered(names: [bytes]) -> [bytes] {
     return merge(left: ordered(left), right: ordered(right));
 }
 
-pub fn list_dir(path: bytes) -> Directory effects(io) {
+pub fn list_dir(path: bytes) -> [bytes] throws FileError {
     if contains_byte(path, 0) {
-        return new Directory.failure { error: "zero byte in path" };
+        throw new FileError { missing: false, message: "zero byte in path" };
     }
     let handle: int64 = sl_opendir(path);
     if handle < 0 {
-        return new Directory.failure { error: errno.message(handle) };
+        throw os_error(handle);
     }
     let dir: Dir = new Dir { handle: handle };
     let buf: Buffer = buffer(4096);
@@ -274,24 +231,17 @@ pub fn list_dir(path: bytes) -> Directory effects(io) {
     while true {
         let n: int64 = sl_readdir(handle: dir.handle, data: borrow buf);
         if n < 0 {
-            release(move buf);
-            release(move dir);
-            return new Directory.failure { error: errno.message(n) };
+            throw os_error(n);
         }
         if n == 0 {
             break;
         }
-        let name: BufferPart = buffer_prefix(borrow buf, size(n));
-        if !name.ok {
-            release(move buf);
-            release(move dir);
-            return new Directory.failure { error: name.error };
-        }
-        if name.data != "." && name.data != ".." {
-            push(names, name.data);
+        let name: bytes = try prefix(buf: borrow buf, n: size(n));
+        if name != "." && name != ".." {
+            push(names, name);
         }
     }
     release(move buf);
     release(move dir);
-    return new Directory.success { names: ordered(names) };
+    return ordered(names);
 }

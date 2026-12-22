@@ -30,11 +30,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
     while p.peek().kind != Kind::End {
         let pos = p.pos();
         let public = p.eat("pub");
-        if p.eat("effect") {
-            let name = p.name()?;
-            p.expect(";")?;
-            program.effects.push((pos, name, public));
-        } else if p.eat("const") {
+        if p.eat("const") {
             let name = p.name()?;
             p.expect(":")?;
             let Type::Number(kind, None) = p.ty()? else {
@@ -64,10 +60,9 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 public,
                 base,
             });
-        } else if p.at("struct") || p.at("result") || p.at("resource") {
-            let result = p.eat("result");
+        } else if p.at("struct") || p.at("resource") {
             let resource = p.eat("resource");
-            if !result && !resource {
+            if !resource {
                 p.expect("struct")?;
             }
             let name = p.name()?;
@@ -77,19 +72,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 None
             };
             p.expect("{")?;
-            let (mut fields, split) = if result {
-                p.expect("success")?;
-                p.expect("{")?;
-                let mut fields = p.comma_list("}", Parser::binding)?;
-                let split = fields.len();
-                p.expect("failure")?;
-                p.expect("{")?;
-                fields.extend(p.comma_list("}", Parser::binding)?);
-                p.expect("}")?;
-                (fields, Some(split))
-            } else {
-                (p.comma_list("}", Parser::field)?, None)
-            };
+            let mut fields = p.comma_list("}", Parser::field)?;
             if resource {
                 for field in &mut fields {
                     field.private = true;
@@ -101,7 +84,6 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 pos,
                 name,
                 public,
-                split,
                 fields,
             });
         } else {
@@ -134,15 +116,15 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 p.expect("->")?;
                 (params, p.ty()?)
             };
-            let effects = if p.eat("effects") {
-                p.expect("(")?;
-                if p.at(")") {
-                    return Err(p.pos().issue("E0202", "empty effects clause"));
+            let mut throws = vec![];
+            if p.eat("throws") {
+                loop {
+                    throws.push((p.pos(), p.qualified()?));
+                    if !p.eat(",") {
+                        break;
+                    }
                 }
-                p.comma_list(")", |p| Ok((p.pos(), p.name()?)))?
-            } else {
-                Vec::new()
-            };
+            }
             let mut requires = vec![];
             let mut ensures = vec![];
             while !test && (p.at("requires") || p.at("ensures")) {
@@ -172,7 +154,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 name,
                 params,
                 result,
-                effects,
+                throws,
                 requires,
                 ensures,
                 body,
@@ -214,9 +196,9 @@ impl Parser {
     fn name(&mut self) -> Result<String> {
         const KEYWORDS: &[&str] = &[
             "fn", "struct", "new", "if", "else", "for", "in", "while", "break", "continue", "true",
-            "false", "let", "var", "return", "test", "effects", "bool", "str", "void", "push",
-            "bytes", "type", "module", "import", "pub", "requires", "ensures", "move", "borrow",
-            "Buffer", "resource", "private", "extern", "const", "effect",
+            "false", "let", "var", "return", "test", "try", "catch", "throw", "throws", "bool",
+            "str", "void", "push", "bytes", "type", "module", "import", "pub", "requires",
+            "ensures", "move", "borrow", "Buffer", "resource", "private", "extern", "const",
         ];
         if let Kind::Word(w) = &self.peek().kind {
             let b = w.as_bytes()[0];
@@ -396,7 +378,33 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Stmt> {
         let pos = self.pos();
-        let kind = if self.eat("if") {
+        let kind = if self.at("try") && self.next_is("{") {
+            self.expect("try")?;
+            let body = self.block()?;
+            let mut catches = vec![];
+            while self.eat("catch") {
+                let pos = self.pos();
+                self.expect("(")?;
+                let name = self.name()?;
+                self.expect(":")?;
+                let ty = self.qualified()?;
+                self.expect(")")?;
+                let body = self.block()?;
+                if body.is_empty() {
+                    return Err(pos.issue("E0202", "empty catch block"));
+                }
+                catches.push(Catch {
+                    pos,
+                    name,
+                    ty,
+                    body,
+                });
+            }
+            if catches.is_empty() {
+                return Err(pos.issue("E0202", "try block requires a catch"));
+            }
+            S::Try(body, catches)
+        } else if self.eat("if") {
             let cond = self.expr()?;
             let yes = self.block()?;
             let no = if !self.eat("else") {
@@ -433,6 +441,8 @@ impl Parser {
                 let binding = self.binding()?;
                 self.expect("=")?;
                 S::Bind(mutable, binding.name, binding.ty, self.expr()?)
+            } else if self.eat("throw") {
+                S::Throw(self.expr()?)
             } else if self.eat("return") {
                 S::Return(if self.at(";") {
                     None
@@ -534,7 +544,11 @@ impl Parser {
                 kind: E::Unary(op.into(), Box::new(self.prefix()?)),
             });
         }
-        let kind = if self.eat("(") {
+        let kind = if self.eat("try") {
+            let name = self.qualified()?;
+            self.expect("(")?;
+            E::Call(name, self.comma_list(")", Parser::arg)?, true)
+        } else if self.eat("(") {
             let expr = self.expr()?;
             self.expect(")")?;
             expr.kind
@@ -545,27 +559,10 @@ impl Parser {
         } else if self.eat("[") {
             E::List(self.comma_list("]", Parser::expr)?)
         } else if self.eat("new") {
-            let mut name = self.name()?;
-            let mut branch = None;
-            while self.eat(".") {
-                if self.eat("success") {
-                    branch = Some(true);
-                    break;
-                }
-                if self.eat("failure") {
-                    branch = Some(false);
-                    break;
-                }
-                if name.contains('.') {
-                    return Err(self.pos().issue("E0001", "expected success or failure"));
-                }
-                name.push('.');
-                name.push_str(&self.name()?);
-            }
+            let name = self.qualified()?;
             self.expect("{")?;
             E::New(
                 name,
-                branch,
                 self.comma_list("}", |p| {
                     let key = p.name()?;
                     p.expect(":")?;
@@ -603,7 +600,7 @@ impl Parser {
                 self.name()?
             };
             if self.eat("(") {
-                E::Call(name, self.comma_list(")", Parser::arg)?)
+                E::Call(name, self.comma_list(")", Parser::arg)?, false)
             } else {
                 E::Var(name)
             }
@@ -620,6 +617,7 @@ impl Parser {
                     E::Call(
                         format!("{module}.{field}"),
                         self.comma_list(")", Parser::arg)?,
+                        false,
                     )
                 } else {
                     E::Field(Box::new(expr), field)

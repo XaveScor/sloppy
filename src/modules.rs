@@ -49,7 +49,6 @@ struct Loader {
     base: PathBuf,
     standard: Option<PathBuf>,
     constants: Constants,
-    effects: BTreeMap<String, BTreeSet<String>>,
     exports: BTreeMap<String, BTreeSet<String>>,
     program: Program,
 }
@@ -178,51 +177,13 @@ impl Loader {
             c.name.insert_str(0, &prefix);
             self.constants.insert(c.name.clone(), (c.kind, c.value));
         }
-        let declared: BTreeMap<_, _> = unit
-            .effects
-            .iter()
-            .map(|(_, n, public)| (n.as_str(), *public))
-            .collect();
-        let mut used = BTreeSet::new();
-        for f in &unit.functions {
-            for (pos, effect) in &f.effects {
-                if matches!(effect.as_str(), "io" | "args" | "panic") {
-                    continue;
-                }
-                if let Some(&public) = declared.get(effect.as_str()) {
-                    if f.public && !public {
-                        return Err(pos.issue(
-                            "E0601",
-                            format!("private effect '{effect}' exposed in public interface"),
-                        ));
-                    }
-                    continue;
-                }
-                if let Some((alias, _)) = imports
-                    .iter()
-                    .find(|(_, (_, id))| self.effects[id].contains(effect))
-                {
-                    used.insert(alias.clone());
-                } else {
-                    return Err(pos.issue("E0202", format!("unknown effect '{effect}'")));
-                }
-            }
-        }
-        self.effects.insert(
-            module.clone(),
-            unit.effects
-                .iter()
-                .filter(|e| e.2)
-                .map(|e| e.1.clone())
-                .collect(),
-        );
         let mut scope = Scope {
             constants: &self.constants,
             prefix,
             locals,
             public: &public,
             imports,
-            used,
+            used: BTreeSet::new(),
             exports: &self.exports,
         };
         for n in &mut unit.nominal {
@@ -244,6 +205,9 @@ impl Loader {
                 scope.ty(&p.pos, &mut p.ty, f.public)?;
             }
             scope.ty(&f.pos, &mut f.result, f.public)?;
+            for (pos, ty) in &mut f.throws {
+                scope.name(pos, ty, f.public)?;
+            }
             for e in f.requires.iter_mut().chain(&mut f.ensures) {
                 scope.expr(e)?;
             }
@@ -262,7 +226,6 @@ impl Loader {
             self.program.imports = unit.imports;
         }
         self.program.constants.extend(unit.constants);
-        self.program.effects.extend(unit.effects);
         self.program.records.extend(unit.records);
         self.program.nominal.extend(unit.nominal);
         self.program.functions.extend(unit.functions);
@@ -349,13 +312,13 @@ impl Scope<'_> {
             return Ok(());
         }
         match &mut e.kind {
-            Call(n, args) => {
+            Call(n, args, _) => {
                 self.name(&e.pos, n, false)?;
                 for a in args {
                     self.expr(&mut a.value)?;
                 }
             }
-            New(n, _, fields) => {
+            New(n, fields) => {
                 self.name(&e.pos, n, false)?;
                 for (_, value) in fields {
                     self.expr(value)?;
@@ -388,7 +351,15 @@ impl Scope<'_> {
                     self.expr(a)?;
                     self.expr(b)?;
                 }
-                Call(e) | Return(Some(e)) => self.expr(e)?,
+                Call(e) | Return(Some(e)) | Throw(e) => self.expr(e)?,
+                Try(body, catches) => {
+                    self.block(body)?;
+                    for c in catches {
+                        self.binding(&c.pos, &c.name)?;
+                        self.name(&c.pos, &mut c.ty, false)?;
+                        self.block(&mut c.body)?;
+                    }
+                }
                 If(e, yes, no) => {
                     self.expr(e)?;
                     self.block(yes)?;

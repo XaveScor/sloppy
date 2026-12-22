@@ -1,39 +1,31 @@
-//! Forward ownership analysis on the type-checked tree. Unlike liveness, a
-//! normal exit must account for every owner, including loop-local bindings.
+//! Forward ownership analysis. Every normal exit consumes all local owners.
+//! On an exception, owners leaving scope are released automatically.
 use crate::ast::*;
-use crate::facts::{root, Facts, Key};
+use crate::exceptions::Routes;
+use crate::facts::root;
 use crate::types::Types;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use Expression as E;
 use Statement as S;
-
-// Joins retain the stronger obligation. A known failure still needs
-// examination, even though it has no owned resource.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Duty {
-    None,
-    Check,
-    Consume,
-}
 
 #[derive(Clone)]
 struct Slot {
     name: String,
     origin: Pos,
-    // A result only owns a resource on success. Its failure branch can still
-    // be read or forwarded until a move consumes the entire binding.
-    conditional: bool,
-    duty: Duty,
+    owned: bool,
     moved: Option<Pos>,
     loan: Option<Pos>,
 }
 
-#[derive(Clone)]
+type State = Vec<Slot>;
+
 struct Flow<'a> {
     types: &'a Types,
-    empty_results: &'a BTreeSet<Pos>,
     post: &'a [Expr],
-    slots: Vec<Slot>,
+    slots: State,
+    routes: &'a Routes,
+    // Number of outer bindings and incoming ownership at each active catch.
+    handlers: BTreeMap<Pos, (usize, Option<State>)>,
 }
 
 struct Edges<'a> {
@@ -59,18 +51,7 @@ impl Slot {
     }
 
     fn finish(&self, pos: &Pos) -> Result<()> {
-        if self.moved.is_some() {
-            return Ok(());
-        }
-        if self.duty == Duty::Check {
-            return Err(pos
-                .issue(
-                    "E0301",
-                    format!("unchecked result '{}' on some path", self.name),
-                )
-                .related("binding", &self.origin));
-        }
-        if self.duty == Duty::Consume {
+        if self.owned && self.moved.is_none() {
             return Err(pos
                 .issue("E0702", format!("unconsumed resource '{}'", self.name))
                 .related("binding", &self.origin));
@@ -79,61 +60,47 @@ impl Slot {
     }
 }
 
+fn merge(a: &[Slot], b: &[Slot], pos: &Pos) -> Result<()> {
+    for (a, b) in a.iter().zip(b) {
+        if a.moved.is_some() != b.moved.is_some() {
+            let site = a.moved.as_ref().or(b.moved.as_ref()).unwrap();
+            return Err(pos
+                .issue("E0706", format!("inconsistent ownership of '{}'", a.name))
+                .related("binding", &a.origin)
+                .related("move", site));
+        }
+    }
+    Ok(())
+}
+
 impl Flow<'_> {
     fn bind(&mut self, pos: &Pos, name: &str, ty: &Type) {
-        let owned = self.types.is_linear(ty);
+        let owned = self.types.resource(ty);
         if owned || matches!(ty, Type::Borrow(_)) {
             self.slots.push(Slot {
                 name: name.into(),
                 origin: pos.clone(),
-                conditional: self.types.is_result(ty),
-                duty: if !owned {
-                    Duty::None
-                } else if self.empty_results.contains(pos) {
-                    Duty::Check
-                } else {
-                    Duty::Consume
-                },
+                owned,
                 moved: None,
                 loan: None,
             });
         }
     }
 
-    fn assume(&mut self, condition: &Expr, truth: bool) {
-        if !self
-            .slots
-            .iter()
-            .any(|s| s.conditional && s.duty != Duty::None)
-        {
-            return;
-        }
-        let mut facts = Facts::default();
-        facts.assume(condition, truth);
-        for s in &mut self.slots {
-            if s.conditional
-                && facts.proves(&Key::Path(format!("{}.ok", s.name)), "==", &Key::Num(0))
-            {
-                s.duty = Duty::None;
+    fn exceptional(&mut self, pos: &Pos) -> Result<()> {
+        for target in self.routes.get(pos).into_iter().flatten() {
+            let (count, entry) = self.handlers.get_mut(target).unwrap();
+            let outer = &self.slots[..*count];
+            if let Some(prev) = entry {
+                merge(prev, outer, pos)?;
+            } else {
+                let mut slots = outer.to_vec();
+                // Leaving a nested argument also ends loans in earlier arguments.
+                for s in &mut slots {
+                    s.loan = None;
+                }
+                *entry = Some(slots);
             }
-        }
-    }
-
-    fn merge(&mut self, other: Self, pos: &Pos) -> Result<()> {
-        for (a, b) in self.slots.iter_mut().zip(other.slots) {
-            // A consumed success and an empty failure discharge the same
-            // obligation. The binding is unavailable after either path.
-            if a.moved.is_some() && b.moved.is_none() && b.duty != Duty::None
-                || b.moved.is_some() && a.moved.is_none() && a.duty != Duty::None
-            {
-                let site = a.moved.as_ref().or(b.moved.as_ref()).unwrap();
-                return Err(pos
-                    .issue("E0706", format!("inconsistent ownership of '{}'", a.name))
-                    .related("binding", &a.origin)
-                    .related("move", site));
-            }
-            a.moved = a.moved.take().or(b.moved);
-            a.duty = a.duty.max(b.duty);
         }
         Ok(())
     }
@@ -143,11 +110,6 @@ impl Flow<'_> {
             s.finish(pos)?;
         }
         for (s, old) in self.slots.iter().zip(expected) {
-            if s.duty > old.duty && s.moved.is_none() {
-                return Err(pos
-                    .issue("E0707", format!("loop exit may still own '{}'", s.name))
-                    .related("binding", &s.origin));
-            }
             if s.moved.is_some() != old.moved.is_some() {
                 let site = s.moved.as_ref().or(old.moved.as_ref()).unwrap();
                 return Err(pos
@@ -162,15 +124,11 @@ impl Flow<'_> {
     fn expr(&mut self, e: &Expr) -> Result<()> {
         match &e.kind {
             E::Var(name) => {
-                if let Some(s) = self.slots.iter_mut().find(|s| &s.name == name) {
+                if let Some(s) = self.slots.iter().find(|s| &s.name == name) {
                     s.available(&e.pos)?;
-                    if s.duty == Duty::Check {
-                        s.duty = Duty::None;
-                    }
                 }
             }
             E::Move(place) | E::Borrow(place) => {
-                // The type checker permits only a binding or its resource field.
                 let name = root(place).unwrap();
                 let s = self.slots.iter_mut().find(|s| s.name == name).unwrap();
                 s.available(&e.pos)?;
@@ -180,7 +138,7 @@ impl Flow<'_> {
                     s.loan = Some(e.pos.clone());
                 }
             }
-            E::Call(name, args) => {
+            E::Call(_, args, _) => {
                 // A direct loan lasts through all later arguments, including
                 // nested calls. Evaluate in source order, even for named args.
                 for arg in args {
@@ -192,24 +150,20 @@ impl Flow<'_> {
                         self.slots.iter_mut().find(|s| s.name == name).unwrap().loan = None;
                     }
                 }
-                if name == "assert" {
-                    self.assume(&args[0].value, true);
-                }
+                self.exceptional(&e.pos)?;
             }
             E::Binary(op, a, b) if op == "&&" || op == "||" => {
                 self.expr(a)?;
-                let mut rhs = self.clone();
-                rhs.assume(a, op == "&&");
-                rhs.expr(b)?;
-                self.assume(a, op == "||");
-                self.merge(rhs, &e.pos)?;
+                let before = self.slots.clone();
+                self.expr(b)?;
+                merge(&before, &self.slots, &e.pos)?;
             }
             E::Field(base, _) | E::Unary(_, base) => self.expr(base)?,
             E::Binary(_, a, b) | E::Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
             }
-            E::New(_, _, fields) => {
+            E::New(_, fields) => {
                 for (_, value) in fields {
                     self.expr(value)?;
                 }
@@ -234,8 +188,15 @@ impl Flow<'_> {
         Ok(())
     }
 
-    // Only fallthrough states participate in a join. All other edges are
-    // checked at the statement that leaves the block.
+    fn join(&mut self, after: &mut Option<State>, pos: &Pos) -> Result<()> {
+        if let Some(old) = after {
+            merge(old, &self.slots, pos)?;
+        } else {
+            *after = Some(self.slots.clone());
+        }
+        Ok(())
+    }
+
     fn block(&mut self, block: &Block, edges: Option<&Edges<'_>>) -> Result<bool> {
         let outer = self.slots.len();
         for stmt in block {
@@ -251,8 +212,7 @@ impl Flow<'_> {
                 }
                 S::Call(e) => {
                     self.expr(e)?;
-                    if matches!(&e.kind, E::Call(name, _) if name == "panic") {
-                        // Rust unwinding drops all still-owned resources.
+                    if matches!(&e.kind, E::Call(name, ..) if name == "panic") {
                         return Ok(false);
                     }
                 }
@@ -263,33 +223,55 @@ impl Flow<'_> {
                     self.finish(pos)?;
                     return Ok(false);
                 }
+                S::Throw(e) => {
+                    self.expr(e)?;
+                    self.exceptional(pos)?;
+                    return Ok(false);
+                }
+                S::Try(body, catches) => {
+                    for c in catches {
+                        self.handlers
+                            .insert(c.pos.clone(), (self.slots.len(), None));
+                    }
+                    let mut after = None;
+                    if self.block(body, edges)? {
+                        self.join(&mut after, pos)?;
+                    }
+                    for c in catches {
+                        let (_, incoming) = self.handlers.remove(&c.pos).unwrap();
+                        self.slots = incoming.expect("reachable catch");
+                        if self.block(&c.body, edges)? {
+                            self.join(&mut after, pos)?;
+                        }
+                    }
+                    let Some(state) = after else { return Ok(false) };
+                    self.slots = state;
+                }
                 S::If(cond, yes, no) => {
                     self.expr(cond)?;
-                    let mut other = self.clone();
-                    self.assume(cond, true);
-                    other.assume(cond, false);
-                    match (self.block(yes, edges)?, other.block(no, edges)?) {
-                        (true, true) => self.merge(other, pos)?,
-                        (false, true) => *self = other,
-                        (true, false) => {}
-                        (false, false) => return Ok(false),
+                    let before = self.slots.clone();
+                    let mut after = None;
+                    if self.block(yes, edges)? {
+                        self.join(&mut after, pos)?;
                     }
+                    self.slots = before;
+                    if self.block(no, edges)? {
+                        self.join(&mut after, pos)?;
+                    }
+                    let Some(state) = after else { return Ok(false) };
+                    self.slots = state;
                 }
                 S::While(cond, body) => {
                     let next = self.slots.clone();
                     self.expr(cond)?;
-                    let mut iteration = self.clone();
-                    iteration.assume(cond, true);
-                    self.assume(cond, false);
-                    iteration.loop_body(body, pos, &next, &self.slots)?;
+                    self.loop_body(body, pos, &next)?;
                 }
                 S::For(_, _, start, end, body) => {
                     self.expr(start)?;
                     if let Some(end) = end {
                         self.expr(end)?;
                     }
-                    self.clone()
-                        .loop_body(body, pos, &self.slots, &self.slots)?;
+                    self.loop_body(body, pos, &self.slots.clone())?;
                 }
                 S::Break | S::Continue => {
                     let edges = edges.unwrap();
@@ -309,26 +291,26 @@ impl Flow<'_> {
         Ok(true)
     }
 
-    fn loop_body(&mut self, body: &Block, pos: &Pos, next: &[Slot], done: &[Slot]) -> Result<()> {
-        if self.block(body, Some(&Edges { next, done }))? {
+    fn loop_body(&mut self, body: &Block, pos: &Pos, next: &[Slot]) -> Result<()> {
+        let done = self.slots.clone();
+        if self.block(body, Some(&Edges { next, done: &done }))? {
             self.loop_edge(next, pos)?;
         }
+        self.slots = done;
         Ok(())
     }
 }
 
-pub fn check(f: &Function, types: &Types, empty_results: &BTreeSet<Pos>) -> Result<()> {
+pub fn check(f: &Function, types: &Types, routes: &Routes) -> Result<()> {
     let mut flow = Flow {
         types,
-        empty_results,
+        routes,
         post: &f.ensures,
         slots: vec![],
+        handlers: BTreeMap::new(),
     };
     for p in &f.params {
         flow.bind(&p.pos, &p.name, &p.ty);
-    }
-    for cond in &f.requires {
-        flow.assume(cond, true);
     }
     if flow.block(&f.body, None)? {
         flow.finish(&f.pos)?;

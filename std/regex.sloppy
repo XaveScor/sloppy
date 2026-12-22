@@ -14,13 +14,8 @@ pub struct Regex {
     private sets: [[bool]],
 }
 
-pub result Compiled {
-    success {
-        re: Regex,
-    }
-    failure {
-        error: str,
-    }
+pub struct RegexError {
+    message: str,
 }
 
 struct Group {
@@ -31,10 +26,6 @@ struct Group {
 
 fn inst(op: byte, arg: size) -> Inst {
     return new Inst { op: op, arg: arg };
-}
-
-fn invalid(message: str) -> Compiled {
-    return new Compiled.failure { error: message };
 }
 
 fn word(b: byte) -> bool {
@@ -57,7 +48,7 @@ struct Atom {
     next: size,
 }
 
-fn after_backslash(b: byte, next: size) -> Atom {
+fn after_backslash(b: byte, next: size) -> Atom throws RegexError {
     if b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S' || b == 'b' || b == 'B' {
         return new Atom { op: b, arg: 0, next: next };
     }
@@ -71,7 +62,7 @@ fn after_backslash(b: byte, next: size) -> Atom {
         return new Atom { op: '=', arg: '\n', next: next };
     }
     if ascii.is_alnum(b) {
-        return new Atom { op: '!', arg: 0, next: next };
+        throw new RegexError { message: "unsupported backslash sequence" };
     }
     return new Atom { op: '=', arg: b, next: next };
 }
@@ -81,28 +72,26 @@ struct ByteSet {
     end: size,
 }
 
-fn set_atom(p: bytes, i: $Index<p>) -> Atom {
+fn set_atom(p: bytes, i: $Index<p>) -> Atom throws RegexError {
     let next: size = i + 1;
     if p[i] != '\\' {
         return new Atom { op: '=', arg: p[i], next: next };
     }
     if next >= len(p) {
-        return new Atom { op: '!', arg: 0, next: next };
+        throw new RegexError { message: "trailing backslash" };
     }
-    return after_backslash(b: p[next], next: next + 1);
+    return try after_backslash(b: p[next], next: next + 1);
 }
 
-fn parse_set(p: bytes, start: $Index<p>, insensitive: bool) -> ByteSet {
+fn parse_set(p: bytes, start: $Index<p>, insensitive: bool) -> ByteSet throws RegexError {
     var i: size = start + 1;
     var negated: bool = false;
     if i < len(p) && p[i] == '^' {
         negated = true;
         i = i + 1;
     }
-    // A successful class always consumes a closing bracket, so end > 0.
-    let bad: ByteSet = new ByteSet { bits: [], end: 0 };
     if i >= len(p) || p[i] == ']' {
-        return bad;
+        throw new RegexError { message: "invalid character class" };
     }
     var bits: [bool] = [];
     while len(bits) < 256 {
@@ -112,17 +101,17 @@ fn parse_set(p: bytes, start: $Index<p>, insensitive: bool) -> ByteSet {
         if p[i] == ']' {
             return new ByteSet { bits: bits, end: i + 1 };
         }
-        let a: Atom = set_atom(p: p, i: i);
-        if a.op == '!' || a.op == 'b' || a.op == 'B' {
-            return bad;
+        let a: Atom = try set_atom(p: p, i: i);
+        if a.op == 'b' || a.op == 'B' {
+            throw new RegexError { message: "invalid character class" };
         }
         i = a.next;
         if a.op == '=' {
             var last: byte = a.arg;
             if i < len(p) && p[i] == '-' && i + 1 < len(p) && p[i + 1] != ']' {
-                let b: Atom = set_atom(p: p, i: i + 1);
+                let b: Atom = try set_atom(p: p, i: i + 1);
                 if b.op != '=' || b.arg < a.arg {
-                    return bad;
+                    throw new RegexError { message: "invalid character class" };
                 }
                 last = b.arg;
                 i = b.next;
@@ -143,7 +132,7 @@ fn parse_set(p: bytes, start: $Index<p>, insensitive: bool) -> ByteSet {
             }
         }
     }
-    return bad;
+    throw new RegexError { message: "invalid character class" };
 }
 
 fn is_literal(p: bytes) -> bool {
@@ -158,15 +147,13 @@ fn is_literal(p: bytes) -> bool {
 // '>' jumps, '|' forks to both the next instruction and arg, '#' accepts.
 // Reserve a jump before each atom so a later quantifier can skip it.
 // A group's unfinished branches form a linked list of jumps to patch.
-pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
+pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Regex throws RegexError {
     if fixed || is_literal(pattern) {
         var value: bytes = pattern;
         if insensitive {
             value = lower(pattern);
         }
-        return new Compiled.success {
-            re: new Regex { insensitive: insensitive, literal: value, code: [], sets: [] },
-        };
+        return new Regex { insensitive: insensitive, literal: value, code: [], sets: [] };
     }
     // A ':' falls through. A quantifier or alternative can replace it
     // with a fork once both targets are known. Slot zero belongs to the
@@ -180,7 +167,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
     var i: size = 0;
     while true {
         if depth >= len(groups) {
-            return invalid("unbalanced parentheses");
+            throw new RegexError { message: "unbalanced parentheses" };
         }
         let level: $Index<groups> = depth;
         // End of input closes the implicit outer group.
@@ -189,7 +176,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
             var tail: size = group.tail;
             while tail != 0 {
                 if tail >= len(code) {
-                    return invalid("invalid alternation target");
+                    throw new RegexError { message: "invalid alternation target" };
                 }
                 let next: size = code[tail].arg;
                 code[tail] = inst(op: '>', arg: len(code));
@@ -197,12 +184,12 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
             }
             if i >= len(pattern) {
                 if depth != 0 {
-                    return invalid("unbalanced parentheses");
+                    throw new RegexError { message: "unbalanced parentheses" };
                 }
                 break;
             }
             if depth == 0 {
-                return invalid("unbalanced parentheses");
+                throw new RegexError { message: "unbalanced parentheses" };
             }
             depth = depth - 1;
             atom = group.start;
@@ -230,7 +217,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
             let tail: size = len(code);
             push(code, inst(op: '>', arg: groups[level].tail));
             if branch >= len(code) {
-                return invalid("invalid alternation target");
+                throw new RegexError { message: "invalid alternation target" };
             }
             code[branch] = inst(op: '|', arg: len(code));
             groups[level].tail = tail;
@@ -239,7 +226,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
             atom = 0;
         } else if c == '*' || c == '+' || c == '?' {
             if atom == 0 || atom >= len(code) {
-                return invalid("repetition needs a preceding atom");
+                throw new RegexError { message: "repetition needs a preceding atom" };
             }
             if c != '?' {
                 push(code, inst(op: '|', arg: atom + 1));
@@ -252,28 +239,22 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
             atom = len(code);
             push(code, pass);
             if c == '[' {
-                let set: ByteSet = parse_set(p: pattern, start: pos, insensitive: insensitive);
-                if set.end == 0 {
-                    return invalid("invalid character class");
-                }
+                let set: ByteSet = try parse_set(p: pattern, start: pos, insensitive: insensitive);
                 push(code, inst(op: '[', arg: len(sets)));
                 push(sets, set.bits);
                 i = set.end;
                 continue;
             } else if c == '\\' {
                 if i >= len(pattern) {
-                    return invalid("trailing backslash");
+                    throw new RegexError { message: "trailing backslash" };
                 }
-                let op: Atom = after_backslash(b: pattern[i], next: i + 1);
-                if op.op == '!' {
-                    return invalid("unsupported backslash sequence");
-                }
+                let op: Atom = try after_backslash(b: pattern[i], next: i + 1);
                 push(code, inst(op: op.op, arg: size(op.arg)));
                 i = op.next;
             } else if c == '.' || c == '^' || c == '$' {
                 push(code, inst(op: c, arg: 0));
             } else if c == '{' || c == '}' {
-                return invalid("counted repetitions are unsupported");
+                throw new RegexError { message: "counted repetitions are unsupported" };
             } else {
                 if insensitive {
                     c = ascii.to_lower(c);
@@ -283,9 +264,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled {
         }
     }
     push(code, inst(op: '#', arg: 0));
-    return new Compiled.success {
-        re: new Regex { insensitive: insensitive, literal: "", code: code, sets: sets },
-    };
+    return new Regex { insensitive: insensitive, literal: "", code: code, sets: sets };
 }
 
 pub fn matches(re: Regex, line: bytes) -> bool {

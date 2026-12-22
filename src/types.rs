@@ -28,7 +28,7 @@ pub fn builtin(name: &str) -> bool {
                 | "contains_byte"
                 | "args"
                 | "Buffer"
-                | "BufferPart"
+                | "BufferError"
                 | "buffer"
                 | "buffer_len"
                 | "buffer_prefix"
@@ -41,7 +41,7 @@ pub fn builtin(name: &str) -> bool {
                 | "str"
                 | "bytes"
                 | "bool"
-                | "Decode"
+                | "Utf8Error"
         )
 }
 
@@ -128,7 +128,7 @@ pub struct Signature {
     pub ensures: Vec<Expr>,
     pub params: Vec<Type>,
     pub result: Type,
-    pub effects: Vec<String>,
+    pub throws: Vec<String>,
 }
 
 type Fields = Vec<(String, Type)>;
@@ -137,7 +137,6 @@ pub struct Types {
     pub resources: BTreeMap<String, Option<String>>,
     pub private: BTreeMap<String, BTreeSet<String>>,
     pub nominal: BTreeMap<String, Type>,
-    pub results: BTreeMap<String, usize>,
     pub records: BTreeMap<String, Fields>,
     pub signatures: BTreeMap<String, Signature>,
 }
@@ -149,47 +148,39 @@ impl Types {
             resources: BTreeMap::new(),
             private: BTreeMap::new(),
             nominal: BTreeMap::new(),
-            results: BTreeMap::from([("BufferPart".into(), 1), ("Decode".into(), 1)]),
             records: BTreeMap::new(),
             signatures: BTreeMap::new(),
         };
         let strings = List(Box::new(Bytes));
-        for (name, fields) in [
-            (
-                "BufferPart",
-                vec![("ok", Bool), ("data", Bytes), ("error", Str)],
-            ),
-            ("Decode", vec![("ok", Bool), ("data", Str), ("error", Str)]),
-        ] {
-            types.records.insert(
-                name.into(),
-                fields.into_iter().map(|(n, t)| (n.into(), t)).collect(),
-            );
+        for name in ["BufferError", "Utf8Error"] {
+            types
+                .records
+                .insert(name.into(), vec![("message".into(), Str)]);
         }
-        for (name, params, result, effects) in [
-            ("args", vec![], strings, vec!["args"]),
-            ("buffer", vec![Type::SIZE], Buffer, vec![]),
+        for (name, params, result, error) in [
+            ("args", vec![], strings, None),
+            ("buffer", vec![Type::SIZE], Buffer, None),
             (
                 "buffer_len",
                 vec![Borrow(Box::new(Buffer))],
                 Type::SIZE,
-                vec![],
+                None,
             ),
             (
                 "buffer_prefix",
                 vec![Borrow(Box::new(Buffer)), Type::SIZE],
-                Record("BufferPart".into()),
-                vec![],
+                Bytes,
+                Some("BufferError"),
             ),
             (
                 "buffer_append",
                 vec![Borrow(Box::new(Buffer)), Bytes],
                 Void,
-                vec![],
+                None,
             ),
-            ("freeze", vec![Buffer], Bytes, vec![]),
-            ("assert", vec![Bool], Void, vec!["panic"]),
-            ("utf8", vec![Bytes], Record("Decode".into()), vec![]),
+            ("freeze", vec![Buffer], Bytes, None),
+            ("assert", vec![Bool], Void, None),
+            ("utf8", vec![Bytes], Str, Some("Utf8Error")),
         ] {
             types.signatures.insert(
                 name.into(),
@@ -199,7 +190,7 @@ impl Types {
                     ensures: vec![],
                     params,
                     result,
-                    effects: effects.into_iter().map(String::from).collect(),
+                    throws: error.into_iter().map(String::from).collect(),
                 },
             );
         }
@@ -239,10 +230,6 @@ impl Types {
                 types.private.insert(r.name.clone(), hidden);
             }
             let mut fields = Vec::new();
-            if let Some(split) = r.split {
-                types.results.insert(r.name.clone(), split);
-                fields.push(("ok".to_string(), Type::Bool));
-            }
             for field in &r.fields {
                 if fields.iter().any(|(n, _)| n == &field.name) {
                     return Err(field.pos.error(format!("duplicate field '{}'", field.name)));
@@ -252,33 +239,17 @@ impl Types {
             types.records.insert(r.name.clone(), fields);
         }
         for r in &program.records {
-            let mut has_resource = false;
-            for (index, field) in r.fields.iter().enumerate() {
+            for field in &r.fields {
                 field.ty.validate_index(&field.pos, std::iter::empty())?;
                 types.validate(&field.pos, &field.ty)?;
                 if types.resource(&field.ty) {
-                    if has_resource || !r.split.is_some_and(|split| index < split) {
-                        return Err(field.pos.issue(
-                            "E0705",
-                            "only one resource field in the success branch of a result is allowed",
-                        ));
-                    }
-                    has_resource = true;
-                }
-                if types.is_result(&field.ty) {
                     return Err(field
                         .pos
-                        .issue("E0301", "check the result before storing it in a field"));
+                        .issue("E0705", "a struct cannot contain a resource"));
                 }
             }
         }
         types.validate_layouts(&program.records)?;
-        let mut effects = BTreeSet::from(["panic", "args", "io"]);
-        for (pos, effect, _) in &program.effects {
-            if !effects.insert(effect.as_str()) {
-                return Err(pos.issue("E0202", format!("duplicate effect '{effect}'")));
-            }
-        }
         let mut symbols = BTreeSet::new();
         let mut names = BTreeSet::new();
         for f in &program.functions {
@@ -290,13 +261,14 @@ impl Types {
             {
                 return Err(f.pos.error(format!("duplicate function '{}'", f.name)));
             }
+            if f.name == "main" && !f.throws.is_empty() {
+                return Err(f.pos.issue("E0202", "main must handle all exceptions"));
+            }
             let mut declared = BTreeSet::new();
-            for (pos, effect) in &f.effects {
-                if !effects.contains(effect.as_str()) {
-                    return Err(pos.issue("E0202", format!("unknown effect '{effect}'")));
-                }
-                if !declared.insert(effect) {
-                    return Err(pos.issue("E0202", format!("duplicate effect '{effect}'")));
+            for (pos, name) in &f.throws {
+                types.exception(pos, name)?;
+                if !declared.insert(name) {
+                    return Err(pos.issue("E0202", format!("duplicate exception '{name}'")));
                 }
             }
             if f.test {
@@ -335,11 +307,7 @@ impl Types {
                     ensures: f.ensures.clone(),
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
                     result: f.result.clone(),
-                    effects: if f.external {
-                        f.effects.iter().map(|(_, e)| e.clone()).collect()
-                    } else {
-                        vec![]
-                    },
+                    throws: f.throws.iter().map(|(_, n)| n.clone()).collect(),
                 },
             );
         }
@@ -356,37 +324,25 @@ impl Types {
                         && f.result == Type::Void
                         && f.requires.is_empty()
                         && f.ensures.is_empty()
-                        && !f.effects.iter().any(|(_, e)| e == "panic")
+                        && f.throws.is_empty()
                 }) {
-                    return Err(r.pos.issue("E0705","cleanup requires a private non-panicking function with one borrowed resource and void result"));
+                    return Err(r.pos.issue("E0705","cleanup requires a private non-throwing function with one borrowed resource and void result"));
                 }
             }
         }
         Ok(types)
     }
 
-    pub fn is_result(&self, ty: &Type) -> bool {
-        matches!(ty, Type::Record(name) if self.results.contains_key(name))
+    pub fn exception(&self, pos: &Pos, name: &str) -> Result<()> {
+        if !self.records.contains_key(name) || self.resources.contains_key(name) {
+            return Err(pos.issue("E0202", format!("exception must be a struct, got '{name}'")));
+        }
+        Ok(())
     }
 
     pub fn resource(&self, ty: &Type) -> bool {
         matches!(ty, Type::Buffer)
             || matches!(ty, Type::Record(n) if self.resources.contains_key(n))
-    }
-
-    pub fn is_linear(&self, ty: &Type) -> bool {
-        self.resource(ty)
-            || matches!(ty, Type::Record(n) if self.results.contains_key(n)
-            && self.records[n].iter().any(|(_,t)|self.resource(t)))
-    }
-
-    pub fn branch(&self, ty: &Type, key: &str) -> Option<bool> {
-        let Type::Record(name) = ty else { return None };
-        let split = self.results.get(name)?;
-        let index = self.records[name]
-            .iter()
-            .position(|(field, _)| field == key)?;
-        (index != 0).then_some(index <= *split)
     }
 
     pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
@@ -397,11 +353,8 @@ impl Types {
             Type::Borrow(inner) if !self.resource(inner) => {
                 Err(pos.issue("E0704", "only resources can be borrowed"))
             }
-            Type::List(inner) if self.is_linear(inner) => {
+            Type::List(inner) if self.resource(inner) => {
                 Err(pos.issue("E0705", "a list cannot contain linear values"))
-            }
-            Type::List(inner) if self.is_result(inner) => {
-                Err(pos.issue("E0301", "check the result before storing it in a list"))
             }
             Type::List(inner) => self.validate(pos, inner),
             Type::Record(n) if !self.records.contains_key(n) && !self.nominal.contains_key(n) => {
@@ -472,28 +425,12 @@ impl Types {
             writeln!(code, "type {} = {};", rust_id("s", name), base.rust()).unwrap();
         }
         for (name, fields) in &self.records {
-            let result = self.results.contains_key(name);
-            let derives = if self.resources.contains_key(name) {
-                ""
-            } else if self.is_linear(&Type::Record(name.clone())) {
-                "Default"
-            } else if result {
-                "Clone, Default"
-            } else {
-                "Clone"
-            };
-            if !derives.is_empty() {
-                writeln!(code, "#[derive({derives})]").unwrap();
+            if !self.resources.contains_key(name) {
+                writeln!(code, "#[derive(Clone)]").unwrap();
             }
             writeln!(code, "struct {} {{", rust_id("s", name)).unwrap();
             for (field, t) in fields {
-                // Only the active branch carries values.
-                let ty = if result && field != "ok" {
-                    format!("Option<{}>", t.rust())
-                } else {
-                    t.rust()
-                };
-                writeln!(code, "m_{field}: {ty},").unwrap();
+                writeln!(code, "m_{field}: {},", t.rust()).unwrap();
             }
             code.push_str("}\n");
             if let Some(Some(cleanup)) = self.resources.get(name) {

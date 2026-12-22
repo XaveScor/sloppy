@@ -1,0 +1,196 @@
+test no_effect_or_result_syntax {
+    check.accepts("fn f()->void {assert(len(args()) >= 0);}");
+    check.rejects(src: "effect net;", message: "E0001");
+    check.rejects(src: "fn f()->void effects(io) {}", message: "E0001");
+    check.rejects(src: "result Data {success{} failure{}}", message: "E0001");
+    check.rejects(src: "struct S{} fn f()->S{return new S.success{};}", message: "E0601");
+    check.rejects(src: "fn f()->Decode{return utf8(\"x\");}", message: "unknown type");
+    check.rejects(src: "pure fn f()->void{}", message: "E0001");
+    check.rejects(src: "fn f()->void nopanic {}", message: "E0001");
+}
+
+test exception_types_are_nominal_structs {
+    rejects(src: "fn f()->void{throw new A{};}", message: "unhandled exception 'A'");
+    rejects(src: "fn f()->void throws B {throw new A{};}", message: "unhandled exception 'A'");
+    rejects(src: "fn f()->void throws A {throw 42;}", message: "exception must be a struct");
+    rejects(
+        src: "type Id=uint8;fn f()->void throws Id {throw Id(1);}",
+        message: "exception must be a struct"
+    );
+    rejects(src: "resource R{} fn f()->void throws R {throw new R{};}", message: "E0202");
+    rejects(src: "fn f()->void throws Unknown {}", message: "E0202");
+    rejects(src: "fn f()->void throws A,A {try fail();}", message: "duplicate exception");
+    rejects(src: "fn f()->void throws A,B {try fail();}", message: "unused exception 'B'");
+    rejects(
+        src: "fn f()->void throws A {try {fail();} catch(e:A){return;}}",
+        message: "unused exception 'A'"
+    );
+    rejects(src: "fn f()->void throws {}", message: "E0001");
+    rejects(src: "fn f()->void throws A, {}", message: "E0001");
+    rejects(src: "fn main()->uint8 throws A {throw new A{};}", message: "main must handle");
+    rejects(src: "pub fn f()->void throws A {try fail();}", message: "private type");
+    rejects(src: "fn f()->void {throw new A{bad:1};}", message: "no field");
+    rejects(src: "fn f()->void {throw new A{};fail();}", message: "unhandled exception");
+    rejects(
+        src: "fn f()->void throws A {throw new A{};fail();}",
+        message: "unreachable statement"
+    );
+}
+
+test calls_require_exact_handling {
+    rejects(src: "fn f()->void {fail();}", message: "requires try");
+    rejects(src: "fn f()->void throws A {fail();}", message: "requires try");
+    rejects(src: "fn f()->void {try fail();}", message: "unhandled exception 'A'");
+    rejects(src: "fn f()->void {try assert(true);}", message: "does not throw");
+    rejects(src: "fn f()->void {try {fail();}}", message: "requires a catch");
+    rejects(src: "fn f()->void {try {fail();} catch(e:A){}}", message: "empty catch");
+    rejects(
+        src: "fn f()->void {try {fail();} catch(e:A){return;} catch(e:A){return;}}",
+        message: "duplicate catch"
+    );
+    rejects(
+        src: "fn f()->void {try {fail();} catch(e:A){return;} catch(e:B){return;}}",
+        message: "unreachable catch"
+    );
+    rejects(
+        src: "fn f()->void {try {panic(\"x\");} catch(e:A){return;}}",
+        message: "unreachable catch"
+    );
+    rejects(
+        src: "fn f()->void {try {fail();} catch(e:A){throw e;}}",
+        message: "unhandled exception 'A'"
+    );
+    rejects(
+        src: "fn f()->void throws B {try {fail();} catch(e:A){throw new B{};} catch(e:B){return;}}",
+        message: "unreachable catch"
+    );
+    rejects(
+        src: "fn f()->A {try {fail();} catch(e:A){return e;} return e;}",
+        message: "unknown variable"
+    );
+    rejects(
+        src: "fn f()->A {try {let a:A=new A{};throw a;} catch(e:A){return a;}}",
+        message: "unknown variable"
+    );
+    rejects(src: "fn f()->void {try {fail();} catch(e:A){e=new A{};}}", message: "immutable");
+    rejects(
+        src: "fn f()->int64 {try {return 1;} catch(e:A){return 2;}}",
+        message: "unreachable catch"
+    );
+    rejects(
+        src: "fn f()->int64 {try {fail();return 1;} catch(e:A){assert(true);}}",
+        message: "without return"
+    );
+    rejects(
+        src: "fn f()->void {try {try {fail();} catch(e:A){return;}} catch(e:A){return;}}",
+        message: "unreachable catch"
+    );
+}
+
+test recursion_requires_a_real_source {
+    let first: bytes = "struct A{} fn first(n:int64)->void throws A {try second(n);}";
+    check.accepts(first + "fn second(n:int64)->void throws A {if n==0{throw new A{};}try first(n-1);}");
+    check.diagnostics(
+        src: first + "fn second(n:int64)->void throws A {try first(n);}",
+        expected: ["E0202 unused exception 'A' in 'first'", "E0202 unused exception 'A' in 'second'"]
+    );
+}
+
+test partial_catch_propagation_and_rethrow {
+    try {
+        assert(fallback(8) == 8);
+        assert(fallback(0) == 42);
+        try {
+            panic(text(fallback(-7)));
+        } catch (e: Invalid) {
+            assert(e.code == -7);
+            throw e;
+        }
+    } catch (e: Invalid) {
+        assert(e.code == -7);
+        return;
+    }
+}
+
+test nested_handlers_and_loop_control {
+    var total: int32 = 0;
+    let values: [int32] = [1, 0, 2, -1, 4];
+    for n in values {
+        try {
+            try {
+                total = total + lookup(n);
+            } catch (_: Missing) {
+                continue;
+            }
+        } catch (e: Invalid) {
+            assert(e.code == -1);
+            break;
+        }
+    }
+    assert(total == 3);
+}
+
+test handler_reads_precede_later_assignments {
+    var value: int32 = 7;
+    try {
+        value = lookup(0);
+    } catch (e: Invalid) {
+        panic(text(e.code));
+    } catch (e: Missing) {
+        assert(e.key == "id" && value == 7);
+        value = 8;
+    }
+    assert(value == 8);
+}
+
+test exception_in_argument_stops_evaluation_and_ends_loans {
+    let out: Buffer = buffer(0);
+    try {
+        buffer_append(borrow out, bytes(utf8(b"\xff")));
+        panic("invalid UTF-8 was accepted");
+    } catch (e: Utf8Error) {
+        assert(len(e.message) > 0);
+        buffer_append(borrow out, "ok");
+    }
+    assert(freeze(move out) == "ok");
+}
+
+test explicit_propagation_in_expressions throws Missing, Invalid {
+    assert(try lookup(try lookup(2)) + try lookup(3) == 5);
+    assert(true || try lookup(0) == 1);
+}
+
+test catch_keeps_only_facts_common_to_its_incoming_paths {
+    rejects(
+        src: "fn f(n:int64)->int64(1..3){try{if n>5 {throw new A{};}return 1;}catch(_:A){return n;}}",
+        message: "integer out of range"
+    );
+    check.accepts(
+        check.source(
+            [
+                "struct A{}",
+                "fn f(n:int64)->int64(1..3){",
+                "    try {",
+                "        if n>5 {throw new A{};}",
+                "        if n==2 {throw new A{};}",
+                "        return 1;",
+                "    } catch(_:A){return n;}",
+                "}"
+            ]
+        )
+    );
+    check.accepts("struct A{} fn f(n:int64)->int64{try{let x:int64=7;assert(x==7);throw new A{};}catch(_:A){let x:int64=n;return x;}}");
+}
+
+test every_escaping_type_requires_a_declaration_and_explicit_try {
+    let src: bytes = "struct A{} struct B{} fn both(b:bool)->void throws A,B{if b{throw new A{};}throw new B{};} ";
+    check.rejects(
+        src: src + "fn f()->void throws B {try{both(true);}catch(_:A){return;}}",
+        message: "requires try or a matching catch for B"
+    );
+    check.rejects(
+        src: src + "fn f()->void {try{try both(true);}catch(_:A){return;}}",
+        message: "unhandled exception 'B'"
+    );
+    check.accepts(src + "fn f()->void throws B {try{try both(true);}catch(_:A){return;}}");
+}

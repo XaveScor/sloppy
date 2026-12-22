@@ -8,7 +8,7 @@ use std::fmt::Write;
 use Expression as E;
 use Statement as S;
 
-type EffectChains = BTreeMap<String, Vec<String>>;
+use crate::exceptions::{self, Exceptions};
 
 struct Value {
     code: String,
@@ -111,29 +111,25 @@ fn writable<'a>(env: &'a Env, pos: &Pos, name: &str) -> Result<&'a Local> {
 struct Checker<'a> {
     types: &'a Types,
     f: &'a Function,
-    summaries: &'a BTreeMap<String, EffectChains>,
-    effects: BTreeMap<String, (Pos, Vec<String>)>,
+    exceptions: Exceptions,
+    // Only names visible outside the try block can survive a jump to catch.
+    handlers: BTreeMap<Pos, (usize, Option<Facts>)>,
     facts: Facts,
-    // Linear result bindings proved to be failures at initialization.
-    empty_results: BTreeSet<Pos>,
 }
 
 impl Checker<'_> {
-    fn effect(&mut self, pos: &Pos, effect: &str) {
-        self.trace(pos, effect, &[]);
-    }
-
-    fn trace(&mut self, pos: &Pos, effect: &str, tail: &[String]) {
-        if self
-            .effects
-            .get(effect)
-            .is_none_or(|(_, old)| old.len() > tail.len() + 1)
-        {
-            let chain = std::iter::once(self.f.name.clone())
-                .chain(tail.iter().cloned())
-                .collect();
-            self.effects
-                .insert(effect.to_string(), (pos.clone(), chain));
+    fn exceptional(&mut self, env: &Env, pos: &Pos) {
+        for target in self.exceptions.routes.get(pos).into_iter().flatten() {
+            let (outer, entry) = self.handlers.get_mut(target).unwrap();
+            if let Some(previous) = entry {
+                previous.intersect(&self.facts);
+            } else {
+                let mut incoming = self.facts.clone();
+                for local in &env[*outer..] {
+                    incoming.forget(&local.name);
+                }
+                *entry = Some(incoming);
+            }
         }
     }
 
@@ -169,7 +165,6 @@ impl Checker<'_> {
                 return Err(pos.issue("E0101", format!("integer out of range for {ty}")));
             };
             if proof.is_none() {
-                self.effect(pos, "panic");
                 let lo = if *kind == IndexKind::LastIndex {
                     "end"
                 } else {
@@ -199,7 +194,6 @@ impl Checker<'_> {
             return Err(pos.issue("E0101", format!("integer out of range {lo}..{hi}")));
         };
         if valid != value.bounds() {
-            self.effect(pos, "panic");
             value.code = format!("bounded({}, {lo}, {hi}, {:?})", value.code, pos.to_string());
             value.range = Some(valid);
         }
@@ -219,9 +213,6 @@ impl Checker<'_> {
         let range = v.bounds();
         if range.hi < 0 || range.lo > i64::MAX as i128 {
             return Err(expr.pos.issue("E0101", "index out of bounds"));
-        }
-        if range.lo < 0 {
-            self.effect(&expr.pos, "panic");
         }
         let code = format!(
             "usize::try_from({}).expect({:?})",
@@ -276,14 +267,10 @@ impl Checker<'_> {
     }
 
     fn require_bound(&mut self, pos: &Pos, a: &Bound, op: &str, b: &Bound) -> Result<()> {
-        match self.compare_bounds(a, op, b) {
-            Some(false) => Err(pos.issue("E0101", "index out of bounds")),
-            None => {
-                self.effect(pos, "panic");
-                Ok(())
-            }
-            Some(true) => Ok(()),
+        if self.compare_bounds(a, op, b) == Some(false) {
+            return Err(pos.issue("E0101", "index out of bounds"));
         }
+        Ok(())
     }
 
     fn index(&mut self, env: &Env, pos: &Pos, base: &Expr, idx: &Expr) -> Result<String> {
@@ -311,31 +298,13 @@ impl Checker<'_> {
         self.types.field(pos, ty, name)
     }
 
-    fn checked_field(&self, base: &Expr, ty: &Type, pos: &Pos, name: &str) -> Result<Type> {
-        let field = self.field(pos, ty, name)?;
-        if let Some(ok) = self.types.branch(ty, name) {
-            let state = facts::path(base).map(|p| Key::Path(format!("{p}.ok")));
-            if self.facts.compare(state, "==", Some(Key::Num(ok as i128))) != Some(true) {
-                return Err(pos.issue(
-                    "E0301",
-                    format!("unchecked result field '{name}', prove ok == {ok} first"),
-                ));
-            }
-        }
-        Ok(field)
-    }
-
-    // Linear values have stable places. Never clone the owner to access a field.
     fn resource(&self, env: &Env, place: &Expr, borrow: bool) -> Result<Value> {
         let pos = &place.pos;
         let invalid = || {
             if borrow {
-                pos.issue(
-                    "E0704",
-                    "borrow requires a resource binding or resource field",
-                )
+                pos.issue("E0704", "borrow requires a resource binding")
             } else {
-                pos.issue("E0703", "move requires a linear binding or resource field")
+                pos.issue("E0703", "move requires a linear binding")
             }
         };
         let (code, ty) = match &place.kind {
@@ -351,26 +320,11 @@ impl Checker<'_> {
                     return Err(
                         pos.issue("E0704", format!("cannot move borrowed parameter '{name}'"))
                     );
-                } else if self.types.is_linear(ty) {
+                } else if self.types.resource(ty) {
                     (format!("v_{name}"), ty.clone())
                 } else {
                     return Err(invalid());
                 }
-            }
-            E::Field(base, field) => {
-                let E::Var(name) = &base.kind else {
-                    return Err(invalid());
-                };
-                let ty = &lookup(env, &base.pos, name)?.ty;
-                let field_ty = self.checked_field(base, ty, pos, field)?;
-                if !self.types.resource(&field_ty) {
-                    return Err(invalid());
-                }
-                let access = if borrow { ".as_mut()" } else { "" };
-                (
-                    format!("v_{name}.m_{field}{access}.expect(\"invalid result branch\")"),
-                    field_ty,
-                )
             }
             _ => return Err(invalid()),
         };
@@ -411,7 +365,7 @@ impl Checker<'_> {
             ),
             E::Var(name) => {
                 let l = lookup(env, pos, name)?;
-                if self.types.is_linear(&l.ty) || matches!(l.ty, Borrow(_)) {
+                if self.types.resource(&l.ty) || matches!(l.ty, Borrow(_)) {
                     return Err(
                         pos.issue("E0703", format!("cannot copy '{name}', use move or borrow"))
                     );
@@ -437,7 +391,7 @@ impl Checker<'_> {
                 code.push_str("])");
                 Value::new(code, List(item.clone()))
             }
-            E::New(name, branch, fields) => {
+            E::New(name, fields) => {
                 let ty = Record(name.clone());
                 self.types.validate(pos, &ty)?;
                 let Some(decl) = self.types.records.get(name) else {
@@ -451,12 +405,6 @@ impl Checker<'_> {
                         format!("cannot construct opaque type '{name}' outside its module"),
                     ));
                 }
-                if branch.is_some() != self.types.is_result(&ty) {
-                    return Err(pos.issue(
-                        "E0301",
-                        "result construction requires exactly one .success or .failure branch",
-                    ));
-                }
                 let mut seen = BTreeSet::new();
                 let mut code = format!("{} {{", rust_id("s", name));
                 for (key, expr) in fields {
@@ -464,26 +412,13 @@ impl Checker<'_> {
                         return Err(expr.pos.error(format!("duplicate field '{key}'")));
                     }
                     let field = self.types.field(&expr.pos, &ty, key)?;
-                    if *branch != self.types.branch(&ty, key) {
-                        return Err(expr.pos.issue(
-                            "E0301",
-                            format!("field '{key}' does not belong to this result branch"),
-                        ));
-                    }
                     let v = self.typed(env, expr, &field)?;
-                    if branch.is_some() {
-                        write!(code, "m_{key}: Some({}),", v.code).unwrap();
-                    } else {
-                        write!(code, "m_{key}: {},", v.code).unwrap();
-                    }
+                    write!(code, "m_{key}: {},", v.code).unwrap();
                 }
                 for (key, _) in decl {
-                    if *branch == self.types.branch(&ty, key) && !seen.contains(key) {
+                    if !seen.contains(key) {
                         return Err(pos.error(format!("missing field '{key}'")));
                     }
-                }
-                if let Some(ok) = branch {
-                    write!(code, "m_ok: {ok}, ..Default::default()").unwrap();
                 }
                 code.push('}');
                 Value::new(code, ty)
@@ -493,34 +428,22 @@ impl Checker<'_> {
                     let ty = &lookup(env, &base.pos, n)?.ty;
                     if let Borrow(inner) = ty {
                         Value::new(format!("v_{n}"), *inner.clone())
-                    } else if self.types.is_linear(ty) {
+                    } else if self.types.resource(ty) {
                         Value::new(format!("v_{n}"), ty.clone())
                     } else {
                         self.expr(env, base, None)?
                     }
                 } else {
                     let v = self.expr(env, base, None)?;
-                    if self.types.is_linear(&v.ty) {
-                        return Err(pos.issue(
-                            "E0702",
-                            "bind the linear result before accessing its fields",
-                        ));
+                    if self.types.resource(&v.ty) {
+                        return Err(
+                            pos.issue("E0702", "bind the resource before accessing its fields")
+                        );
                     }
                     v
                 };
-                let ty = self.checked_field(base, &v.ty, pos, name)?;
-                if self.types.resource(&ty) {
-                    return Err(
-                        pos.issue("E0703", "cannot copy a resource field, use move or borrow")
-                    );
-                }
+                let ty = self.field(pos, &v.ty, name)?;
                 let mut code = format!("({}).m_{name}", v.code);
-                if self.types.branch(&v.ty, name).is_some() {
-                    if self.types.is_linear(&v.ty) {
-                        code.push_str(".as_ref().cloned()");
-                    }
-                    code.push_str(".expect(\"invalid result branch\")");
-                }
                 if self.types.resource(&v.ty) {
                     code.push_str(".clone()");
                 }
@@ -565,9 +488,6 @@ impl Checker<'_> {
                 let Interval { lo, hi } = v.bounds();
                 if hi == min {
                     return Err(pos.issue("E0101", "integer out of range after negation"));
-                }
-                if lo == min {
-                    self.effect(pos, "panic");
                 }
                 Value {
                     code: format!(
@@ -641,7 +561,7 @@ impl Checker<'_> {
                         }
                         Value::new(format!("(({}) {op} ({}))", a.code, b.code), a.ty.base())
                     }
-                    _ if arith && a.ty.numeric() => self.arithmetic(pos, op, rhs, a, b)?,
+                    _ if arith && a.ty.numeric() => self.arithmetic(pos, op, a, b)?,
                     "<" | "<=" | ">" | ">=" if a.ty.numeric() => {
                         Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
                     }
@@ -663,7 +583,21 @@ impl Checker<'_> {
                     }
                 }
             }
-            E::Call(name, args) => self.call(env, pos, name, args)?,
+            E::Call(name, args, explicit) => {
+                let mut v = self.call(env, pos, name, args)?;
+                let throws = self
+                    .types
+                    .signatures
+                    .get(name)
+                    .map_or(&[][..], |sig| &sig.throws[..]);
+                v.code = self
+                    .exceptions
+                    .call(self.f, pos, name, *explicit, throws, v.code)?;
+                if !throws.is_empty() {
+                    self.exceptional(env, pos);
+                }
+                v
+            }
         };
         if let (Some(bounds), Some(k)) = (value.range, key(expr)) {
             // Path facts can be invalidated by assignments. The declared type
@@ -688,16 +622,12 @@ impl Checker<'_> {
         Ok(value)
     }
 
-    fn arithmetic(&mut self, pos: &Pos, op: &str, rhs: &Expr, a: Value, b: Value) -> Result<Value> {
+    fn arithmetic(&self, pos: &Pos, op: &str, a: Value, b: Value) -> Result<Value> {
         let Type::Number(kind, _) = a.ty.base() else {
             unreachable!()
         };
         let division = matches!(op, "/" | "%");
-        let possible = |n| self.facts.compare(key(rhs), "==", Some(Key::Num(n))) != Some(false);
-        let (range, trap) = a.bounds().arithmetic(pos, op, b.bounds(), kind, possible)?;
-        if trap {
-            self.effect(pos, "panic");
-        }
+        let range = a.bounds().arithmetic(pos, op, b.bounds(), kind)?;
         let method = match op {
             "+" => "checked_add",
             "-" => "checked_sub",
@@ -750,11 +680,6 @@ impl Checker<'_> {
                     return Err(
                         pos.issue("E0601", "only the defining module may release a resource")
                     );
-                }
-                if let Some(cleanup) = &self.types.resources[n] {
-                    for (effect, chain) in &self.summaries[cleanup] {
-                        self.trace(pos, effect, chain);
-                    }
                 }
             }
             return Ok(Value::new(format!("drop({})", v.code), Void));
@@ -833,10 +758,13 @@ impl Checker<'_> {
                 return Err(pos.error(format!("'{name}' requires str or bytes")));
             }
             return Ok(match name {
-                "panic" => {
-                    self.effect(pos, "panic");
-                    Value::new(format!("panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",v.code),Void)
-                }
+                "panic" => Value::new(
+                    format!(
+                        "panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",
+                        v.code
+                    ),
+                    Void,
+                ),
                 "lower" => Value::new(format!("f_lower({})", v.code), v.ty),
                 "slice" => {
                     let (start, end) = (&args[1].value, &args[2].value);
@@ -924,28 +852,16 @@ impl Checker<'_> {
         }
         for pre in &sig.requires {
             let condition = facts::substitute(pre, &bindings)?;
-            match self
+            if self
                 .facts
                 .truth(&condition)
                 .or_else(|| arguments.truth(pre))
+                == Some(false)
             {
-                Some(false) => {
-                    return Err(pos.issue(
-                        "E0501",
-                        format!("precondition of '{name}' is false ({})", pre.pos),
-                    ))
-                }
-                None => self.effect(pos, "panic"),
-                Some(true) => {}
-            }
-        }
-        if let Some(summary) = self.summaries.get(name) {
-            for (effect, chain) in summary {
-                self.trace(pos, effect, chain);
-            }
-        } else {
-            for effect in &sig.effects {
-                self.effect(pos, effect);
+                return Err(pos.issue(
+                    "E0501",
+                    format!("precondition of '{name}' is false ({})", pre.pos),
+                ));
             }
         }
         let mut code = if name == "assert" {
@@ -978,7 +894,7 @@ impl Checker<'_> {
 
     fn bind_facts(&mut self, name: &str, ty: &Type, e: &Expr) -> Result<()> {
         self.facts.bind(name, ty, e);
-        if let E::Call(n, args) = &e.kind {
+        if let E::Call(n, args, _) = &e.kind {
             if let Some(sig) = self.types.signatures.get(n) {
                 if !sig.ensures.is_empty() {
                     let order = argument_order(&e.pos, n, args, sig)?;
@@ -1101,10 +1017,8 @@ impl Checker<'_> {
         for post in &self.f.ensures {
             let condition = self.typed(&params, post, &Type::Bool)?;
             let actual = facts::substitute(post, &vars)?;
-            match self.facts.truth(&actual).or_else(|| self.facts.truth(post)) {
-                Some(false) => return Err(post.pos.issue("E0501", "postcondition is false")),
-                None => self.effect(&post.pos, "panic"),
-                Some(true) => {}
+            if self.facts.truth(&actual).or_else(|| self.facts.truth(post)) == Some(false) {
+                return Err(post.pos.issue("E0501", "postcondition is false"));
             }
             self.facts.assume(post, true);
             writeln!(
@@ -1127,7 +1041,7 @@ impl Checker<'_> {
         Ok(value.code)
     }
 
-    fn block(&mut self, env: &mut Env, block: &Block, in_loop: bool) -> Result<(String, bool)> {
+    fn block(&mut self, env: &mut Env, block: &Block, depth: usize) -> Result<(String, bool)> {
         let size = env.len();
         let mut code = String::from("{\n");
         let mut falls = true;
@@ -1140,11 +1054,8 @@ impl Checker<'_> {
                 S::Bind(mutable, name, ty, init) => {
                     self.types.validate(pos, ty)?;
                     ty.validate_index(pos, env.iter().map(|l| (l.name.as_str(), &l.ty)))?;
-                    if *mutable && self.types.is_linear(ty) {
+                    if *mutable && self.types.resource(ty) {
                         return Err(pos.issue("E0705", "linear bindings require let"));
-                    }
-                    if *mutable && self.types.is_result(ty) {
-                        return Err(pos.issue("E0301", "result bindings must be immutable"));
                     }
                     if name == "result" && !self.f.ensures.is_empty() {
                         return Err(pos.issue("E0501", "result is reserved in postconditions"));
@@ -1153,19 +1064,10 @@ impl Checker<'_> {
                     define(env, pos, name, ty.clone(), *mutable)?;
                     self.bind_facts(name, ty, init)?;
                     self.facts.add_index(name, value.index);
-                    if self.types.is_result(ty) && self.types.is_linear(ty) {
-                        let ok = Key::Path(format!("{name}.ok"));
-                        if let E::New(_, Some(success), _) = init.kind {
-                            self.facts.add(ok.clone(), "==", Key::Num(success as i128));
-                        }
-                        if self.facts.proves(&ok, "==", &Key::Num(0)) {
-                            self.empty_results.insert(pos.clone());
-                        }
-                    }
                     if let Some(bounds) = value.range {
                         self.facts.restrict(name, bounds);
                     }
-                    let qualifier = if *mutable || self.types.is_linear(ty) {
+                    let qualifier = if *mutable || self.types.resource(ty) {
                         "mut "
                     } else {
                         ""
@@ -1185,7 +1087,7 @@ impl Checker<'_> {
                 )
                 .unwrap(),
                 S::Call(expr) => {
-                    let E::Call(name, args) = &expr.kind else {
+                    let E::Call(name, args, _) = &expr.kind else {
                         return Err(pos.error("expected a call or assignment"));
                     };
                     let v = self.typed(env, expr, &Type::Void)?;
@@ -1195,11 +1097,81 @@ impl Checker<'_> {
                     }
                     writeln!(code, "{};", v.code).unwrap();
                 }
+                S::Throw(e) => {
+                    let v = self.expr(env, e, None)?;
+                    let Type::Record(name) = &v.ty else {
+                        return Err(pos.issue(
+                            "E0202",
+                            format!("exception must be a struct, got '{}'", v.ty),
+                        ));
+                    };
+                    self.types.exception(pos, name)?;
+                    let jump = self.exceptions.raise(self.f, pos, name, &v.code, None)?;
+                    self.exceptional(env, pos);
+                    writeln!(code, "{jump};").unwrap();
+                    falls = false;
+                }
+                S::Try(body, catches) => {
+                    self.exceptions.enter(self.types, catches)?;
+                    for c in catches {
+                        self.handlers.insert(c.pos.clone(), (env.len(), None));
+                    }
+                    let (body, normal) = self.block(env, body, depth)?;
+                    self.exceptions.leave(catches);
+                    let mut after = normal.then(|| self.facts.clone());
+
+                    // Each catch is a separate labeled block. This keeps moves
+                    // on different exceptional paths distinct in native code.
+                    let end = format!("'done_{}_{}", pos.line, pos.column);
+                    writeln!(code, "{end}: {{").unwrap();
+                    for c in catches.iter().rev() {
+                        writeln!(
+                            code,
+                            "let v_{}: {} = {}: {{",
+                            c.name,
+                            rust_id("s", &c.ty),
+                            exceptions::label(&c.pos)
+                        )
+                        .unwrap();
+                    }
+                    code.push_str(&body);
+                    if normal {
+                        writeln!(code, "break {end};").unwrap();
+                    }
+                    for c in catches {
+                        let (_, incoming) = self.handlers.remove(&c.pos).unwrap();
+                        self.facts = incoming.ok_or_else(|| {
+                            c.pos
+                                .issue("E0202", format!("unreachable catch for '{}'", c.ty))
+                        })?;
+                        if c.name == "result" && !self.f.ensures.is_empty() {
+                            return Err(c
+                                .pos
+                                .issue("E0501", "result is reserved in postconditions"));
+                        }
+                        define(env, &c.pos, &c.name, Type::Record(c.ty.clone()), false)?;
+                        let (handler, continues) = self.block(env, &c.body, depth)?;
+                        env.pop();
+                        self.facts.forget(&c.name);
+                        writeln!(code, "}}; {handler}").unwrap();
+                        if continues {
+                            writeln!(code, "break {end};").unwrap();
+                            if let Some(join) = &mut after {
+                                join.intersect(&self.facts);
+                            } else {
+                                after = Some(self.facts.clone());
+                            }
+                        }
+                    }
+                    code.push_str("}\n");
+                    falls = after.is_some();
+                    self.facts = after.unwrap_or_default();
+                }
                 S::Return(expr) => {
                     match expr {
                         None if self.f.result == Type::Void => {
                             code.push_str(&self.postconditions(env, None)?);
-                            code.push_str("return;\n");
+                            writeln!(code, "return {};", self.success("()")).unwrap();
                         }
                         Some(e) if self.f.result != Type::Void => {
                             let mut v = self.typed(env, e, &self.f.result)?;
@@ -1212,9 +1184,10 @@ impl Checker<'_> {
                             let checks = self.postconditions(env, Some((e, &v)))?;
                             writeln!(
                                 code,
-                                "{{ let v_result: {} = {}; {checks} return v_result; }}",
+                                "{{ let v_result: {} = {}; {checks} return {}; }}",
                                 v.ty.rust(),
-                                v.code
+                                v.code,
+                                self.success("v_result")
                             )
                             .unwrap();
                         }
@@ -1228,10 +1201,10 @@ impl Checker<'_> {
                     let condition = self.condition(env, cond)?;
                     let initial = self.facts.clone();
                     self.facts.assume(cond, true);
-                    let (yes, yes_falls) = self.block(env, yes, in_loop)?;
+                    let (yes, yes_falls) = self.block(env, yes, depth)?;
                     let yes_facts = std::mem::replace(&mut self.facts, initial);
                     self.facts.assume(cond, false);
-                    let (no, no_falls) = self.block(env, no, in_loop)?;
+                    let (no, no_falls) = self.block(env, no, depth)?;
                     if yes_falls && no_falls {
                         self.facts.intersect(&yes_facts);
                     } else if yes_falls {
@@ -1244,6 +1217,9 @@ impl Checker<'_> {
                     fn exits_early(block: &Block) -> bool {
                         block.iter().any(|stmt| match &stmt.kind {
                             S::Break => true,
+                            S::Try(body, catches) => {
+                                exits_early(body) || catches.iter().any(|c| exits_early(&c.body))
+                            }
                             S::If(_, yes, no) => exits_early(yes) || exits_early(no),
                             _ => false, // A nested loop owns its own breaks.
                         })
@@ -1257,12 +1233,17 @@ impl Checker<'_> {
                     let condition = self.condition(env, cond)?;
                     let after = self.facts.clone();
                     self.facts.assume(cond, true);
-                    let (body_code, _) = self.block(env, body, true)?;
+                    let (body_code, _) = self.block(env, body, depth + 1)?;
                     self.facts = after;
                     if !exits_early(body) {
                         self.facts.assume(cond, false);
                     }
-                    writeln!(code, "while ({condition}) {body_code}").unwrap();
+                    writeln!(
+                        code,
+                        "'lp{next}: while ({condition}) {body_code}",
+                        next = depth + 1
+                    )
+                    .unwrap();
                 }
                 S::For(index, item, start, end, body) => {
                     if !self.f.ensures.is_empty()
@@ -1328,19 +1309,19 @@ impl Checker<'_> {
                     inner.forget_writes(body);
                     self.facts.forget_writes(body);
                     let after = std::mem::replace(&mut self.facts, inner);
-                    let (body, _) = self.block(env, body, true)?;
+                    let (body, _) = self.block(env, body, depth + 1)?;
                     env.truncate(outer);
                     self.facts = after;
-                    writeln!(code, "for {header} {body}").unwrap();
+                    writeln!(code, "'lp{next}: for {header} {body}", next = depth + 1).unwrap();
                 }
                 S::Break | S::Continue => {
-                    if !in_loop {
+                    if depth == 0 {
                         return Err(pos.error("break or continue outside a loop"));
                     }
                     if matches!(stmt.kind, S::Break) {
-                        code.push_str("break;\n");
+                        writeln!(code, "break 'lp{depth};").unwrap();
                     } else {
-                        code.push_str("continue;\n");
+                        writeln!(code, "continue 'lp{depth};").unwrap();
                     }
                     falls = false;
                 }
@@ -1353,24 +1334,56 @@ impl Checker<'_> {
         Ok((code, falls))
     }
 
+    fn success(&self, value: &str) -> String {
+        if self.f.throws.is_empty() {
+            value.into()
+        } else {
+            format!("{}::Done({value})", rust_id("out", &self.f.name))
+        }
+    }
+
     fn function(&mut self) -> Result<String> {
         let f = self.f;
         let mut env = vec![];
         let mut code = String::new();
         if f.test {
             code.push_str("#[test]\n");
+            if !f.throws.is_empty() {
+                let out = rust_id("out", &f.name);
+                writeln!(
+                    code,
+                    "fn test_{}() {{ match {}() {{ {out}::Done(()) => (),",
+                    f.name,
+                    rust_id("f", &f.name)
+                )
+                .unwrap();
+                for (_, ty) in &f.throws {
+                    writeln!(
+                        code,
+                        "{out}::{}(_) => panic!(\"uncaught {ty}\"),",
+                        rust_id("err", ty)
+                    )
+                    .unwrap();
+                }
+                code.push_str("} }\n");
+            }
         }
         write!(code, "fn {}(", rust_id("f", &f.name)).unwrap();
         for p in &f.params {
             define(&mut env, &p.pos, &p.name, p.ty.clone(), false)?;
             self.facts.declare(&p.name, &p.ty);
             self.facts.declare_index(&p.name, &p.ty);
-            if self.types.is_linear(&p.ty) {
+            if self.types.resource(&p.ty) {
                 code.push_str("mut ");
             }
             write!(code, "v_{}: {},", p.name, p.ty.rust()).unwrap();
         }
-        writeln!(code, ") -> {} {{", f.result.rust()).unwrap();
+        let output = if f.throws.is_empty() {
+            f.result.rust()
+        } else {
+            rust_id("out", &f.name)
+        };
+        writeln!(code, ") -> {output} {{").unwrap();
         for e in f.requires.iter().chain(&f.ensures) {
             facts::substitute(e, &BTreeMap::new())?;
         }
@@ -1401,39 +1414,17 @@ impl Checker<'_> {
             self.facts.assume(post, true);
         }
         self.facts = entry;
-        let (body, falls) = self.block(&mut env, &f.body, false)?;
+        let (body, falls) = self.block(&mut env, &f.body, 0)?;
         if falls && f.result != Type::Void {
             return Err(f.pos.error(format!("'{}' can end without return", f.name)));
         }
         code.push_str(&body);
         if falls {
             code.push_str(&self.postconditions(&env, None)?);
+            code.push_str(&self.success("()"));
         }
         code.push_str("}\n");
         Ok(code)
-    }
-
-    fn check_effects(&self) -> Vec<Errors> {
-        let mut errors = vec![];
-        let mut required = self.effects.clone();
-        for (pos, name) in &self.f.effects {
-            if required.remove(name.as_str()).is_none() {
-                errors.push(pos.issue(
-                    "E0202",
-                    format!("unused effect '{name}' in '{}'", self.f.name),
-                ));
-            }
-        }
-        for (effect, (pos, chain)) in required {
-            errors.push(
-                pos.issue(
-                    "E0201",
-                    format!("missing effect '{effect}' in '{}'", self.f.name),
-                )
-                .via(chain),
-            );
-        }
-        errors
     }
 }
 
@@ -1491,81 +1482,60 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
     if executable && !types.signatures.contains_key("main") {
         return Err("expected fn main() with an integer result".into());
     }
-    // Infer effects through recursive calls independently of declarations.
-    let mut summaries: BTreeMap<_, _> = program
-        .functions
-        .iter()
-        .filter(|f| !f.external)
-        .map(|f| (f.name.clone(), EffectChains::new()))
-        .collect();
-    loop {
-        let mut changed = false;
-        let mut code = String::from("#![allow(warnings)]\n");
-        code.push_str(include_str!("runtime.rs"));
-        types.emit_records(&mut code);
-        let mut errors = vec![];
-        let mut valid = vec![];
-        let mut effects = vec![];
-        for f in &program.functions {
-            if f.external {
-                crate::ffi::emit(f, &mut code);
-                continue;
-            }
-            let mut checker = Checker {
-                types: &types,
-                f,
-                summaries: &summaries,
-                effects: BTreeMap::new(),
-                facts: Facts::default(),
-                empty_results: BTreeSet::new(),
-            };
-            match checker.function() {
-                Ok(body) => code.push_str(&body),
-                Err(e) => {
-                    errors.push(e.in_function(&f.name));
-                    continue;
-                }
-            }
-            effects.extend(
-                checker
-                    .check_effects()
-                    .into_iter()
-                    .map(|e| e.in_function(&f.name)),
-            );
-            valid.push((f, checker.empty_results));
-            let summary = checker
-                .effects
-                .into_iter()
-                .map(|(n, (_, chain))| (n, chain))
-                .collect();
-            if summaries[&f.name] != summary {
-                summaries.insert(f.name.clone(), summary);
-                changed = true;
-            }
-        }
-        if changed {
+    let mut code = String::from("#![allow(warnings)]\n");
+    code.push_str(include_str!("runtime.rs"));
+    types.emit_records(&mut code);
+    for (name, sig) in &types.signatures {
+        exceptions::emit(&mut code, name, &sig.result, &sig.throws);
+    }
+    let mut errors = vec![];
+    let mut valid = vec![];
+    for f in &program.functions {
+        if f.external {
+            crate::ffi::emit(f, &mut code);
             continue;
         }
-        for (f, empty_results) in valid {
-            if let Err(e) = crate::ownership::check(f, &types, &empty_results) {
+        if f.test {
+            let throws = f.throws.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>();
+            exceptions::emit(&mut code, &f.name, &f.result, &throws);
+        }
+        let mut checker = Checker {
+            types: &types,
+            f,
+            exceptions: Exceptions::default(),
+            handlers: BTreeMap::new(),
+            facts: Facts::default(),
+        };
+        match checker.function() {
+            Ok(body) => code.push_str(&body),
+            Err(e) => {
                 errors.push(e.in_function(&f.name));
                 continue;
             }
-            effects.extend(
-                crate::lint::check(f, &types)
-                    .into_iter()
-                    .map(|e| e.in_function(&f.name)),
-            );
         }
-        errors.extend(effects);
-        if !errors.is_empty() {
-            return Err(Errors::collect(errors));
-        }
-        if executable {
-            code.push_str(
-                "fn main() { install_panic_reporter(); std::process::exit(f_main() as i32); }\n",
-            );
-        }
-        return Ok(code);
+        valid.push((f, checker.exceptions));
     }
+    if errors.is_empty() {
+        errors.extend(exceptions::validate(&valid));
+    }
+    for (f, exceptions) in valid {
+        if let Err(e) = crate::ownership::check(f, &types, &exceptions.routes) {
+            errors.push(e.in_function(&f.name));
+            continue;
+        }
+        errors.extend(
+            crate::lint::check(f, &types, &exceptions.routes)
+                .into_iter()
+                .map(|e| e.in_function(&f.name)),
+        );
+    }
+    if !errors.is_empty() {
+        return Err(Errors::collect(errors));
+    }
+    if executable {
+        code.push_str(
+            "fn main() { install_panic_reporter(); std::process::exit(f_main() as i32); }\n",
+        );
+    }
+    Ok(code)
 }

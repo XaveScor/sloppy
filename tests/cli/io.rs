@@ -18,24 +18,26 @@ fn redirected_files_preserve_bytes_offsets_and_eof() {
     let mut app = build(
         &p,
         r#"import std.io;
-fn main()->uint8 effects(io, panic) {
+fn main()->uint8 {
+    try {
     if io.piped() {
-        assert(!io.read_chunk(0).ok);
+        try { panic(io.read_chunk(0).data); }
+        catch (e:io.ReadError) { assert(len(e.message)>0); }
         let first:io.ReadChunk = io.read_chunk(2);
-        assert(first.ok && !first.eof && first.data == b"\0\xff");
+        assert(!first.eof && first.data == b"\0\xff");
         io.print(first.data);
-        let rest:io.Input = io.stdin();
-        assert(rest.ok && io.stdout(rest.data).ok);
+        io.stdout(io.stdin());
         io.println("ёж");
-        assert(io.stderr(b"\xff\0").ok);
+        io.stderr(b"\xff\0");
         io.eprint("err");
         io.eprintln("");
     }
     let end:io.ReadChunk = io.read_chunk(9223372036854775807);
-    assert(end.ok && end.eof && end.data == "");
-    let again:io.Input = io.stdin();
-    assert(again.ok && again.data == "");
+    assert(end.eof && end.data == "");
+    assert(io.stdin() == "");
     return 0;
+    } catch (e:io.ReadError) {panic(e.message);}
+      catch (e:io.WriteError) {panic(e.message);}
 }"#,
     );
     let empty = app.stdin(Stdio::null()).output().unwrap();
@@ -59,14 +61,16 @@ fn a_short_read_and_an_unterminated_write_do_not_wait_for_eof() {
     let mut app = build(
         &p,
         r#"import std.io;
-fn main()->uint8 effects(io, panic) {
+fn main()->uint8 {
+    try {
     assert(io.piped());
     let part:io.ReadChunk = io.read_chunk(65536);
-    assert(part.ok && !part.eof);
+    assert(!part.eof);
     io.print(part.data);
-    let tail:io.Input = io.stdin();
-    assert(tail.ok && tail.data == "tail");
+    assert(io.stdin() == "tail");
     return 0;
+    } catch (e:io.ReadError) {panic(e.message);}
+      catch (e:io.WriteError) {panic(e.message);}
 }"#,
     );
     // The parent sends the tail only after the child answers on stdout.
@@ -95,21 +99,19 @@ fn broken_pipe_and_wrong_descriptor_modes_return_errors_or_panic_as_requested() 
     let mut app = build(
         &p,
         r#"import std.io;
-fn failures()->bool effects(io) {
-    let input:io.Input = io.stdin();
-    if input.ok || len(input.error) == 0 { return false; }
-    let out:io.Write = io.stdout("x");
-    if out.ok || len(out.error) == 0 { return false; }
-    let err:io.Write = io.stderr("x");
-    return !err.ok && len(err.error) > 0;
-}
-fn main()->uint8 effects(args, io, panic) {
+fn main()->uint8 {
     if len(args()) > 0 {
-        io.print("x");
+        try { io.print("x"); }
+        catch (e:io.WriteError) { panic("stdout: " + e.message); }
         return 1;
     }
-    if failures() { return 0; }
-    return 2;
+    try { panic(io.stdin()); }
+    catch (e:io.ReadError) {assert(len(e.message)>0);}
+    try { io.stdout("x"); return 2; }
+    catch (e:io.WriteError) {assert(len(e.message)>0);}
+    try { io.stderr("x"); return 3; }
+    catch (e:io.WriteError) {assert(len(e.message)>0);}
+    return 0;
 }"#,
     );
     let path = p.0.join("file");

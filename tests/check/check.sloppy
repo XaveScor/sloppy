@@ -8,28 +8,30 @@ pub fn source(rows: [bytes]) -> bytes {
     return byteops.join(parts: rows, separator: "\n");
 }
 
-fn variable(name: bytes) -> bytes effects(io, panic) {
-    let r: process.Variable = process.env(name);
-    if !r.ok {
-        panic(name + b" is unavailable, run with sloppy test");
+fn variable(name: bytes) -> bytes {
+    try {
+        let value: bytes = process.env(name);
+        assert(len(value) > 0);
+        return value;
+    } catch (e: process.ProcessError) {
+        panic(name + ": " + bytes(e.message));
     }
-    assert(len(r.value) > 0);
-    return r.value;
 }
 
-pub fn compiler() -> bytes effects(io, panic) {
+pub fn compiler() -> bytes {
     return variable("SLOPPY_EXE");
 }
 
 // The test runner owns this directory for one suite and removes it on failure too.
-pub fn path(name: bytes) -> bytes effects(io, panic) {
+pub fn path(name: bytes) -> bytes {
     return variable("SLOPPY_TEST_DIR") + "/" + name;
 }
 
-pub fn put(name: bytes, src: bytes) -> void effects(io, panic) {
-    let result: fs.Write = fs.write(path: path(name), data: src);
-    if !result.ok {
-        panic(name + ": " + bytes(result.error));
+pub fn put(name: bytes, src: bytes) -> void {
+    try {
+        fs.write(path: path(name), data: src);
+    } catch (e: fs.FileError) {
+        panic(name + ": " + bytes(e.message));
     }
 }
 
@@ -39,22 +41,23 @@ pub struct Output {
     stderr: bytes,
 }
 
-pub fn run(program: bytes, argv: [bytes]) -> Output effects(io, panic) {
-    let out: process.Output = process.output(program: program, args: argv);
-    if !out.ok {
-        panic(program + ": " + bytes(out.error));
+pub fn run(program: bytes, argv: [bytes]) -> Output {
+    try {
+        let out: process.Output = process.output(program: program, args: argv);
+        if out.status.signal != 0 {
+            panic(program + " killed by signal " + bytes(text(out.status.signal)) + "\n" + out.stderr);
+        }
+        return new Output {
+            code: out.status.code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        };
+    } catch (e: process.ProcessError) {
+        panic(program + ": " + bytes(e.message));
     }
-    if out.status.signal != 0 {
-        panic(program + " killed by signal " + bytes(text(out.status.signal)) + "\n" + out.stderr);
-    }
-    return new Output {
-        code: out.status.code,
-        stdout: out.stdout,
-        stderr: out.stderr,
-    };
 }
 
-fn compile(src: bytes, code: int32) -> [bytes] effects(io, panic) {
+fn compile(src: bytes, code: int32) -> [bytes] {
     put(name: "app.sloppy", src: src);
     let file: bytes = path("app.sloppy");
     let out: Output = run(program: compiler(), argv: ["check", file]);
@@ -79,14 +82,14 @@ fn compile(src: bytes, code: int32) -> [bytes] effects(io, panic) {
     return messages;
 }
 
-pub fn accepts(src: bytes) -> void effects(io, panic) {
+pub fn accepts(src: bytes) -> void {
     let messages: [bytes] = compile(src: src, code: 0);
     if len(messages) > 0 {
         panic(src + "\nunexpected diagnostics\n" + source(messages));
     }
 }
 
-pub fn rejects(src: bytes, message: bytes) -> void effects(io, panic) {
+pub fn rejects(src: bytes, message: bytes) -> void {
     let errors: [bytes] = compile(src: src, code: 2);
     for actual in errors {
         if byteops.contains(data: actual, pattern: message) {
@@ -97,7 +100,7 @@ pub fn rejects(src: bytes, message: bytes) -> void effects(io, panic) {
 }
 
 // Match each diagnostic once, ignoring only locations and reporting order.
-pub fn diagnostics(src: bytes, expected: [bytes]) -> void effects(io, panic) {
+pub fn diagnostics(src: bytes, expected: [bytes]) -> void {
     if len(expected) == 0 {
         accepts(src);
         return;
@@ -122,16 +125,8 @@ pub fn diagnostics(src: bytes, expected: [bytes]) -> void effects(io, panic) {
     }
 }
 
-pub fn replace(src: bytes, old: bytes, value: bytes) -> bytes effects(panic) {
+pub fn replace(src: bytes, old: bytes, value: bytes) -> bytes {
     let i: int64 = byteops.find(data: src, pattern: old, start: 0);
     assert(i >= 0);
     return slice(src, 0, i) + value + slice(src, size(i) + len(old), len(src));
-}
-
-pub fn needs_panic(src: bytes) -> void effects(io, panic) {
-    diagnostics(
-        src: replace(src: src, old: "effects(panic)", value: ""),
-        expected: ["E0201 missing effect 'panic' in 'f'"]
-    );
-    accepts(src);
 }

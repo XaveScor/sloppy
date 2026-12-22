@@ -79,7 +79,6 @@ pub struct Program {
     pub module: Option<(Pos, String)>,
     pub imports: Vec<(Pos, String)>,
     pub constants: Vec<Constant>,
-    pub effects: Vec<(Pos, String, bool)>,
     pub adapters: Vec<std::path::PathBuf>,
     pub nominal: Vec<Nominal>,
     pub records: Vec<Record>,
@@ -105,8 +104,6 @@ pub struct Record {
     pub resource: bool,
     pub cleanup: Option<String>,
     pub public: bool,
-    // For results: the fields before this offset belong to success, the rest to failure.
-    pub split: Option<usize>,
     pub pos: Pos,
     pub name: String,
     pub fields: Vec<Binding>,
@@ -129,7 +126,7 @@ pub struct Function {
     pub name: String,
     pub params: Vec<Binding>,
     pub result: Type,
-    pub effects: Vec<(Pos, String)>,
+    pub throws: Vec<(Pos, String)>,
     pub body: Block,
     pub test: bool,
 }
@@ -141,7 +138,16 @@ pub struct Stmt {
     pub kind: Statement,
 }
 
+pub struct Catch {
+    pub pos: Pos,
+    pub name: String,
+    pub ty: String,
+    pub body: Block,
+}
+
 pub enum Statement {
+    Throw(Expr),
+    Try(Block, Vec<Catch>),
     Bind(bool, String, Type, Expr),
     Assign(Expr, Expr),
     Push(Expr, Expr),
@@ -178,8 +184,9 @@ pub enum Expression {
     Var(String),
     Move(Box<Expr>),
     Borrow(Box<Expr>),
-    New(String, Option<bool>, Vec<(String, Expr)>),
-    Call(String, Vec<Arg>),
+    New(String, Vec<(String, Expr)>),
+    // The last field records an explicit try at this call site.
+    Call(String, Vec<Arg>, bool),
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Unary(String, Box<Expr>),

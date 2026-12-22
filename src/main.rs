@@ -1,6 +1,7 @@
 mod ast;
 mod check;
 mod diagnostic;
+mod exceptions;
 mod facts;
 mod ffi;
 mod format;
@@ -340,12 +341,11 @@ mod tests {
             "unwind.sloppy",
             r#"
 import std.fs;
-fn crash(f: fs.File) -> void effects(panic) { panic("stop"); }
-fn run(path: bytes, early: bool) -> void effects(io, panic) {
-    let r: fs.OpenFile = fs.open_read(path);
+fn crash(f: fs.File) -> void { panic("stop"); }
+fn run(path: bytes, early: bool) -> void throws fs.FileError {
+    let file: fs.File = try fs.open_read(path);
     if early { panic("stop"); }
-    if !r.ok { return; }
-    crash(move r.file);
+    crash(move file);
 }
 "#,
             false,
