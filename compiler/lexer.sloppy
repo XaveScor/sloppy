@@ -1,0 +1,192 @@
+module lexer;
+import std.ascii;
+
+const WORD: uint8 = 0;
+
+const INTEGER: uint8 = 1;
+
+const STRING: uint8 = 2;
+
+const BYTES: uint8 = 3;
+
+const BYTE: uint8 = 4;
+
+const COMMENT: uint8 = 5;
+
+const END: uint8 = 6;
+
+struct Cursor {
+    offset: size,
+    line: size,
+    column: size,
+}
+
+struct Token {
+    start: Cursor,
+    kind: uint8(0..6),
+    number: uint64,
+    decoded: [byte],
+}
+
+struct LexError {
+    at: Cursor,
+    message: str,
+}
+
+struct IntegerOverflow {
+    at: Cursor,
+}
+
+fn start() -> Cursor {
+    return new Cursor { offset: 0, line: 1, column: 1 };
+}
+
+// Offsets and columns count source bytes, including inside UTF-8 literals.
+fn advance(cursor: borrow Cursor, b: byte) -> void {
+    cursor.offset = cursor.offset + 1;
+    if b == '\n' {
+        cursor.line = cursor.line + 1;
+        cursor.column = 1;
+    } else {
+        cursor.column = cursor.column + 1;
+    }
+}
+
+fn take(source: bytes, cursor: borrow Cursor) -> byte
+    requires(cursor.offset < len(source))
+{
+    let b: byte = source[cursor.offset];
+    advance(cursor: borrow cursor, b: b);
+    return b;
+}
+
+fn hex(source: bytes, cursor: borrow Cursor, at: Cursor) -> byte(0..15) throws LexError {
+    if cursor.offset < len(source) {
+        let b: byte = ascii.to_lower(take(source: source, cursor: borrow cursor));
+        if ascii.is_digit(b) {
+            return b - '0';
+        }
+        if b >= 'a' && b <= 'f' {
+            return b - 'a' + 10;
+        }
+    }
+    throw new LexError { at: at, message: "expected two hex digits" };
+}
+
+fn escape(source: bytes, cursor: borrow Cursor, at: Cursor) -> byte throws LexError {
+    if cursor.offset < len(source) {
+        let b: byte = take(source: source, cursor: borrow cursor);
+        if b == 'n' {
+            return '\n';
+        }
+        if b == 'r' {
+            return '\r';
+        }
+        if b == 't' {
+            return '\t';
+        }
+        if b == '0' {
+            return '\0';
+        }
+        if b == '"' || b == '\'' || b == '\\' {
+            return b;
+        }
+        if b == 'x' {
+            let high: byte = try hex(source: source, cursor: borrow cursor, at: at);
+            let low: byte = try hex(source: source, cursor: borrow cursor, at: at);
+            return high * 16 + low;
+        }
+    }
+    throw new LexError { at: cursor, message: "invalid backslash sequence" };
+}
+
+fn literal(source: bytes, cursor: borrow Cursor, at: Cursor, quote: byte) -> [byte] throws LexError {
+    var decoded: [byte] = [];
+    while cursor.offset < len(source) {
+        let b: byte = take(source: source, cursor: borrow cursor);
+        if b == quote {
+            if quote == '\'' && len(decoded) != 1 {
+                throw new LexError { at: at, message: "expected exactly one byte in single quotes" };
+            }
+            return decoded;
+        }
+        if b == '\n' || b == '\r' {
+            break;
+        }
+        if b == '\\' {
+            push(decoded, try escape(source: source, cursor: borrow cursor, at: at));
+        } else {
+            push(decoded, b);
+        }
+    }
+    throw new LexError { at: at, message: "unterminated literal" };
+}
+
+fn integer(source: bytes, cursor: borrow Cursor, at: Cursor) -> uint64 throws IntegerOverflow {
+    var n: uint64 = 0;
+    while cursor.offset < len(source) && ascii.is_digit(source[cursor.offset]) {
+        let digit: uint64 = uint64(take(source: source, cursor: borrow cursor) - '0');
+        if n > (18446744073709551615 - digit) / 10 {
+            throw new IntegerOverflow { at: at };
+        }
+        n = n * 10 + digit;
+    }
+    return n;
+}
+
+fn pair(a: byte, b: byte) -> bool {
+    if a == b {
+        return contains_byte(".=&|<>", a);
+    }
+    return (a == '-' && b == '>') || (b == '=' && contains_byte("!<>", a));
+}
+
+// Preserve comment spans for fmt. The parser consumes only significant tokens.
+fn next(source: bytes, cursor: borrow Cursor) -> Token throws LexError, IntegerOverflow {
+    while cursor.offset < len(source) && contains_byte(" \t\n\r\x0c", source[cursor.offset]) {
+        advance(b: source[cursor.offset], cursor: borrow cursor);
+    }
+    let at: Cursor = cursor;
+    var token: Token = new Token { start: at, kind: WORD, number: 0, decoded: [] };
+    if at.offset == len(source) {
+        token.kind = END;
+        return token;
+    }
+    let first: byte = source[at.offset];
+    if ascii.is_digit(first) {
+        token.kind = INTEGER;
+        token.number = try integer(source: source, cursor: borrow cursor, at: at);
+        return token;
+    }
+    advance(cursor: borrow cursor, b: first);
+    let more: bool = cursor.offset < len(source);
+    if first == '/' && more && source[cursor.offset] == '/' {
+        token.kind = COMMENT;
+        while cursor.offset < len(source) && source[cursor.offset] != '\n' {
+            advance(b: source[cursor.offset], cursor: borrow cursor);
+        }
+    } else if first == 'b' && more && source[cursor.offset] == '"' {
+        let quote: byte = take(source: source, cursor: borrow cursor);
+        token.kind = BYTES;
+        token.decoded = try literal(source: source, cursor: borrow cursor, at: at, quote: quote);
+    } else if first == '"' || first == '\'' {
+        token.kind = STRING;
+        if first == '\'' {
+            token.kind = BYTE;
+        }
+        token.decoded = try literal(source: source, cursor: borrow cursor, at: at, quote: first);
+    } else if ascii.is_alpha(first) || first == '_' || first == '$' {
+        while cursor.offset < len(source) {
+            let c: byte = source[cursor.offset];
+            if !ascii.is_alnum(c) && c != '_' {
+                break;
+            }
+            advance(cursor: borrow cursor, b: c);
+        }
+    } else if more && pair(a: first, b: source[cursor.offset]) {
+        advance(b: source[cursor.offset], cursor: borrow cursor);
+    } else if !contains_byte("+-*/%&|^~=!<>{}()[];,:.", first) {
+        throw new LexError { at: at, message: "unexpected character" };
+    }
+    return token;
+}

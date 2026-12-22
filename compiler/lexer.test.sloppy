@@ -1,0 +1,138 @@
+fn scan(source: bytes, cursor: borrow Cursor) -> Token {
+    try {
+        return next(source: source, cursor: borrow cursor);
+    } catch (e: LexError) {
+        panic(e.message);
+    } catch (_: IntegerOverflow) {
+        panic("unexpected integer overflow");
+    }
+}
+
+fn words(source: bytes, expected: [bytes]) -> void {
+    var cursor: Cursor = start();
+    for word in expected {
+        let token: Token = scan(source: source, cursor: borrow cursor);
+        assert(token.kind == WORD);
+        assert(slice(source, token.start.offset, cursor.offset) == word);
+    }
+    assert(scan(source: source, cursor: borrow cursor).kind == END);
+    assert(cursor.offset == len(source));
+}
+
+test identifiers_and_operators {
+    words(
+        source: "  fn\t_a0$x$Index\x0c_  b",
+        expected: ["fn", "_a0", "$x", "$Index", "_", "b"]
+    );
+    words(
+        source: "..->==!=<=>=&&||<<>>",
+        expected: ["..", "->", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>"]
+    );
+    words(source: "a>>=b>=c", expected: ["a", ">>", "=", "b", ">=", "c"]);
+    let symbols: bytes = "+-*/%&|^~=!<>{}()[];,:.";
+    for i in 0..len(symbols) {
+        let symbol: bytes = slice(symbols, i, i + 1);
+        words(source: symbol, expected: [symbol]);
+    }
+}
+
+test comments_and_positions_count_bytes {
+    let source: bytes = " \t// é\r\n\"λ\"//end";
+    var cursor: Cursor = start();
+    let comment: Token = scan(source: source, cursor: borrow cursor);
+    assert(comment.kind == COMMENT && comment.start.line == 1 && comment.start.column == 3);
+    assert(slice(source, comment.start.offset, cursor.offset) == "// é\r");
+    let text_token: Token = scan(source: source, cursor: borrow cursor);
+    assert(text_token.kind == STRING && text_token.start.line == 2 && text_token.start.column == 1);
+    assert(text_token.start.offset == 9 && cursor.column == 5);
+    let last: Token = scan(source: source, cursor: borrow cursor);
+    assert(last.kind == COMMENT && last.start.column == 5);
+    let end: Token = scan(source: source, cursor: borrow cursor);
+    assert(end.kind == END && end.start.offset == len(source));
+    assert(end.start.line == 2 && end.start.column == 10);
+    words(source: "", expected: []);
+    words(source: "\r\n\n\t", expected: []);
+}
+
+test integer_bounds_and_separators {
+    var cursor: Cursor = start();
+    let source: bytes = "00018446744073709551615..0abc";
+    let n: Token = scan(source: source, cursor: borrow cursor);
+    assert(n.kind == INTEGER && n.number == 18446744073709551615);
+    assert(scan(source: source, cursor: borrow cursor).kind == WORD);
+    let zero: Token = scan(source: source, cursor: borrow cursor);
+    assert(zero.kind == INTEGER && zero.number == 0);
+    assert(slice(source, cursor.offset, len(source)) == "abc");
+    let large: [bytes] = ["18446744073709551616", "999999999999999999999999999"];
+    for digits in large {
+        var pos: Cursor = start();
+        try {
+            let t: Token = next(source: "\n  " + digits, cursor: borrow pos);
+            panic(text(t.number));
+        } catch (_: LexError) {
+            panic("expected integer overflow");
+        } catch (e: IntegerOverflow) {
+            assert(e.at.line == 2 && e.at.column == 3 && e.at.offset == 3);
+        }
+    }
+}
+
+fn decoded(source: bytes, kind: uint8, value: bytes) -> void {
+    var cursor: Cursor = start();
+    let token: Token = scan(source: source, cursor: borrow cursor);
+    assert(token.kind == kind && len(token.decoded) == len(value));
+    assert(cursor.offset == len(source));
+    for i, b in value {
+        assert(token.decoded[i] == b);
+    }
+}
+
+test literals_and_escapes {
+    decoded(source: "\"\"", kind: STRING, value: "");
+    decoded(
+        source: "\"é//\\n\\t\\r\\0\\\\\\\"\\'\"",
+        kind: STRING,
+        value: "é//\n\t\r\0\\\"'"
+    );
+    decoded(source: "b\"\\x00\\xAa\\xfF\"", kind: BYTES, value: b"\0\xaa\xff");
+    decoded(source: "'\\xFF'", kind: BYTE, value: b"\xff");
+    decoded(source: "'\\''", kind: BYTE, value: "'");
+    decoded(source: "\"\\xff\"", kind: STRING, value: b"\xff");
+}
+
+fn invalid(source: bytes, message: str, line: size, column: size) -> void {
+    var cursor: Cursor = start();
+    try {
+        let t: Token = next(source: source, cursor: borrow cursor);
+        panic(text(t.kind));
+    } catch (_: IntegerOverflow) {
+        panic("expected syntax error");
+    } catch (e: LexError) {
+        assert(e.message == message && e.at.line == line && e.at.column == column);
+    }
+}
+
+test diagnostic_locations {
+    invalid(source: "\x0b", message: "unexpected character", line: 1, column: 1);
+    invalid(source: "\r\n é", message: "unexpected character", line: 2, column: 2);
+    invalid(source: " \"\\q\"", message: "invalid backslash sequence", line: 1, column: 5);
+    invalid(source: "\"\\", message: "invalid backslash sequence", line: 1, column: 3);
+    invalid(source: "\"\\\n", message: "invalid backslash sequence", line: 2, column: 1);
+    let hex_errors: [bytes] = ["\"\\x", "\"\\x8", "\"\\xgg\"", "b\"\\x0G\""];
+    for bad in hex_errors {
+        invalid(source: "\n  " + bad, message: "expected two hex digits", line: 2, column: 3);
+    }
+    let incomplete: [bytes] = ["\"", "'a", "b\"abc", "\"a\n\"", "'\r'"];
+    for bad in incomplete {
+        invalid(source: bad, message: "unterminated literal", line: 1, column: 1);
+    }
+    let wrong_size: [bytes] = ["''", "'ab'", "'é'"];
+    for bad in wrong_size {
+        invalid(
+            source: bad,
+            message: "expected exactly one byte in single quotes",
+            line: 1,
+            column: 1
+        );
+    }
+}

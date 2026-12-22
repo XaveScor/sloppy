@@ -1,5 +1,6 @@
 use crate::ast::{Program, Result};
 use crate::{lexer, parser};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,9 +67,25 @@ fn lengths(tokens: &[&str]) -> Vec<usize> {
 }
 
 pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
-    let tokens = |s| {
-        let angles = parser::parse_with_angles(&mut Program::default(), file, s, tests)?;
-        lexer::spellings(file, s, &angles)
+    let tokens = |s| -> Result<_> {
+        let mut raw = vec![];
+        let tokens = lexer::lex(file, s, |pos, part| raw.push((pos.clone(), part)))?;
+        let angles = parser::parse_tokens(&mut Program::default(), tokens, tests)?;
+        let mut parts = vec![];
+        let mut brackets = BTreeSet::new();
+        for (mut pos, mut part) in raw {
+            // Only the parser knows which characters in >> or >= close a type.
+            while !part.is_empty() && angles.contains(&pos) {
+                brackets.insert(parts.len());
+                parts.push(&part[..1]);
+                part = &part[1..];
+                pos.column += 1;
+            }
+            if !part.is_empty() {
+                parts.push(part.trim_end());
+            }
+        }
+        Ok((parts, brackets))
     };
     let (parts, angles) = tokens(source)?;
     let widths = lengths(&parts);

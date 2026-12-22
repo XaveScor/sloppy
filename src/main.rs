@@ -323,6 +323,7 @@ mod tests {
 
     #[test]
     fn examples_with_adjacent_suites() {
+        assert_eq!(test(Path::new("compiler")).unwrap(), 0);
         assert_eq!(test(Path::new("examples")).unwrap(), 0);
         assert_eq!(test(Path::new("std")).unwrap(), 0);
         assert!(source_pair(Path::new("unit.txt")).is_err());

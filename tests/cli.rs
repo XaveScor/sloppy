@@ -45,6 +45,7 @@ fn type_system_and_validation() {
 fn checked_in_sources_are_formatted() {
     for file in fs::read_dir("examples")
         .unwrap()
+        .chain(fs::read_dir("compiler").unwrap())
         .chain(fs::read_dir("std").unwrap())
         .chain(fs::read_dir("tests/check").unwrap())
     {

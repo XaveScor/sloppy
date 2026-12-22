@@ -34,6 +34,10 @@ fn main() -> uint8 {
 стандартной библиотеки требуют компилятор C11 (`cc`) и заголовки POSIX.
 Для `std.http` нужен `/usr/bin/curl`.
 
+Для сборки нужен [Sloppy v0.1.0](https://github.com/XaveScor/sloppy/releases/tag/v0.1.0).
+На macOS с Apple Silicon один раз выполните `./bootstrap/fetch`. На других платформах
+укажите в `SLOPPY_BOOTSTRAP` путь к исполняемому файлу этой версии для вашей системы.
+
 Из корня репозитория соберите компилятор и запустите [пример](examples/bytes.sloppy).
 
 ```sh

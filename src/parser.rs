@@ -6,17 +6,16 @@ use Expression as E;
 use Statement as S;
 
 pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Result<()> {
-    parse_with_angles(program, file, text, tests).map(drop)
+    parse_tokens(program, lex(file, text, |_, _| {})?, tests).map(drop)
 }
 
-pub fn parse_with_angles(
+pub fn parse_tokens(
     program: &mut Program,
-    file: &str,
-    text: &str,
+    tokens: Vec<Token>,
     tests: bool,
 ) -> Result<BTreeSet<Pos>> {
     let mut p = Parser {
-        tokens: lex(file, text)?.into_iter().rev().collect(),
+        tokens: tokens.into_iter().rev().collect(),
         angles: BTreeSet::new(),
     };
     let pos = p.pos();
