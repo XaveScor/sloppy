@@ -4,6 +4,7 @@ mod diagnostic;
 mod facts;
 mod format;
 mod inspect;
+mod integer;
 mod lexer;
 mod lint;
 mod modules;
@@ -302,12 +303,12 @@ mod tests {
         parser::parse(
             &mut program,
             "errors.sloppy",
-            r#"fn main() -> int effects(args, panic) {
+            r#"fn main() -> int64 effects(args, panic) {
     let a: [bytes] = args();
     if len(a) == 0 { panic("stop"); }
-    if a[0] == "overflow" { return -9223372036854775807 - int(len(a[0])); }
-    if a[0] == "index" { return int(a[0][9]); }
-    return 1 / (int(len(a)) - 1);
+    if a[0] == "overflow" { return int64(int8(120) + int8(len(a[0]))); }
+    if a[0] == "index" { return int64(a[0][9]); }
+    return 1 / (int64(len(a)) - 1);
 }"#,
             false,
         )

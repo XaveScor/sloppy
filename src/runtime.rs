@@ -41,8 +41,12 @@ fn f_utf8(bytes: Str) -> s_Decode {
     }
 }
 
-fn bounded(value: i64, max: i64, site: &str) -> i64 {
-    assert!(value >= 0 && value <= max, "{site}: integer out of range");
+fn bounded<T: Copy + Into<i128>>(value: T, min: i128, max: i128, site: &str) -> T {
+    let n = value.into();
+    assert!(
+        (min..=max).contains(&n),
+        "{site}: integer out of range {min}..{max}"
+    );
     value
 }
 
@@ -109,7 +113,7 @@ fn concat(a: Str, b: Str) -> Str {
     Str::owned([a.bytes(), b.bytes()].concat())
 }
 
-fn f_text(n: i64) -> Str {
+fn f_text(n: impl ToString) -> Str {
     Str::owned(n.to_string().into_bytes())
 }
 
@@ -117,23 +121,23 @@ fn f_lower(s: Str) -> Str {
     Str::owned(s.bytes().to_ascii_lowercase())
 }
 
-fn f_slice(mut s: Str, start: i64, end: i64, site: &str) -> Str {
+fn f_slice(mut s: Str, start: usize, end: usize, site: &str) -> Str {
     assert!(
-        0 <= start && start <= end && end <= s.len() as i64,
+        start <= end && end <= s.len(),
         "{site}: slice out of bounds"
     );
-    s.end = s.start + end as usize;
-    s.start += start as usize;
+    s.end = s.start + end;
+    s.start += start;
     s
 }
 
-fn f_find_byte(s: Str, byte: i64, start: i64, site: &str) -> i64 {
+fn f_find_byte(s: Str, byte: u8, start: usize, site: &str) -> i64 {
     s.bytes()
-        .get(start as usize..)
+        .get(start..)
         .unwrap_or_else(|| panic!("{site}: start out of bounds"))
         .iter()
-        .position(|b| *b as i64 == byte)
-        .map_or(-1, |i| start + i as i64)
+        .position(|b| *b == byte)
+        .map_or(-1, |i| (start + i) as i64)
 }
 
 fn f_args() -> Rc<Vec<Str>> {

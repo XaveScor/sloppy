@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::facts::{self, key, length, number, Facts, Key};
+use crate::integer::{IntKind, Interval};
 use crate::types::{rust_id, Types};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -12,20 +13,36 @@ type EffectChains = BTreeMap<&'static str, Vec<String>>;
 struct Value {
     code: String,
     ty: Type,
+    range: Option<Interval>,
 }
 
 impl Value {
     fn new(code: String, ty: Type) -> Self {
-        Self { code, ty }
+        Self {
+            code,
+            range: ty.bounds(),
+            ty,
+        }
     }
 
-    fn expect(&self, pos: &Pos, ty: &Type) -> Result<()> {
-        if &self.ty != ty {
+    fn bounds(&self) -> Interval {
+        self.range.expect("integer value")
+    }
+
+    fn expect_base(&self, pos: &Pos, ty: &Type) -> Result<()> {
+        if self.ty.base() != ty.base() {
             Err(pos.error(format!("expected {ty}, got {}", self.ty)))
         } else {
             Ok(())
         }
     }
+}
+
+// A computed index always has bounds. Only stable expressions also have
+// a key for relational proofs such as i < len(xs).
+struct Bound {
+    key: Option<Key>,
+    range: Interval,
 }
 
 #[derive(Clone)]
@@ -88,20 +105,81 @@ impl Checker<'_> {
 
     fn typed(&mut self, env: &Env, expr: &Expr, ty: &Type) -> Result<Value> {
         let value = self.expr(env, expr, Some(ty))?;
-        value.expect(&expr.pos, ty)?;
+        self.fit(&expr.pos, value, ty)
+    }
+
+    // Every destination, including list elements and function arguments, uses
+    // the same check. Only an explicit conversion can change the integer kind.
+    fn fit(&mut self, pos: &Pos, mut value: Value, ty: &Type) -> Result<Value> {
+        value.expect_base(pos, ty)?;
+        if let Some(bounds) = ty.bounds() {
+            self.restrict(pos, &mut value, bounds)?;
+        }
+        value.ty = ty.clone();
         Ok(value)
     }
 
-    fn index_value(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
+    fn restrict(&mut self, pos: &Pos, value: &mut Value, bounds: Interval) -> Result<()> {
+        let Interval { lo, hi } = bounds;
+        let Some(valid) = value.bounds().intersect(bounds) else {
+            return Err(pos.issue("E0101", format!("integer out of range {lo}..{hi}")));
+        };
+        if valid != value.bounds() {
+            self.effect(pos, "panic");
+            value.code = format!("bounded({}, {lo}, {hi}, {:?})", value.code, pos.to_string());
+            value.range = Some(valid);
+        }
+        Ok(())
+    }
+
+    fn integer_value(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
         let v = self.expr(env, expr, None)?;
-        if !matches!(v.ty, Type::Int | Type::Size) {
-            return Err(expr.pos.error("index requires int or size"));
+        if !v.ty.numeric() {
+            return Err(expr.pos.error(format!("expected integer, got {}", v.ty)));
         }
         Ok(v)
     }
 
-    fn require_bound(&mut self, pos: &Pos, a: Option<Key>, op: &str, b: Option<Key>) -> Result<()> {
-        match self.facts.compare(a, op, b) {
+    fn index_value(&mut self, env: &Env, expr: &Expr) -> Result<(String, Bound)> {
+        let v = self.integer_value(env, expr)?;
+        let range = v.bounds();
+        if range.hi < 0 || range.lo > i64::MAX as i128 {
+            return Err(expr.pos.issue("E0101", "index out of bounds"));
+        }
+        if range.lo < 0 {
+            self.effect(&expr.pos, "panic");
+        }
+        let code = format!(
+            "usize::try_from({}).expect({:?})",
+            v.code,
+            expr.pos.site("index out of bounds")
+        );
+        Ok((
+            code,
+            Bound {
+                key: key(expr),
+                range,
+            },
+        ))
+    }
+
+    fn length_bound(&self, base: &Expr) -> Bound {
+        let key = length(base);
+        let range = key
+            .as_ref()
+            .map_or_else(|| IntKind::Size.bounds(), |k| self.facts.bounds(k));
+        Bound { key, range }
+    }
+
+    fn require_bound(&mut self, pos: &Pos, a: &Bound, op: &str, b: &Bound) -> Result<()> {
+        let fits = |x, y| if op == "<" { x < y } else { x <= y };
+        if fits(a.range.hi, b.range.lo) {
+            return Ok(());
+        }
+        if !fits(a.range.lo, b.range.hi) {
+            return Err(pos.issue("E0101", "index out of bounds"));
+        }
+        match self.facts.compare(a.key.clone(), op, b.key.clone()) {
             Some(false) => Err(pos.issue("E0101", "index out of bounds")),
             None => {
                 self.effect(pos, "panic");
@@ -112,45 +190,41 @@ impl Checker<'_> {
     }
 
     fn index(&mut self, env: &Env, pos: &Pos, base: &Expr, idx: &Expr) -> Result<String> {
-        let i = self.index_value(env, idx)?;
-        if i.ty != Type::Size {
-            self.require_bound(pos, key(idx), ">=", Some(Key::Num(0)))?;
-        }
-        self.require_bound(pos, key(idx), "<", length(base))?;
-        Ok(i.code)
+        let (code, i) = self.index_value(env, idx)?;
+        self.require_bound(pos, &i, "<", &self.length_bound(base))?;
+        Ok(code)
     }
 
     fn expr(&mut self, env: &Env, expr: &Expr, expected: Option<&Type>) -> Result<Value> {
         use Type::*;
         let pos = &expr.pos;
-        Ok(match &expr.kind {
+        let mut value = match &expr.kind {
             E::Int(n) => {
-                let ty = expected.filter(|t| t.numeric()).cloned().unwrap_or(Int);
-                let (min, max) = ty.bounds();
-                if *n < min || *n > max {
+                let ty = expected
+                    .filter(|t| t.numeric())
+                    .map(Type::base)
+                    .unwrap_or(Type::INT64);
+                if !ty.bounds().unwrap().includes(Interval::point(*n)) {
                     return Err(pos.issue("E0101", format!("literal out of range for {ty}")));
                 }
-                Value::new(format!("{n}i64"), ty)
+                Value::new(format!("{n}{}", ty.rust()), ty)
             }
-            E::Byte(n) => Value::new(format!("{n}i64"), Byte),
+            E::Byte(n) => Value::new(format!("{n}u8"), Type::BYTE),
             E::Bool(b) => Value::new(b.to_string(), Bool),
-            E::Str(s) | E::Bytes(s) => Value {
-                code: format!("Str::literal(&{s:?})"),
-                ty: if matches!(expr.kind, E::Bytes(_)) || expected == Some(&Bytes) {
+            E::Str(s) | E::Bytes(s) => Value::new(
+                format!("Str::literal(&{s:?})"),
+                if matches!(expr.kind, E::Bytes(_)) || expected == Some(&Bytes) {
                     Bytes
                 } else {
                     Str
                 },
-            },
+            ),
             E::Var(name) => {
                 let l = env
                     .iter()
                     .find(|v| v.name == *name)
                     .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
-                Value {
-                    code: format!("v_{name}.clone()"),
-                    ty: l.ty.clone(),
-                }
+                Value::new(format!("v_{name}.clone()"), l.ty.clone())
             }
             E::List(items) => {
                 let Some(List(item)) = expected else {
@@ -162,10 +236,7 @@ impl Checker<'_> {
                     write!(code, "{},", value.code).unwrap();
                 }
                 code.push_str("])");
-                Value {
-                    code,
-                    ty: List(item.clone()),
-                }
+                Value::new(code, List(item.clone()))
             }
             E::New(name, branch, fields) => {
                 let ty = Record(name.clone());
@@ -208,7 +279,7 @@ impl Checker<'_> {
                     write!(code, "m_ok: {ok}, ..Default::default()").unwrap();
                 }
                 code.push('}');
-                Value { code, ty }
+                Value::new(code, ty)
             }
             E::Field(base, name) => {
                 let v = self.expr(env, base, None)?;
@@ -216,21 +287,21 @@ impl Checker<'_> {
                 let branch = self.types.branch(&v.ty, name);
                 if let Some(ok) = branch {
                     let state = facts::path(base).map(|p| Key::Path(format!("{p}.ok")));
-                    if self.facts.compare(state, "==", Some(Key::Num(ok as i64))) != Some(true) {
+                    if self.facts.compare(state, "==", Some(Key::Num(ok as i128))) != Some(true) {
                         return Err(pos.issue(
                             "E0301",
                             format!("unchecked result field '{name}', prove ok == {ok} first"),
                         ));
                     }
                 }
-                Value {
-                    code: if branch.is_some() {
+                Value::new(
+                    if branch.is_some() {
                         format!("({}).m_{name}.expect(\"invalid result branch\")", v.code)
                     } else {
                         format!("({}).m_{name}", v.code)
                     },
                     ty,
-                }
+                )
             }
             E::Index(base, idx) => {
                 let v = self.expr(env, base, None)?;
@@ -238,19 +309,13 @@ impl Checker<'_> {
                 let error = pos.site("index out of bounds");
                 match v.ty {
                     Str | Bytes => Value::new(
-                        format!(
-                            "(({}).bytes().get(({i}) as usize).copied().expect({error:?}) as i64)",
-                            v.code
-                        ),
-                        Byte,
+                        format!("({}).bytes().get({i}).copied().expect({error:?})", v.code),
+                        Type::BYTE,
                     ),
-                    List(inner) => Value {
-                        code: format!(
-                            "({}).get(({i}) as usize).cloned().expect({error:?})",
-                            v.code
-                        ),
-                        ty: *inner,
-                    },
+                    List(inner) => Value::new(
+                        format!("({}).get({i}).cloned().expect({error:?})", v.code),
+                        *inner,
+                    ),
                     _ => return Err(pos.error("only lists and strings can be indexed")),
                 }
             }
@@ -259,16 +324,33 @@ impl Checker<'_> {
                 Value::new(format!("(!({}))", v.code), Bool)
             }
             E::Unary(_, arg) => {
-                let v = self.typed(env, arg, &Int)?;
-                self.require_range(pos, arg, &Int, i64::MIN + 1, i64::MAX)?;
-                Value::new(
-                    format!(
+                let v = self.expr(env, arg, expected)?;
+                let Number(kind, _) = v.ty else {
+                    return Err(pos.error("negation requires a signed integer"));
+                };
+                let min = kind.bounds().lo;
+                if min >= 0 {
+                    return Err(pos.error("negation requires a signed integer"));
+                }
+                let Interval { lo, hi } = v.bounds();
+                if hi == min {
+                    return Err(pos.issue("E0101", "integer out of range after negation"));
+                }
+                if lo == min {
+                    self.effect(pos, "panic");
+                }
+                Value {
+                    code: format!(
                         "({}).checked_neg().expect({:?})",
                         v.code,
                         pos.site("integer overflow")
                     ),
-                    Int,
-                )
+                    ty: kind.ty(),
+                    range: Some(Interval {
+                        lo: -hi,
+                        hi: -lo.max(min + 1),
+                    }),
+                }
             }
             E::Binary(op, lhs, rhs) => {
                 let arith = matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
@@ -276,28 +358,35 @@ impl Checker<'_> {
                     && !matches!(rhs.kind, E::Int(_) | E::Str(_))
                 {
                     let b = self.expr(env, rhs, if arith { expected } else { None })?;
-                    let a = self.typed(env, lhs, &b.ty)?;
+                    let a = self.typed(env, lhs, &b.ty.base())?;
                     (a, b)
                 } else {
                     let a = self.expr(env, lhs, if arith { expected } else { None })?;
-                    let old = self.facts.clone();
-                    if op == "&&" || op == "||" {
+                    let b = if op == "&&" || op == "||" {
+                        let old = self.facts.clone();
                         self.facts.assume(lhs, op == "&&");
-                    }
-                    let b = self.expr(env, rhs, Some(&a.ty))?;
+                        let b = self.expr(env, rhs, Some(&a.ty))?;
+                        self.facts = old;
+                        b
+                    } else {
+                        self.expr(env, rhs, Some(&a.ty))?
+                    };
                     // Signed offsets and lengths share the same exact representation.
-                    if arith || !matches!((&a.ty, &b.ty), (Int, Size) | (Size, Int)) {
-                        b.expect(&rhs.pos, &a.ty)?;
+                    if arith
+                        || !matches!(
+                            (a.ty.base(), b.ty.base()),
+                            (Type::INT64, Type::SIZE) | (Type::SIZE, Type::INT64)
+                        )
+                    {
+                        b.expect_base(&rhs.pos, &a.ty)?;
                     }
-                    self.facts = old;
                     (a, b)
                 };
                 match op.as_str() {
-                    "+" if a.ty.string() => Value {
-                        code: format!("concat({}, {})", a.code, b.code),
-                        ty: a.ty,
-                    },
-                    _ if arith && a.ty.numeric() => self.arithmetic(pos, op, lhs, rhs, a, b)?,
+                    "+" if a.ty.string() => {
+                        Value::new(format!("concat({}, {})", a.code, b.code), a.ty)
+                    }
+                    _ if arith && a.ty.numeric() => self.arithmetic(pos, op, rhs, a, b)?,
                     "<" | "<=" | ">" | ">=" if a.ty.numeric() => {
                         Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
                     }
@@ -320,100 +409,55 @@ impl Checker<'_> {
                 }
             }
             E::Call(name, args) => self.call(env, pos, name, args)?,
-        })
-    }
-
-    fn interval(&self, e: &Expr, ty: &Type) -> (i64, i64) {
-        let (min, max) = ty.bounds();
-        if let Some(k) = key(e) {
-            let (l, h) = self.facts.bounds(&k);
-            (min.max(l), max.min(h))
-        } else {
-            (min, max)
-        }
-    }
-
-    fn require_range(&mut self, pos: &Pos, e: &Expr, ty: &Type, min: i64, max: i64) -> Result<()> {
-        let (lo, hi) = self.interval(e, ty);
-        if lo > max || hi < min {
-            return Err(pos.issue("E0101", "integer out of range"));
-        }
-        if lo < min || hi > max {
-            self.effect(pos, "panic");
-        }
-        Ok(())
-    }
-
-    fn arithmetic(
-        &mut self,
-        pos: &Pos,
-        op: &str,
-        lhs: &Expr,
-        rhs: &Expr,
-        a: Value,
-        b: Value,
-    ) -> Result<Value> {
-        let (l, h) = self.interval(lhs, &a.ty);
-        let (r, s) = self.interval(rhs, &a.ty);
-        let (min, max) = a.ty.bounds();
-        let (method, safe) = match op {
-            "/" | "%" => {
-                if r == 0 && s == 0 {
-                    return Err(pos.issue("E0101", "division by zero"));
-                }
-                if l == i64::MIN && h == l && r == -1 && s == r {
-                    return Err(pos.issue("E0101", "integer overflow"));
-                }
-                let nonzero = r > 0
-                    || s < 0
-                    || self.facts.compare(key(rhs), "!=", Some(Key::Num(0))) == Some(true);
-                (
-                    if op == "/" {
-                        "checked_div"
-                    } else {
-                        "checked_rem"
-                    },
-                    nonzero && !(l == i64::MIN && r <= -1 && s >= -1),
-                )
-            }
-            _ => {
-                let (x, y, z, w) = (l as i128, h as i128, r as i128, s as i128);
-                let (method, lo, hi) = match op {
-                    "+" => ("checked_add", x + z, y + w),
-                    "-" => ("checked_sub", x - w, y - z),
-                    _ => {
-                        let ends = [x * z, x * w, y * z, y * w];
-                        (
-                            "checked_mul",
-                            *ends.iter().min().unwrap(),
-                            *ends.iter().max().unwrap(),
-                        )
-                    }
-                };
-                if lo > max as i128 || hi < min as i128 {
-                    return Err(pos.issue("E0101", "integer overflow"));
-                }
-                (method, lo >= min as i128 && hi <= max as i128)
-            }
         };
-        if !safe {
+        if let (Some(bounds), Some(k)) = (value.range, key(expr)) {
+            // Path facts can be invalidated by assignments. The declared type
+            // still holds at each read, including reads of nested fields.
+            if let Key::Path(path) = &k {
+                if matches!(expr.kind, E::Var(_) | E::Field(..)) {
+                    self.facts.declare(path, &value.ty);
+                }
+            }
+            if let Some(valid) = bounds.intersect(self.facts.bounds(&k)) {
+                value.range = Some(valid);
+            }
+        }
+        Ok(value)
+    }
+
+    fn arithmetic(&mut self, pos: &Pos, op: &str, rhs: &Expr, a: Value, b: Value) -> Result<Value> {
+        let Type::Number(kind, _) = a.ty else {
+            unreachable!()
+        };
+        let division = matches!(op, "/" | "%");
+        let possible = |n| self.facts.compare(key(rhs), "==", Some(Key::Num(n))) != Some(false);
+        let (range, trap) = a.bounds().arithmetic(pos, op, b.bounds(), kind, possible)?;
+        if trap {
             self.effect(pos, "panic");
         }
-        let error = if op == "/" || op == "%" {
+        let method = match op {
+            "+" => "checked_add",
+            "-" => "checked_sub",
+            "*" => "checked_mul",
+            "/" => "checked_div",
+            "%" => "checked_rem",
+            _ => unreachable!(),
+        };
+        let error = if division {
             "division by zero or integer overflow"
         } else {
             "integer overflow"
         };
-        let mut code = format!(
-            "({}).{method}({}).expect({:?})",
-            a.code,
-            b.code,
-            pos.site(error)
-        );
-        if a.ty != Type::Int {
-            code = format!("bounded({code},{max},{:?})", pos.to_string());
+        let mut code = format!("({}).{method}({})", a.code, b.code);
+        if kind == IntKind::Size && op == "-" {
+            code.push_str(".filter(|&n| n >= 0)");
         }
-        Ok(Value::new(code, a.ty))
+        write!(code, ".expect({:?})", pos.site(error)).unwrap();
+        Ok(Value {
+            code,
+            ty: kind.ty(),
+            range: Some(range),
+        })
     }
 
     fn call(&mut self, env: &Env, pos: &Pos, name: &str, args: &[Arg]) -> Result<Value> {
@@ -431,30 +475,42 @@ impl Checker<'_> {
             Ok(())
         };
         let site = pos.to_string();
+        if name == "text" {
+            arity(1)?;
+            let v = self.integer_value(env, &args[0].value)?;
+            return Ok(Value::new(format!("f_text({})", v.code), Str));
+        }
+        if let Some(base) = self.types.nominal.get(name) {
+            arity(1)?;
+            let mut v = self.typed(env, &args[0].value, base)?;
+            v.ty = Record(name.into());
+            return Ok(v);
+        }
         let conversion = match name {
-            "int" => Some(Int),
-            "size" => Some(Size),
-            "byte" => Some(Byte),
             "bytes" => Some(Bytes),
             "str" => Some(Str),
             "bool" => Some(Bool),
-            _ if self.types.nominal.contains_key(name) => Some(Record(name.into())),
-            _ => None,
+            _ => IntKind::parse(name).map(IntKind::ty),
         };
         if let Some(target) = conversion {
             arity(1)?;
             let e = &args[0].value;
-            let mut v = self.expr(env, e, None)?;
-            if target.numeric() && v.ty.numeric() {
-                let (min, max) = target.bounds();
-                self.require_range(pos, e, &v.ty, min, max)?;
-                if target != Int {
-                    v.code = format!("bounded({},{max},{site:?})", v.code);
+            let mut v = self.expr(env, e, target.numeric().then_some(&target))?;
+            if let Record(n) = &v.ty {
+                if let Some(base) = self.types.nominal.get(n) {
+                    if base.base() == target {
+                        v.ty = base.clone();
+                        v.range = v.range.or_else(|| base.bounds());
+                        return Ok(v);
+                    }
                 }
-            } else if !(v.ty == Str && target == Bytes
-                || matches!(&target,Record(n) if self.types.nominal.get(n)==Some(&v.ty))
-                || matches!(&v.ty,Record(n) if self.types.nominal.get(n)==Some(&target)))
-            {
+            }
+            if target.numeric() && v.ty.numeric() {
+                self.restrict(pos, &mut v, target.bounds().unwrap())?;
+                if v.ty.base() != target {
+                    v.code = format!("(({}) as {})", v.code, target.rust());
+                }
+            } else if !(v.ty == Str && target == Bytes) {
                 return Err(pos.error(format!("invalid conversion from {} to {target}", v.ty)));
             }
             v.ty = target;
@@ -479,7 +535,10 @@ impl Checker<'_> {
             let base = &args[0].value;
             let v = self.expr(env, base, None)?;
             if name == "len" && (v.ty.string() || matches!(v.ty, List(_))) {
-                return Ok(Value::new(format!("(({}).len() as i64)", v.code), Size));
+                return Ok(Value::new(
+                    format!("(({}).len() as i64)", v.code),
+                    Type::SIZE,
+                ));
             }
             if !v.ty.string() {
                 return Err(pos.error(format!("'{name}' requires str or bytes")));
@@ -494,43 +553,26 @@ impl Checker<'_> {
                     self.effect(pos, "panic");
                     Value::new(format!("panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",v.code),Void)
                 }
-                "lower" => Value {
-                    code: format!("f_lower({})", v.code),
-                    ty: v.ty,
-                },
+                "lower" => Value::new(format!("f_lower({})", v.code), v.ty),
                 "slice" => {
                     let (start, end) = (&args[1].value, &args[2].value);
-                    let a = self.index_value(env, start)?;
-                    let b = self.index_value(env, end)?;
-                    if a.ty != Size {
-                        self.require_bound(pos, key(start), ">=", Some(Key::Num(0)))?;
-                    }
-                    self.require_bound(pos, key(start), "<=", key(end))?;
-                    self.require_bound(pos, key(end), "<=", length(base))?;
-                    Value {
-                        code: format!("f_slice({}, {}, {}, {site:?})", v.code, a.code, b.code),
-                        ty: Bytes,
-                    }
+                    let (a, lo) = self.index_value(env, start)?;
+                    let (b, hi) = self.index_value(env, end)?;
+                    self.require_bound(pos, &lo, "<=", &hi)?;
+                    self.require_bound(pos, &hi, "<=", &self.length_bound(base))?;
+                    Value::new(format!("f_slice({}, {a}, {b}, {site:?})", v.code), Bytes)
                 }
                 "find_byte" | "contains_byte" => {
-                    let byte = self.typed(env, &args[1].value, &Byte)?.code;
+                    let byte = self.typed(env, &args[1].value, &Type::BYTE)?.code;
                     if name == "contains_byte" {
-                        Value::new(
-                            format!("({}).bytes().contains(&(({byte}) as u8))", v.code),
-                            Bool,
-                        )
+                        Value::new(format!("({}).bytes().contains(&({byte}))", v.code), Bool)
                     } else {
                         let start = &args[2].value;
-                        let i = self.index_value(env, start)?;
-                        if i.ty != Size {
-                            self.require_bound(pos, key(start), ">=", Some(Key::Num(0)))?;
-                        }
-                        if number(start) != Some(0) {
-                            self.require_bound(pos, key(start), "<=", length(base))?;
-                        }
+                        let (i, bound) = self.index_value(env, start)?;
+                        self.require_bound(pos, &bound, "<=", &self.length_bound(base))?;
                         Value::new(
-                            format!("f_find_byte({}, {byte}, {}, {site:?})", v.code, i.code),
-                            Int,
+                            format!("f_find_byte({}, {byte}, {i}, {site:?})", v.code),
+                            Type::INT64,
                         )
                     }
                 }
@@ -545,12 +587,13 @@ impl Checker<'_> {
         let order = argument_order(pos, name, args, sig)?;
         let mut values = Vec::new();
         let mut bindings = BTreeMap::new();
+        let mut arguments = Facts::default();
         let mut temporaries = vec![String::new(); args.len()];
         for (i, &j) in order.iter().enumerate() {
             let e = &args[j].value;
-            let v = self.expr(env, e, Some(&sig.params[i]))?;
+            let mut v = self.expr(env, e, Some(&sig.params[i]))?;
             if !(matches!(name, "read" | "list_dir" | "info") && v.ty == Str) {
-                v.expect(&e.pos, &sig.params[i])?;
+                v = self.fit(&e.pos, v, &sig.params[i])?;
             }
             if args.len() > 1 {
                 temporaries[j] = format!("let arg_{j} = {};", v.code);
@@ -560,11 +603,20 @@ impl Checker<'_> {
             }
             if let Some(label) = sig.labels.get(i) {
                 bindings.insert(label.clone(), e);
+                if !sig.requires.is_empty() {
+                    if let Some(range) = v.range {
+                        arguments.restrict(label, range);
+                    }
+                }
             }
         }
         for pre in &sig.requires {
             let condition = facts::substitute(pre, &bindings)?;
-            match self.facts.truth(&condition) {
+            match self
+                .facts
+                .truth(&condition)
+                .or_else(|| arguments.truth(pre))
+            {
                 Some(false) => {
                     return Err(pos.issue(
                         "E0501",
@@ -596,10 +648,7 @@ impl Checker<'_> {
         if args.len() > 1 {
             code = format!("{{ {} {code} }}", temporaries.join(" "));
         }
-        Ok(Value {
-            code,
-            ty: sig.result.clone(),
-        })
+        Ok(Value::new(code, sig.result.clone()))
     }
 
     fn bind_facts(&mut self, name: &str, ty: &Type, e: &Expr) -> Result<()> {
@@ -658,7 +707,7 @@ impl Checker<'_> {
                         return Err(e.pos.error("index assignment requires a list"));
                     };
                     let i = self.index(env, &e.pos, base, index)?;
-                    write!(setup, "let idx_{k} = ({i}) as usize;").unwrap();
+                    write!(setup, "let idx_{k} = {i};").unwrap();
                     target = format!(
                         "Rc::make_mut({target}).get_mut(idx_{k}).expect({:?})",
                         e.pos.site("index out of bounds")
@@ -677,6 +726,11 @@ impl Checker<'_> {
         let v = self.typed(env, rhs, &ty)?;
         self.facts.write(lhs);
         self.facts.declare(name, &local.ty);
+        if !push {
+            if let (Some(bounds), Some(path)) = (v.range, facts::path(lhs)) {
+                self.facts.restrict(&path, bounds);
+            }
+        }
         if projections.is_empty()
             && !push
             && (number(rhs).is_some() || matches!(rhs.kind, E::List(_) | E::Str(_) | E::Bytes(_)))
@@ -695,23 +749,24 @@ impl Checker<'_> {
         ))
     }
 
-    fn postconditions(&mut self, env: &Env, value: Option<&Expr>) -> Result<String> {
+    fn postconditions(&mut self, env: &Env, value: Option<(&Expr, &Value)>) -> Result<String> {
         let mut checks = String::new();
         if self.f.ensures.is_empty() {
             return Ok(checks);
         }
         let mut params = env[..self.f.params.len()].to_vec();
         let saved = self.facts.clone();
-        if let Some(e) = value {
+        let mut vars = BTreeMap::new();
+        if let Some((e, v)) = value {
             define(&mut params, &e.pos, "result", self.f.result.clone(), false)?;
             self.facts.bind("result", &self.f.result, e);
+            if let Some(range) = v.range {
+                self.facts.restrict("result", range);
+            }
+            vars.insert("result".into(), e);
         }
         for post in &self.f.ensures {
             let condition = self.typed(&params, post, &Type::Bool)?;
-            let mut vars = BTreeMap::new();
-            if let Some(e) = value {
-                vars.insert("result".into(), e);
-            }
             let actual = facts::substitute(post, &vars)?;
             match self.facts.truth(&actual).or_else(|| self.facts.truth(post)) {
                 Some(false) => return Err(post.pos.issue("E0501", "postcondition is false")),
@@ -760,6 +815,9 @@ impl Checker<'_> {
                     let value = self.typed(env, init, ty)?;
                     define(env, pos, name, ty.clone(), *mutable)?;
                     self.bind_facts(name, ty, init)?;
+                    if let Some(bounds) = value.range {
+                        self.facts.restrict(name, bounds);
+                    }
                     let qualifier = if *mutable { "mut " } else { "" };
                     writeln!(
                         code,
@@ -793,22 +851,17 @@ impl Checker<'_> {
                             code.push_str("return;\n");
                         }
                         Some(e) if self.f.result != Type::Void => {
-                            let v = self.typed(env, e, &self.f.result)?;
+                            let mut v = self.typed(env, e, &self.f.result)?;
                             if self.f.name == "main" {
-                                self.require_range(pos, e, &Type::Int, 0, 255)
+                                self.restrict(pos, &mut v, IntKind::U8.bounds())
                                     .map_err(|_| {
                                         pos.issue("E0101", "exit code must be in 0..255")
                                     })?;
                             }
-                            let checks = self.postconditions(env, Some(e))?;
-                            let exit = if self.f.name == "main" {
-                                format!("bounded(v_result,255,{:?})", pos.to_string())
-                            } else {
-                                "v_result".into()
-                            };
+                            let checks = self.postconditions(env, Some((e, &v)))?;
                             writeln!(
                                 code,
-                                "{{ let v_result: {} = {}; {checks} return {exit}; }}",
+                                "{{ let v_result: {} = {}; {checks} return v_result; }}",
                                 v.ty.rust(),
                                 v.code
                             )
@@ -864,16 +917,23 @@ impl Checker<'_> {
                         }
                         let (a, b) =
                             if matches!(end.kind, E::Int(_)) && !matches!(start.kind, E::Int(_)) {
-                                let a = self.index_value(env, start)?;
-                                let b = self.typed(env, end, &a.ty)?;
+                                let a = self.integer_value(env, start)?;
+                                let b = self.typed(env, end, &a.ty.base())?;
                                 (a, b)
                             } else {
-                                let b = self.index_value(env, end)?;
-                                let a = self.typed(env, start, &b.ty)?;
+                                let b = self.integer_value(env, end)?;
+                                let a = self.typed(env, start, &b.ty.base())?;
                                 (a, b)
                             };
-                        define(env, pos, item, b.ty.clone(), false)?;
-                        inner.declare(item, &b.ty);
+                        define(env, pos, item, b.ty.base(), false)?;
+                        inner.declare(item, &b.ty.base());
+                        inner.restrict(
+                            item,
+                            Interval {
+                                lo: a.bounds().lo,
+                                hi: b.bounds().hi - 1,
+                            },
+                        );
                         if let Some(lo) = key(start) {
                             inner.add(Key::Path(item.clone()), ">=", lo);
                         }
@@ -886,16 +946,16 @@ impl Checker<'_> {
                         let (ty, iter) = match list.ty {
                             Type::List(t) => (*t, format!("({}).iter().cloned()", list.code)),
                             Type::Bytes | Type::Str => (
-                                Type::Byte,
-                                format!("({}).bytes().iter().copied().map(i64::from)", list.code),
+                                Type::BYTE,
+                                format!("({}).bytes().iter().copied()", list.code),
                             ),
                             _ => return Err(pos.error("for requires a list, bytes, str or range")),
                         };
                         inner.declare(item, &ty);
                         define(env, pos, item, ty, false)?;
                         if let Some(i) = index {
-                            define(env, pos, i, Type::Size, false)?;
-                            inner.declare(i, &Type::Size);
+                            define(env, pos, i, Type::SIZE, false)?;
+                            inner.declare(i, &Type::SIZE);
                             if let Some(hi) = length(start) {
                                 inner.add(Key::Path(i.clone()), "<", hi);
                             }
@@ -1064,7 +1124,7 @@ fn argument_order(
 pub fn compile(program: &Program, executable: bool) -> Result<String> {
     let types = Types::collect(program)?;
     if executable && !types.signatures.contains_key("main") {
-        return Err("expected fn main() -> int".into());
+        return Err("expected fn main() with an integer result".into());
     }
     // Infer effects through recursive calls independently of declarations.
     let mut summaries: BTreeMap<_, _> = program

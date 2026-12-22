@@ -1,3 +1,4 @@
+use crate::integer::{IntKind, Interval};
 use std::{fmt, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,9 +31,7 @@ pub type Result<T> = std::result::Result<T, Errors>;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Type {
-    Int,
-    Size,
-    Byte,
+    Number(IntKind, Option<Interval>),
     Bytes,
     Bool,
     Str,
@@ -44,10 +43,14 @@ pub enum Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Size => write!(f, "size"),
-            Self::Byte => write!(f, "byte"),
+            Self::Number(kind, bounds) => {
+                f.write_str(kind.name())?;
+                if let Some(Interval { lo, hi }) = bounds {
+                    write!(f, "({lo}..{hi})")?;
+                }
+                Ok(())
+            }
             Self::Bytes => write!(f, "bytes"),
-            Self::Int => write!(f, "int"),
             Self::Bool => write!(f, "bool"),
             Self::Str => write!(f, "str"),
             Self::Void => write!(f, "void"),
@@ -135,7 +138,7 @@ pub struct Expr {
 
 #[derive(Clone)]
 pub enum Expression {
-    Int(i64),
+    Int(i128),
     Bool(bool),
     Str(Vec<u8>),
     Bytes(Vec<u8>),

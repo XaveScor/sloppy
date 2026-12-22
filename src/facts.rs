@@ -1,16 +1,17 @@
 //! Facts are about stable local paths only. Calls and indexed loads are never
 //! treated as repeatable. Writes invalidate all relations mentioning their root.
 use crate::ast::*;
+use crate::integer::{IntKind, Interval};
 use std::collections::{BTreeMap, BTreeSet};
 use Expression as E;
 use Statement as S;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
-    Num(i64),
+    Num(i128),
     Path(String),
     Len(String),
-    Offset(Box<Key>, i64),
+    Offset(Box<Key>, i128),
 }
 use Key::*;
 
@@ -32,8 +33,8 @@ pub fn root(e: &Expr) -> Option<&str> {
 
 pub fn length(e: &Expr) -> Option<Key> {
     match &e.kind {
-        E::Str(s) | E::Bytes(s) => Some(Num(s.len() as i64)),
-        E::List(xs) => Some(Num(xs.len() as i64)),
+        E::Str(s) | E::Bytes(s) => Some(Num(s.len() as i128)),
+        E::List(xs) => Some(Num(xs.len() as i128)),
         _ => path(e).map(Len),
     }
 }
@@ -41,12 +42,10 @@ pub fn length(e: &Expr) -> Option<Key> {
 pub fn key(e: &Expr) -> Option<Key> {
     match &e.kind {
         E::Int(n) => Some(Num(*n)),
-        E::Bool(b) => Some(Num(*b as i64)),
-        E::Byte(b) => Some(Num(*b as i64)),
+        E::Bool(b) => Some(Num(*b as i128)),
+        E::Byte(b) => Some(Num(*b as i128)),
         E::Call(n, args) if n == "len" && args.len() == 1 => length(&args[0].value),
-        E::Call(n, args) if matches!(n.as_str(), "size" | "int" | "byte") && args.len() == 1 => {
-            key(&args[0].value)
-        }
+        E::Call(n, args) if IntKind::parse(n).is_some() && args.len() == 1 => key(&args[0].value),
         E::Unary(op, x) if op == "-" => number(x)?.checked_neg().map(Num),
         E::Binary(op, a, b) => {
             let (base, b) = (key(a)?, number(b)?);
@@ -72,7 +71,7 @@ pub fn key(e: &Expr) -> Option<Key> {
     }
 }
 
-pub fn number(e: &Expr) -> Option<i64> {
+pub fn number(e: &Expr) -> Option<i128> {
     match key(e)? {
         Num(n) => Some(n),
         _ => None,
@@ -146,26 +145,42 @@ impl Facts {
     }
 
     pub fn add(&mut self, a: Key, op: &str, b: Key) {
+        // Capture numeric consequences while both operands' bounds are known.
+        // For example, x < y with y: int8 implies x <= 126.
+        if !matches!(a, Num(_)) && !matches!(b, Num(_)) && op != "!=" {
+            let left = self.bounds(&a);
+            let right = self.bounds(&b);
+            for (key, relation, range) in [(&a, op, right), (&b, reverse(op), left)] {
+                match relation {
+                    "<" | "<=" => self.add(key.clone(), relation, Num(range.hi)),
+                    ">" | ">=" => self.add(key.clone(), relation, Num(range.lo)),
+                    "==" => {
+                        self.add(key.clone(), ">=", Num(range.lo));
+                        self.add(key.clone(), "<=", Num(range.hi));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
         self.0.insert((a.clone(), op.into(), b.clone()));
         self.0.insert((b, reverse(op).into(), a));
     }
 
     pub fn declare(&mut self, name: &str, ty: &Type) {
-        if matches!(ty, Type::Byte | Type::Size) {
-            self.add(Path(name.into()), ">=", Num(0));
-            if *ty == Type::Byte {
-                self.add(Path(name.into()), "<=", Num(255));
-            }
+        if let Some(range) = ty.bounds() {
+            self.restrict(name, range);
         }
+    }
+
+    pub fn restrict(&mut self, name: &str, range: Interval) {
+        self.add(Path(name.into()), ">=", Num(range.lo));
+        self.add(Path(name.into()), "<=", Num(range.hi));
     }
 
     pub fn bind(&mut self, name: &str, ty: &Type, value: &Expr) {
         self.declare(name, ty);
         if let Some(k) = key(value) {
-            let (lo, hi) = self.bounds(&k);
             self.add(Path(name.into()), "==", k);
-            self.add(Path(name.into()), ">=", Num(lo));
-            self.add(Path(name.into()), "<=", Num(hi));
         }
         if ty.string() || matches!(ty, Type::List(_)) {
             if let Some(k) = length(value) {
@@ -174,29 +189,21 @@ impl Facts {
         }
     }
 
-    pub fn bounds(&self, k: &Key) -> (i64, i64) {
+    pub fn bounds(&self, k: &Key) -> Interval {
         if let Num(n) = k {
-            return (*n, *n);
+            return Interval::point(*n);
         }
         let (mut lo, mut hi) = match k {
-            Len(_) => (0, i64::MAX),
+            Len(_) => (0, i64::MAX as i128),
             Offset(base, delta) => {
-                let (l, h) = self.bounds(base);
+                let Interval { lo: l, hi: h } = self.bounds(base);
                 (l.saturating_add(*delta), h.saturating_add(*delta))
             }
-            _ => (i64::MIN, i64::MAX),
+            _ => (i64::MIN as i128, u64::MAX as i128),
         };
         for (a, op, b) in &self.0 {
             if a != k {
                 continue;
-            }
-            // A strict inequality also excludes the endpoint of the domain.
-            match op.as_str() {
-                "<" => hi = hi.min(i64::MAX - 1),
-                ">" if matches!(b, Len(_)) => lo = lo.max(1),
-                ">=" | "==" if matches!(b, Len(_)) => lo = lo.max(0),
-                ">" => lo = lo.max(i64::MIN + 1),
-                _ => {}
             }
             if let Num(n) = *b {
                 match op.as_str() {
@@ -218,7 +225,7 @@ impl Facts {
         if self.has(k, "!=", &Num(hi)) {
             hi = hi.saturating_sub(1);
         }
-        (lo, hi)
+        Interval { lo, hi }
     }
 
     fn has(&self, a: &Key, op: &str, b: &Key) -> bool {
@@ -234,8 +241,8 @@ impl Facts {
         if self.has(a, op, b) {
             return true;
         }
-        let (al, ah) = self.bounds(a);
-        let (bl, bh) = self.bounds(b);
+        let Interval { lo: al, hi: ah } = self.bounds(a);
+        let Interval { lo: bl, hi: bh } = self.bounds(b);
         match op {
             "<" => ah < bl || (self.has(a, "<=", b) && self.has(a, "!=", b)),
             "<=" => ah <= bl || a == b || self.has(a, "<", b) || self.has(a, "==", b),
@@ -297,7 +304,7 @@ impl Facts {
             }
             _ => {
                 if let Some(p) = path(e) {
-                    self.add(Path(p), "==", Num(value as i64));
+                    self.add(Path(p), "==", Num(value as i128));
                 }
             }
         }

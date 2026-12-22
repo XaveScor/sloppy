@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::integer::{IntKind, Interval};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -10,56 +11,65 @@ pub fn rust_id(prefix: &str, name: &str) -> String {
 }
 
 pub fn builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "len"
-            | "text"
-            | "lower"
-            | "slice"
-            | "find_byte"
-            | "contains_byte"
-            | "args"
-            | "print"
-            | "eprint"
-            | "read"
-            | "info"
-            | "list_dir"
-            | "stdin"
-            | "piped"
-            | "assert"
-            | "panic"
-            | "utf8"
-            | "int"
-            | "size"
-            | "byte"
-            | "str"
-            | "bytes"
-            | "bool"
-            | "Read"
-            | "Directory"
-            | "Info"
-            | "Decode"
-    )
+    IntKind::parse(name).is_some()
+        || matches!(
+            name,
+            "len"
+                | "text"
+                | "lower"
+                | "slice"
+                | "find_byte"
+                | "contains_byte"
+                | "args"
+                | "print"
+                | "eprint"
+                | "read"
+                | "info"
+                | "list_dir"
+                | "stdin"
+                | "piped"
+                | "assert"
+                | "panic"
+                | "utf8"
+                | "str"
+                | "bytes"
+                | "bool"
+                | "Read"
+                | "Directory"
+                | "Info"
+                | "Decode"
+        )
 }
 
 impl Type {
+    pub const INT64: Self = IntKind::I64.ty();
+    pub const BYTE: Self = IntKind::Byte.ty();
+    pub const SIZE: Self = IntKind::Size.ty();
+
     pub fn numeric(&self) -> bool {
-        matches!(self, Self::Int | Self::Size | Self::Byte)
+        matches!(self, Self::Number(..))
     }
+
+    pub fn base(&self) -> Self {
+        match self {
+            Self::Number(kind, _) => kind.ty(),
+            _ => self.clone(),
+        }
+    }
+
     pub fn string(&self) -> bool {
         matches!(self, Self::Str | Self::Bytes)
     }
-    pub fn bounds(&self) -> (i64, i64) {
+    pub fn bounds(&self) -> Option<Interval> {
         match self {
-            Self::Byte => (0, 255),
-            Self::Size => (0, i64::MAX),
-            _ => (i64::MIN, i64::MAX),
+            Self::Number(kind, bounds) => Some(bounds.unwrap_or_else(|| kind.bounds())),
+            _ => None,
         }
     }
 
     pub fn rust(&self) -> String {
         match self {
-            Self::Int | Self::Byte | Self::Size => "i64".into(),
+            Self::Number(kind, _) => kind.rust().into(),
             Self::Bool => "bool".into(),
             Self::Void => "()".into(),
             Self::Str | Self::Bytes => "Str".into(),
@@ -127,7 +137,6 @@ impl Types {
             );
         }
         for (name, params, result, effects) in [
-            ("text", vec![Int], Str, vec![]),
             ("args", vec![], strings, vec!["args"]),
             ("read", vec![Bytes], Record("Read".into()), vec!["fs"]),
             ("info", vec![Bytes], Record("Info".into()), vec!["fs"]),
@@ -231,8 +240,8 @@ impl Types {
             if f.result != Type::Void {
                 types.validate(&f.pos, &f.result)?;
             }
-            if f.name == "main" && (!f.params.is_empty() || f.result != Type::Int) {
-                return Err(f.pos.error("expected fn main() -> int"));
+            if f.name == "main" && (!f.params.is_empty() || !f.result.numeric()) {
+                return Err(f.pos.error("expected fn main() with an integer result"));
             }
             types.signatures.insert(
                 f.name.clone(),

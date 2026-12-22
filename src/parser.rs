@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::integer::{IntKind, Interval};
 use crate::lexer::{lex, Kind, Token};
 use Expression as E;
 use Statement as S;
@@ -156,13 +157,15 @@ impl Parser {
     fn name(&mut self) -> Result<String> {
         const KEYWORDS: &[&str] = &[
             "fn", "struct", "new", "if", "else", "for", "in", "while", "break", "continue", "true",
-            "false", "let", "var", "return", "test", "effects", "int", "bool", "str", "void",
-            "push", "byte", "size", "bytes", "type", "module", "import", "pub", "requires",
-            "ensures",
+            "false", "let", "var", "return", "test", "effects", "bool", "str", "void", "push",
+            "bytes", "type", "module", "import", "pub", "requires", "ensures",
         ];
         if let Kind::Word(w) = &self.peek().kind {
             let b = w.as_bytes()[0];
-            if (b.is_ascii_alphabetic() || b == b'_') && !KEYWORDS.contains(&w.as_str()) {
+            if (b.is_ascii_alphabetic() || b == b'_')
+                && !KEYWORDS.contains(&w.as_str())
+                && IntKind::parse(w).is_none()
+            {
                 let name = w.clone();
                 self.tokens.pop();
                 return Ok(name);
@@ -198,13 +201,50 @@ impl Parser {
         })
     }
 
+    fn integer_kind(&self) -> Option<IntKind> {
+        let Kind::Word(name) = &self.peek().kind else {
+            return None;
+        };
+        IntKind::parse(name)
+    }
+
+    fn endpoint(&mut self) -> Result<i128> {
+        let negative = self.eat("-");
+        let Kind::Int(n) = self.peek().kind else {
+            return Err(self
+                .pos()
+                .issue("E0001", "expected integer literal as range bound"));
+        };
+        self.tokens.pop();
+        Ok(if negative {
+            -i128::from(n)
+        } else {
+            i128::from(n)
+        })
+    }
+
     fn ty(&mut self) -> Result<Type> {
-        Ok(if self.eat("int") {
-            Type::Int
-        } else if self.eat("byte") {
-            Type::Byte
-        } else if self.eat("size") {
-            Type::Size
+        Ok(if let Some(kind) = self.integer_kind() {
+            let pos = self.tokens.pop().unwrap().pos;
+            if self.eat("(") {
+                let lo = self.endpoint()?;
+                self.expect("..")?;
+                let hi = self.endpoint()?;
+                self.expect(")")?;
+                if lo > hi {
+                    return Err(pos.issue("E0101", "range lower bound exceeds upper bound"));
+                }
+                let bounds = Interval { lo, hi };
+                if !kind.bounds().includes(bounds) {
+                    return Err(pos.issue(
+                        "E0101",
+                        format!("bounds {lo}..{hi} out of range for {}", kind.name()),
+                    ));
+                }
+                Type::Number(kind, Some(bounds))
+            } else {
+                kind.ty()
+            }
         } else if self.eat("bytes") {
             Type::Bytes
         } else if self.eat("str") {
@@ -362,8 +402,7 @@ impl Parser {
         if self.at("-") || self.at("!") {
             let op = if self.eat("-") {
                 if let Kind::Int(n) = self.peek().kind {
-                    let n = i64::try_from(-i128::from(n))
-                        .map_err(|_| pos.issue("E0101", "integer out of range"))?;
+                    let n = -i128::from(n);
                     self.tokens.pop();
                     return Ok(Expr {
                         pos,
@@ -423,9 +462,7 @@ impl Parser {
             Kind::Int(_) | Kind::Str(_) | Kind::Bytes(_) | Kind::Byte(_)
         ) {
             match self.tokens.pop().unwrap().kind {
-                Kind::Int(n) => E::Int(
-                    i64::try_from(n).map_err(|_| pos.issue("E0101", "integer out of range"))?,
-                ),
+                Kind::Int(n) => E::Int(i128::from(n)),
                 Kind::Str(s) => {
                     std::str::from_utf8(&s).map_err(|_| {
                         pos.issue("E0001", "invalid UTF-8 in str, use a byte string")
@@ -438,9 +475,10 @@ impl Parser {
             }
         } else {
             let name = if self.next_is("(")
-                && ["int", "byte", "size", "bytes", "str", "bool"]
-                    .iter()
-                    .any(|kw| self.at(kw))
+                && (self.integer_kind().is_some()
+                    || self.at("bytes")
+                    || self.at("str")
+                    || self.at("bool"))
             {
                 let Kind::Word(w) = self.tokens.pop().unwrap().kind else {
                     unreachable!()

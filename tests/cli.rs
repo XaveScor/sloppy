@@ -47,10 +47,10 @@ fn machine_diagnostics_and_interface() {
     p.put(
         "app.sloppy",
         r#"
-fn bad() -> int {return true;}
+fn bad() -> int64 {return true;}
 fn top() -> void { nested(); }
 fn nested() -> void effects(io,panic) { print("hello"); }
-fn unused(a: int) -> int {return 0;}
+fn unused(a: int64) -> int64 {return 0;}
 "#,
     );
     let out = p.cmd(&["check", "app.sloppy", "--json"]);
@@ -102,21 +102,21 @@ fn modules_visibility_cycles_and_named_evaluation_order() {
     p.put(
         "lib.sloppy",
         r#"module lib;
-pub type Id = int;
+pub type Id = int64;
 pub result Data { success { id:Id } failure { error:str } }
 fn private()->Id{return Id(5);}
 pub fn fetch()->Data {return new Data.success {id:private()};}
-pub fn difference(a:int,b:int)->int effects(panic) {return a-b;}"#,
+pub fn difference(a:int64,b:int64)->int64 effects(panic) {return a-b;}"#,
     );
     p.put(
         "app.sloppy",
         r#"module app; import lib;
-fn trace(label:str, value:int)->int effects(io,panic){ print(label); return value; }
-fn main()->int effects(io,panic){
+fn trace(label:str, value:int64)->int64 effects(io,panic){ print(label); return value; }
+fn main()->int64 effects(io,panic){
     let data:lib.Data=lib.fetch();
     if !data.ok {return 1;}
     let id:lib.Id=data.id;
-    return lib.difference(b:trace(value:2,label:"B"),a:trace(label:"A",value:int(id)));
+    return lib.difference(b:trace(value:2,label:"B"),a:trace(label:"A",value:int64(id)));
 }"#,
     );
     let out = p.cmd(&["run", "app.sloppy"]);
@@ -129,17 +129,17 @@ fn main()->int effects(io,panic){
     p.check_error("module app; import lib;", "unused import");
     p.check_error("module app; import lib; import lib;", "duplicate import");
     p.check_error(
-        "module app; fn x()->int{return lib.unknown();}",
+        "module app; fn x()->int64{return lib.unknown();}",
         "unknown module",
     );
     p.check_error("module wrong;", "must match");
     p.check_error(
-        "module app; type Hidden=int; pub fn reveal()->Hidden{return Hidden(0);}",
+        "module app; type Hidden=int64; pub fn reveal()->Hidden{return Hidden(0);}",
         "private type",
     );
     p.put("lib.sloppy", "module lib; import app;");
     p.check_error("module app; import lib;", "cyclic import");
-    p.put("lib.sloppy", "pub fn f()->int{return 1;}");
+    p.put("lib.sloppy", "pub fn f()->int64{return 1;}");
     p.check_error("module app; import lib;", "expected module");
 }
 
@@ -148,14 +148,14 @@ fn contracts_and_exit_status_cannot_silently_fail() {
     let p = Project::new();
     p.put(
         "app.sloppy",
-        r#"fn positive(x:int)->int requires(x>0) {return x;}
-fn promised(x:int)->int effects(panic) ensures(result>0){return x;}
-fn main()->int effects(args,panic){
+        r#"fn positive(x:int64)->int64 requires(x>0) {return x;}
+fn promised(x:int64)->int64 effects(panic) ensures(result>0){return x;}
+fn main()->int64 effects(args,panic){
     let xs:[bytes]=args();
     if len(xs)==0 {return 0;}
-    if xs[0]=="pre" {return positive(int(len(xs))-1);}
-    if xs[0]=="post" {return promised(int(len(xs))-1);}
-    return int(len(xs[0]))+255;
+    if xs[0]=="pre" {return positive(int64(len(xs))-1);}
+    if xs[0]=="post" {return promised(int64(len(xs))-1);}
+    return int64(len(xs[0]))+255;
 }"#,
     );
     let out = p.cmd(&["build", "app.sloppy", "-o", "program"]);
@@ -180,7 +180,7 @@ fn main()->int effects(args,panic){
 fn formatting_is_stable_and_rejects_broken_source() {
     let p = Project::new();
     let unformatted = r#"// adjacent comment
-result R{success{a:int}failure{e:str}}
+result R{success{a:int64}failure{e:str}}
 fn f(success:bool)->R{if success{return new R.success{a:-(1),};} // preserves // comment
 return new R.failure{e:"x//\"y"};}"#;
     p.put("app.sloppy", unformatted);
@@ -212,6 +212,7 @@ fn readme_programs_and_checked_in_examples() {
     let mut names = [
         "labels",
         "labels.test",
+        "levels",
         "types",
         "grid",
         "first",
@@ -240,5 +241,100 @@ fn readme_programs_and_checked_in_examples() {
                 .unwrap();
             assert!(out.status.success(), "{}: {out:?}", path.display());
         }
+    }
+}
+
+#[test]
+fn fixed_width_values_and_runtime_range_guards() {
+    let p = Project::new();
+    p.put(
+        "limits.sloppy",
+        r#"module limits;
+pub type Level = int8(-2..2);
+pub fn level(n: int8) -> Level effects(panic) {return Level(n);}
+pub fn accept(n: uint8(1..10)) -> uint8 {return n;}
+pub fn pass(n: uint8) -> uint8 effects(panic) {return accept(n);}
+pub fn small(n: uint64) -> int64 effects(panic) {return int64(n);}
+pub fn inc(n: uint64) -> uint64 effects(panic) {return n+1;}
+pub fn negate(n: int8) -> int8 effects(panic) {return -n;}
+pub fn half(n: int16) -> int16(1..10) effects(panic) {return n/2;}
+pub fn rem(n: int32) -> int32 effects(panic) {return n % -1;}
+pub fn table(n: int8) -> [int8(1..10)] effects(panic) {
+    var a:[int8(1..10)] = [1];
+    a[0] = n;
+    return a;
+}"#,
+    );
+    p.put(
+        "app.sloppy",
+        r#"import limits;
+fn main() -> uint8 effects(args, io, panic) {
+    let max: uint64 = 18446744073709551615;
+    for arg in args() {
+        if arg == "negative" {return uint8(int8(limits.level(-3)));}
+        if arg == "argument" {return limits.pass(11);}
+        if arg == "convert" {return uint8(limits.small(max));}
+        if arg == "add" {return uint8(limits.inc(max));}
+        if arg == "negate" {return uint8(limits.negate(-128));}
+        if arg == "return" {return uint8(limits.half(1));}
+        if arg == "rem" {return uint8(limits.rem(-2147483648));}
+        if arg == "store" {return uint8(limits.table(11)[0]);}
+    }
+    print(text(max) + " " + text(int64(-9223372036854775808)));
+    print(" " + text(uint32(4294967295)) + " " + text(uint16(65535)));
+    assert(limits.inc(max-1) == max);
+    assert(limits.small(9223372036854775807) == 9223372036854775807);
+    assert(int8(limits.level(-2)) == -2 && int8(limits.level(2)) == 2);
+    assert(limits.pass(1) == 1 && limits.pass(10) == 10);
+    assert(limits.half(20) == 10 && limits.table(1)[uint32(0)] == 1);
+    assert(limits.negate(127) == -127 && limits.rem(1) == 0);
+    for i in max-1..max { assert(i+1 == max); }
+    return 0;
+}"#,
+    );
+    let out = p.cmd(&["fmt", "limits.sloppy"]);
+    assert!(out.status.success(), "{out:?}");
+    let formatted = fs::read_to_string(p.0.join("limits.sloppy")).unwrap();
+    assert!(
+        formatted.contains("type Level = int8(-2..2);"),
+        "{formatted}"
+    );
+    assert!(p.cmd(&["fmt", "--check", "limits.sloppy"]).status.success());
+    let out = p.cmd(&["inspect", "app.sloppy"]);
+    assert!(out.status.success(), "{out:?}");
+    let json = String::from_utf8(out.stdout).unwrap();
+    for entry in [
+        r#""base":"int8(-2..2)""#,
+        r#""type":"uint8(1..10)""#,
+        r#""return":"[int8(1..10)]""#,
+    ] {
+        assert!(json.contains(entry), "{json}");
+    }
+
+    let out = p.cmd(&["build", "app.sloppy", "-o", "program"]);
+    assert!(out.status.success(), "{out:?}");
+    let program = p.0.join("program");
+    let out = Command::new(&program).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        out.stdout,
+        b"18446744073709551615 -9223372036854775808 4294967295 65535"
+    );
+    for (arg, reason) in [
+        ("negative", "integer out of range -2..2"),
+        ("argument", "integer out of range 1..10"),
+        ("convert", "integer out of range"),
+        ("add", "integer overflow"),
+        ("negate", "integer overflow"),
+        ("return", "integer out of range 1..10"),
+        ("rem", "integer overflow"),
+        ("store", "integer out of range 1..10"),
+    ] {
+        let out = Command::new(&program).arg(arg).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("limits.sloppy:") && err.contains(reason),
+            "{arg}: {out:?}"
+        );
     }
 }
