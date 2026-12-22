@@ -1,5 +1,5 @@
-//! Facts are about stable local paths only. Calls and indexed loads are never
-//! treated as repeatable. Writes invalidate all relations mentioning their root.
+//! Stable paths include fields and constant subscripts. A write invalidates
+//! relations about the affected path and all its possible descendants.
 use crate::ast::*;
 use crate::integer::{IntKind, Interval};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,9 +18,19 @@ use Key::*;
 impl Key {
     fn depends_on(&self, name: &str) -> bool {
         match self {
-            Path(p) | Len(p) => p.split('.').next() == Some(name),
+            Path(p) | Len(p) => p.strip_prefix(name).is_some_and(|tail| {
+                tail.is_empty() || tail.starts_with(['.', '[']) || name.ends_with('[')
+            }),
             Offset(k, _) => k.depends_on(name),
             Num(_) => false,
+        }
+    }
+
+    fn uses_length(&self, name: &str) -> bool {
+        match self {
+            Len(path) => path == name,
+            Offset(base, _) => base.uses_length(name),
+            _ => false,
         }
     }
 
@@ -32,16 +42,21 @@ impl Key {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IndexFact {
     pub kind: IndexKind,
     pub length: Key,
+}
+
+pub fn local_path(e: &Expr) -> Option<String> {
+    path(e).filter(|p| !p.contains('['))
 }
 
 pub fn path(e: &Expr) -> Option<String> {
     match &e.kind {
         E::Var(n) => Some(n.clone()),
         E::Field(base, key) => Some(format!("{}.{key}", path(base)?)),
+        E::Index(base, i) => Some(format!("{}[{}]", path(base)?, number(i)?)),
         _ => None,
     }
 }
@@ -57,6 +72,9 @@ pub fn root(e: &Expr) -> Option<&str> {
 pub fn length(e: &Expr) -> Option<Key> {
     match &e.kind {
         E::Borrow(place) => length(place),
+        E::Call(n, _, args, CallMode::PLAIN) if n == "bytes" && args.len() == 1 => {
+            length(&args[0].value)
+        }
         E::Str(s) | E::Bytes(s) => Some(Num(s.len() as i128)),
         E::List(xs) => Some(Num(xs.len() as i128)),
         _ => path(e).map(Len),
@@ -114,6 +132,16 @@ pub fn snapshot(e: &Expr, args: &[Arg]) -> bool {
             changed |= args
                 .iter()
                 .any(|a| matches!(&a.value.kind, E::Borrow(place) if root(place)==Some(name)));
+        }
+    });
+    changed
+}
+
+pub fn changes(e: &Expr, base: &Expr) -> bool {
+    let mut changed = false;
+    borrows(e, &mut |p| {
+        if let Some(name) = root(p) {
+            changed |= root(base) == Some(name) || length(base).is_some_and(|k| k.depends_on(name));
         }
     });
     changed
@@ -267,31 +295,47 @@ impl Facts {
     // Appending preserves existing indices, but invalidates the old last
     // index's equality with len(xs) - 1. The previous end is now in bounds.
     pub fn append(&mut self, target: &Expr) {
-        let E::Var(name) = &target.kind else {
+        let Some(name) = path(target) else {
             return self.write(target);
         };
         let len = Len(name.clone());
+        let old = self.bounds(&len);
         let kept: Vec<_> = self
             .0
             .iter()
             .filter(|(a, op, b)| {
-                *b == len && matches!(op.as_str(), "<" | "<=" | "==") && !a.depends_on(name)
+                *b == len && matches!(op.as_str(), "<" | "<=" | "==") && !a.depends_on(&name)
             })
             .map(|(a, _, _)| a.clone())
             .collect();
-        self.forget(name);
-        self.add(Num(0), "<", len.clone());
+        self.0
+            .retain(|(a, _, b)| !a.uses_length(&name) && !b.uses_length(&name));
+        self.add(len.clone(), ">=", Num(old.lo + 1));
+        self.add(len.clone(), "<=", Num(old.hi.saturating_add(1)));
         for k in kept {
             self.add(k, "<", len.clone());
         }
     }
 
     pub fn write(&mut self, target: &Expr) {
-        // Facts never refer to indexed values. Mutating an element cannot
-        // change the length of the outer snapshot or its unindexed siblings.
-        if path(target).is_some() {
-            if let Some(n) = root(target) {
-                self.forget(n);
+        // A dynamic subscript may alias any element, but never changes
+        // the length of its parent. Constant projections are disjoint.
+        let mut place = target;
+        loop {
+            if let Some(p) = path(place) {
+                self.forget(&p);
+                return;
+            }
+            match &place.kind {
+                E::Field(base, _) => place = base,
+                E::Index(base, _) => {
+                    if let Some(p) = path(base) {
+                        self.forget(&format!("{p}["));
+                        return;
+                    }
+                    place = base;
+                }
+                _ => return,
             }
         }
     }
@@ -405,9 +449,50 @@ impl Facts {
         if let Some(k) = key(value) {
             self.add(Path(name.into()), "==", k);
         }
-        if ty.string() || matches!(ty, Type::List(_)) {
-            if let Some(k) = length(value) {
-                self.add(Len(name.into()), "==", k);
+        if ty.indexable() || matches!(ty, Type::Record(_)) {
+            self.bind_lengths(name, value);
+        }
+    }
+
+    // Record the lengths in a value snapshot, including literal rows and
+    // fields. A later write to the original must not affect the snapshot.
+    fn bind_lengths(&mut self, name: &str, value: &Expr) {
+        if let Some(k) = length(value) {
+            self.add(Len(name.into()), "==", k);
+        }
+        // A later initializer can mutate a local copied by an earlier one.
+        if has_borrow(value) {
+            return;
+        }
+        match &value.kind {
+            E::New(_, fields) => {
+                for (field, item) in fields {
+                    self.bind_lengths(&format!("{name}.{field}"), item);
+                }
+            }
+            E::List(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if matches!(item.kind, E::List(_) | E::New(..) | E::Str(_) | E::Bytes(_)) {
+                        self.bind_lengths(&format!("{name}[{i}]"), item);
+                    }
+                }
+            }
+            _ => {
+                if let Some(src) = path(value) {
+                    let lengths: BTreeSet<_> = self
+                        .0
+                        .iter()
+                        .filter_map(|(a, _, _)| {
+                            let Len(p) = a else { return None };
+                            let tail = p.strip_prefix(&src)?;
+                            tail.starts_with(['.', '['])
+                                .then(|| (format!("{name}{tail}"), a.clone()))
+                        })
+                        .collect();
+                    for (dest, source) in lengths {
+                        self.add(Len(dest), "==", source);
+                    }
+                }
             }
         }
     }
@@ -485,6 +570,39 @@ impl Facts {
             "!=" => ah < bl || bh < al || self.has(a, "<", b) || self.has(a, ">", b),
             _ => false,
         }
+    }
+
+    // Follow stable inequalities such as i < n and n == len(xs).
+    // A strict goal requires at least one strict edge.
+    pub fn ordered(&self, a: &Key, op: &str, b: &Key) -> bool {
+        if self.proves(a, op, b) {
+            return true;
+        }
+        let mut work = vec![(a, op == "<=")];
+        let mut seen = BTreeSet::new();
+        while let Some((from, enough)) = work.pop() {
+            if !seen.insert((from, enough)) {
+                continue;
+            }
+            for (left, relation, right) in &self.0 {
+                if left != from || !matches!(relation.as_str(), "<" | "<=" | "==") {
+                    continue;
+                }
+                let enough = enough || relation == "<";
+                if right == b && enough {
+                    return true;
+                }
+                if matches!(right, Offset(..))
+                    && self.proves(right, if enough { "<=" } else { "<" }, b)
+                {
+                    return true;
+                }
+                if !matches!(right, Num(_)) {
+                    work.push((right, enough));
+                }
+            }
+        }
+        false
     }
 
     pub fn compare(&self, a: Option<Key>, op: &str, b: Option<Key>) -> Option<bool> {

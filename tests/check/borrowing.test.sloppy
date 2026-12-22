@@ -5,13 +5,13 @@ test borrow_updates_struct_fields_and_nested_lists {
     var s: State = new State { count: 0, rows: [[1]] };
     let original: State = s;
     record(s: borrow s, value: 2);
-    assert(s.count == 1 && len(s.rows[0]) == 2);
+    assert(s.count == 1 && len(s.rows) == 1 && len(s.rows[0]) == 2);
     assert(first(i: 0, xs: borrow s.rows[0]) == 1);
-    assert(s.rows[0][0] == 0 && s.rows[0][1] == 2);
+    assert(len(s.rows[0]) == 2 && s.rows[0][0] == 0 && s.rows[0][1] == 2);
     assert(original.count == 0 && len(original.rows[0]) == 1 && original.rows[0][0] == 1);
     let before: State = snapshot(borrow s);
-    assert(s.count == 0 && len(s.rows[0]) == 0);
-    assert(before.count == 1 && before.rows[0][1] == 2);
+    assert(s.count == 0 && len(s.rows) == 1 && len(s.rows[0]) == 0);
+    assert(before.count == 1 && len(before.rows) == 1 && len(before.rows[0]) == 2 && before.rows[0][1] == 2);
 }
 
 test whole_list_replacement_and_dependent_indices {
@@ -20,7 +20,7 @@ test whole_list_replacement_and_dependent_indices {
     let end: $LastIndex<xs> = replace(borrow xs);
     assert(xs[end] == 20 && end == 1);
     assert(first(i: end, xs: borrow xs) == 20);
-    assert(xs[1] == 0);
+    assert(len(xs) == 2 && xs[1] == 0);
     append(xs: borrow xs, value: 30);
     var total: uint64 = 0;
     for n in xs {
@@ -35,15 +35,16 @@ test projected_loan_evaluates_the_index_once {
     var index: State = new State { count: 0, rows: [] };
     record(value: 9, s: borrow states[next(borrow index)]);
     assert(index.count == 1 && states[1].count == 8);
+    assert(len(states[1].rows) == 1 && len(states[1].rows[0]) == 1);
     assert(states[1].rows[0][0] == 9 && original[1].count == 7);
 }
 
 test arguments_evaluate_in_source_order_before_the_loan {
     var s: State = new State { count: 0, rows: [[]] };
     record(value: next(borrow s), s: borrow s);
-    assert(s.count == 2 && s.rows[0][0] == 1);
+    assert(s.count == 2 && len(s.rows) == 1 && len(s.rows[0]) == 1 && s.rows[0][0] == 1);
     record(value: s.count, s: borrow s);
-    assert(s.rows[0][1] == 2);
+    assert(len(s.rows) == 1 && len(s.rows[0]) == 2 && s.rows[0][1] == 2);
 }
 
 async test changes_survive_throw_and_the_loan_ends_at_catch {
@@ -53,7 +54,7 @@ async test changes_survive_throw_and_the_loan_ends_at_catch {
         panic("missing exception");
     } catch {
         (_: Stopped) {
-            assert(s.count == 1 && s.rows[0][0] == 42);
+            assert(s.count == 1 && len(s.rows) == 1 && len(s.rows[0]) == 1 && s.rows[0][0] == 42);
             reset(borrow s);
         }
     }
@@ -106,7 +107,7 @@ test an_exclusive_loan_reserves_the_entire_root {
         "fn f(a:borrow [uint64])->void{add(a:borrow a,n:length(borrow a));}",
         "fn f(s:borrow S)->void{pair(a:borrow s.xs,b:borrow s.ys);}",
         "fn f(s:borrow S)->void{add(a:borrow s.xs,n:len(s.xs));}",
-        "fn f(rows:borrow [[uint64]])->void{pair(a:borrow rows[0],b:borrow rows[1]);}"
+        "fn f(rows:borrow [[uint64]])->void requires(len(rows)>=2){pair(a:borrow rows[0],b:borrow rows[1]);}"
     ];
     for src in invalid {
         check.rejects(src: prefix + src, message: "E0704");
@@ -122,7 +123,7 @@ test public_borrow_signatures_and_private_fields {
                 "module state;",
                 "pub struct S{private xs:[uint64]}",
                 "pub fn make()->S{return new S{xs:[]};}",
-                "pub fn fill(xs:borrow [uint64])->void{push(xs,42);}",
+                "pub fn fill(xs:borrow [uint64])->void ensures(len(xs)>0){push(xs,42);}",
                 "pub fn update(s:borrow S)->uint64{fill(borrow s.xs);return s.xs[0];}"
             ]
         )
@@ -155,17 +156,24 @@ test borrowed_writes_invalidate_facts_on_all_paths {
             "fn read(xs:borrow [uint64])->uint64{if len(xs)>0{return xs[0];}return 0;}"
         ]
     );
-    let changes: [bytes] = [
+    let before: bytes = prefix + "fn f()->uint64{var xs:[uint64]=[];";
+    let after: bytes = "return read(borrow xs);}";
+    let valid: [bytes] = [
         "assert(grow(borrow xs));",
+        "while grow(borrow xs){if len(xs)>1{break;}}",
+        "while grow(borrow xs) && len(xs)>0 {return xs[0];}"
+    ];
+    for change in valid {
+        check.accepts(before + change + after);
+    }
+    let invalid: [bytes] = [
         "if len(xs)==0 && grow(borrow xs){return xs[0];}",
         "try{fail(borrow xs);}catch { (_:E){return xs[0];} }",
         "for n in 0..2 {if n==1{return xs[0];}assert(grow(borrow xs));}",
-        "while grow(borrow xs){if len(xs)>1{break;}}",
-        "while grow(borrow xs) && len(xs)>0 {return xs[0];}",
         "if grow(borrow xs) || len(xs)>1 {return xs[0];}"
     ];
-    for change in changes {
-        check.accepts(prefix + "fn f()->uint64{var xs:[uint64]=[];" + change + "return read(borrow xs);}");
+    for change in invalid {
+        check.rejects(src: before + change + after, message: "E0103");
     }
     check.accepts(
         check.source(
@@ -199,31 +207,17 @@ test contracts_apply_to_the_input_and_output_of_a_loan {
     );
 }
 
-test stale_indices_are_checked_against_the_updated_list {
-    check.put(
-        name: "bounds.sloppy",
-        src: check.source(
-            [
-                "fn clear(xs:borrow [uint64])->uint64{xs=[];return 0;}",
-                "fn accept(xs:borrow [uint64], i:$Index<xs>)->uint64{return i;}",
-                "fn main()->uint8{",
-                "    var data:[uint64]=[3];",
-                "    let i:$Index<data>=0;",
-                "    if len(args())==0{",
-                "        assert(clear(borrow data)==0);",
-                "        return uint8(accept(xs:borrow data,i:i));",
-                "    }",
-                "    let j:$Index<data>=clear(borrow data);",
-                "    return uint8(j);",
-                "}"
-            ]
-        )
+test stale_indices_are_rejected_after_a_loan {
+    let prefix: bytes = check.source(
+        [
+            "fn clear(xs:borrow [uint64])->uint64{xs=[];return 0;}",
+            "fn accept(xs:borrow [uint64], i:$Index<xs>)->uint64{return i;}",
+            "fn f()->uint64{var data:[uint64]=[3];"
+        ]
     );
-    assert(cli.success(["build", "bounds.sloppy", "-o", "bounds"]) == "");
-    let cases: [[bytes]] = [[], ["nested"]];
-    for argv in cases {
-        let out: check.Output = check.run(program: check.path("bounds"), argv: argv);
-        assert(out.code != 0);
-        cli.includes(data: out.stderr, parts: ["bounds.sloppy:", "integer out of range"]);
-    }
+    check.rejects(
+        src: prefix + "let i:$Index<data>=0;assert(clear(borrow data)==0);return accept(xs:borrow data,i:i);}",
+        message: "E0103"
+    );
+    check.rejects(src: prefix + "let j:$Index<data>=clear(borrow data);return j;}", message: "E0103");
 }

@@ -258,6 +258,7 @@ impl Checker<'_> {
         let mut after = None;
         let mut result: Option<Type> = None;
         let mut range: Option<Interval> = None;
+        let mut index = None;
         for (case, header) in cases.iter().zip(headers) {
             self.facts.clone_from(&initial);
             let mut inner = env.clone();
@@ -270,8 +271,12 @@ impl Checker<'_> {
             };
             if let Some(ty) = &result {
                 branch.expect_base(&case.action.pos, ty)?;
+                if index != branch.index {
+                    index = None;
+                }
             } else {
                 result = Some(branch.ty.base());
+                index = branch.index;
             }
             if let Some(bounds) = branch.range {
                 range = Some(match range {
@@ -294,7 +299,7 @@ impl Checker<'_> {
             code,
             ty: result.unwrap(),
             range,
-            index: None,
+            index,
         })
     }
 

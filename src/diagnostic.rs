@@ -47,6 +47,10 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
             "Function arguments do not match the signature.",
             &["Use each parameter name exactly once for calls with multiple arguments."],
         ),
+        "E0103" => (
+            "The compiler cannot prove that an index or slice is in bounds.",
+            &["Guard the bounds, use if let or let else with $Index, $LastIndex or $Offset, or state the required precondition."],
+        ),
         "E0201" => (
             "A checked exception is not handled explicitly.",
             &["Catch the exception or use try at the call and declare the type in throws."],

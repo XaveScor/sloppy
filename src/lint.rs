@@ -2,7 +2,7 @@
 //! jumps to a handler before a later assignment on the normal path.
 use crate::ast::*;
 use crate::exceptions::Routes;
-use crate::facts::{path, root, writes};
+use crate::facts::{local_path as path, root, writes};
 use crate::types::Types;
 use std::collections::{BTreeMap, BTreeSet};
 

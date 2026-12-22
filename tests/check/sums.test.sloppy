@@ -41,7 +41,7 @@ test typed_arms_evaluate_once_and_can_control_loops {
         }
     }
     assert(len(counter) == 1);
-    let values: [Number] = [Number(-1), Number(uint64(1)), Number(3)];
+    let values: [Number] = [Number(int64: -1), Number(uint64(1)), Number(int64: 3)];
     var total: int64 = 0;
     for x in values {
         match x {
@@ -213,7 +213,7 @@ test loan_replaces_the_whole_sum_and_preserves_snapshots {
     var items: [uint64] = [];
     flatten<uint64>(tree: old, out: borrow items);
     flatten<uint64>(tree: tree, out: borrow items);
-    assert(items[0] == 1 && items[1] == 2);
+    assert(len(items) == 2 && items[0] == 1 && items[1] == 2);
     check.rejects(
         src: "type V=str|bool; fn set(v:borrow V)->void{v=V(true);} fn f(v:V)->void{set(borrow v);}",
         message: "cannot borrow immutable"
@@ -224,12 +224,12 @@ test partial_throw_keeps_writes_visible_on_each_exit {
     var state: [uint64] = [];
     try {
         partial_throw(problem: Problem(new Invalid { code: 1 }), state: borrow state);
-        assert(state[0] == 2);
+        assert(len(state) == 1 && state[0] == 2);
         partial_throw(problem: Problem(new Missing { key: "key" }), state: borrow state);
         panic("missing exception");
     } catch {
         (e: Missing) {
-            assert(e.key == "key" && state[0] == 1);
+            assert(e.key == "key" && len(state) == 1 && state[0] == 1);
         }
     }
 }
@@ -277,7 +277,7 @@ test if_let_evaluates_once_and_unwraps_recursive_variants {
         panic("wrong alternative");
     }
     assert(len(calls) == 1);
-    let values: [Number] = [Number(-2), Number(uint64(1)), Number(3), Number(4)];
+    let values: [Number] = [Number(int64: -2), Number(uint64(1)), Number(int64: 3), Number(int64: 4)];
     var total: int64 = 0;
     for value in values {
         if let _: uint64 = value {
@@ -336,4 +336,62 @@ test if_let_handles_imported_types_and_formats_like_if {
     assert(
         cli.invoke(argv: ["run", "app.sloppy"], code: 5, custom_std: false) == ""
     );
+}
+
+test ambiguous_literals_require_an_explicit_alternative {
+    let text_type: bytes = "type V = bytes | bool | str; fn f()->V{return ";
+    let number_type: bytes = "type V = int64 | uint64; fn f()->V{return ";
+    check.rejects(src: text_type + "V(\"x\");}", message: "ambiguous literal");
+    check.rejects(src: text_type + "V(value: \"x\");}", message: "ambiguous literal");
+    check.rejects(src: number_type + "V(1);}", message: "ambiguous literal");
+    check.rejects(src: number_type + "V(1+2);}", message: "ambiguous literal");
+    check.rejects(
+        src: "type V=uint64|int64;fn f(b:bool)->V{return V(match b{true=>1,false=>2});}",
+        message: "ambiguous literal"
+    );
+    check.rejects(src: "type V=str|bytes;fn f()->V{return V(\"x\");}", message: "ambiguous literal");
+    check.rejects(src: "type V=[byte]|[bool];fn f()->V{return V([]);}", message: "ambiguous literal");
+    check.accepts("type V=[byte]|[bool];fn f()->V{return V([true]);}");
+    check.accepts("type V=bytes|bool;fn f()->V{return V(\"x\");}");
+    check.accepts("type V<T>=T|str;fn f()->V<bytes>{return V<bytes>(bytes:\"x\");}");
+    check.accepts("type V=bool|uint8;fn f()->V{return V(byte:5);}");
+    check.accepts("struct A{} type V=A|bool;fn f()->V{return V(A:new A{});}");
+    check.accepts(text_type + "V(b\"x\");}");
+    check.accepts(text_type + "V(str: \"x\");}");
+    check.accepts(number_type + "V(-1);}");
+    check.accepts(number_type + "V(18446744073709551615);}");
+    check.accepts(number_type + "V(uint64(1));}");
+    check.accepts("type V=str|bytes;fn f(s:str)->V{return V(s);}");
+    check.rejects(src: text_type + "V(str:b\"x\");}", message: "expected str");
+    check.rejects(src: number_type + "V(uint8:1);}", message: "not an alternative");
+    check.rejects(src: number_type + "V(uint64:-1);}", message: "out of range");
+    check.rejects(
+        src: "fn f(n:str)->str{return n;} fn g()->str{return f(str:\"x\");}",
+        message: "E0102"
+    );
+}
+
+test constructor_selectors_round_trip {
+    check.put(name: "value.sloppy", src: "type V=str|bytes;fn f()->V{return V(bytes:\"x\");}");
+    cli.includes(data: cli.formatted("value.sloppy"), parts: ["V(bytes: \"x\")"]);
+    assert(cli.success(["check", "value.sloppy"]) == "");
+}
+
+type TextOrBytes = str | bytes;
+
+test explicit_alternatives_survive_lowering {
+    let raw: TextOrBytes = TextOrBytes(bytes: "x");
+    let text_value: TextOrBytes = TextOrBytes(str: "x");
+    let data: bytes = raw else {
+        panic("expected bytes");
+    }
+    let decoded: str = text_value else {
+        panic("expected str");
+    }
+    assert(data == bytes(decoded));
+    let value: Number = Number(uint64: 42);
+    let n: uint64 = value else {
+        panic("expected uint64");
+    }
+    assert(n == 42);
 }

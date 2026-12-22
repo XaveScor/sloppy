@@ -61,7 +61,7 @@ test checked_indices_prove_reads_writes_and_returns {
     );
 }
 
-test unknown_indices_require_checks_at_the_destination {
+test unknown_indices_are_rejected_at_the_destination {
     let cases: [bytes] = [
         "fn f(xs:bytes, n:uint64)->byte{let i:$Index<xs> = n;return xs[i];}",
         "fn f(xs:bytes, n:uint64)->$Index<xs>{return n;}",
@@ -69,7 +69,7 @@ test unknown_indices_require_checks_at_the_destination {
         "fn f(xs:bytes, n:$Index<xs>, other:bytes)->byte{return other[n];}",
         check.source(
             [
-                "fn f(xs:str, n:uint64)->uint64{",
+                "fn f(xs:str, n:uint64)->uint64 requires(len(xs)>0){",
                 "    var i:$Index<xs>=0; if i != n {i=n;} return i;",
                 "}"
             ]
@@ -89,7 +89,7 @@ test unknown_indices_require_checks_at_the_destination {
         "fn f(xs:bytes)->$LastIndex<xs>{return len(xs)-1;}"
     ];
     for src in cases {
-        check.accepts(src);
+        check.rejects(.src, message: "E0103");
     }
 }
 
@@ -107,7 +107,7 @@ test indices_expire_when_the_collection_changes {
                 "}"
             ]
         );
-        check.accepts(src);
+        check.rejects(.src, message: "E0103");
     }
     check.rejects(
         src: check.source(
@@ -123,8 +123,8 @@ test indices_expire_when_the_collection_changes {
         ),
         message: "E0101 index out of bounds"
     );
-    check.accepts(
-        check.source(
+    check.rejects(
+        src: check.source(
             [
                 "fn check(xs:[byte],n:$LastIndex<xs>)->uint64{return n;}",
                 "fn f(data:[byte])->uint64{",
@@ -135,10 +135,11 @@ test indices_expire_when_the_collection_changes {
                 "    return check(xs:xs,n:i);",
                 "}"
             ]
-        )
+        ),
+        message: "E0103"
     );
-    check.accepts(
-        check.source(
+    check.rejects(
+        src: check.source(
             [
                 "fn f(data:bytes,other:bytes)->bytes {",
                 "    var xs:bytes=data;",
@@ -149,7 +150,8 @@ test indices_expire_when_the_collection_changes {
                 "    return slice(data: xs, start: 0, end: copy+1);",
                 "}"
             ]
-        )
+        ),
+        message: "E0103"
     );
 }
 
@@ -215,12 +217,12 @@ test invalid_index_declarations_and_impossible_indices_fail_statically {
     );
     check.rejects(src: "fn f(xs:bytes)->$Index<len(xs)>{return 0;}", message: "E0001");
     check.rejects(
-        src: "fn f(xs:bytes)->$Index<xs>{return 1;} fn g()->uint64{return f(\"\");}",
+        src: "fn f(xs:bytes)->$Index<xs>{let i:$Index<xs>=1 else{panic(\"short\");}return i;} fn g()->uint64{return f(\"\");}",
         message: "empty return range"
     );
 }
 
-test search_hits_allow_guarded_and_runtime_checked_access {
+test search_hits_require_guarded_access {
     check.accepts(
         check.source(
             [
@@ -239,7 +241,7 @@ test search_hits_allow_guarded_and_runtime_checked_access {
         "var t:bytes=s;let i:int64=find_byte(data: t, needle: 'x', start: 0);if i<0 {return 0;}t=s;return t[i];"
     ];
     for body in cases {
-        check.accepts("fn f(s:bytes)->byte {" + body + "}");
+        check.rejects(src: "fn f(s:bytes)->byte {" + body + "}", message: "E0103");
     }
 }
 
@@ -260,8 +262,8 @@ test append_preserves_indices_and_makes_the_old_end_valid {
             ]
         )
     );
-    check.accepts(
-        check.source(
+    check.rejects(
+        src: check.source(
             [
                 "fn f(s:[byte])->byte {",
                 "    var xs:[byte]=s;",
@@ -270,7 +272,8 @@ test append_preserves_indices_and_makes_the_old_end_valid {
                 "    return xs[end+1];",
                 "}"
             ]
-        )
+        ),
+        message: "E0103"
     );
 }
 
@@ -289,8 +292,8 @@ test while_exit_only_proves_a_bound_without_a_break_from_that_loop {
             ]
         )
     );
-    check.accepts(
-        check.source(
+    check.rejects(
+        src: check.source(
             [
                 "fn f(n:byte,stop:bool)->bool {",
                 "    var bits:[bool]=[];",
@@ -301,7 +304,8 @@ test while_exit_only_proves_a_bound_without_a_break_from_that_loop {
                 "    return bits[n];",
                 "}"
             ]
-        )
+        ),
+        message: "E0103"
     );
 }
 
@@ -331,14 +335,71 @@ test offsets_and_constructed_fields_preserve_strict_boundaries {
             ]
         )
     );
-    check.accepts(
-        check.source(
+    check.rejects(
+        src: check.source(
             [
                 "fn f(s:bytes,start:uint64,i:$Index<s>)->bytes {",
                 "    if i<start || i==0 {return \"\";}",
                 "    return slice(data: s, start: start, end: i-1);",
                 "}"
             ]
-        )
+        ),
+        message: "E0103"
     );
+}
+
+test dynamic_indices_need_an_explicit_proof {
+    let invalid: [bytes] = [
+        "fn f(s:bytes,i:uint64)->byte{return s[i];}",
+        "fn f(s:bytes,i:int64)->byte{if i<0{return 0;}return s[i];}",
+        "fn f(s:bytes,i:int64)->byte{if i<int64(len(s)){return s[i];}return 0;}",
+        "fn f(s:bytes,i:$Offset<s>)->byte{return s[i];}",
+        "fn f(s:borrow bytes,i:uint64)->void{s[i]=0;}",
+        "fn f(s:borrow bytes,i:uint64)->void{s[i]+=1;}",
+        "fn f(s:bytes,n:uint64)->$Offset<s>{return n;}",
+        "fn f(s:bytes,n:uint64)->bytes{return s[n..];}",
+        "fn f(s:bytes,n:uint64)->bytes{return s[..=n];}",
+        "fn f(s:bytes,a:$Offset<s>,b:$Offset<s>)->bytes{return s[a..b];}",
+        "fn f(s:bytes,n:uint64)->int64{return find_byte(data:s,needle:0,start:n);}",
+        "fn f(s:bytes,n:uint64)->byte{let i:$Index<s>=n;return s[i];}",
+        "fn f(s:bytes)->byte{return s[len(s)-1];}",
+        "fn change(s:borrow bytes)->uint64{s=\"x\";return 0;} fn f(s:borrow bytes)->byte{return s[change(borrow s)];}"
+    ];
+    for src in invalid {
+        check.rejects(.src, message: "E0103");
+    }
+    check.accepts("fn f(s:bytes,n:uint64)->byte{let i:$Index<s>=n else{return 0;}return s[i];}");
+    check.accepts("fn f(s:bytes,n:uint64)->byte{if let i:$Index<s>=n{return s[i];}return 0;}");
+    check.accepts("fn f(s:bytes,n:uint64)->byte{assert(n<len(s));return s[n];}");
+    check.accepts("fn f(s:bytes,n:int64)->byte{if n<0 || n>=int64(len(s)){return 0;}return s[n];}");
+    check.accepts("fn f(s:bytes,n:uint64)->bytes{let i:$Offset<s>=n else{return \"\";}return s[i..];}");
+}
+
+test match_preserves_only_proofs_common_to_all_arms {
+    check.accepts("fn f(s:bytes,i:$Index<s>,j:$Index<s>,b:bool)->$Index<s>{return match b{true=>i,false=>j};}");
+    check.rejects(
+        src: "fn f(s:bytes,t:bytes,i:$Index<s>,j:$Index<t>,b:bool)->$Index<s>{return match b{true=>i,false=>j};}",
+        message: "E0103"
+    );
+}
+
+test writes_invalidate_proofs_for_possible_aliases {
+    let reset: bytes = "fn reset(xs:borrow bytes)->byte{xs=[];return 1;}";
+    let operations: [bytes] = ["=", "+="];
+    for op in operations {
+        check.rejects(
+            src: reset + "fn f()->bytes{var xs:bytes=[1];xs[0]" + op + "reset(borrow xs);return xs;}",
+            message: "E0103"
+        );
+    }
+    check.rejects(
+        src: "fn f(i:uint64)->byte{var rows:[[byte]]=[[1]];if i<len(rows){rows[i]=[];return rows[0][0];}return 1;}",
+        message: "E0103"
+    );
+    check.rejects(
+        src: "fn f()->byte{var rows:[[byte]]=[[1]];rows[0]=[];return rows[0][0];}",
+        message: "E0103"
+    );
+    check.accepts("fn f()->byte{var rows:[[byte]]=[[1],[2]];rows[0]=[];return rows[1][0];}");
+    check.accepts("fn f()->byte{var rows:[[byte]]=[[1]];let old:[[byte]]=rows;rows[0]=[];return old[0][0]+uint8(len(rows[0]));}");
 }

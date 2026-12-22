@@ -90,7 +90,9 @@ fn async_http_get_preserves_binary_data_and_error_status() {
         r#"import std.http;
 async fn main()->uint8 {
     try {
-        let res:http.Response=await http.get(utf8(args()[0]));
+        let argv:[bytes]=args();
+        assert(len(argv)==1);
+        let res:http.Response=await http.get(utf8(argv[0]));
         assert(res.status==404 && res.body==b"a\0\xff200");
         return 0;
     } catch { (e:http.Error){panic(e.message);}
