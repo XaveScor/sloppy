@@ -54,7 +54,7 @@ impl Live {
                     self.expr(&a.value);
                 }
             }
-            Field(x, _) | Unary(_, x) => self.expr(x),
+            Field(x, _) | Unary(_, x) | Move(x) | Borrow(x) => self.expr(x),
             Binary(op, x, y) if op == "&&" || op == "||" => {
                 self.expr(x);
                 let mut rhs = self.clone();
@@ -83,9 +83,15 @@ impl Analysis<'_> {
         name: &str,
         kind: &str,
         mutable: bool,
-        result: bool,
+        ty: Option<&Type>,
     ) {
-        if result && !live.must.contains(name) {
+        // The forward pass checks linear bindings on every normal exit.
+        // Unwinding consumes their owners even without a source-level read.
+        if ty.is_some_and(|t| self.types.is_linear(t)) {
+            live.kill(name);
+            return;
+        }
+        if ty.is_some_and(|t| self.types.is_result(t)) && !live.must.contains(name) {
             self.errors
                 .push(pos.issue("E0301", format!("unchecked result '{name}' on some path")));
         } else if !live.used(name) {
@@ -111,14 +117,7 @@ impl Analysis<'_> {
             let pos = &stmt.pos;
             match &stmt.kind {
                 Bind(mutable, name, ty, e) => {
-                    self.binding(
-                        &mut live,
-                        pos,
-                        name,
-                        "binding",
-                        *mutable,
-                        self.types.is_result(ty),
-                    );
+                    self.binding(&mut live, pos, name, "binding", *mutable, Some(ty));
                     live.expr(e);
                 }
                 Assign(place, e) | Push(place, e) => {
@@ -165,9 +164,9 @@ impl Analysis<'_> {
                         let mark = self.errors.len();
                         let mut before = self.block(body, live.clone(), Some((&after, &live)));
                         if let For(index, item, _, _, _) = &stmt.kind {
-                            self.binding(&mut before, pos, item, "loop binding", false, false);
+                            self.binding(&mut before, pos, item, "loop binding", false, None);
                             if let Some(i) = index {
-                                self.binding(&mut before, pos, i, "loop binding", false, false);
+                                self.binding(&mut before, pos, i, "loop binding", false, None);
                             }
                         }
                         before.branch(&after);
@@ -205,14 +204,7 @@ pub fn check(f: &Function, types: &Types) -> Vec<Errors> {
         live.expr(contract);
     }
     for p in &f.params {
-        analysis.binding(
-            &mut live,
-            &p.pos,
-            &p.name,
-            "parameter",
-            false,
-            types.is_result(&p.ty),
-        );
+        analysis.binding(&mut live, &p.pos, &p.name, "parameter", false, Some(&p.ty));
     }
     analysis.errors.reverse();
     analysis.errors

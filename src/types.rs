@@ -24,6 +24,13 @@ pub fn builtin(name: &str) -> bool {
                 | "print"
                 | "eprint"
                 | "read"
+                | "open_read"
+                | "read_all"
+                | "read_chunk"
+                | "close"
+                | "File"
+                | "OpenFile"
+                | "ReadChunk"
                 | "info"
                 | "list_dir"
                 | "stdin"
@@ -72,6 +79,8 @@ impl Type {
             Self::Number(kind, _) => kind.rust().into(),
             Self::Bool => "bool".into(),
             Self::Void => "()".into(),
+            Self::File => "fs::File".into(),
+            Self::Borrow(t) => format!("&mut {}", t.rust()),
             Self::Str | Self::Bytes => "Str".into(),
             Self::List(item) => format!("Rc<Vec<{}>>", item.rust()),
             Self::Record(n) => rust_id("s", n),
@@ -104,6 +113,8 @@ impl Types {
             nominal: BTreeMap::new(),
             results: BTreeMap::from([
                 ("Read".into(), 1),
+                ("OpenFile".into(), 1),
+                ("ReadChunk".into(), 2),
                 ("Directory".into(), 1),
                 ("Info".into(), 3),
                 ("Decode".into(), 1),
@@ -114,6 +125,14 @@ impl Types {
         let strings = List(Box::new(Bytes));
         for (name, fields) in [
             ("Read", vec![("ok", Bool), ("data", Bytes), ("error", Str)]),
+            (
+                "OpenFile",
+                vec![("ok", Bool), ("file", File), ("error", Str)],
+            ),
+            (
+                "ReadChunk",
+                vec![("ok", Bool), ("data", Bytes), ("eof", Bool), ("error", Str)],
+            ),
             ("Decode", vec![("ok", Bool), ("data", Str), ("error", Str)]),
             (
                 "Directory",
@@ -139,6 +158,25 @@ impl Types {
         for (name, params, result, effects) in [
             ("args", vec![], strings, vec!["args"]),
             ("read", vec![Bytes], Record("Read".into()), vec!["fs"]),
+            (
+                "open_read",
+                vec![Bytes],
+                Record("OpenFile".into()),
+                vec!["fs"],
+            ),
+            (
+                "read_all",
+                vec![Borrow(Box::new(File))],
+                Record("Read".into()),
+                vec!["fs"],
+            ),
+            (
+                "read_chunk",
+                vec![Borrow(Box::new(File)), Type::SIZE],
+                Record("ReadChunk".into()),
+                vec!["fs"],
+            ),
+            ("close", vec![File], Void, vec!["fs"]),
             ("info", vec![Bytes], Record("Info".into()), vec!["fs"]),
             (
                 "list_dir",
@@ -199,8 +237,18 @@ impl Types {
             types.records.insert(r.name.clone(), fields);
         }
         for r in &program.records {
-            for field in &r.fields {
+            let mut has_file = false;
+            for (index, field) in r.fields.iter().enumerate() {
                 types.validate(&field.pos, &field.ty)?;
+                if field.ty == Type::File {
+                    if has_file || !r.split.is_some_and(|split| index < split) {
+                        return Err(field.pos.issue(
+                            "E0705",
+                            "only one File field in the success branch of a result is allowed",
+                        ));
+                    }
+                    has_file = true;
+                }
                 if types.is_result(&field.ty) {
                     return Err(field
                         .pos
@@ -262,6 +310,17 @@ impl Types {
         matches!(ty, Type::Record(name) if self.results.contains_key(name))
     }
 
+    pub fn is_linear(&self, ty: &Type) -> bool {
+        match ty {
+            Type::File => true,
+            Type::Record(name) => self
+                .records
+                .get(name)
+                .is_some_and(|fields| fields.iter().any(|(_, ty)| *ty == Type::File)),
+            _ => false,
+        }
+    }
+
     pub fn branch(&self, ty: &Type, key: &str) -> Option<bool> {
         let Type::Record(name) = ty else { return None };
         let split = self.results.get(name)?;
@@ -273,6 +332,12 @@ impl Types {
 
     pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
         match ty {
+            Type::Borrow(inner) if **inner != Type::File => {
+                Err(pos.issue("E0704", "only File parameters can be borrowed"))
+            }
+            Type::List(inner) if self.is_linear(inner) => {
+                Err(pos.issue("E0705", "a list cannot contain linear values"))
+            }
             Type::List(inner) if self.is_result(inner) => {
                 Err(pos.issue("E0301", "check the result before storing it in a list"))
             }
@@ -346,7 +411,13 @@ impl Types {
         }
         for (name, fields) in &self.records {
             let result = self.results.contains_key(name);
-            let derives = if result { "Clone, Default" } else { "Clone" };
+            let derives = if self.is_linear(&Type::Record(name.clone())) {
+                "Default"
+            } else if result {
+                "Clone, Default"
+            } else {
+                "Clone"
+            };
             writeln!(
                 code,
                 "#[derive({derives})] struct {} {{",

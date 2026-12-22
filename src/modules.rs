@@ -161,7 +161,7 @@ impl Scope<'_> {
     fn ty(&mut self, pos: &Pos, ty: &mut Type, public: bool) -> Result<()> {
         match ty {
             Type::Record(n) => self.name(pos, n, public),
-            Type::List(t) => self.ty(pos, t, public),
+            Type::List(t) | Type::Borrow(t) => self.ty(pos, t, public),
             _ => Ok(()),
         }
     }
@@ -180,7 +180,7 @@ impl Scope<'_> {
                     self.expr(value)?;
                 }
             }
-            Field(a, _) | Unary(_, a) => self.expr(a)?,
+            Field(a, _) | Unary(_, a) | Move(a) | Borrow(a) => self.expr(a)?,
             Binary(_, a, b) | Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;

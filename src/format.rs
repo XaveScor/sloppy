@@ -91,7 +91,16 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                     c.is_ascii_alphanumeric() || matches!(c, b'_' | b'"' | b'\'')
                 }) && !matches!(
                     prev,
-                    "return" | "in" | "if" | "while" | "for" | "else" | "requires" | "ensures"
+                    "return"
+                        | "in"
+                        | "if"
+                        | "while"
+                        | "for"
+                        | "else"
+                        | "requires"
+                        | "ensures"
+                        | "move"
+                        | "borrow"
                 ));
         let unary = t == "!" || (t == "-" && !expr_end);
         let space = !prefix

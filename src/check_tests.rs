@@ -581,3 +581,6 @@ fn ranges_prove_arithmetic_conversions_indices_and_calls() {
         rejects(src, "missing effect 'panic'");
     }
 }
+
+#[path = "check_tests/resources.rs"]
+mod resources;

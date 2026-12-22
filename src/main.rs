@@ -8,6 +8,7 @@ mod integer;
 mod lexer;
 mod lint;
 mod modules;
+mod ownership;
 mod parser;
 mod types;
 
@@ -213,7 +214,7 @@ fn cli() -> Result<u8> {
                 let program = program(input, tests)?;
                 check::compile(&program, false)?;
                 if cmd == "inspect" {
-                    println!("{}", inspect::json(&program));
+                    println!("{}", inspect::json(&program)?);
                 }
             }
             Ok(())
@@ -293,6 +294,49 @@ mod tests {
         let (source, suite) = source_pair(Path::new("a/b.test.sloppy")).unwrap();
         assert_eq!(source, Path::new("a/b.sloppy"));
         assert_eq!(suite, Path::new("a/b.test.sloppy"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unwinding_releases_files_before_the_process_exits() {
+        let scratch = Scratch::new().unwrap();
+        let binary = scratch.0.join("unwind");
+        let mut program = Program::default();
+        parser::parse(
+            &mut program,
+            "unwind.sloppy",
+            r#"
+fn crash(f: File) -> void effects(panic) { panic("stop"); }
+fn run(path: bytes, early: bool) -> void effects(fs, panic) {
+    let r: OpenFile = open_read(path);
+    if early { panic("stop"); }
+    if !r.ok { return; }
+    crash(move r.file);
+}
+"#,
+            false,
+        )
+        .unwrap();
+        // Keep the process alive to distinguish unwinding from OS cleanup.
+        let mut code = check::compile(&program, false).unwrap();
+        code.push_str(
+            r#"
+fn main() {
+    use std::os::fd::AsRawFd;
+    let path = std::env::current_exe().unwrap();
+    let free = || fs::File::open(&path).unwrap().as_raw_fd();
+    let first = free();
+    for early in [true, false] {
+        let err = std::panic::catch_unwind(|| f_run(from_os(path.clone().into_os_string()), early));
+        assert!(err.is_err());
+        assert_eq!(free(), first);
+    }
+}
+"#,
+        );
+        native(&code, false, &binary, &scratch).unwrap();
+        let out = Command::new(binary).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
     }
 
     #[test]

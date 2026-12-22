@@ -144,17 +144,108 @@ fn failure(path: bytes, message: bytes) -> Outcome effects(io, panic) {
     return outcome(matched: false, failed: true);
 }
 
-fn scan(opts: Options, re: regex.Regex, path: bytes, input: Read, multiple: bool) -> Outcome effects(io, panic) {
-    if !input.ok {
-        return failure(path: path, message: bytes(input.error));
+fn read_block(file: borrow File) -> ReadChunk effects(fs) {
+    return read_chunk(borrow file, 65536);
+}
+
+// A batch ends on LF, except for the final unterminated line. Empty data
+// signals EOF or a skipped binary file. Only the unfinished line carries over.
+result Batch {
+    success {
+        data: bytes,
+        tail: bytes,
+        binary: bool,
     }
-    let data: bytes = input.data;
-    if !opts.text_mode && find_byte(data, 0, 0) >= 0 {
-        return outcome(matched: false, failed: false);
+    failure {
+        error: str,
     }
-    let show_path: bool = opts.filename == 1 || (multiple && opts.filename == 0);
-    var count: int64 = 0;
-    var number: int64 = 1;
+}
+
+// Joining a growing prefix on every read would copy long lines quadratically.
+fn join_parts(parts: [bytes], start: int64, end: int64) -> bytes effects(panic) {
+    if start == end {
+        return "";
+    }
+    if end - start == 1 {
+        return parts[start];
+    }
+    let mid: int64 = start + (end - start) / 2;
+    return join_parts(parts: parts, start: start, end: mid) + join_parts(parts: parts, start: mid, end: end);
+}
+
+fn complete_prefix(data: bytes) -> int64 effects(panic) {
+    if !contains_byte(data, '\n') {
+        return 0;
+    }
+    var end: int64 = int64(len(data));
+    while end > 0 && data[end - 1] != '\n' {
+        end = end - 1;
+    }
+    return end;
+}
+
+fn read_batch(file: borrow File, tail: bytes, skip_binary: bool) -> Batch effects(fs, panic) {
+    var parts: [bytes] = [];
+    if len(tail) > 0 {
+        push(parts, tail);
+    }
+    var rest: bytes = "";
+    while true {
+        let chunk: ReadChunk = read_block(borrow file);
+        if !chunk.ok {
+            return new Batch.failure { error: chunk.error };
+        }
+        if chunk.eof {
+            break;
+        }
+        let data: bytes = chunk.data;
+        if skip_binary && contains_byte(data, 0) {
+            return new Batch.success { data: "", tail: "", binary: true };
+        }
+        let end: int64 = complete_prefix(data);
+        if end == 0 {
+            push(parts, data);
+            continue;
+        }
+        push(parts, slice(data, 0, end));
+        if end < len(data) {
+            rest = slice(data, end, len(data));
+        }
+        break;
+    }
+    return new Batch.success {
+        data: join_parts(parts: parts, start: 0, end: int64(len(parts))),
+        tail: rest,
+        binary: false,
+    };
+}
+
+struct Search {
+    opts: Options,
+    re: regex.Regex,
+    path: bytes,
+    prefix: bytes,
+}
+
+fn search(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Search {
+    var prefix: bytes = "";
+    if opts.filename == 1 || (multiple && opts.filename == 0) {
+        prefix = path + ":";
+    }
+    return new Search { opts: opts, re: re, path: path, prefix: prefix };
+}
+
+struct Progress {
+    count: int64,
+    number: int64,
+}
+
+fn scan_lines(job: Search, previous: Progress, data: bytes) -> Progress effects(io, panic) {
+    let opts: Options = job.opts;
+    let re: regex.Regex = job.re;
+    let prefix: bytes = job.prefix;
+    var count: int64 = previous.count;
+    var number: int64 = previous.number;
     var start: int64 = 0;
     while start < len(data) {
         var end: int64 = find_byte(data, '\n', start);
@@ -173,12 +264,11 @@ fn scan(opts: Options, re: regex.Regex, path: bytes, input: Read, multiple: bool
         if regex.matches(re: re, line: candidate) != opts.invert {
             count = count + 1;
             if opts.files {
-                print(path + "\n");
-                return outcome(matched: true, failed: false);
+                break;
             }
             if !opts.count {
-                if show_path {
-                    print(path + ":");
+                if len(prefix) > 0 {
+                    print(prefix);
                 }
                 if opts.numbers {
                     print(text(number) + ":");
@@ -190,13 +280,131 @@ fn scan(opts: Options, re: regex.Regex, path: bytes, input: Read, multiple: bool
         number = number + 1;
         start = end + 1;
     }
-    if opts.count && count > 0 {
-        if show_path {
-            print(path + ":");
+    return new Progress { count: count, number: number };
+}
+
+fn finish(job: Search, progress: Progress) -> Outcome effects(io, panic) {
+    if progress.count > 0 {
+        if job.opts.files {
+            print(job.path + "\n");
+        } else if job.opts.count {
+            print(job.prefix + bytes(text(progress.count)) + "\n");
         }
-        print(text(count) + "\n");
     }
-    return outcome(matched: count > 0, failed: false);
+    return outcome(matched: progress.count > 0, failed: false);
+}
+
+fn scan_buffer(job: Search, data: bytes) -> Outcome effects(io, panic) {
+    let initial: Progress = new Progress { count: 0, number: 1 };
+    return finish(job: job, progress: scan_lines(job: job, previous: initial, data: data));
+}
+
+fn scan_stdin(opts: Options, re: regex.Regex, multiple: bool) -> Outcome effects(io, panic) {
+    let input: Read = stdin();
+    if !input.ok {
+        return failure(path: "<stdin>", message: bytes(input.error));
+    }
+    if !opts.text_mode && contains_byte(input.data, 0) {
+        return outcome(matched: false, failed: false);
+    }
+    let job: Search = search(opts: opts, re: re, path: "<stdin>", multiple: multiple);
+    return scan_buffer(job: job, data: input.data);
+}
+
+// When printing lines, even a NUL in the final block must suppress all
+// output. Keep the first block so small files don't need a second open.
+result Probe {
+    success {
+        first: bytes,
+        more: bool,
+        binary: bool,
+    }
+    failure {
+        error: str,
+    }
+}
+
+fn probe(file: borrow File) -> Probe effects(fs) {
+    var first: bytes = "";
+    var more: bool = false;
+    while true {
+        let chunk: ReadChunk = read_block(borrow file);
+        if !chunk.ok {
+            return new Probe.failure { error: chunk.error };
+        }
+        if chunk.eof {
+            break;
+        }
+        if contains_byte(chunk.data, 0) {
+            return new Probe.success { first: "", more: false, binary: true };
+        }
+        if len(first) == 0 {
+            first = chunk.data;
+        } else {
+            more = true;
+        }
+    }
+    return new Probe.success { first: first, more: more, binary: false };
+}
+
+fn scan_chunks(job: Search, file: borrow File) -> Outcome effects(fs, io, panic) {
+    var tail: bytes = "";
+    var progress: Progress = new Progress { count: 0, number: 1 };
+    while true {
+        let block: Batch = read_batch(file: borrow file, tail: tail, skip_binary: !job.opts.text_mode);
+        if !block.ok {
+            return failure(path: job.path, message: bytes(block.error));
+        }
+        if block.binary {
+            return outcome(matched: false, failed: false);
+        }
+        if len(block.data) == 0 {
+            break;
+        }
+        tail = block.tail;
+        progress = scan_lines(job: job, previous: progress, data: block.data);
+        if job.opts.files && progress.count > 0 {
+            if !job.opts.text_mode {
+                let rest: Probe = probe(borrow file);
+                if !rest.ok {
+                    return failure(path: job.path, message: bytes(rest.error));
+                }
+                if rest.binary {
+                    return outcome(matched: false, failed: false);
+                }
+            }
+            break;
+        }
+    }
+    return finish(job: job, progress: progress);
+}
+
+fn scan_file(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Outcome effects(fs, io, panic) {
+    let job: Search = search(opts: opts, re: re, path: path, multiple: multiple);
+    if !opts.text_mode && !opts.count && !opts.files {
+        let input: OpenFile = open_read(path);
+        if !input.ok {
+            return failure(path: path, message: bytes(input.error));
+        }
+        let checked: Probe = probe(borrow input.file);
+        close(move input.file);
+        if !checked.ok {
+            return failure(path: path, message: bytes(checked.error));
+        }
+        if checked.binary {
+            return outcome(matched: false, failed: false);
+        }
+        if !checked.more {
+            return scan_buffer(job: job, data: checked.first);
+        }
+    }
+    let opened: OpenFile = open_read(path);
+    if !opened.ok {
+        return failure(path: path, message: bytes(opened.error));
+    }
+    let found: Outcome = scan_chunks(job: job, file: borrow opened.file);
+    close(move opened.file);
+    return found;
 }
 
 // Glob matching for ignore rules. Each row records the prefixes that
@@ -288,7 +496,8 @@ fn add_rules(parent: [Rule], data: bytes, offset: int64) -> [Rule] effects(panic
         if i >= end {
             continue;
         }
-        let pattern: bytes = slice(data, i, end);
+        // A short rule must not keep its entire input block alive.
+        let pattern: bytes = slice(data, i, end) + b"";
         push(
             rules,
             new Rule {
@@ -301,6 +510,32 @@ fn add_rules(parent: [Rule], data: bytes, offset: int64) -> [Rule] effects(panic
         );
     }
     return rules;
+}
+
+result LoadedRules {
+    success {
+        rules: [Rule],
+    }
+    failure {
+        error: str,
+    }
+}
+
+fn read_rules(file: borrow File, parent: [Rule], offset: int64) -> LoadedRules effects(fs, panic) {
+    var rules: [Rule] = parent;
+    var tail: bytes = "";
+    while true {
+        let block: Batch = read_batch(file: borrow file, tail: tail, skip_binary: false);
+        if !block.ok {
+            return new LoadedRules.failure { error: block.error };
+        }
+        if len(block.data) == 0 {
+            break;
+        }
+        tail = block.tail;
+        rules = add_rules(parent: rules, data: block.data, offset: offset);
+    }
+    return new LoadedRules.success { rules: rules };
 }
 
 fn ignored(rules: [Rule], path: bytes, name: bytes, directory: bool) -> bool effects(panic) {
@@ -340,7 +575,7 @@ fn walk(
         return failure(path: root, message: bytes(meta.error));
     }
     if meta.file {
-        return scan(opts: opts, re: re, path: root, input: read(root), multiple: multiple);
+        return scan_file(opts: opts, re: re, path: root, multiple: multiple);
     }
     if !meta.dir {
         return outcome(matched: false, failed: false);
@@ -361,11 +596,17 @@ fn walk(
             let file: bytes = prefix + config;
             let stat: Info = info(file);
             if stat.ok && stat.file {
-                let contents: Read = read(file);
-                if contents.ok {
-                    rules = add_rules(parent: rules, data: contents.data, offset: int64(len(prefix)));
+                let input: OpenFile = open_read(file);
+                if !input.ok {
+                    result = combine(a: result, b: failure(path: file, message: bytes(input.error)));
+                    continue;
+                }
+                let loaded: LoadedRules = read_rules(file: borrow input.file, parent: rules, offset: int64(len(prefix)));
+                close(move input.file);
+                if loaded.ok {
+                    rules = loaded.rules;
                 } else {
-                    result = combine(a: result, b: failure(path: file, message: bytes(contents.error)));
+                    result = combine(a: result, b: failure(path: file, message: bytes(loaded.error)));
                 }
             } else if !stat.ok && !stat.missing {
                 result = combine(a: result, b: failure(path: file, message: bytes(stat.error)));
@@ -392,10 +633,7 @@ fn walk(
             );
         }
         if entry.file {
-            result = combine(
-                a: result,
-                b: scan(opts: opts, re: re, path: child, input: read(child), multiple: true)
-            );
+            result = combine(a: result, b: scan_file(opts: opts, re: re, path: child, multiple: true));
         }
     }
     return result;
@@ -427,17 +665,14 @@ fn main() -> uint8 effects(args, fs, io, panic) {
     let multiple: bool = len(opts.paths) > 1;
     if len(opts.paths) == 0 {
         if piped() {
-            result = scan(opts: opts, re: re, path: "<stdin>", input: stdin(), multiple: false);
+            result = scan_stdin(opts: opts, re: re, multiple: false);
         } else {
             result = walk(opts: opts, re: re, path: "", inherited: [], multiple: true);
         }
     }
     for path in opts.paths {
         if path == "-" {
-            result = combine(
-                a: result,
-                b: scan(opts: opts, re: re, path: "<stdin>", input: stdin(), multiple: multiple)
-            );
+            result = combine(a: result, b: scan_stdin(opts: opts, re: re, multiple: multiple));
         } else if path == "" {
             result = combine(a: result, b: failure(path: path, message: "empty path"));
         } else {

@@ -36,6 +36,9 @@ pub enum Type {
     Bool,
     Str,
     Void,
+    File,
+    // An exclusive loan, only valid in a parameter position.
+    Borrow(Box<Type>),
     List(Box<Type>),
     Record(String),
 }
@@ -54,6 +57,8 @@ impl fmt::Display for Type {
             Self::Bool => write!(f, "bool"),
             Self::Str => write!(f, "str"),
             Self::Void => write!(f, "void"),
+            Self::File => write!(f, "File"),
+            Self::Borrow(t) => write!(f, "borrow {t}"),
             Self::List(t) => write!(f, "[{t}]"),
             Self::Record(name) => write!(f, "{name}"),
         }
@@ -145,6 +150,8 @@ pub enum Expression {
     Byte(u8),
     List(Vec<Expr>),
     Var(String),
+    Move(Box<Expr>),
+    Borrow(Box<Expr>),
     New(String, Option<bool>, Vec<(String, Expr)>),
     Call(String, Vec<Arg>),
     Field(Box<Expr>, String),

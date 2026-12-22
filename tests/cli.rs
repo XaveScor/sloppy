@@ -397,3 +397,8 @@ fn main() -> uint8 effects(args, io, panic) {
         );
     }
 }
+
+#[path = "cli/resources.rs"]
+mod resources;
+#[path = "cli/srg.rs"]
+mod srg;

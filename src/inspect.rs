@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::diagnostic::{quote, strings};
+use crate::types::Types;
 use std::fmt::Write;
 
 fn literal(bytes: &[u8], delim: char) -> String {
@@ -32,32 +33,43 @@ fn contract(e: &Expr) -> String {
     }
 }
 
-fn fields(items: &[Binding]) -> String {
+fn fields(items: &[Binding], env: &Types) -> String {
     let entries = items
         .iter()
         .map(|p| {
+            let (ty, extra) = match &p.ty {
+                Type::Borrow(t) => (t.as_ref(), r#","linear":true,"mode":"borrow""#),
+                ty if env.is_linear(ty) => (ty, r#","linear":true,"mode":"move""#),
+                ty => (ty, ""),
+            };
             format!(
-                "{{\"name\":{},\"type\":{}}}",
+                "{{\"name\":{},\"type\":{}{extra}}}",
                 quote(&p.name),
-                quote(&p.ty.to_string())
+                quote(&ty.to_string())
             )
         })
         .collect::<Vec<_>>();
     format!("[{}]", entries.join(","))
 }
 
-pub fn json(program: &Program) -> String {
+pub fn json(program: &Program) -> Result<String> {
+    let env = Types::collect(program)?;
     let mut functions = vec![];
     for f in &program.functions {
         if f.test || (!f.public && f.name.contains('.')) {
             continue;
         }
         let contracts = |items: &[Expr]| strings(&items.iter().map(contract).collect::<Vec<_>>());
+        let linear = if env.is_linear(&f.result) {
+            r#","return_linear":true"#
+        } else {
+            ""
+        };
         functions.push(format!(
-            "{{\"name\":{},\"public\":{},\"params\":{},\"return\":{},\"effects\":{},\"requires\":{},\"ensures\":{}}}",
+            "{{\"name\":{},\"public\":{},\"params\":{},\"return\":{}{linear},\"effects\":{},\"requires\":{},\"ensures\":{}}}",
             quote(&f.name),
             f.public,
-            fields(&f.params),
+            fields(&f.params, &env),
             quote(&f.result.to_string()),
             strings(&f.effects.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>()),
             contracts(&f.requires),
@@ -81,13 +93,18 @@ pub fn json(program: &Program) -> String {
             continue;
         }
         let properties = if let Some(split) = r.split {
+            let linear = if env.is_linear(&Type::Record(r.name.clone())) {
+                r#""linear":true,"#
+            } else {
+                ""
+            };
             format!(
-                "\"success\":{},\"failure\":{}",
-                fields(&r.fields[..split]),
-                fields(&r.fields[split..])
+                "{linear}\"success\":{},\"failure\":{}",
+                fields(&r.fields[..split], &env),
+                fields(&r.fields[split..], &env)
             )
         } else {
-            format!("\"fields\":{}", fields(&r.fields))
+            format!("\"fields\":{}", fields(&r.fields, &env))
         };
         types.push(format!(
             "{{\"name\":{},\"public\":{},{properties}}}",
@@ -95,7 +112,7 @@ pub fn json(program: &Program) -> String {
             r.public
         ));
     }
-    format!(
+    Ok(format!(
         "{{\"module\":{},\"imports\":{},\"types\":[{}],\"functions\":[{}]}}",
         program
             .module
@@ -110,5 +127,5 @@ pub fn json(program: &Program) -> String {
         ),
         types.join(","),
         functions.join(",")
-    )
+    ))
 }

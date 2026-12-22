@@ -79,7 +79,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 (Vec::new(), Type::Void)
             } else {
                 p.expect("(")?;
-                let params = p.comma_list(")", Parser::binding)?;
+                let params = p.comma_list(")", Parser::parameter)?;
                 p.expect("->")?;
                 (params, p.ty()?)
             };
@@ -158,7 +158,8 @@ impl Parser {
         const KEYWORDS: &[&str] = &[
             "fn", "struct", "new", "if", "else", "for", "in", "while", "break", "continue", "true",
             "false", "let", "var", "return", "test", "effects", "bool", "str", "void", "push",
-            "bytes", "type", "module", "import", "pub", "requires", "ensures",
+            "bytes", "type", "module", "import", "pub", "requires", "ensures", "move", "borrow",
+            "File",
         ];
         if let Kind::Word(w) = &self.peek().kind {
             let b = w.as_bytes()[0];
@@ -245,6 +246,12 @@ impl Parser {
             } else {
                 kind.ty()
             }
+        } else if self.eat("File") {
+            Type::File
+        } else if self.at("borrow") {
+            return Err(self
+                .pos()
+                .issue("E0704", "borrow is only allowed on File parameters"));
         } else if self.eat("bytes") {
             Type::Bytes
         } else if self.eat("str") {
@@ -263,13 +270,27 @@ impl Parser {
     }
 
     fn binding(&mut self) -> Result<Binding> {
+        self.typed_name(false)
+    }
+
+    fn parameter(&mut self) -> Result<Binding> {
+        self.typed_name(true)
+    }
+
+    fn typed_name(&mut self, parameter: bool) -> Result<Binding> {
         let pos = self.pos();
         let name = self.name()?;
         self.expect(":")?;
+        let borrowed = parameter && self.eat("borrow");
+        let ty = self.ty()?;
         Ok(Binding {
             pos,
             name,
-            ty: self.ty()?,
+            ty: if borrowed {
+                Type::Borrow(Box::new(ty))
+            } else {
+                ty
+            },
         })
     }
 
@@ -399,6 +420,18 @@ impl Parser {
 
     fn prefix(&mut self) -> Result<Expr> {
         let pos = self.pos();
+        if self.eat("move") {
+            return Ok(Expr {
+                pos,
+                kind: E::Move(Box::new(self.prefix()?)),
+            });
+        }
+        if self.eat("borrow") {
+            return Ok(Expr {
+                pos,
+                kind: E::Borrow(Box::new(self.prefix()?)),
+            });
+        }
         if self.at("-") || self.at("!") {
             let op = if self.eat("-") {
                 if let Kind::Int(n) = self.peek().kind {

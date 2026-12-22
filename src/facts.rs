@@ -179,6 +179,15 @@ impl Facts {
 
     pub fn bind(&mut self, name: &str, ty: &Type, value: &Expr) {
         self.declare(name, ty);
+        // Moving a result preserves the branch proof under its new name.
+        if let E::Move(place) = &value.kind {
+            if let E::Var(old) = &place.kind {
+                let old_ok = Path(format!("{old}.ok"));
+                if let Some(ok) = self.compare(Some(old_ok), "==", Some(Num(1))) {
+                    self.add(Path(format!("{name}.ok")), "==", Num(ok as i128));
+                }
+            }
+        }
         if let Some(k) = key(value) {
             self.add(Path(name.into()), "==", k);
         }
@@ -317,6 +326,10 @@ pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
     match &mut out.kind {
         E::Var(name) => {
             if let Some(v) = values.get(name) {
+                // Contracts reason about the value before the transfer.
+                if let E::Move(place) = &v.kind {
+                    return Ok(*place.clone());
+                }
                 return Ok((*v).clone());
             }
         }

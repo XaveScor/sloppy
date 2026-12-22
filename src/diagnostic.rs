@@ -78,6 +78,34 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
             "Module resolution failed.",
             &["Check file names, direct imports, visibility and dependency cycles."],
         ),
+        "E0701" => (
+            "The previous move consumed this binding.",
+            &["Use the new owner or borrow the resource in the earlier call."],
+        ),
+        "E0702" => (
+            "A normal exit can leave a resource without an owner.",
+            &["Check the result and close or transfer the resource on every normal path."],
+        ),
+        "E0703" => (
+            "Linear values cannot be copied and ordinary values cannot be moved.",
+            &["Use move on a linear binding or its File field, or borrow a File for one call."],
+        ),
+        "E0704" => (
+            "A File loan must be exclusive and end with the call.",
+            &["Pass borrow file to a borrow File parameter. Do not move or store a loan."],
+        ),
+        "E0705" => (
+            "This storage location cannot own a linear value.",
+            &["Use let or a single File field in the success branch of a result."],
+        ),
+        "E0706" => (
+            "Continuing branches disagree about resource ownership.",
+            &["Keep or consume the same resources on both paths."],
+        ),
+        "E0707" => (
+            "A loop edge changes ownership of an outer resource.",
+            &["Borrow the outer resource or acquire a separate resource inside the loop."],
+        ),
         _ => return None,
     })
 }
@@ -89,6 +117,7 @@ struct Diagnostic {
     function: Option<String>,
     message: String,
     chain: Vec<String>,
+    related: Vec<(&'static str, Pos)>,
 }
 
 #[derive(Debug)]
@@ -102,6 +131,7 @@ impl Errors {
             message,
             function: None,
             chain: vec![],
+            related: vec![],
         }])
     }
     pub fn in_function(mut self, name: &str) -> Self {
@@ -114,17 +144,25 @@ impl Errors {
         self.0[0].chain = chain;
         self
     }
+    pub fn related(mut self, label: &'static str, pos: &Pos) -> Self {
+        self.0[0].related.push((label, pos.clone()));
+        self
+    }
     pub fn collect(errors: Vec<Self>) -> Self {
         Self(errors.into_iter().flat_map(|e| e.0).collect())
     }
     pub fn json(&self) -> String {
         let entries = self.0.iter().map(|d| {
             let (reason,hints) = explain(d.code).unwrap();
-            let location = d.pos.as_ref().map_or("null".into(),|p| format!(
-                "{{\"file\":{},\"line\":{},\"column\":{}}}",quote(&p.file),p.line,p.column));
+            let site = |p: &Pos| format!(
+                "{{\"file\":{},\"line\":{},\"column\":{}}}",quote(&p.file),p.line,p.column);
+            let location = d.pos.as_ref().map_or("null".into(),site);
+            let related = d.related.iter().map(|(label, pos)| format!(
+                "{{\"label\":{},\"location\":{}}}",quote(label),site(pos)
+            )).collect::<Vec<_>>().join(",");
             let name = d.function.as_deref().map_or("null".into(),quote);
             let hints = hints.iter().map(|s|quote(s)).collect::<Vec<_>>().join(",");
-            format!("{{\"code\":\"{}\",\"severity\":\"error\",\"function\":{name},\"message\":{},\"location\":{location},\"reason\":{},\"suggestions\":[{hints}],\"chain\":{}}}",
+            format!("{{\"code\":\"{}\",\"severity\":\"error\",\"function\":{name},\"message\":{},\"location\":{location},\"reason\":{},\"suggestions\":[{hints}],\"chain\":{},\"related\":[{related}]}}",
                 d.code,quote(&d.message),quote(reason),strings(&d.chain))
         }).collect::<Vec<_>>();
         format!("[{}]", entries.join(","))
@@ -154,6 +192,9 @@ impl fmt::Display for Errors {
             write!(f, "{} {}", d.code, d.message)?;
             if d.chain.len() > 1 {
                 write!(f, " via {}", d.chain.join(" -> "))?;
+            }
+            for (label, pos) in &d.related {
+                write!(f, " ({label} at {pos})")?;
             }
         }
         Ok(())

@@ -66,11 +66,14 @@ fn define(env: &mut Env, pos: &Pos, name: &str, ty: Type, mutable: bool) -> Resu
     Ok(())
 }
 
-fn writable<'a>(env: &'a Env, pos: &Pos, name: &str) -> Result<&'a Local> {
-    let local = env
-        .iter()
+fn lookup<'a>(env: &'a Env, pos: &Pos, name: &str) -> Result<&'a Local> {
+    env.iter()
         .find(|v| v.name == name)
-        .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
+        .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))
+}
+
+fn writable<'a>(env: &'a Env, pos: &Pos, name: &str) -> Result<&'a Local> {
+    let local = lookup(env, pos, name)?;
     if !local.mutable {
         return Err(pos.error(format!("cannot modify immutable '{name}'")));
     }
@@ -83,6 +86,8 @@ struct Checker<'a> {
     summaries: &'a BTreeMap<String, EffectChains>,
     effects: BTreeMap<&'static str, (Pos, Vec<String>)>,
     facts: Facts,
+    // Linear result bindings proved to be failures at initialization.
+    empty_results: BTreeSet<Pos>,
 }
 
 impl Checker<'_> {
@@ -195,6 +200,75 @@ impl Checker<'_> {
         Ok(code)
     }
 
+    fn checked_field(&self, base: &Expr, ty: &Type, pos: &Pos, name: &str) -> Result<Type> {
+        let field = self.types.field(pos, ty, name)?;
+        if let Some(ok) = self.types.branch(ty, name) {
+            let state = facts::path(base).map(|p| Key::Path(format!("{p}.ok")));
+            if self.facts.compare(state, "==", Some(Key::Num(ok as i128))) != Some(true) {
+                return Err(pos.issue(
+                    "E0301",
+                    format!("unchecked result field '{name}', prove ok == {ok} first"),
+                ));
+            }
+        }
+        Ok(field)
+    }
+
+    // Linear values have stable places. Never clone the owner to access a field.
+    fn resource(&self, env: &Env, place: &Expr, borrow: bool) -> Result<Value> {
+        let pos = &place.pos;
+        let invalid = || {
+            if borrow {
+                pos.issue("E0704", "borrow requires a File binding or File field")
+            } else {
+                pos.issue("E0703", "move requires a linear binding or File field")
+            }
+        };
+        let (code, ty) = match &place.kind {
+            E::Var(name) => {
+                let ty = &lookup(env, pos, name)?.ty;
+                if borrow {
+                    match ty {
+                        Type::File => (format!("&mut v_{name}"), Type::File),
+                        Type::Borrow(inner) => (format!("&mut *v_{name}"), *inner.clone()),
+                        _ => return Err(invalid()),
+                    }
+                } else if matches!(ty, Type::Borrow(_)) {
+                    return Err(
+                        pos.issue("E0704", format!("cannot move borrowed parameter '{name}'"))
+                    );
+                } else if self.types.is_linear(ty) {
+                    (format!("v_{name}"), ty.clone())
+                } else {
+                    return Err(invalid());
+                }
+            }
+            E::Field(base, field) => {
+                let E::Var(name) = &base.kind else {
+                    return Err(invalid());
+                };
+                let ty = &lookup(env, &base.pos, name)?.ty;
+                if self.checked_field(base, ty, pos, field)? != Type::File {
+                    return Err(invalid());
+                }
+                let access = if borrow { ".as_mut()" } else { "" };
+                (
+                    format!("v_{name}.m_{field}{access}.expect(\"invalid result branch\")"),
+                    Type::File,
+                )
+            }
+            _ => return Err(invalid()),
+        };
+        Ok(Value::new(
+            code,
+            if borrow {
+                Type::Borrow(Box::new(ty))
+            } else {
+                ty
+            },
+        ))
+    }
+
     fn expr(&mut self, env: &Env, expr: &Expr, expected: Option<&Type>) -> Result<Value> {
         use Type::*;
         let pos = &expr.pos;
@@ -220,11 +294,20 @@ impl Checker<'_> {
                 },
             ),
             E::Var(name) => {
-                let l = env
-                    .iter()
-                    .find(|v| v.name == *name)
-                    .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
+                let l = lookup(env, pos, name)?;
+                if self.types.is_linear(&l.ty) || matches!(l.ty, Borrow(_)) {
+                    return Err(
+                        pos.issue("E0703", format!("cannot copy '{name}', use move or borrow"))
+                    );
+                }
                 Value::new(format!("v_{name}.clone()"), l.ty.clone())
+            }
+            E::Move(place) => self.resource(env, place, false)?,
+            E::Borrow(_) => {
+                return Err(pos.issue(
+                    "E0704",
+                    "borrow is only valid as an argument to a borrowing parameter",
+                ))
             }
             E::List(items) => {
                 let Some(List(item)) = expected else {
@@ -282,26 +365,35 @@ impl Checker<'_> {
                 Value::new(code, ty)
             }
             E::Field(base, name) => {
-                let v = self.expr(env, base, None)?;
-                let ty = self.types.field(pos, &v.ty, name)?;
-                let branch = self.types.branch(&v.ty, name);
-                if let Some(ok) = branch {
-                    let state = facts::path(base).map(|p| Key::Path(format!("{p}.ok")));
-                    if self.facts.compare(state, "==", Some(Key::Num(ok as i128))) != Some(true) {
+                let v = if let E::Var(n) = &base.kind {
+                    let ty = &lookup(env, &base.pos, n)?.ty;
+                    if self.types.is_linear(ty) {
+                        Value::new(format!("v_{n}"), ty.clone())
+                    } else {
+                        self.expr(env, base, None)?
+                    }
+                } else {
+                    let v = self.expr(env, base, None)?;
+                    if self.types.is_linear(&v.ty) {
                         return Err(pos.issue(
-                            "E0301",
-                            format!("unchecked result field '{name}', prove ok == {ok} first"),
+                            "E0702",
+                            "bind the linear result before accessing its fields",
                         ));
                     }
+                    v
+                };
+                let ty = self.checked_field(base, &v.ty, pos, name)?;
+                if ty == File {
+                    return Err(pos.issue("E0703", "cannot copy a File field, use move or borrow"));
                 }
-                Value::new(
-                    if branch.is_some() {
-                        format!("({}).m_{name}.expect(\"invalid result branch\")", v.code)
-                    } else {
-                        format!("({}).m_{name}", v.code)
-                    },
-                    ty,
-                )
+                let mut code = format!("({}).m_{name}", v.code);
+                if self.types.branch(&v.ty, name).is_some() {
+                    if self.types.is_linear(&v.ty) {
+                        code.push_str(".as_ref().cloned()");
+                    }
+                    code.push_str(".expect(\"invalid result branch\")");
+                }
+                Value::new(code, ty)
             }
             E::Index(base, idx) => {
                 let v = self.expr(env, base, None)?;
@@ -591,8 +683,15 @@ impl Checker<'_> {
         let mut temporaries = vec![String::new(); args.len()];
         for (i, &j) in order.iter().enumerate() {
             let e = &args[j].value;
-            let mut v = self.expr(env, e, Some(&sig.params[i]))?;
-            if !(matches!(name, "read" | "list_dir" | "info") && v.ty == Str) {
+            let mut v = if matches!(sig.params[i], Borrow(_)) {
+                let E::Borrow(place) = &e.kind else {
+                    return Err(e.pos.issue("E0704", "expected an explicit borrow argument"));
+                };
+                self.resource(env, place, true)?
+            } else {
+                self.expr(env, e, Some(&sig.params[i]))?
+            };
+            if !(matches!(name, "read" | "open_read" | "list_dir" | "info") && v.ty == Str) {
                 v = self.fit(&e.pos, v, &sig.params[i])?;
             }
             if args.len() > 1 {
@@ -806,6 +905,9 @@ impl Checker<'_> {
             match &stmt.kind {
                 S::Bind(mutable, name, ty, init) => {
                     self.types.validate(pos, ty)?;
+                    if *mutable && self.types.is_linear(ty) {
+                        return Err(pos.issue("E0705", "linear bindings require let"));
+                    }
                     if *mutable && self.types.is_result(ty) {
                         return Err(pos.issue("E0301", "result bindings must be immutable"));
                     }
@@ -815,10 +917,23 @@ impl Checker<'_> {
                     let value = self.typed(env, init, ty)?;
                     define(env, pos, name, ty.clone(), *mutable)?;
                     self.bind_facts(name, ty, init)?;
+                    if self.types.is_result(ty) && self.types.is_linear(ty) {
+                        let ok = Key::Path(format!("{name}.ok"));
+                        if let E::New(_, Some(success), _) = init.kind {
+                            self.facts.add(ok.clone(), "==", Key::Num(success as i128));
+                        }
+                        if self.facts.proves(&ok, "==", &Key::Num(0)) {
+                            self.empty_results.insert(pos.clone());
+                        }
+                    }
                     if let Some(bounds) = value.range {
                         self.facts.restrict(name, bounds);
                     }
-                    let qualifier = if *mutable { "mut " } else { "" };
+                    let qualifier = if *mutable || self.types.is_linear(ty) {
+                        "mut "
+                    } else {
+                        ""
+                    };
                     writeln!(
                         code,
                         "let {qualifier}v_{name}: {} = {};",
@@ -1003,6 +1118,9 @@ impl Checker<'_> {
         for p in &f.params {
             define(&mut env, &p.pos, &p.name, p.ty.clone(), false)?;
             self.facts.declare(&p.name, &p.ty);
+            if self.types.is_linear(&p.ty) {
+                code.push_str("mut ");
+            }
             write!(code, "v_{}: {},", p.name, p.ty.rust()).unwrap();
         }
         writeln!(code, ") -> {} {{", f.result.rust()).unwrap();
@@ -1147,6 +1265,7 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
                 summaries: &summaries,
                 effects: BTreeMap::new(),
                 facts: Facts::default(),
+                empty_results: BTreeSet::new(),
             };
             match checker.function() {
                 Ok(body) => code.push_str(&body),
@@ -1155,13 +1274,13 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
                     continue;
                 }
             }
-            valid.push(f);
             effects.extend(
                 checker
                     .check_effects()
                     .into_iter()
                     .map(|e| e.in_function(&f.name)),
             );
+            valid.push((f, checker.empty_results));
             let summary = checker
                 .effects
                 .into_iter()
@@ -1175,7 +1294,11 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
         if changed {
             continue;
         }
-        for f in valid {
+        for (f, empty_results) in valid {
+            if let Err(e) = crate::ownership::check(f, &types, &empty_results) {
+                errors.push(e.in_function(&f.name));
+                continue;
+            }
             effects.extend(
                 crate::lint::check(f, &types)
                     .into_iter()

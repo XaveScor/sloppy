@@ -176,6 +176,52 @@ fn f_read(path: Str) -> s_Read {
     read_result(fs::read(path.path()))
 }
 
+fn f_open_read(path: Str) -> s_OpenFile {
+    match fs::File::open(path.path()) {
+        Ok(file) => s_OpenFile {
+            m_ok: true,
+            m_file: Some(file),
+            ..Default::default()
+        },
+        Err(e) => s_OpenFile {
+            m_error: Some(Str::owned(e.to_string().into_bytes())),
+            ..Default::default()
+        },
+    }
+}
+
+fn f_read_all(file: &mut fs::File) -> s_Read {
+    let mut data = Vec::new();
+    read_result(file.read_to_end(&mut data).map(|_| data))
+}
+
+fn f_read_chunk(file: &mut fs::File, limit: i64) -> s_ReadChunk {
+    if limit == 0 {
+        return s_ReadChunk {
+            m_error: Some(Str::literal(b"chunk size must be positive")),
+            ..Default::default()
+        };
+    }
+    // Grow with actual input, even when the caller passes the largest size.
+    let mut data = Vec::new();
+    match file.take(limit as u64).read_to_end(&mut data) {
+        Ok(n) => s_ReadChunk {
+            m_ok: true,
+            m_data: Some(Str::owned(data)),
+            m_eof: Some(n == 0),
+            ..Default::default()
+        },
+        Err(e) => s_ReadChunk {
+            m_error: Some(Str::owned(e.to_string().into_bytes())),
+            ..Default::default()
+        },
+    }
+}
+
+fn f_close(file: fs::File) {
+    drop(file);
+}
+
 fn f_stdin() -> s_Read {
     let mut data = Vec::new();
     read_result(io::stdin().lock().read_to_end(&mut data).map(|_| data))
