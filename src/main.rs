@@ -210,9 +210,9 @@ fn cli() -> Result<u8> {
                 }
             } else {
                 let program = program(input, tests)?;
-                let output = check::analyze(&program, false)?;
+                check::compile(&program, false)?;
                 if cmd == "inspect" {
-                    println!("{}", inspect::json(&program, &output));
+                    println!("{}", inspect::json(&program));
                 }
             }
             Ok(())
@@ -302,7 +302,7 @@ mod tests {
         parser::parse(
             &mut program,
             "errors.sloppy",
-            r#"fn main() -> int effects(allocate, args, panic) {
+            r#"fn main() -> int effects(args, panic) {
     let a: [bytes] = args();
     if len(a) == 0 { panic("stop"); }
     if a[0] == "overflow" { return -9223372036854775807 - int(len(a[0])); }

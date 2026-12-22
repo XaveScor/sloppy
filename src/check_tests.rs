@@ -16,70 +16,6 @@ fn rejects(src: &str, message: &str) {
 }
 
 #[test]
-fn no_escaping_allocation_for_local_buffers_or_views() {
-    check(
-        r#"
-            struct Pair { first: bytes, second: str }
-            fn pick(p: Pair) -> bytes { return p.first; }
-            fn wrap(s: str) -> str effects(allocate, escape) { return "[" + s + "]"; }
-            fn view(s: str) -> bytes effects(allocate, panic) {
-                let tmp: str = wrap(s);
-                let pair: Pair = new Pair { second: tmp, first: slice(s, 0, 1) };
-                return pick(pair);
-            }
-            fn overwrite() -> str effects(allocate) {
-                var s: str = wrap("tmp");
-                assert_len(s);
-                s = "static";
-                return s;
-            }
-            fn assert_len(s: str) -> void { if len(s) == 0 { return; } }
-            fn break_once(b: bool) -> str effects(allocate) {
-                var x: str = "before";
-                var y: str = "before";
-                while b { x = y; y = wrap("after"); assert_len(y); break; }
-                return x;
-            }
-            fn measure() -> size effects(allocate) { return len(wrap("x")); }
-        "#,
-    )
-    .unwrap();
-    rejects(
-        r#"fn f() -> size effects(allocate, escape) { return len(text(1)); }"#,
-        "unused effect 'escape'",
-    );
-}
-
-#[test]
-fn escaping_allocations_through_calls_and_aggregates() {
-    for src in [
-        r#"fn f() -> str { return "a" + "b"; }"#,
-        r#"fn id(s: str) -> str { return s; }
-               fn f() -> str { return id(text(1)); }"#,
-        r#"fn f() -> bytes effects(panic) { return slice(text(1), 0, 1); }"#,
-        r#"struct S { x: [str] }
-               fn f() -> S { return new S { x: [] }; }"#,
-        r#"fn f(xs: [str]) -> [str] { var ys: [str] = xs; push(ys, "x"); return ys; }"#,
-        r#"fn f() -> str effects(panic) { let xs: [str] = [text(1)]; return xs[0]; }"#,
-        r#"fn f(s: str, b: bool) -> str {
-                    var t: str = s;
-                    if b { t = text(2); }
-                    return t;
-                }"#,
-        r#"fn f(b: bool) -> str {
-                    var x: str = "";
-                    var y: str = "";
-                    while b { x = y; y = text(1); continue; }
-                    return x;
-                }"#,
-        r#"fn f(b: bool) -> str { var x: str = ""; while b { x = text(1); break; } return x; }"#,
-        r#"fn f(path: bytes) -> bytes effects(fs) { let r: Read = read(path); if r.ok { return r.data; } return ""; }"#,
-    ] {
-        rejects(src, "missing effect 'escape'");
-    }
-}
-
-#[test]
 fn effects_propagate_across_recursive_calls() {
     rejects(
         r#"
@@ -89,13 +25,6 @@ fn effects_propagate_across_recursive_calls() {
                 return int(s[1]);
             }"#,
         "missing effect 'panic' in 'first'",
-    );
-    rejects(
-        r#"
-            fn f() -> str { return a(v: text(1), b: true); }
-            fn a(v: str, b: bool) -> str { return c(v: v, b: b); }
-            fn c(v: str, b: bool) -> str { if b { return v; } return a(v: v, b: true); }"#,
-        "missing effect 'allocate' in 'f'",
     );
     rejects("fn f() -> void effects(io) { f(); }", "unused effect 'io'");
 }
@@ -138,6 +67,34 @@ fn every_effect_is_checked() {
 }
 
 #[test]
+fn loop_bindings_and_control_stay_inside_the_loop() {
+    check(
+        r#"
+            fn first_positive(rows: [[int]]) -> int {
+                for row in rows {
+                    for x in row {
+                        if x <= 0 { continue; }
+                        return x;
+                    }
+                    if len(row) == 0 { break; }
+                }
+                let x: int = 0;
+                return x;
+            }
+        "#,
+    )
+    .unwrap();
+    rejects(
+        "fn f(xs: [int]) -> int { for x in xs { if x > 0 { break; } } return x; }",
+        "unknown variable 'x'",
+    );
+    rejects(
+        "fn f(b: bool) -> void { while b { break; } if b { continue; } }",
+        "outside a loop",
+    );
+}
+
+#[test]
 fn type_and_control_flow_errors() {
     for (source, msg) in [
         ("fn f() -> int { return true; }", "expected int, got bool"),
@@ -161,6 +118,7 @@ fn type_and_control_flow_errors() {
         ("fn f() -> void { text(1); }", "expected void"),
         ("fn main() -> void {}", "expected fn main"),
         ("struct S { s: [S] }", "recursive"),
+        ("struct A { b: B } struct B { a: [[A]] }", "recursive"),
         (
             "struct S { n: int } fn f() -> S { return new S {}; }",
             "missing field",
@@ -196,7 +154,7 @@ fn result_fields_require_evidence_on_every_path() {
             let r: Fetch = fetch(true);
             return r.ok && r.body == "ok";
         }
-        fn read_body(path: str) -> bytes effects(allocate, escape, fs) {
+        fn read_body(path: str) -> bytes effects(fs) {
             let r: Read = read(path);
             if r.ok == false { return ""; }
             return r.data;
@@ -261,7 +219,7 @@ fn constants_ranges_and_guard_invalidation() {
             for i in 0..len(xs) { if xs[i] == 0 { return false; } }
             return true;
         }
-        fn clear(input:[int]) -> [int] effects(allocate,escape) {
+        fn clear(input:[int]) -> [int] {
             var xs:[int]=input;
             for i in 0..len(xs) {xs[i]=0;}
             return xs;
@@ -424,14 +382,6 @@ fn strict_types_arguments_and_liveness() {
         (r#"fn f()->str {return "\xff";}"#, "invalid UTF-8"),
         (r#"fn f()->str {return b"valid";}"#, "expected str"),
         (r#"fn f()->byte { return byte(256); }"#, "out of range"),
-        (
-            r#"fn f()->size { return len(text(1)); }"#,
-            "missing effect 'allocate'",
-        ),
-        (
-            r#"fn f()->str effects(allocate) { return text(1); }"#,
-            "missing effect 'escape'",
-        ),
     ] {
         rejects(src, message);
     }

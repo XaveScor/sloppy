@@ -1,5 +1,4 @@
 use crate::ast::*;
-use crate::check::Output;
 use crate::diagnostic::{quote, strings};
 use std::fmt::Write;
 
@@ -47,22 +46,23 @@ fn fields(items: &[Binding]) -> String {
     format!("[{}]", entries.join(","))
 }
 
-pub fn json(program: &Program, output: &Output) -> String {
+pub fn json(program: &Program) -> String {
     let mut functions = vec![];
     for f in &program.functions {
         if f.test || (!f.public && f.name.contains('.')) {
             continue;
         }
-        let origins = output.origins[&f.name]
-            .iter()
-            .map(|(name, sources)| format!("{}:{}", quote(name), strings(sources)))
-            .collect::<Vec<_>>()
-            .join(",");
         let contracts = |items: &[Expr]| strings(&items.iter().map(contract).collect::<Vec<_>>());
         functions.push(format!(
-            "{{\"name\":{},\"public\":{},\"params\":{},\"return\":{},\"effects\":{},\"requires\":{},\"ensures\":{},\"origins\":{{{origins}}}}}",
-            quote(&f.name),f.public,fields(&f.params),quote(&f.result.to_string()),
-            strings(&f.effects.iter().map(|(_,n)|n.clone()).collect::<Vec<_>>()),contracts(&f.requires),contracts(&f.ensures)));
+            "{{\"name\":{},\"public\":{},\"params\":{},\"return\":{},\"effects\":{},\"requires\":{},\"ensures\":{}}}",
+            quote(&f.name),
+            f.public,
+            fields(&f.params),
+            quote(&f.result.to_string()),
+            strings(&f.effects.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>()),
+            contracts(&f.requires),
+            contracts(&f.ensures)
+        ));
     }
     let mut types = vec![];
     for n in &program.nominal {

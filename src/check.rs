@@ -7,40 +7,18 @@ use std::fmt::Write;
 use Expression as E;
 use Statement as S;
 
-// Each component of the result may originate from a fresh allocation (0)
-// or from one or more components of the arguments (1..). Calls substitute
-// the caller's actual origins for those argument numbers.
-const FRESH: usize = 0;
-type Origins = BTreeSet<usize>;
-type Flow = Vec<Origins>;
-
-fn merge(target: &mut [Origins], extra: &[Origins]) {
-    debug_assert_eq!(target.len(), extra.len());
-    for (a, b) in target.iter_mut().zip(extra) {
-        a.extend(b);
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct Summary {
-    result: Flow,
-    effects: BTreeMap<&'static str, Vec<String>>,
-}
+type EffectChains = BTreeMap<&'static str, Vec<String>>;
 
 struct Value {
     code: String,
     ty: Type,
-    flow: Flow,
 }
 
 impl Value {
-    fn scalar(code: String, ty: Type) -> Self {
-        Self {
-            code,
-            ty,
-            flow: vec![],
-        }
+    fn new(code: String, ty: Type) -> Self {
+        Self { code, ty }
     }
+
     fn expect(&self, pos: &Pos, ty: &Type) -> Result<()> {
         if &self.ty != ty {
             Err(pos.error(format!("expected {ty}, got {}", self.ty)))
@@ -50,17 +28,16 @@ impl Value {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Local {
     name: String,
     ty: Type,
     mutable: bool,
-    flow: Flow,
 }
 
 type Env = Vec<Local>;
 
-fn define(env: &mut Env, pos: &Pos, name: &str, ty: Type, mutable: bool, flow: Flow) -> Result<()> {
+fn define(env: &mut Env, pos: &Pos, name: &str, ty: Type, mutable: bool) -> Result<()> {
     if env.iter().any(|v| v.name == name) {
         return Err(pos.error(format!("duplicate binding '{name}'")));
     }
@@ -68,14 +45,13 @@ fn define(env: &mut Env, pos: &Pos, name: &str, ty: Type, mutable: bool, flow: F
         name: name.into(),
         ty,
         mutable,
-        flow,
     });
     Ok(())
 }
 
-fn writable<'a>(env: &'a mut Env, pos: &Pos, name: &str) -> Result<&'a mut Local> {
+fn writable<'a>(env: &'a Env, pos: &Pos, name: &str) -> Result<&'a Local> {
     let local = env
-        .iter_mut()
+        .iter()
         .find(|v| v.name == name)
         .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))?;
     if !local.mutable {
@@ -84,26 +60,12 @@ fn writable<'a>(env: &'a mut Env, pos: &Pos, name: &str) -> Result<&'a mut Local
     Ok(local)
 }
 
-fn join(target: &mut Env, extra: &[Local]) {
-    for (v, other) in target.iter_mut().zip(extra) {
-        merge(&mut v.flow, &other.flow);
-    }
-}
-
-struct LoopEdges {
-    repeat: Env,
-    exit: Env,
-}
-
 struct Checker<'a> {
     types: &'a Types,
     f: &'a Function,
-    summaries: &'a BTreeMap<String, Summary>,
-    result: Flow,
+    summaries: &'a BTreeMap<String, EffectChains>,
     effects: BTreeMap<&'static str, (Pos, Vec<String>)>,
     facts: Facts,
-    escapes: Option<Pos>,
-    loops: Vec<LoopEdges>,
 }
 
 impl Checker<'_> {
@@ -168,10 +130,10 @@ impl Checker<'_> {
                 if *n < min || *n > max {
                     return Err(pos.issue("E0101", format!("literal out of range for {ty}")));
                 }
-                Value::scalar(format!("{n}i64"), ty)
+                Value::new(format!("{n}i64"), ty)
             }
-            E::Byte(n) => Value::scalar(format!("{n}i64"), Byte),
-            E::Bool(b) => Value::scalar(b.to_string(), Bool),
+            E::Byte(n) => Value::new(format!("{n}i64"), Byte),
+            E::Bool(b) => Value::new(b.to_string(), Bool),
             E::Str(s) | E::Bytes(s) => Value {
                 code: format!("Str::literal(&{s:?})"),
                 ty: if matches!(expr.kind, E::Bytes(_)) || expected == Some(&Bytes) {
@@ -179,7 +141,6 @@ impl Checker<'_> {
                 } else {
                     Str
                 },
-                flow: vec![Origins::new()],
             },
             E::Var(name) => {
                 let l = env
@@ -189,27 +150,21 @@ impl Checker<'_> {
                 Value {
                     code: format!("v_{name}.clone()"),
                     ty: l.ty.clone(),
-                    flow: l.flow.clone(),
                 }
             }
             E::List(items) => {
                 let Some(List(item)) = expected else {
                     return Err(pos.error("list literal requires an explicit list type"));
                 };
-                self.effect(pos, "allocate");
-                let mut flow = vec![Origins::new(); 1 + self.types.width(item)];
-                flow[0].insert(FRESH);
                 let mut code = String::from("Rc::new(vec![");
                 for expr in items {
                     let value = self.typed(env, expr, item)?;
-                    merge(&mut flow[1..], &value.flow);
                     write!(code, "{},", value.code).unwrap();
                 }
                 code.push_str("])");
                 Value {
                     code,
                     ty: List(item.clone()),
-                    flow,
                 }
             }
             E::New(name, branch, fields) => {
@@ -225,13 +180,12 @@ impl Checker<'_> {
                     ));
                 }
                 let mut seen = BTreeSet::new();
-                let mut flow = vec![Origins::new(); self.types.width(&ty)];
                 let mut code = format!("{} {{", rust_id("s", name));
                 for (key, expr) in fields {
                     if !seen.insert(key) {
                         return Err(expr.pos.error(format!("duplicate field '{key}'")));
                     }
-                    let (field, offset) = self.types.field(&expr.pos, &ty, key)?;
+                    let field = self.types.field(&expr.pos, &ty, key)?;
                     if *branch != self.types.branch(&ty, key) {
                         return Err(expr.pos.issue(
                             "E0301",
@@ -239,7 +193,6 @@ impl Checker<'_> {
                         ));
                     }
                     let v = self.typed(env, expr, &field)?;
-                    flow[offset..offset + v.flow.len()].clone_from_slice(&v.flow);
                     if branch.is_some() {
                         write!(code, "m_{key}: Some({}),", v.code).unwrap();
                     } else {
@@ -255,11 +208,11 @@ impl Checker<'_> {
                     write!(code, "m_ok: {ok}, ..Default::default()").unwrap();
                 }
                 code.push('}');
-                Value { code, ty, flow }
+                Value { code, ty }
             }
             E::Field(base, name) => {
                 let v = self.expr(env, base, None)?;
-                let (ty, offset) = self.types.field(pos, &v.ty, name)?;
+                let ty = self.types.field(pos, &v.ty, name)?;
                 let branch = self.types.branch(&v.ty, name);
                 if let Some(ok) = branch {
                     let state = facts::path(base).map(|p| Key::Path(format!("{p}.ok")));
@@ -270,7 +223,6 @@ impl Checker<'_> {
                         ));
                     }
                 }
-                let flow = v.flow[offset..offset + self.types.width(&ty)].to_vec();
                 Value {
                     code: if branch.is_some() {
                         format!("({}).m_{name}.expect(\"invalid result branch\")", v.code)
@@ -278,7 +230,6 @@ impl Checker<'_> {
                         format!("({}).m_{name}", v.code)
                     },
                     ty,
-                    flow,
                 }
             }
             E::Index(base, idx) => {
@@ -286,7 +237,7 @@ impl Checker<'_> {
                 let i = self.index(env, pos, base, idx)?;
                 let error = pos.site("index out of bounds");
                 match v.ty {
-                    Str | Bytes => Value::scalar(
+                    Str | Bytes => Value::new(
                         format!(
                             "(({}).bytes().get(({i}) as usize).copied().expect({error:?}) as i64)",
                             v.code
@@ -299,19 +250,18 @@ impl Checker<'_> {
                             v.code
                         ),
                         ty: *inner,
-                        flow: v.flow[1..].to_vec(),
                     },
                     _ => return Err(pos.error("only lists and strings can be indexed")),
                 }
             }
             E::Unary(op, arg) if op == "!" => {
                 let v = self.typed(env, arg, &Bool)?;
-                Value::scalar(format!("(!({}))", v.code), Bool)
+                Value::new(format!("(!({}))", v.code), Bool)
             }
             E::Unary(_, arg) => {
                 let v = self.typed(env, arg, &Int)?;
                 self.require_range(pos, arg, &Int, i64::MIN + 1, i64::MAX)?;
-                Value::scalar(
+                Value::new(
                     format!(
                         "({}).checked_neg().expect({:?})",
                         v.code,
@@ -343,17 +293,13 @@ impl Checker<'_> {
                     (a, b)
                 };
                 match op.as_str() {
-                    "+" if a.ty.string() => {
-                        self.effect(pos, "allocate");
-                        Value {
-                            code: format!("concat({}, {})", a.code, b.code),
-                            ty: a.ty,
-                            flow: vec![Origins::from([FRESH])],
-                        }
-                    }
+                    "+" if a.ty.string() => Value {
+                        code: format!("concat({}, {})", a.code, b.code),
+                        ty: a.ty,
+                    },
                     _ if arith && a.ty.numeric() => self.arithmetic(pos, op, lhs, rhs, a, b)?,
                     "<" | "<=" | ">" | ">=" if a.ty.numeric() => {
-                        Value::scalar(format!("(({}) {op} ({}))", a.code, b.code), Bool)
+                        Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
                     }
                     "==" | "!="
                         if a.ty.numeric()
@@ -361,10 +307,10 @@ impl Checker<'_> {
                             || a.ty == Bool
                             || matches!(&a.ty, Record(n) if self.types.nominal.contains_key(n)) =>
                     {
-                        Value::scalar(format!("(({}) {op} ({}))", a.code, b.code), Bool)
+                        Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
                     }
                     "&&" | "||" if a.ty == Bool => {
-                        Value::scalar(format!("(({}) {op} ({}))", a.code, b.code), Bool)
+                        Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
                     }
                     _ => {
                         return Err(
@@ -467,7 +413,7 @@ impl Checker<'_> {
         if a.ty != Type::Int {
             code = format!("bounded({code},{max},{:?})", pos.to_string());
         }
-        Ok(Value::scalar(code, a.ty))
+        Ok(Value::new(code, a.ty))
     }
 
     fn call(&mut self, env: &Env, pos: &Pos, name: &str, args: &[Arg]) -> Result<Value> {
@@ -533,7 +479,7 @@ impl Checker<'_> {
             let base = &args[0].value;
             let v = self.expr(env, base, None)?;
             if name == "len" && (v.ty.string() || matches!(v.ty, List(_))) {
-                return Ok(Value::scalar(format!("(({}).len() as i64)", v.code), Size));
+                return Ok(Value::new(format!("(({}).len() as i64)", v.code), Size));
             }
             if !v.ty.string() {
                 return Err(pos.error(format!("'{name}' requires str or bytes")));
@@ -542,20 +488,16 @@ impl Checker<'_> {
                 "print" | "eprint" => {
                     self.effect(pos, "io");
                     self.effect(pos, "panic");
-                    Value::scalar(format!("f_{name}({}, {site:?})", v.code), Void)
+                    Value::new(format!("f_{name}({}, {site:?})", v.code), Void)
                 }
                 "panic" => {
                     self.effect(pos, "panic");
-                    Value::scalar(format!("panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",v.code),Void)
+                    Value::new(format!("panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",v.code),Void)
                 }
-                "lower" => {
-                    self.effect(pos, "allocate");
-                    Value {
-                        code: format!("f_lower({})", v.code),
-                        ty: v.ty,
-                        flow: vec![Origins::from([FRESH])],
-                    }
-                }
+                "lower" => Value {
+                    code: format!("f_lower({})", v.code),
+                    ty: v.ty,
+                },
                 "slice" => {
                     let (start, end) = (&args[1].value, &args[2].value);
                     let a = self.index_value(env, start)?;
@@ -568,13 +510,12 @@ impl Checker<'_> {
                     Value {
                         code: format!("f_slice({}, {}, {}, {site:?})", v.code, a.code, b.code),
                         ty: Bytes,
-                        flow: v.flow,
                     }
                 }
                 "find_byte" | "contains_byte" => {
                     let byte = self.typed(env, &args[1].value, &Byte)?.code;
                     if name == "contains_byte" {
-                        Value::scalar(
+                        Value::new(
                             format!("({}).bytes().contains(&(({byte}) as u8))", v.code),
                             Bool,
                         )
@@ -587,7 +528,7 @@ impl Checker<'_> {
                         if number(start) != Some(0) {
                             self.require_bound(pos, key(start), "<=", length(base))?;
                         }
-                        Value::scalar(
+                        Value::new(
                             format!("f_find_byte({}, {byte}, {}, {site:?})", v.code, i.code),
                             Int,
                         )
@@ -605,14 +546,12 @@ impl Checker<'_> {
         let mut values = Vec::new();
         let mut bindings = BTreeMap::new();
         let mut temporaries = vec![String::new(); args.len()];
-        let mut inputs = vec![Origins::from([FRESH])];
         for (i, &j) in order.iter().enumerate() {
             let e = &args[j].value;
             let v = self.expr(env, e, Some(&sig.params[i]))?;
             if !(matches!(name, "read" | "list_dir" | "info") && v.ty == Str) {
                 v.expect(&e.pos, &sig.params[i])?;
             }
-            inputs.extend(v.flow);
             if args.len() > 1 {
                 temporaries[j] = format!("let arg_{j} = {};", v.code);
                 values.push(format!("arg_{j}"));
@@ -636,30 +575,15 @@ impl Checker<'_> {
                 Some(true) => {}
             }
         }
-        let flow = if let Some(summary) = self.summaries.get(name) {
-            for (effect, chain) in &summary.effects {
+        if let Some(summary) = self.summaries.get(name) {
+            for (effect, chain) in summary {
                 self.trace(pos, effect, chain);
             }
-            summary
-                .result
-                .iter()
-                .map(|origins| {
-                    origins
-                        .iter()
-                        .flat_map(|&i| inputs[i].iter().copied())
-                        .collect()
-                })
-                .collect()
         } else {
             for effect in &sig.effects {
                 self.effect(pos, effect);
             }
-            if name == "utf8" {
-                vec![inputs[1].clone(), Origins::new()]
-            } else {
-                vec![Origins::from([FRESH]); self.types.width(&sig.result)]
-            }
-        };
+        }
         let mut code = if name == "assert" {
             format!(
                 "assert!({}, \"{{}}\", {:?})",
@@ -675,7 +599,6 @@ impl Checker<'_> {
         Ok(Value {
             code,
             ty: sig.result.clone(),
-            flow,
         })
     }
 
@@ -706,7 +629,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn assign(&mut self, env: &mut Env, lhs: &Expr, rhs: &Expr, push: bool) -> Result<String> {
+    fn assign(&mut self, env: &Env, lhs: &Expr, rhs: &Expr, push: bool) -> Result<String> {
         let pos = &lhs.pos;
         let mut projections = vec![];
         let mut base = lhs;
@@ -722,17 +645,13 @@ impl Checker<'_> {
         };
         let local = writable(env, pos, name)?;
         let mut ty = local.ty.clone();
-        let mut offset = 0;
-        let mut indexed = false;
         let mut target = format!("&mut v_{name}");
         let mut setup = String::new();
         for (k, e) in projections.iter().rev().enumerate() {
             match &e.kind {
                 E::Field(_, field) => {
-                    let (member, delta) = self.types.field(&e.pos, &ty, field)?;
+                    ty = self.types.field(&e.pos, &ty, field)?;
                     target = format!("&mut (*({target})).m_{field}");
-                    ty = member;
-                    offset += delta;
                 }
                 E::Index(base, index) => {
                     let Type::List(item) = ty else {
@@ -744,10 +663,6 @@ impl Checker<'_> {
                         "Rc::make_mut({target}).get_mut(idx_{k}).expect({:?})",
                         e.pos.site("index out of bounds")
                     );
-                    writable(env, pos, name)?.flow[offset].insert(FRESH);
-                    self.effect(&e.pos, "allocate");
-                    indexed = true;
-                    offset += 1;
                     ty = *item;
                 }
                 _ => unreachable!(),
@@ -757,21 +672,11 @@ impl Checker<'_> {
             let Type::List(item) = ty else {
                 return Err(pos.error("push requires a mutable list"));
             };
-            writable(env, pos, name)?.flow[offset].insert(FRESH);
-            self.effect(pos, "allocate");
-            indexed = true;
-            offset += 1;
             ty = *item;
         }
         let v = self.typed(env, rhs, &ty)?;
-        let flow = &mut writable(env, pos, name)?.flow[offset..offset + v.flow.len()];
-        if indexed {
-            merge(flow, &v.flow);
-        } else {
-            flow.clone_from_slice(&v.flow);
-        }
         self.facts.write(lhs);
-        self.facts.declare(name, &writable(env, pos, name)?.ty);
+        self.facts.declare(name, &local.ty);
         if projections.is_empty()
             && !push
             && (number(rhs).is_some() || matches!(rhs.kind, E::List(_) | E::Str(_) | E::Bytes(_)))
@@ -798,14 +703,7 @@ impl Checker<'_> {
         let mut params = env[..self.f.params.len()].to_vec();
         let saved = self.facts.clone();
         if let Some(e) = value {
-            define(
-                &mut params,
-                &e.pos,
-                "result",
-                self.f.result.clone(),
-                false,
-                vec![Origins::new(); self.types.width(&self.f.result)],
-            )?;
+            define(&mut params, &e.pos, "result", self.f.result.clone(), false)?;
             self.facts.bind("result", &self.f.result, e);
         }
         for post in &self.f.ensures {
@@ -841,7 +739,7 @@ impl Checker<'_> {
         Ok(value.code)
     }
 
-    fn block(&mut self, env: &mut Env, block: &Block) -> Result<(String, bool)> {
+    fn block(&mut self, env: &mut Env, block: &Block, in_loop: bool) -> Result<(String, bool)> {
         let size = env.len();
         let mut code = String::from("{\n");
         let mut falls = true;
@@ -860,7 +758,7 @@ impl Checker<'_> {
                         return Err(pos.issue("E0501", "result is reserved in postconditions"));
                     }
                     let value = self.typed(env, init, ty)?;
-                    define(env, pos, name, ty.clone(), *mutable, value.flow)?;
+                    define(env, pos, name, ty.clone(), *mutable)?;
                     self.bind_facts(name, ty, init)?;
                     let qualifier = if *mutable { "mut " } else { "" };
                     writeln!(
@@ -902,10 +800,6 @@ impl Checker<'_> {
                                         pos.issue("E0101", "exit code must be in 0..255")
                                     })?;
                             }
-                            if v.flow.iter().any(|o| o.contains(&FRESH)) {
-                                self.escapes.get_or_insert_with(|| pos.clone());
-                            }
-                            merge(&mut self.result, &v.flow);
                             let checks = self.postconditions(env, Some(e))?;
                             let exit = if self.f.name == "main" {
                                 format!("bounded(v_result,255,{:?})", pos.to_string())
@@ -928,19 +822,15 @@ impl Checker<'_> {
                 }
                 S::If(cond, yes, no) => {
                     let condition = self.condition(env, cond)?;
-                    let mut other = env.clone();
                     let initial = self.facts.clone();
                     self.facts.assume(cond, true);
-                    let (yes, yes_falls) = self.block(env, yes)?;
+                    let (yes, yes_falls) = self.block(env, yes, in_loop)?;
                     let yes_facts = std::mem::replace(&mut self.facts, initial);
                     self.facts.assume(cond, false);
-                    let (no, no_falls) = self.block(&mut other, no)?;
-                    if !yes_falls {
-                        *env = other;
-                    } else if no_falls {
-                        join(env, &other);
+                    let (no, no_falls) = self.block(env, no, in_loop)?;
+                    if yes_falls && no_falls {
                         self.facts.intersect(&yes_facts);
-                    } else {
+                    } else if yes_falls {
                         self.facts = yes_facts;
                     }
                     falls = yes_falls || no_falls;
@@ -956,7 +846,7 @@ impl Checker<'_> {
                     let condition = self.condition(env, cond)?;
                     let after = self.facts.clone();
                     self.facts.assume(cond, true);
-                    let body = self.loop_body(env, body, &[])?;
+                    let (body, _) = self.block(env, body, true)?;
                     self.facts = after;
                     writeln!(code, "while ({condition}) {body}").unwrap();
                 }
@@ -966,7 +856,7 @@ impl Checker<'_> {
                     {
                         return Err(pos.issue("E0501", "result is reserved in postconditions"));
                     }
-                    let mut scope = env.clone();
+                    let outer = env.len();
                     let mut inner = self.facts.clone();
                     let header = if let Some(end) = end {
                         if index.is_some() {
@@ -982,7 +872,7 @@ impl Checker<'_> {
                                 let a = self.typed(env, start, &b.ty)?;
                                 (a, b)
                             };
-                        define(&mut scope, pos, item, b.ty.clone(), false, vec![])?;
+                        define(env, pos, item, b.ty.clone(), false)?;
                         inner.declare(item, &b.ty);
                         if let Some(lo) = key(start) {
                             inner.add(Key::Path(item.clone()), ">=", lo);
@@ -993,23 +883,18 @@ impl Checker<'_> {
                         format!("v_{item} in ({})..({})", a.code, b.code)
                     } else {
                         let list = self.expr(env, start, None)?;
-                        let (ty, iter, flow) = match list.ty {
-                            Type::List(t) => (
-                                *t,
-                                format!("({}).iter().cloned()", list.code),
-                                list.flow[1..].to_vec(),
-                            ),
+                        let (ty, iter) = match list.ty {
+                            Type::List(t) => (*t, format!("({}).iter().cloned()", list.code)),
                             Type::Bytes | Type::Str => (
                                 Type::Byte,
                                 format!("({}).bytes().iter().copied().map(i64::from)", list.code),
-                                vec![],
                             ),
                             _ => return Err(pos.error("for requires a list, bytes, str or range")),
                         };
                         inner.declare(item, &ty);
-                        define(&mut scope, pos, item, ty, false, flow)?;
+                        define(env, pos, item, ty, false)?;
                         if let Some(i) = index {
-                            define(&mut scope, pos, i, Type::Size, false, vec![])?;
+                            define(env, pos, i, Type::Size, false)?;
                             inner.declare(i, &Type::Size);
                             if let Some(hi) = length(start) {
                                 inner.add(Key::Path(i.clone()), "<", hi);
@@ -1022,20 +907,18 @@ impl Checker<'_> {
                     inner.forget_writes(body);
                     self.facts.forget_writes(body);
                     let after = std::mem::replace(&mut self.facts, inner);
-                    let body = self.loop_body(env, body, &scope[env.len()..])?;
+                    let (body, _) = self.block(env, body, true)?;
+                    env.truncate(outer);
                     self.facts = after;
                     writeln!(code, "for {header} {body}").unwrap();
                 }
                 S::Break | S::Continue => {
-                    let edges = self
-                        .loops
-                        .last_mut()
-                        .ok_or_else(|| pos.error("break or continue outside a loop"))?;
+                    if !in_loop {
+                        return Err(pos.error("break or continue outside a loop"));
+                    }
                     if matches!(stmt.kind, S::Break) {
-                        join(&mut edges.exit, env);
                         code.push_str("break;\n");
                     } else {
-                        join(&mut edges.repeat, env);
                         code.push_str("continue;\n");
                     }
                     falls = false;
@@ -1049,43 +932,16 @@ impl Checker<'_> {
         Ok((code, falls))
     }
 
-    fn loop_body(&mut self, env: &mut Env, body: &Block, items: &[Local]) -> Result<String> {
-        let entry = self.facts.clone();
-        loop {
-            self.facts = entry.clone();
-            let mut next = env.clone();
-            next.extend_from_slice(items);
-            self.loops.push(LoopEdges {
-                repeat: env.clone(),
-                exit: env.clone(),
-            });
-            let (code, falls) = self.block(&mut next, body)?;
-            let LoopEdges { mut repeat, exit } = self.loops.pop().unwrap();
-            if falls {
-                join(&mut repeat, &next);
-            }
-            if &repeat == env {
-                *env = exit;
-                return Ok(code);
-            }
-            *env = repeat;
-        }
-    }
-
     fn function(&mut self) -> Result<String> {
         let f = self.f;
         let mut env = vec![];
-        let mut next = 1;
         let mut code = String::new();
         if f.test {
             code.push_str("#[test]\n");
         }
         write!(code, "fn {}(", rust_id("f", &f.name)).unwrap();
         for p in &f.params {
-            let end = next + self.types.width(&p.ty);
-            let flow = (next..end).map(|n| Origins::from([n])).collect();
-            next = end;
-            define(&mut env, &p.pos, &p.name, p.ty.clone(), false, flow)?;
+            define(&mut env, &p.pos, &p.name, p.ty.clone(), false)?;
             self.facts.declare(&p.name, &p.ty);
             write!(code, "v_{}: {},", p.name, p.ty.rust()).unwrap();
         }
@@ -1112,14 +968,7 @@ impl Checker<'_> {
         }
         let mut post_env = env.clone();
         if f.result != Type::Void && !f.ensures.is_empty() {
-            define(
-                &mut post_env,
-                &f.pos,
-                "result",
-                f.result.clone(),
-                false,
-                vec![Origins::new(); self.types.width(&f.result)],
-            )?;
+            define(&mut post_env, &f.pos, "result", f.result.clone(), false)?;
         }
         let entry = self.facts.clone();
         for post in &f.ensures {
@@ -1127,7 +976,7 @@ impl Checker<'_> {
             self.facts.assume(post, true);
         }
         self.facts = entry;
-        let (body, falls) = self.block(&mut env, &f.body)?;
+        let (body, falls) = self.block(&mut env, &f.body, false)?;
         if falls && f.result != Type::Void {
             return Err(f.pos.error(format!("'{}' can end without return", f.name)));
         }
@@ -1142,9 +991,6 @@ impl Checker<'_> {
     fn check_effects(&self) -> Vec<Errors> {
         let mut errors = vec![];
         let mut required = self.effects.clone();
-        if let Some(pos) = &self.escapes {
-            required.insert("escape", (pos.clone(), vec![self.f.name.clone()]));
-        }
         for (pos, name) in &self.f.effects {
             if required.remove(name.as_str()).is_none() {
                 errors.push(pos.issue(
@@ -1215,47 +1061,17 @@ fn argument_order(
     Ok(order)
 }
 
-pub struct Output {
-    pub code: String,
-    pub origins: BTreeMap<String, BTreeMap<String, Vec<String>>>,
-}
-
-fn buffers(types: &Types, ty: &Type, path: &str, names: &mut Vec<String>) {
-    match ty {
-        Type::Str | Type::Bytes => names.push(path.into()),
-        Type::List(t) => {
-            names.push(path.into());
-            buffers(types, t, &format!("{path}[]"), names);
-        }
-        Type::Record(n) => {
-            if let Some(base) = types.nominal.get(n) {
-                buffers(types, base, path, names);
-            } else {
-                for (key, field) in &types.records[n] {
-                    buffers(types, field, &format!("{path}.{key}"), names);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-pub fn analyze(program: &Program, executable: bool) -> Result<Output> {
+pub fn compile(program: &Program, executable: bool) -> Result<String> {
     let types = Types::collect(program)?;
     if executable && !types.signatures.contains_key("main") {
         return Err("expected fn main() -> int".into());
     }
-    let mut summaries = BTreeMap::new();
-    for f in &program.functions {
-        summaries.insert(
-            f.name.clone(),
-            Summary {
-                result: vec![Origins::new(); types.width(&f.result)],
-                effects: BTreeMap::new(),
-            },
-        );
-    }
-    // Solve calls and recursive origins using inferred summaries, never declarations.
+    // Infer effects through recursive calls independently of declarations.
+    let mut summaries: BTreeMap<_, _> = program
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), EffectChains::new()))
+        .collect();
     loop {
         let mut changed = false;
         let mut code = String::from("#![allow(warnings)]\n");
@@ -1269,11 +1085,8 @@ pub fn analyze(program: &Program, executable: bool) -> Result<Output> {
                 types: &types,
                 f,
                 summaries: &summaries,
-                result: vec![Origins::new(); types.width(&f.result)],
                 effects: BTreeMap::new(),
                 facts: Facts::default(),
-                escapes: None,
-                loops: vec![],
             };
             match checker.function() {
                 Ok(body) => code.push_str(&body),
@@ -1289,14 +1102,11 @@ pub fn analyze(program: &Program, executable: bool) -> Result<Output> {
                     .into_iter()
                     .map(|e| e.in_function(&f.name)),
             );
-            let summary = Summary {
-                result: checker.result,
-                effects: checker
-                    .effects
-                    .into_iter()
-                    .map(|(n, (_, chain))| (n, chain))
-                    .collect(),
-            };
+            let summary = checker
+                .effects
+                .into_iter()
+                .map(|(n, (_, chain))| (n, chain))
+                .collect();
             if summaries[&f.name] != summary {
                 summaries.insert(f.name.clone(), summary);
                 changed = true;
@@ -1321,27 +1131,8 @@ pub fn analyze(program: &Program, executable: bool) -> Result<Output> {
                 "fn main() { install_panic_reporter(); std::process::exit(f_main() as i32); }\n",
             );
         }
-        let mut origins = BTreeMap::new();
-        for f in &program.functions {
-            let mut inputs = vec!["fresh".to_string()];
-            let mut outputs = vec![];
-            for p in &f.params {
-                buffers(&types, &p.ty, &p.name, &mut inputs);
-            }
-            buffers(&types, &f.result, "result", &mut outputs);
-            let fields = outputs
-                .into_iter()
-                .zip(&summaries[&f.name].result)
-                .map(|(field, flow)| (field, flow.iter().map(|&i| inputs[i].clone()).collect()))
-                .collect();
-            origins.insert(f.name.clone(), fields);
-        }
-        return Ok(Output { code, origins });
+        return Ok(code);
     }
-}
-
-pub fn compile(program: &Program, executable: bool) -> Result<String> {
-    Ok(analyze(program, executable)?.code)
 }
 
 #[cfg(test)]

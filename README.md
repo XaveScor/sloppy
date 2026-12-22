@@ -33,7 +33,7 @@ cargo test --offline
 | Команда | Действие |
 | --- | --- |
 | `sloppy check FILE [--json]` | Проверяет файл и его зависимости без запуска *rustc*. Допускает библиотеку без `main`. |
-| `sloppy inspect FILE` | Возвращает JSON с типами, сигнатурами, эффектами, контрактами и происхождением буферов. Показывает также публичные объявления зависимостей. |
+| `sloppy inspect FILE` | Возвращает JSON с типами, сигнатурами, эффектами и контрактами. Показывает также публичные объявления зависимостей. |
 | `sloppy explain E0201` | Объясняет код ошибки и предлагает способы исправления. |
 | `sloppy fmt FILE [--check]` | Форматирует файл, сохраняя комментарии и написание литералов. С `--check` только проверяет формат. |
 | `sloppy build FILE [-o OUTPUT]` | Собирает программу. По умолчанию убирает расширение у пути исходника. |
@@ -79,11 +79,11 @@ struct Label {
     count: int,
 }
 
-fn render(item: Label) -> str effects(allocate, escape) {
+fn render(item: Label) -> str {
     return item.name + " " + text(item.count);
 }
 
-fn main() -> int effects(allocate, io, panic) {
+fn main() -> int effects(io, panic) {
     let item: Label = new Label { name: "found", count: 3 };
     print(render(item) + "\n");
     return 0;
@@ -93,7 +93,7 @@ fn main() -> int effects(allocate, io, panic) {
 Рядом с ним можно положить `labels.test.sloppy`.
 
 ```sloppy
-test label_text effects(allocate, panic) {
+test label_text effects(panic) {
     let item: Label = new Label { name: "found", count: 3 };
     assert(render(item) == "found 3");
 }
@@ -188,7 +188,7 @@ struct Grid {
     rows: [[int]],
 }
 
-fn extend(grid: Grid) -> Grid effects(allocate, escape, panic) {
+fn extend(grid: Grid) -> Grid effects(panic) {
     var copy: Grid = grid;
     copy.rows[0][0] = 5;
     push(copy.rows[0], 6);
@@ -230,7 +230,7 @@ fn first(data: bytes) -> First {
     return new First.success { value: data[0] };
 }
 
-fn show(data: bytes) -> void effects(allocate, io, panic) {
+fn show(data: bytes) -> void effects(io, panic) {
     let r: First = first(data);
     if !r.ok {
         eprint(r.error);
@@ -298,34 +298,12 @@ fn maximum(a: int, b: int) -> int
 
 | Эффект | Когда требуется |
 | --- | --- |
-| `allocate` | Операция или вызываемая функция может создать динамический буфер, включая временный. Учитываются также изменение списков и копирование при записи. |
-| `escape` | Созданный во время вызова буфер может остаться доступным через результат, в том числе через срез, поле или элемент списка. |
 | `panic` | Возможна паника при арифметике, индексации, преобразовании, проверке контракта, записи в поток, `assert` или `panic`. |
 | `args` | Чтение аргументов процесса. |
 | `fs` | Чтение файлов, метаданных и каталогов. |
 | `io` | Работа со стандартными потоками. |
 
-```sloppy
-fn wrap(s: str) -> str effects(allocate, escape) {
-    return "[" + s + "]";
-}
-
-fn measure(s: str) -> size effects(allocate) {
-    return len(wrap(s));
-}
-
-fn view(s: bytes) -> bytes effects(panic) {
-    return slice(s, 0, 1);
-}
-```
-
-Проверка охватывает цепочки вызовов и взаимную рекурсию. `escape`
-выводится отдельно для каждого вызывающего кода. `inspect` показывает
-происхождение буферов каждого поля результата в `origins`. Источниками
-могут быть `fresh` и пути параметров, например `pair.left` или `items[].name`.
-Пустой список источников соответствует отсутствию динамического источника.
-Внутренние расходы ОС, библиотек ввода-вывода и обработки паник, а также
-исчерпание памяти или стека в модель не входят.
+Проверка охватывает цепочки вызовов и взаимную рекурсию.
 
 ## Модули
 

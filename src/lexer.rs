@@ -55,7 +55,7 @@ impl Lexer<'_> {
                         }
                         byte
                     }
-                    _ => return Err(self.pos.issue("E0001", "unknown escape")),
+                    _ => return Err(self.pos.issue("E0001", "invalid backslash sequence")),
                 },
                 Some(b'\n' | b'\r') | None => {
                     return Err(pos.issue("E0001", "unterminated literal"))
@@ -155,8 +155,7 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>> {
     }
 }
 
-// Keep literal spellings and line comments for the formatter. The scanner above
-// still owns token boundaries, including escaped quotes and byte strings.
+// Keep literal spellings and line comments for the formatter.
 pub fn spellings<'a>(file: &str, source: &'a str) -> Result<Vec<&'a str>> {
     let mut lexer = Lexer {
         rest: source.as_bytes(),

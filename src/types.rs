@@ -85,7 +85,6 @@ pub struct Types {
     pub results: BTreeMap<String, usize>,
     pub records: BTreeMap<String, Fields>,
     pub signatures: BTreeMap<String, Signature>,
-    widths: BTreeMap<String, usize>,
 }
 
 impl Types {
@@ -101,7 +100,6 @@ impl Types {
             ]),
             records: BTreeMap::new(),
             signatures: BTreeMap::new(),
-            widths: BTreeMap::new(),
         };
         let strings = List(Box::new(Bytes));
         for (name, fields) in [
@@ -129,32 +127,17 @@ impl Types {
             );
         }
         for (name, params, result, effects) in [
-            ("text", vec![Int], Str, vec!["allocate"]),
-            ("args", vec![], strings, vec!["args", "allocate"]),
-            (
-                "read",
-                vec![Bytes],
-                Record("Read".into()),
-                vec!["fs", "allocate"],
-            ),
-            (
-                "info",
-                vec![Bytes],
-                Record("Info".into()),
-                vec!["fs", "allocate"],
-            ),
+            ("text", vec![Int], Str, vec![]),
+            ("args", vec![], strings, vec!["args"]),
+            ("read", vec![Bytes], Record("Read".into()), vec!["fs"]),
+            ("info", vec![Bytes], Record("Info".into()), vec!["fs"]),
             (
                 "list_dir",
                 vec![Bytes],
                 Record("Directory".into()),
-                vec!["fs", "allocate"],
+                vec!["fs"],
             ),
-            (
-                "stdin",
-                vec![],
-                Record("Read".into()),
-                vec!["io", "allocate"],
-            ),
+            ("stdin", vec![], Record("Read".into()), vec!["io"]),
             ("piped", vec![], Bool, vec!["io"]),
             ("assert", vec![Bool], Void, vec!["panic"]),
             ("utf8", vec![Bytes], Record("Decode".into()), vec![]),
@@ -188,7 +171,6 @@ impl Types {
             {
                 return Err(n.pos.error(format!("duplicate type '{}'", n.name)));
             }
-            types.widths.insert(n.name.clone(), types.width(&n.base));
         }
         for r in &program.records {
             if types.records.contains_key(&r.name) || types.nominal.contains_key(&r.name) {
@@ -207,7 +189,6 @@ impl Types {
             }
             types.records.insert(r.name.clone(), fields);
         }
-        // Compute finite layouts in dependency order, rejecting cycles, even through lists.
         for r in &program.records {
             for field in &r.fields {
                 types.validate(&field.pos, &field.ty)?;
@@ -218,33 +199,7 @@ impl Types {
                 }
             }
         }
-        while types.widths.len() != types.records.len() + types.nominal.len() {
-            let old = types.widths.len();
-            for (name, fields) in &types.records {
-                if types.widths.contains_key(name) {
-                    continue;
-                }
-                if let Some(widths) = fields
-                    .iter()
-                    .map(|(_, t)| types.try_width(t))
-                    .collect::<Option<Vec<_>>>()
-                {
-                    let n: usize = widths.iter().sum();
-                    if n > 4096 {
-                        return Err(format!("struct '{name}' is too large").into());
-                    }
-                    types.widths.insert(name.clone(), n);
-                }
-            }
-            if types.widths.len() == old {
-                let r = program
-                    .records
-                    .iter()
-                    .find(|r| !types.widths.contains_key(&r.name))
-                    .unwrap();
-                return Err(r.pos.error(format!("recursive layout for '{}'", r.name)));
-            }
-        }
+        types.validate_layouts(&program.records)?;
         let mut names = BTreeSet::new();
         for f in &program.functions {
             if builtin(&f.name)
@@ -257,10 +212,7 @@ impl Types {
             }
             let mut declared = BTreeSet::new();
             for (pos, effect) in &f.effects {
-                if !matches!(
-                    effect.as_str(),
-                    "allocate" | "escape" | "panic" | "fs" | "io" | "args"
-                ) {
+                if !matches!(effect.as_str(), "panic" | "fs" | "io" | "args") {
                     return Err(pos.issue("E0202", format!("unknown effect '{effect}'")));
                 }
                 if !declared.insert(effect) {
@@ -324,28 +276,56 @@ impl Types {
         }
     }
 
-    fn try_width(&self, ty: &Type) -> Option<usize> {
-        match ty {
-            Type::Str | Type::Bytes => Some(1),
-            Type::List(inner) => Some(1 + self.try_width(inner)?),
-            Type::Record(n) => self.widths.get(n).copied(),
-            _ => Some(0),
+    fn validate_layouts(&self, records: &[Record]) -> Result<()> {
+        fn width(ty: &Type, known: &BTreeMap<&str, usize>) -> Option<usize> {
+            match ty {
+                Type::Str | Type::Bytes => Some(1),
+                Type::List(inner) => Some(1 + width(inner, known)?),
+                Type::Record(n) => known.get(n.as_str()).copied(),
+                _ => Some(0),
+            }
         }
+
+        // Resolve layouts in dependency order, rejecting cycles even through lists.
+        let mut known: BTreeMap<_, _> = self
+            .nominal
+            .iter()
+            .map(|(name, ty)| (name.as_str(), usize::from(ty.string())))
+            .collect();
+        while known.len() < self.records.len() + self.nominal.len() {
+            let old = known.len();
+            for (name, fields) in &self.records {
+                if known.contains_key(name.as_str()) {
+                    continue;
+                }
+                if let Some(n) = fields
+                    .iter()
+                    .map(|(_, ty)| width(ty, &known))
+                    .sum::<Option<usize>>()
+                {
+                    if n > 4096 {
+                        return Err(format!("struct '{name}' is too large").into());
+                    }
+                    known.insert(name.as_str(), n);
+                }
+            }
+            if known.len() == old {
+                let r = records
+                    .iter()
+                    .find(|r| !known.contains_key(r.name.as_str()))
+                    .unwrap();
+                return Err(r.pos.error(format!("recursive layout for '{}'", r.name)));
+            }
+        }
+        Ok(())
     }
 
-    // One origin set for each string or list buffer, including nested fields and list elements.
-    pub fn width(&self, ty: &Type) -> usize {
-        self.try_width(ty).unwrap()
-    }
-
-    pub fn field(&self, pos: &Pos, ty: &Type, name: &str) -> Result<(Type, usize)> {
+    pub fn field(&self, pos: &Pos, ty: &Type, name: &str) -> Result<Type> {
         if let Type::Record(n) = ty {
-            let mut offset = 0;
             for (field, t) in self.records.get(n).into_iter().flatten() {
                 if field == name {
-                    return Ok((t.clone(), offset));
+                    return Ok(t.clone());
                 }
-                offset += self.width(t);
             }
         }
         Err(pos.error(format!("no field '{name}' on {ty}")))
@@ -365,7 +345,7 @@ impl Types {
             )
             .unwrap();
             for (field, t) in fields {
-                // An inactive result branch must not allocate even an empty list.
+                // Only the active branch carries values.
                 let ty = if result && field != "ok" {
                     format!("Option<{}>", t.rust())
                 } else {

@@ -75,8 +75,7 @@ fn unused(a: int) -> int {return 0;}
     p.put(
         "app.sloppy",
         r#"struct Pair { a:str,b:str }
-fn pick(pair:Pair) -> str {return pair.b;}
-fn word(n:int) -> str effects(allocate,escape) { return text(n); }
+fn show(pair:Pair) -> void effects(io,panic) { print(pair.b); }
 fn head(s:bytes)->byte requires(len(s)>0){return s[0];}"#,
     );
     let out = p.cmd(&["check", "--json", "app.sloppy"]);
@@ -84,9 +83,17 @@ fn head(s:bytes)->byte requires(len(s)>0){return s[0];}"#,
     let out = p.cmd(&["inspect", "app.sloppy"]);
     assert!(out.status.success(), "{out:?}");
     let json = String::from_utf8(out.stdout).unwrap();
-    assert!(json.contains(r#""origins":{"result":["pair.b"]}"#));
-    assert!(json.contains(r#""origins":{"result":["fresh"]}"#));
-    assert!(json.contains(r#""requires":["(len(s) > 0)"]"#));
+    assert_eq!(
+        json.trim(),
+        concat!(
+            r#"{"module":null,"imports":[],"types":[{"name":"Pair","public":false,"fields":["#,
+            r#"{"name":"a","type":"str"},{"name":"b","type":"str"}]}],"functions":["#,
+            r#"{"name":"show","public":false,"params":[{"name":"pair","type":"Pair"}],"#,
+            r#""return":"void","effects":["io","panic"],"requires":[],"ensures":[]},"#,
+            r#"{"name":"head","public":false,"params":[{"name":"s","type":"bytes"}],"#,
+            r#""return":"byte","effects":[],"requires":["(len(s) > 0)"],"ensures":[]}]}"#,
+        )
+    );
 }
 
 #[test]
@@ -143,7 +150,7 @@ fn contracts_and_exit_status_cannot_silently_fail() {
         "app.sloppy",
         r#"fn positive(x:int)->int requires(x>0) {return x;}
 fn promised(x:int)->int effects(panic) ensures(result>0){return x;}
-fn main()->int effects(allocate,args,panic){
+fn main()->int effects(args,panic){
     let xs:[bytes]=args();
     if len(xs)==0 {return 0;}
     if xs[0]=="pre" {return positive(int(len(xs))-1);}
@@ -209,7 +216,6 @@ fn readme_programs_and_checked_in_examples() {
         "grid",
         "first",
         "bounds",
-        "origins",
         "demo",
     ]
     .into_iter();
