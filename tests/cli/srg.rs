@@ -97,6 +97,10 @@ fn late_nul(p: &Project) {
     run(p, &["-an", "hit", "binary"], 0, b"1:hit\n3:hit\n");
     run(p, &["-ac", "hit", "binary"], 0, b"2\n");
     run(p, &["-al", "hit", "binary"], 0, b"binary\n");
+    // The NUL is already in the unfinished line when -l finds its first hit.
+    p.put("tail", "hit\nunfinished\0");
+    run(p, &["-l", "hit", "tail"], 1, b"");
+    run(p, &["-al", "hit", "tail"], 0, b"tail\n");
     p.put("text", "hit\n");
     run(p, &["hit", "binary", "text"], 0, b"text:hit\n");
     run(p, &["-I", "hit", "missing", "text"], 2, b"hit\n");
@@ -132,32 +136,73 @@ fn recursive_and_ignore_files(p: &Project) {
 #[test]
 fn batch_reader_leaves_later_blocks_unread() {
     let p = Project::new();
-    p.put("srg.sloppy", include_str!("../../examples/srg.sloppy"));
-    p.put("regex.sloppy", include_str!("../../examples/regex.sloppy"));
+    p.put("reader.sloppy", "module reader;");
     let mut input = vec![b'x'; BLOCK - 5];
     input.extend_from_slice(b"\nneedle\nnext\nlast");
     fs::write(p.0.join("input"), input).unwrap();
+    fs::write(p.0.join("raw"), b"a\r\n\xff\0\nx").unwrap();
+    p.put("early", "abcd\0xend\n");
+    p.put("empty", "");
     p.put(
-        "srg.test.sloppy",
+        "reader.test.sloppy",
         r#"
+import std.fs;
+import std.lines;
+
 test cursor effects(io, panic) {
     let r: fs.OpenFile = fs.open_read("input");
     assert(r.ok);
     let f: fs.File = move r.file;
-    let first: Batch = read_batch(file: borrow f, tail: "", skip_binary: true);
-    assert(first.ok && len(first.data) == 65532 && first.tail == "need");
+    let first: lines.Batch = lines.read_batch(file: borrow f, tail: "", limit: 65536);
+    assert(first.ok && !first.eof && len(first.data) == 65532 && first.tail == "need");
     let next: fs.ReadChunk = fs.read_chunk(file: borrow f, limit: 2);
     assert(next.ok && next.data == "le");
-    let second: Batch = read_batch(file: borrow f, tail: first.tail + next.data, skip_binary: true);
-    assert(second.ok && second.data == "needle\nnext\n" && second.tail == "last");
-    let final: Batch = read_batch(file: borrow f, tail: second.tail, skip_binary: true);
-    assert(final.ok && final.data == "last" && final.tail == "");
-    let end: Batch = read_batch(file: borrow f, tail: final.tail, skip_binary: true);
-    assert(end.ok && !end.binary && end.data == "");
+    let second: lines.Batch = lines.read_batch(file: borrow f, tail: first.tail + next.data, limit: 65536);
+    assert(second.ok && !second.eof && second.data == "needle\nnext\n" && second.tail == "last");
+    let final: lines.Batch = lines.read_batch(file: borrow f, tail: second.tail, limit: 65536);
+    assert(final.ok && !final.eof && final.data == "last" && final.tail == "");
+    let end: lines.Batch = lines.read_batch(file: borrow f, tail: final.tail, limit: 65536);
+    assert(end.ok && end.eof && end.data == "" && end.tail == "");
+    fs.close(move f);
+}
+
+test one_byte_reads effects(io, panic) {
+    let r: fs.OpenFile = fs.open_read("raw");
+    assert(r.ok);
+    let f: fs.File = move r.file;
+    let zero: lines.Batch = lines.read_batch(file: borrow f, tail: "", limit: 0);
+    assert(!zero.ok && len(zero.error) > 0);
+    let bad: lines.Batch = lines.read_batch(file: borrow f, tail: "bad\n", limit: 1);
+    assert(!bad.ok && len(bad.error) > 0);
+    let first: lines.Batch = lines.read_batch(file: borrow f, tail: "", limit: 1);
+    assert(first.ok && first.data == "a\r\n" && first.tail == "");
+    let second: lines.Batch = lines.read_batch(file: borrow f, tail: first.tail, limit: 1);
+    assert(second.ok && second.data == b"\xff\0\n" && second.tail == "");
+    let last: lines.Batch = lines.read_batch(file: borrow f, tail: second.tail, limit: 1);
+    fs.close(move f);
+    assert(last.ok && !last.eof && last.data == "x" && last.tail == "");
+}
+
+test empty_file effects(io, panic) {
+    let r: fs.OpenFile = fs.open_read("empty");
+    assert(r.ok);
+    let end: lines.Batch = lines.read_batch(file: borrow r.file, tail: "", limit: 1);
+    fs.close(move r.file);
+    assert(end.ok && end.eof && end.data == "" && end.tail == "");
+}
+
+test stop_mid_line_and_resume effects(io, panic) {
+    let r: fs.OpenFile = fs.open_read("early");
+    assert(r.ok);
+    let f: fs.File = move r.file;
+    let first: lines.Batch = lines.read_batch_until(file: borrow f, tail: "", limit: 3, stop: 0);
+    assert(first.ok && !first.eof && first.data == "" && first.tail == b"abcd\0x");
+    let second: lines.Batch = lines.read_batch_until(file: borrow f, tail: first.tail, limit: 3, stop: 0);
+    assert(second.ok && !second.eof && second.data == b"abcd\0xend\n" && second.tail == "");
     fs.close(move f);
 }"#,
     );
-    let out = p.cmd(&["test", "srg.sloppy"]);
+    let out = p.cmd(&["test", "reader.sloppy"]);
     assert!(out.status.success(), "{out:?}");
 }
 

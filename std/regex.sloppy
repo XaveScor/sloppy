@@ -1,14 +1,17 @@
 module regex;
+import std.ascii;
+import std.byteops;
 
-pub struct Inst {
+struct Inst {
     op: byte,
     arg: int64,
 }
 
 pub struct Regex {
-    literal: bytes,
-    code: [Inst],
-    sets: [[bool]],
+    private insensitive: bool,
+    private literal: bytes,
+    private code: [Inst],
+    private sets: [[bool]],
 }
 
 pub result Compiled {
@@ -16,7 +19,7 @@ pub result Compiled {
         re: Regex,
     }
     failure {
-        error: bytes,
+        error: str,
     }
 }
 
@@ -30,27 +33,22 @@ fn inst(op: byte, arg: int64) -> Inst {
     return new Inst { op: op, arg: arg };
 }
 
-fn invalid(message: bytes) -> Compiled {
+fn invalid(message: str) -> Compiled {
     return new Compiled.failure { error: message };
 }
 
-fn digit(b: byte) -> bool {
-    return b >= '0' && b <= '9';
-}
-
 fn word(b: byte) -> bool {
-    return digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+    return ascii.is_alnum(b) || b == '_';
 }
 
 fn category(op: byte, b: byte) -> bool {
     if op == 'd' || op == 'D' {
-        return digit(b) == (op == 'd');
+        return ascii.is_digit(b) == (op == 'd');
     }
     if op == 'w' || op == 'W' {
         return word(b) == (op == 'w');
     }
-    let space: bool = b == ' ' || (b >= 9 && b <= 13);
-    return space == (op == 's');
+    return ascii.is_space(b) == (op == 's');
 }
 
 fn after_backslash(b: byte) -> Inst {
@@ -66,7 +64,7 @@ fn after_backslash(b: byte) -> Inst {
     if b == 'n' {
         return inst(op: '=', arg: int64('\n'));
     }
-    if word(b) && b != '_' {
+    if ascii.is_alnum(b) {
         return inst(op: '!', arg: 0);
     }
     return inst(op: '=', arg: int64(b));
@@ -85,13 +83,6 @@ fn set_atom(p: bytes, i: int64) -> Inst effects(panic) {
         return inst(op: '!', arg: 0);
     }
     return after_backslash(p[i + 1]);
-}
-
-fn fold(b: byte) -> byte {
-    if b >= 'A' && b <= 'Z' {
-        return b + 32;
-    }
-    return b;
 }
 
 fn parse_set(p: bytes, start: int64, insensitive: bool) -> ByteSet effects(panic) {
@@ -135,7 +126,7 @@ fn parse_set(p: bytes, start: int64, insensitive: bool) -> ByteSet effects(panic
             while j <= last {
                 bits[j] = !negated;
                 if insensitive {
-                    bits[int64(fold(byte(j)))] = !negated;
+                    bits[ascii.to_lower(byte(j))] = !negated;
                 }
                 j = j + 1;
             }
@@ -173,7 +164,9 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled effec
         if insensitive {
             value = lower(pattern);
         }
-        return new Compiled.success { re: new Regex { literal: value, code: [], sets: [] } };
+        return new Compiled.success {
+            re: new Regex { insensitive: insensitive, literal: value, code: [], sets: [] },
+        };
     }
     var code: [Inst] = [inst(op: '>', arg: 1)];
     var sets: [[bool]] = [];
@@ -255,35 +248,26 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled effec
             } else if c == '.' || c == '^' || c == '$' {
                 push(code, inst(op: c, arg: 0));
             } else if c == '{' || c == '}' {
-                return invalid("counted repetitions are unsupported, use -F for literal braces");
+                return invalid("counted repetitions are unsupported");
             } else {
                 if insensitive {
-                    c = fold(c);
+                    c = ascii.to_lower(c);
                 }
                 push(code, inst(op: '=', arg: int64(c)));
             }
         }
     }
     push(code, inst(op: '#', arg: 0));
-    return new Compiled.success { re: new Regex { literal: "", code: code, sets: sets } };
+    return new Compiled.success {
+        re: new Regex { insensitive: insensitive, literal: "", code: code, sets: sets },
+    };
 }
 
-pub fn contains(line: bytes, pattern: bytes) -> bool effects(panic) {
-    if len(pattern) == 0 {
-        return true;
+pub fn matches(re: Regex, line: bytes) -> bool effects(panic) {
+    if re.insensitive {
+        return search(re: re, line: lower(line));
     }
-    var i: int64 = 0;
-    while i + int64(len(pattern)) <= len(line) {
-        i = find_byte(line, pattern[0], i);
-        if i < 0 || i + int64(len(pattern)) > len(line) {
-            return false;
-        }
-        if slice(line, i, i + int64(len(pattern))) == pattern {
-            return true;
-        }
-        i = i + 1;
-    }
-    return false;
+    return search(re: re, line: line);
 }
 
 fn accepts(re: Regex, ins: Inst, b: byte) -> bool effects(panic) {
@@ -300,9 +284,9 @@ fn accepts(re: Regex, ins: Inst, b: byte) -> bool effects(panic) {
 }
 
 // Each instruction is visited at most once per byte, even with nested empty loops.
-pub fn matches(re: Regex, line: bytes) -> bool effects(panic) {
+fn search(re: Regex, line: bytes) -> bool effects(panic) {
     if len(re.code) == 0 {
-        return contains(line: line, pattern: re.literal);
+        return byteops.contains(data: line, pattern: re.literal);
     }
     var seen: [int64] = [];
     var queue: [int64] = [0];

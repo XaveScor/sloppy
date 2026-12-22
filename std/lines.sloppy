@@ -1,0 +1,96 @@
+module lines;
+import std.byteops;
+import std.fs;
+
+pub struct Line {
+    data: bytes,
+    next: size,
+}
+
+// A line consumes its LF or CRLF. A bare CR is part of the data.
+pub fn next(data: bytes, start: size) -> Line effects(panic)
+    requires(start < len(data))
+    ensures(result.next > start)
+    ensures(result.next <= len(data))
+{
+    let lf: int64 = find_byte(data, '\n', start);
+    if lf < 0 {
+        return new Line { data: slice(data, start, len(data)), next: len(data) };
+    }
+    var end: size = size(lf);
+    if end > start && data[end - 1] == '\r' {
+        end = end - 1;
+    }
+    return new Line { data: slice(data, start, end), next: size(lf) + 1 };
+}
+
+pub fn complete_prefix(data: bytes) -> size effects(panic)
+    ensures(result <= len(data))
+{
+    if !contains_byte(data, '\n') {
+        return 0;
+    }
+    var end: size = len(data);
+    while end > 0 && data[end - 1] != '\n' {
+        end = end - 1;
+    }
+    return end;
+}
+
+pub result Batch {
+    success {
+        data: bytes,
+        tail: bytes,
+        eof: bool,
+    }
+    failure {
+        error: str,
+    }
+}
+
+// Stop at the first chunk containing LF. Only EOF completes a line without LF.
+pub fn read_batch(file: borrow fs.File, tail: bytes, limit: size) -> Batch effects(io, panic) {
+    return read_batch_until(file: borrow file, tail: tail, limit: limit, stop: '\n');
+}
+
+// Also return control on a chunk containing stop, without dropping any bytes.
+// Only newly read chunks can trigger a stop, so passing the tail back is safe.
+pub fn read_batch_until(file: borrow fs.File, tail: bytes, limit: size, stop: byte) -> Batch effects(io, panic) {
+    if contains_byte(tail, '\n') {
+        return new Batch.failure { error: "unfinished line contains LF" };
+    }
+    // Collect fragments and join once so a long line takes linear copying.
+    var parts: [bytes] = [];
+    if len(tail) > 0 {
+        push(parts, tail);
+    }
+    var rest: bytes = "";
+    while true {
+        let chunk: fs.ReadChunk = fs.read_chunk(file: borrow file, limit: limit);
+        if !chunk.ok {
+            return new Batch.failure { error: chunk.error };
+        }
+        if chunk.eof {
+            break;
+        }
+        let end: size = complete_prefix(chunk.data);
+        if end == 0 {
+            push(parts, chunk.data);
+            if stop != '\n' && contains_byte(chunk.data, stop) {
+                return new Batch.success {
+                    data: "",
+                    tail: byteops.join(parts: parts, separator: ""),
+                    eof: false,
+                };
+            }
+            continue;
+        }
+        push(parts, slice(chunk.data, 0, end));
+        if end < len(chunk.data) {
+            rest = slice(chunk.data, end, len(chunk.data));
+        }
+        break;
+    }
+    let data: bytes = byteops.join(parts: parts, separator: "");
+    return new Batch.success { data: data, tail: rest, eof: len(data) == 0 };
+}

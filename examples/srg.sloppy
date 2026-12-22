@@ -1,7 +1,12 @@
 // srg PATTERN [PATH ...] — recursive, line-oriented byte search.
 module srg;
-import regex;
+import std.byteops;
 import std.fs;
+import std.glob;
+import std.lines;
+import std.regex;
+
+const BLOCK: size = 65536;
 
 struct Options {
     pattern: bytes,
@@ -145,82 +150,6 @@ fn failure(path: bytes, message: bytes) -> Outcome effects(io, panic) {
     return outcome(matched: false, failed: true);
 }
 
-fn read_block(file: borrow fs.File) -> fs.ReadChunk effects(io) {
-    return fs.read_chunk(file: borrow file, limit: 65536);
-}
-
-// A batch ends on LF, except for the final unterminated line. Empty data
-// signals EOF or a skipped binary file. Only the unfinished line carries over.
-result Batch {
-    success {
-        data: bytes,
-        tail: bytes,
-        binary: bool,
-    }
-    failure {
-        error: str,
-    }
-}
-
-// Joining a growing prefix on every read would copy long lines quadratically.
-fn join_parts(parts: [bytes], start: int64, end: int64) -> bytes effects(panic) {
-    if start == end {
-        return "";
-    }
-    if end - start == 1 {
-        return parts[start];
-    }
-    let mid: int64 = start + (end - start) / 2;
-    return join_parts(parts: parts, start: start, end: mid) + join_parts(parts: parts, start: mid, end: end);
-}
-
-fn complete_prefix(data: bytes) -> int64 effects(panic) {
-    if !contains_byte(data, '\n') {
-        return 0;
-    }
-    var end: int64 = int64(len(data));
-    while end > 0 && data[end - 1] != '\n' {
-        end = end - 1;
-    }
-    return end;
-}
-
-fn read_batch(file: borrow fs.File, tail: bytes, skip_binary: bool) -> Batch effects(io, panic) {
-    var parts: [bytes] = [];
-    if len(tail) > 0 {
-        push(parts, tail);
-    }
-    var rest: bytes = "";
-    while true {
-        let chunk: fs.ReadChunk = read_block(borrow file);
-        if !chunk.ok {
-            return new Batch.failure { error: chunk.error };
-        }
-        if chunk.eof {
-            break;
-        }
-        let data: bytes = chunk.data;
-        if skip_binary && contains_byte(data, 0) {
-            return new Batch.success { data: "", tail: "", binary: true };
-        }
-        let end: int64 = complete_prefix(data);
-        if end == 0 {
-            push(parts, data);
-            continue;
-        }
-        push(parts, slice(data, 0, end));
-        if end < len(data) {
-            rest = slice(data, end, len(data));
-        }
-        break;
-    }
-    return new Batch.success {
-        data: join_parts(parts: parts, start: 0, end: int64(len(parts))),
-        tail: rest,
-        binary: false,
-    };
-}
-
 struct Search {
     opts: Options,
     re: regex.Regex,
@@ -247,22 +176,10 @@ fn scan_lines(job: Search, previous: Progress, data: bytes) -> Progress effects(
     let prefix: bytes = job.prefix;
     var count: int64 = previous.count;
     var number: int64 = previous.number;
-    var start: int64 = 0;
+    var start: size = 0;
     while start < len(data) {
-        var end: int64 = find_byte(data, '\n', start);
-        if end < 0 {
-            end = int64(len(data));
-        }
-        var stop: int64 = end;
-        if stop > start && data[stop - 1] == '\r' {
-            stop = stop - 1;
-        }
-        let line: bytes = slice(data, start, stop);
-        var candidate: bytes = line;
-        if opts.insensitive {
-            candidate = lower(line);
-        }
-        if regex.matches(re: re, line: candidate) != opts.invert {
+        let line: lines.Line = lines.next(data: data, start: start);
+        if regex.matches(re: re, line: line.data) != opts.invert {
             count = count + 1;
             if opts.files {
                 break;
@@ -274,12 +191,12 @@ fn scan_lines(job: Search, previous: Progress, data: bytes) -> Progress effects(
                 if opts.numbers {
                     print(text(number) + ":");
                 }
-                print(line);
+                print(line.data);
                 print("\n");
             }
         }
         number = number + 1;
-        start = end + 1;
+        start = line.next;
     }
     return new Progress { count: count, number: number };
 }
@@ -329,7 +246,7 @@ fn probe(file: borrow fs.File) -> Probe effects(io) {
     var first: bytes = "";
     var more: bool = false;
     while true {
-        let chunk: fs.ReadChunk = read_block(borrow file);
+        let chunk: fs.ReadChunk = fs.read_chunk(file: borrow file, limit: BLOCK);
         if !chunk.ok {
             return new Probe.failure { error: chunk.error };
         }
@@ -351,16 +268,21 @@ fn probe(file: borrow fs.File) -> Probe effects(io) {
 fn scan_chunks(job: Search, file: borrow fs.File) -> Outcome effects(io, panic) {
     var tail: bytes = "";
     var progress: Progress = new Progress { count: 0, number: 1 };
+    var stop: byte = 0;
+    if job.opts.text_mode {
+        stop = '\n';
+    }
     while true {
-        let block: Batch = read_batch(file: borrow file, tail: tail, skip_binary: !job.opts.text_mode);
+        let block: lines.Batch = lines.read_batch_until(file: borrow file, tail: tail, limit: BLOCK, stop: stop);
         if !block.ok {
             return failure(path: job.path, message: bytes(block.error));
         }
-        if block.binary {
-            return outcome(matched: false, failed: false);
-        }
-        if len(block.data) == 0 {
+        if block.eof {
             break;
+        }
+        // With -l the next probe starts after the tail already read here.
+        if !job.opts.text_mode && (contains_byte(block.data, 0) || contains_byte(block.tail, 0)) {
+            return outcome(matched: false, failed: false);
         }
         tail = block.tail;
         progress = scan_lines(job: job, previous: progress, data: block.data);
@@ -408,97 +330,45 @@ fn scan_file(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Out
     return found;
 }
 
-// Glob matching for ignore rules. Each row records the prefixes that
-// matched after consuming one more glob token. '*' never crosses '/'.
-fn glob(pattern: bytes, path: bytes) -> bool effects(panic) {
-    if !regex.contains(line: pattern, pattern: "*") && !regex.contains(line: pattern, pattern: "?") {
-        return path == pattern;
-    }
-    var row: [bool] = [true];
-    while len(row) <= len(path) {
-        push(row, false);
-    }
-    var i: int64 = 0;
-    while i < len(pattern) {
-        let c: byte = pattern[i];
-        i = i + 1;
-        if c == '*' {
-            let recursive: bool = i < len(pattern) && pattern[i] == '*';
-            if recursive {
-                i = i + 1;
-            }
-            var j: int64 = 1;
-            if recursive && i < len(pattern) && pattern[i] == '/' {
-                i = i + 1;
-                var prefix: bool = row[0];
-                while j <= len(path) {
-                    prefix = prefix || row[j];
-                    row[j] = row[j] || (prefix && path[j - 1] == '/');
-                    j = j + 1;
-                }
-            } else {
-                while j <= len(path) {
-                    row[j] = row[j] || (row[j - 1] && (recursive || path[j - 1] != '/'));
-                    j = j + 1;
-                }
-            }
-        } else {
-            var j: int64 = int64(len(path));
-            while j > 0 {
-                let b: byte = path[j - 1];
-                row[j] = row[j - 1] && (c == b || (c == '?' && b != '/'));
-                j = j - 1;
-            }
-            row[0] = false;
-        }
-    }
-    return row[int64(len(path))];
-}
-
 struct Rule {
     pattern: bytes,
-    offset: int64,
+    offset: size,
     directories: bool,
     negate: bool,
     relative: bool,
 }
 
-fn add_rules(parent: [Rule], data: bytes, offset: int64) -> [Rule] effects(panic) {
+fn add_rules(parent: [Rule], data: bytes, offset: size) -> [Rule] effects(panic) {
     var rules: [Rule] = parent;
-    var start: int64 = 0;
+    var start: size = 0;
     while start < len(data) {
-        var end: int64 = find_byte(data, '\n', start);
-        if end < 0 {
-            end = int64(len(data));
-        }
-        var i: int64 = start;
-        start = end + 1;
-        if i == end || data[i] == '#' {
+        let line: lines.Line = lines.next(data: data, start: start);
+        start = line.next;
+        let rule: bytes = line.data;
+        if len(rule) == 0 || rule[0] == '#' {
             continue;
         }
-        if data[end - 1] == '\r' {
-            end = end - 1;
-        }
-        let negate: bool = data[i] == '!';
+        var i: size = 0;
+        var end: size = len(rule);
+        let negate: bool = rule[0] == '!';
         if negate {
-            i = i + 1;
+            i = 1;
         }
         if i >= end {
             continue;
         }
-        let anchored: bool = data[i] == '/';
+        let anchored: bool = rule[i] == '/';
         if anchored {
             i = i + 1;
         }
-        let directories: bool = data[end - 1] == '/';
+        let directories: bool = rule[end - 1] == '/';
         if directories {
             end = end - 1;
         }
         if i >= end {
             continue;
         }
-        // A short rule must not keep its entire input block alive.
-        let pattern: bytes = slice(data, i, end) + b"";
+        let pattern: bytes = byteops.copy(slice(rule, i, end));
         push(
             rules,
             new Rule {
@@ -506,7 +376,7 @@ fn add_rules(parent: [Rule], data: bytes, offset: int64) -> [Rule] effects(panic
                 offset: offset,
                 directories: directories,
                 negate: negate,
-                relative: anchored || regex.contains(line: pattern, pattern: "/"),
+                relative: anchored || contains_byte(pattern, '/'),
             }
         );
     }
@@ -522,15 +392,15 @@ result LoadedRules {
     }
 }
 
-fn read_rules(file: borrow fs.File, parent: [Rule], offset: int64) -> LoadedRules effects(io, panic) {
+fn read_rules(file: borrow fs.File, parent: [Rule], offset: size) -> LoadedRules effects(io, panic) {
     var rules: [Rule] = parent;
     var tail: bytes = "";
     while true {
-        let block: Batch = read_batch(file: borrow file, tail: tail, skip_binary: false);
+        let block: lines.Batch = lines.read_batch(file: borrow file, tail: tail, limit: BLOCK);
         if !block.ok {
             return new LoadedRules.failure { error: block.error };
         }
-        if len(block.data) == 0 {
+        if block.eof {
             break;
         }
         tail = block.tail;
@@ -547,9 +417,9 @@ fn ignored(rules: [Rule], path: bytes, name: bytes, directory: bool) -> bool eff
         }
         var target: bytes = name;
         if rule.relative {
-            target = slice(path, rule.offset, int64(len(path)));
+            target = slice(path, rule.offset, len(path));
         }
-        if glob(pattern: rule.pattern, path: target) {
+        if glob.matches(pattern: rule.pattern, path: target) {
             skip = !rule.negate;
         }
     }
@@ -602,7 +472,7 @@ fn walk(
                     result = combine(a: result, b: failure(path: file, message: bytes(input.error)));
                     continue;
                 }
-                let loaded: LoadedRules = read_rules(file: borrow input.file, parent: rules, offset: int64(len(prefix)));
+                let loaded: LoadedRules = read_rules(file: borrow input.file, parent: rules, offset: len(prefix));
                 fs.close(move input.file);
                 if loaded.ok {
                     rules = loaded.rules;

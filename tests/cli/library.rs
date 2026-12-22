@@ -10,6 +10,44 @@ fn sys(p: &Project, args: &[&str]) -> Output {
 }
 
 #[test]
+fn search_library_enforces_public_contracts() {
+    let p = Project::new();
+    for (source, error) in [
+        (
+            r#"import std.byteops;
+fn f()->int64 effects(panic){return byteops.find(data:"a",pattern:"a",start:2);}"#,
+            "precondition of 'std.byteops.find' is false",
+        ),
+        (
+            r#"import std.lines;
+fn f()->lines.Line effects(panic){return lines.next(data:"a",start:1);}"#,
+            "precondition of 'std.lines.next' is false",
+        ),
+        (
+            "import std.regex; fn f(re:regex.Regex)->bytes{return re.literal;}",
+            "private field",
+        ),
+        (
+            "import std.regex; fn f()->regex.Regex{return new regex.Regex{};}",
+            "opaque type",
+        ),
+        (
+            "import std.regex; fn f(re:regex.Inst)->byte{return re.op;}",
+            "private or unknown declaration",
+        ),
+        (
+            r#"import std.regex;
+fn f()->regex.Regex effects(panic){
+    return regex.compile(pattern:"a",fixed:false,insensitive:false).re;
+}"#,
+            "E0301",
+        ),
+    ] {
+        p.check_error(source, error);
+    }
+}
+
+#[test]
 fn nested_modules_constants_and_opaque_records() {
     let p = Project::new();
     fs::create_dir_all(p.0.join("pkg/core")).unwrap();
