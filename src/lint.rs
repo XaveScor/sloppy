@@ -201,8 +201,11 @@ impl Analysis<'_> {
                         self.expr(&mut live, e);
                     }
                 }
-                Match(expr, arms) => {
-                    let mut before = Live::default();
+                Match(expr, arms, fallback) => {
+                    let mut before = fallback
+                        .as_ref()
+                        .map(|b| self.block(b, live.clone(), edges))
+                        .unwrap_or_default();
                     for a in arms {
                         let mut branch = self.block(&a.body, live.clone(), edges);
                         if a.name != "_" {
@@ -210,7 +213,11 @@ impl Analysis<'_> {
                                 &mut branch,
                                 &a.pos,
                                 &a.name,
-                                "match binding",
+                                if fallback.is_some() {
+                                    "if let binding"
+                                } else {
+                                    "match binding"
+                                },
                                 false,
                                 Some(&a.ty),
                             );

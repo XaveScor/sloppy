@@ -12,8 +12,6 @@ pub enum IntKind {
     U16,
     U32,
     U64,
-    Byte,
-    Size,
 }
 
 impl IntKind {
@@ -23,12 +21,10 @@ impl IntKind {
             "int16" => Self::I16,
             "int32" => Self::I32,
             "int64" => Self::I64,
-            "uint8" => Self::U8,
+            "uint8" | "byte" => Self::U8,
             "uint16" => Self::U16,
             "uint32" => Self::U32,
             "uint64" => Self::U64,
-            "byte" => Self::Byte,
-            "size" => Self::Size,
             _ => return None,
         })
     }
@@ -43,8 +39,6 @@ impl IntKind {
             Self::U16 => "uint16",
             Self::U32 => "uint32",
             Self::U64 => "uint64",
-            Self::Byte => "byte",
-            Self::Size => "size",
         }
     }
 
@@ -53,8 +47,8 @@ impl IntKind {
             Self::I8 => "i8",
             Self::I16 => "i16",
             Self::I32 => "i32",
-            Self::I64 | Self::Size => "i64",
-            Self::U8 | Self::Byte => "u8",
+            Self::I64 => "i64",
+            Self::U8 => "u8",
             Self::U16 => "u16",
             Self::U32 => "u32",
             Self::U64 => "u64",
@@ -67,11 +61,10 @@ impl IntKind {
             Self::I16 => (i16::MIN as i128, i16::MAX as i128),
             Self::I32 => (i32::MIN as i128, i32::MAX as i128),
             Self::I64 => (i64::MIN as i128, i64::MAX as i128),
-            Self::U8 | Self::Byte => (0, u8::MAX as i128),
+            Self::U8 => (0, u8::MAX as i128),
             Self::U16 => (0, u16::MAX as i128),
             Self::U32 => (0, u32::MAX as i128),
             Self::U64 => (0, u64::MAX as i128),
-            Self::Size => (0, i64::MAX as i128),
         };
         Interval { lo, hi }
     }

@@ -55,8 +55,16 @@ pub fn builtin(name: &str) -> bool {
 
 impl Type {
     pub const INT64: Self = IntKind::I64.ty();
-    pub const BYTE: Self = IntKind::Byte.ty();
-    pub const SIZE: Self = IntKind::Size.ty();
+    pub const BYTE: Self = IntKind::U8.ty();
+    pub const UINT64: Self = IntKind::U64.ty();
+
+    pub fn bytes() -> Self {
+        Self::List(Box::new(Self::BYTE))
+    }
+
+    pub fn is_bytes(&self) -> bool {
+        matches!(self, Self::List(t) if **t == Self::BYTE)
+    }
 
     pub fn numeric(&self) -> bool {
         matches!(self, Self::Number(..) | Self::Index(..))
@@ -65,13 +73,13 @@ impl Type {
     pub fn base(&self) -> Self {
         match self {
             Self::Number(kind, _) => kind.ty(),
-            Self::Index(..) => Self::SIZE,
+            Self::Index(..) => Self::UINT64,
             _ => self.clone(),
         }
     }
 
     pub fn string(&self) -> bool {
-        matches!(self, Self::Str | Self::Bytes)
+        matches!(self, Self::Str) || self.is_bytes()
     }
 
     pub fn indexable(&self) -> bool {
@@ -111,7 +119,7 @@ impl Type {
             Self::Number(kind, bounds) => Some(bounds.unwrap_or_else(|| kind.bounds())),
             Self::Index(..) => Some(Interval {
                 lo: 0,
-                hi: IntKind::Size.bounds().hi - 1,
+                hi: IntKind::U64.bounds().hi - 1,
             }),
             _ => None,
         }
@@ -120,12 +128,13 @@ impl Type {
     pub fn rust(&self) -> String {
         match self {
             Self::Number(kind, _) => kind.rust().into(),
-            Self::Index(..) => IntKind::Size.rust().into(),
+            Self::Index(..) => IntKind::U64.rust().into(),
             Self::Bool => "bool".into(),
             Self::Void => "()".into(),
             Self::Buffer => "Buffer".into(),
             Self::Borrow(t) => format!("&mut {}", t.rust()),
-            Self::Str | Self::Bytes => "Str".into(),
+            Self::Str => "Str".into(),
+            Self::List(_) if self.is_bytes() => "Str".into(),
             Self::List(item) => format!("Rc<Vec<{}>>", item.rust()),
             Self::Record(n) => rust_id("s", n),
             Self::Param(_) => "_".into(), // Only used while checking a template.
@@ -169,7 +178,7 @@ impl Types {
             records: BTreeMap::new(),
             signatures: BTreeMap::new(),
         };
-        let strings = List(Box::new(Bytes));
+        let strings = List(Box::new(Type::bytes()));
         for name in ["BufferError", "Utf8Error"] {
             types
                 .records
@@ -177,28 +186,28 @@ impl Types {
         }
         for (name, params, result, error) in [
             ("args", vec![], strings, None),
-            ("buffer", vec![Type::SIZE], Buffer, None),
+            ("buffer", vec![Type::UINT64], Buffer, None),
             (
                 "buffer_len",
                 vec![Borrow(Box::new(Buffer))],
-                Type::SIZE,
+                Type::UINT64,
                 None,
             ),
             (
                 "buffer_prefix",
-                vec![Borrow(Box::new(Buffer)), Type::SIZE],
-                Bytes,
+                vec![Borrow(Box::new(Buffer)), Type::UINT64],
+                Type::bytes(),
                 Some("BufferError"),
             ),
             (
                 "buffer_append",
-                vec![Borrow(Box::new(Buffer)), Bytes],
+                vec![Borrow(Box::new(Buffer)), Type::bytes()],
                 Void,
                 None,
             ),
-            ("freeze", vec![Buffer], Bytes, None),
+            ("freeze", vec![Buffer], Type::bytes(), None),
             ("assert", vec![Bool], Void, None),
-            ("utf8", vec![Bytes], Str, Some("Utf8Error")),
+            ("utf8", vec![Type::bytes()], Str, Some("Utf8Error")),
         ] {
             types.signatures.insert(
                 name.into(),
@@ -287,7 +296,31 @@ impl Types {
             }
         }
         types.validate_layouts(program)?;
+        for (pos, name, expected, actual) in &program.callback_checks {
+            // Named sets and reordered declarations describe the same effects.
+            let effects = |proto: &Prototype| -> Result<BTreeSet<String>> {
+                Ok(types
+                    .expand_throws(&proto.throws)?
+                    .into_iter()
+                    .map(|(_, name)| name)
+                    .collect())
+            };
+            if effects(expected)? != effects(actual)? {
+                return Err(pos.issue(
+                    "E0901",
+                    format!("callback '{name}' does not match {expected}, got {actual}"),
+                ));
+            }
+        }
         for (name, callback) in &program.callbacks {
+            for param in &callback.params {
+                types.validate(&param.pos, &param.ty)?;
+            }
+            let throws = types
+                .expand_throws(&callback.throws)?
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect();
             types.signatures.insert(
                 name.clone(),
                 Signature {
@@ -297,7 +330,7 @@ impl Types {
                     ensures: vec![],
                     params: callback.params.iter().map(|p| p.ty.clone()).collect(),
                     result: callback.result.clone(),
-                    throws: vec![],
+                    throws,
                 },
             );
         }
@@ -315,18 +348,11 @@ impl Types {
             if f.name == "main" && !f.throws.is_empty() {
                 return Err(f.pos.issue("E0202", "main must handle all exceptions"));
             }
-            let mut declared = BTreeSet::new();
-            // Preserve source names for inspect, but check calls against the
-            // individual exception structures of the specialized function.
-            for (pos, ty) in std::mem::take(&mut f.throws) {
-                for case in types.exception_cases(&pos, &ty)? {
-                    let name = case.name;
-                    if !declared.insert(name.clone()) {
-                        return Err(pos.issue("E0202", format!("duplicate exception '{name}'")));
-                    }
-                    f.throws.push((pos.clone(), Type::Record(name)));
-                }
-            }
+            f.throws = types
+                .expand_throws(&f.throws)?
+                .into_iter()
+                .map(|(pos, name)| (pos, Type::Record(name)))
+                .collect();
             if f.test {
                 continue;
             }
@@ -391,6 +417,23 @@ impl Types {
         Ok(types)
     }
 
+    // Keep source names for inspect, but check each exception structure
+    // independently for both ordinary functions and static callbacks.
+    fn expand_throws(&self, declared: &[(Pos, Type)]) -> Result<Vec<(Pos, String)>> {
+        let mut names = BTreeSet::new();
+        let mut result = Vec::new();
+        for (pos, ty) in declared {
+            for case in self.exception_cases(pos, ty)? {
+                let name = case.name;
+                if !names.insert(name.clone()) {
+                    return Err(pos.issue("E0202", format!("duplicate exception '{name}'")));
+                }
+                result.push((pos.clone(), name));
+            }
+        }
+        Ok(result)
+    }
+
     pub fn scalar_base(&self, name: &str) -> Option<&Type> {
         let [variant] = self.nominal.get(name)?.as_slice() else {
             return None;
@@ -406,7 +449,8 @@ impl Types {
 
     pub fn aggregate(&self, ty: &Type) -> bool {
         match ty {
-            Type::List(_) => true,
+            // Revalidate every loan after substituting the concrete argument.
+            Type::List(_) | Type::Param(_) => true,
             Type::Record(n) if self.nominal.contains_key(n) => {
                 let variants = &self.nominal[n];
                 variants.len() > 1 || self.aggregate(&variants[0].ty)

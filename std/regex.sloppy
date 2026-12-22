@@ -4,7 +4,7 @@ import std.byteops;
 
 struct Inst {
     op: byte,
-    arg: size,
+    arg: uint64,
 }
 
 pub struct Regex {
@@ -17,7 +17,7 @@ pub struct Regex {
 // One workspace per search worker. It can be reused with different patterns.
 pub struct Scratch {
     private seen: [uint64],
-    private queue: [size],
+    private queue: [uint64],
     private generation: uint64,
 }
 
@@ -32,12 +32,12 @@ pub struct RegexError {
 }
 
 struct Group {
-    start: size,
-    branch: size,
-    tail: size,
+    start: uint64,
+    branch: uint64,
+    tail: uint64,
 }
 
-fn inst(op: byte, arg: size) -> Inst {
+fn inst(op: byte, arg: uint64) -> Inst {
     return new Inst { op: op, arg: arg };
 }
 
@@ -58,10 +58,10 @@ fn category(op: byte, b: byte) -> bool {
 struct Atom {
     op: byte,
     arg: byte,
-    next: size,
+    next: uint64,
 }
 
-fn after_backslash(b: byte, next: size) -> Atom throws RegexError {
+fn after_backslash(b: byte, next: uint64) -> Atom throws RegexError {
     if b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S' || b == 'b' || b == 'B' {
         return new Atom { op: b, arg: 0, next: next };
     }
@@ -82,11 +82,11 @@ fn after_backslash(b: byte, next: size) -> Atom throws RegexError {
 
 struct ByteSet {
     bits: [bool],
-    end: size,
+    end: uint64,
 }
 
 fn set_atom(p: bytes, i: $Index<p>) -> Atom throws RegexError {
-    let next: size = i + 1;
+    let next: uint64 = i + 1;
     if p[i] != '\\' {
         return new Atom { op: '=', arg: p[i], next: next };
     }
@@ -97,7 +97,7 @@ fn set_atom(p: bytes, i: $Index<p>) -> Atom throws RegexError {
 }
 
 fn parse_set(p: bytes, start: $Index<p>, insensitive: bool) -> ByteSet throws RegexError {
-    var i: size = start + 1;
+    var i: uint64 = start + 1;
     var negated: bool = false;
     if i < len(p) && p[i] == '^' {
         negated = true;
@@ -129,8 +129,8 @@ fn parse_set(p: bytes, start: $Index<p>, insensitive: bool) -> ByteSet throws Re
                 last = b.arg;
                 i = b.next;
             }
-            var j: size = size(a.arg);
-            while j <= size(last) {
+            var j: uint64 = uint64(a.arg);
+            while j <= uint64(last) {
                 bits[j] = !negated;
                 if insensitive {
                     bits[ascii.to_lower(byte(j))] = !negated;
@@ -175,9 +175,9 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Regex throws R
     var code: [Inst] = [pass];
     var sets: [[bool]] = [];
     var groups: [Group] = [new Group { start: 0, branch: 0, tail: 0 }];
-    var depth: size = 0;
-    var atom: size = 0;
-    var i: size = 0;
+    var depth: uint64 = 0;
+    var atom: uint64 = 0;
+    var i: uint64 = 0;
     while true {
         if depth >= len(groups) {
             throw new RegexError { message: "unbalanced parentheses" };
@@ -186,12 +186,12 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Regex throws R
         // End of input closes the implicit outer group.
         if i >= len(pattern) || pattern[i] == ')' {
             let group: Group = groups[level];
-            var tail: size = group.tail;
+            var tail: uint64 = group.tail;
             while tail != 0 {
                 if tail >= len(code) {
                     throw new RegexError { message: "invalid alternation target" };
                 }
-                let next: size = code[tail].arg;
+                let next: uint64 = code[tail].arg;
                 code[tail] = inst(op: '>', arg: len(code));
                 tail = next;
             }
@@ -213,9 +213,9 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Regex throws R
         var c: byte = pattern[pos];
         i = pos + 1;
         if c == '(' {
-            let start: size = len(code);
+            let start: uint64 = len(code);
             push(code, pass);
-            let branch: size = len(code);
+            let branch: uint64 = len(code);
             push(code, pass);
             let group: Group = new Group { start: start, branch: branch, tail: 0 };
             depth = level + 1;
@@ -226,8 +226,8 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Regex throws R
             }
             atom = 0;
         } else if c == '|' {
-            let branch: size = groups[level].branch;
-            let tail: size = len(code);
+            let branch: uint64 = groups[level].branch;
+            let tail: uint64 = len(code);
             push(code, inst(op: '>', arg: groups[level].tail));
             if branch >= len(code) {
                 throw new RegexError { message: "invalid alternation target" };
@@ -262,7 +262,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Regex throws R
                     throw new RegexError { message: "trailing backslash" };
                 }
                 let op: Atom = try after_backslash(b: pattern[i], next: i + 1);
-                push(code, inst(op: op.op, arg: size(op.arg)));
+                push(code, inst(op: op.op, arg: uint64(op.arg)));
                 i = op.next;
             } else if c == '.' || c == '^' || c == '$' {
                 push(code, inst(op: c, arg: 0));
@@ -272,7 +272,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Regex throws R
                 if insensitive {
                     c = ascii.to_lower(c);
                 }
-                push(code, inst(op: '=', arg: size(c)));
+                push(code, inst(op: '=', arg: uint64(c)));
             }
         }
     }
@@ -289,7 +289,7 @@ pub fn matches(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
 
 fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
     if ins.op == '=' {
-        return size(b) == ins.arg;
+        return uint64(b) == ins.arg;
     }
     if ins.op == '.' {
         return true;
@@ -299,7 +299,7 @@ fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
             return false;
         }
         let bits: [bool] = sets[ins.arg];
-        return size(b) < len(bits) && bits[b];
+        return uint64(b) < len(bits) && bits[b];
     }
     return category(op: ins.op, b: b);
 }
@@ -316,7 +316,7 @@ fn search(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
     }
     // Reserve distinct marks for every byte and EOF before any early return.
     // Zero means unseen. Only a counter rollover requires clearing old marks.
-    let steps: uint64 = uint64(len(line)) + 1;
+    let steps: uint64 = len(line) + 1;
     if scratch.generation > MAX_GENERATION - steps {
         for k in 0..len(scratch.seen) {
             scratch.seen[k] = 0;
@@ -327,10 +327,10 @@ fn search(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
     scratch.generation = scratch.generation + steps;
     // Reuse queue slots across bytes. The front holds
     // consuming edges for the next byte, the back grows during this step.
-    var count: size = 0;
-    var i: size = 0;
+    var count: uint64 = 0;
+    var i: uint64 = 0;
     while i <= len(line) {
-        let mark: uint64 = first + uint64(i);
+        let mark: uint64 = first + i;
         if count < len(scratch.queue) {
             scratch.queue[count] = 0;
             count = count + 1;
@@ -338,10 +338,10 @@ fn search(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
             push(scratch.queue, 0);
             count = len(scratch.queue);
         }
-        var next: size = 0;
-        var j: size = 0;
+        var next: uint64 = 0;
+        var j: uint64 = 0;
         while j < count && j < len(scratch.queue) {
-            var pc: size = scratch.queue[j];
+            var pc: uint64 = scratch.queue[j];
             j = j + 1;
             // Follow jumps and fall-through edges in place. Only forks
             // need a second queue entry. Mark before following any cycle.

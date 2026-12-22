@@ -367,6 +367,7 @@ impl Parser {
                 Some(Prototype {
                     params,
                     result: p.ty()?,
+                    throws: vec![],
                 })
             } else {
                 None
@@ -429,7 +430,7 @@ impl Parser {
                 .pos()
                 .issue("E0704", "borrow types are only allowed on parameters"));
         } else if self.eat("bytes") {
-            Type::Bytes
+            Type::bytes()
         } else if self.eat("str") {
             Type::Str
         } else if self.eat("bool") {
@@ -538,7 +539,7 @@ impl Parser {
             }
             S::Try(body, self.arms(true)?)
         } else if self.eat("match") {
-            S::Match(self.expr()?, self.arms(false)?)
+            S::Match(self.expr()?, self.arms(false)?, None)
         } else if self.eat("if") {
             let cond = self.expr()?;
             let yes = self.block()?;

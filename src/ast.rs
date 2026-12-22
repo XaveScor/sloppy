@@ -39,7 +39,6 @@ pub enum IndexKind {
 pub enum Type {
     Number(IntKind, Option<Interval>),
     Index(IndexKind, String),
-    Bytes,
     Bool,
     Str,
     Void,
@@ -64,7 +63,6 @@ impl fmt::Display for Type {
             }
             Self::Index(IndexKind::Index, name) => write!(f, "$Index<{name}>"),
             Self::Index(IndexKind::LastIndex, name) => write!(f, "$LastIndex<{name}>"),
-            Self::Bytes => write!(f, "bytes"),
             Self::Bool => write!(f, "bool"),
             Self::Str => write!(f, "str"),
             Self::Void => write!(f, "void"),
@@ -91,6 +89,8 @@ impl fmt::Display for Type {
 pub struct Program {
     // Signatures of static callbacks while checking unspecialized bodies.
     pub callbacks: std::collections::BTreeMap<String, Prototype>,
+    // Compare exception sets once the specialized nominal types are available.
+    pub callback_checks: Vec<(Pos, String, Prototype, Prototype)>,
     pub module: Option<(Pos, String)>,
     pub imports: Vec<(Pos, String)>,
     pub constants: Vec<Constant>,
@@ -128,6 +128,7 @@ pub struct Generic {
 pub struct Prototype {
     pub params: Vec<Binding>,
     pub result: Type,
+    pub throws: Vec<(Pos, Type)>,
 }
 
 impl fmt::Display for Prototype {
@@ -142,7 +143,12 @@ impl fmt::Display for Prototype {
             }
             write!(f, "{}", p.ty)?;
         }
-        write!(f, ") -> {}", self.result)
+        write!(f, ") -> {}", self.result)?;
+        for (i, (_, ty)) in self.throws.iter().enumerate() {
+            f.write_str(if i == 0 { " throws " } else { " | " })?;
+            write!(f, "{ty}")?;
+        }
+        Ok(())
     }
 }
 
@@ -202,7 +208,8 @@ pub struct Arm {
 pub enum Statement {
     Throw(Expr),
     Try(Block, Vec<Arm>),
-    Match(Expr, Vec<Arm>),
+    // Only if let has a fallback, including the implicit empty else.
+    Match(Expr, Vec<Arm>, Option<Block>),
     Bind(bool, String, Type, Expr),
     Assign(Expr, Expr),
     Push(Expr, Expr),

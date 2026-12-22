@@ -238,17 +238,22 @@ impl Exceptions {
 }
 
 // A cycle of forwarding calls alone cannot justify a declaration. Grow
-// the known set from explicit throws and the fallible built-ins.
-pub fn validate(functions: &[(&Function, Exceptions)]) -> Vec<Errors> {
+// the known set from explicit throws, fallible built-ins and the contracts
+// of abstract callbacks. Specializations use the actual callback's body.
+pub fn validate(
+    functions: &[(&Function, Exceptions)],
+    callbacks: &BTreeMap<String, Prototype>,
+) -> Vec<Errors> {
     let mut known = BTreeSet::new();
     loop {
         let before = known.len();
         for (f, exceptions) in functions {
             for (ty, source) in &exceptions.sources {
-                if source
-                    .as_ref()
-                    .is_none_or(|n| crate::types::builtin(n) || known.contains(&(n, ty)))
-                {
+                if source.as_ref().is_none_or(|n| {
+                    crate::types::builtin(n)
+                        || callbacks.contains_key(n)
+                        || known.contains(&(n, ty))
+                }) {
                     known.insert((&f.name, ty));
                 }
             }

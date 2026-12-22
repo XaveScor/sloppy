@@ -17,7 +17,7 @@ test nested_types_and_snapshot_of_a_borrowed_generic_aggregate {
 
 test static_arguments_and_dependent_indices {
     assert(twice<int64, double>(3) == 12);
-    assert(apply<str, size, length>("abc") == 3);
+    assert(apply<str, uint64, length>("abc") == 3);
     let ns: [int64] = list.map<int64, int64, double>([4, 9]);
     let end: $LastIndex<ns> = last_index<int64>(ns);
     assert(at<int64>(xs: ns, i: end) == 18);
@@ -42,7 +42,7 @@ test unused_templates_are_checked_with_distinct_opaque_types {
         src: "fn f<T>(x:T)->bool{return x==x;}",
         message: "operator '==' is not defined for T"
     );
-    check.rejects(src: "fn f<T>(x:T)->size{return x.n;}", message: "no field 'n' on T");
+    check.rejects(src: "fn f<T>(x:T)->uint64{return x.n;}", message: "no field 'n' on T");
     check.rejects(src: "fn f<T,U>(x:T)->U{return x;}", message: "expected U, got T");
     check.rejects(src: "fn f<T>(x:T)->T{return 0;}", message: "expected T, got int64");
     check.rejects(
@@ -106,9 +106,12 @@ test linear_types_loans_and_dependent_indices_cannot_escape_as_type_arguments {
     check.rejects(src: source + "borrow File>}", message: "E0704");
     check.rejects(src: source + "Unknown>}", message: "unknown type argument");
     check.rejects(src: "resource Handle<T>{x:T}", message: "E0901");
-    check.rejects(src: "fn f<T>(x:borrow T)->T{return x;}", message: "E0704");
     check.rejects(
-        src: "fn f<T>()->size{return 1;} fn g()->size{return f<Buffer>();}",
+        src: "fn f<T>(x:borrow T)->T{return x;} fn g(x:borrow [int64])->int64{return f<int64>(borrow x[0]);}",
+        message: "E0704"
+    );
+    check.rejects(
+        src: "fn f<T>()->uint64{return 1;} fn g()->uint64{return f<Buffer>();}",
         message: "E0901"
     );
 }
@@ -119,7 +122,9 @@ test callback_signature_includes_effects_labels_and_exact_types {
         "fn f(x:bool)->bool{return x;}",
         "fn f(x:int64)->bool{return x==0;}",
         "fn f(x:int64(1..10))->int64{return x;}",
-        "fn f(x:int64,y:int64)->int64{return x+y;}"
+        "fn f(x:int64,y:int64)->int64{return x+y;}",
+        "struct E{} fn f(x:int64)->int64 throws E{if x==0{throw new E{};}return x;}",
+        "fn f(x:borrow [int64])->int64{return x[0];}"
     ];
     for definition in mismatches {
         check.rejects(src: source + definition, message: "does not match");
@@ -127,8 +132,6 @@ test callback_signature_includes_effects_labels_and_exact_types {
     let unsupported: [bytes] = [
         "async fn f(x:int64)->int64{return x;}",
         "fn f(x:int64)->int64 requires(x>0){return x;}",
-        "struct E{} fn f(x:int64)->int64 throws E{if x==0{throw new E{};}return x;}",
-        "fn f(x:borrow [int64])->int64{return x[0];}",
         "fn f<V>(x:V)->V{return x;}"
     ];
     for invalid in unsupported {
@@ -136,7 +139,7 @@ test callback_signature_includes_effects_labels_and_exact_types {
     }
     check.rejects(src: source, message: "unknown callback 'f'");
     check.rejects(
-        src: "import std.list; fn lt(x:int64,y:int64)->bool{return x<y;} fn f(xs:[int64])->size{return list.min_index<int64,lt>(xs);}",
+        src: "import std.list; fn lt(x:int64,y:int64)->bool{return x<y;} fn f(xs:[int64])->uint64{return list.min_index<int64,lt>(xs);}",
         message: "does not match"
     );
     check.rejects(
@@ -150,7 +153,7 @@ test callback_signature_includes_effects_labels_and_exact_types {
 }
 
 test same_specialization_can_recur_but_expansion_must_terminate {
-    check.accepts("fn f<T>(x:T,n:size)->T{if n==0{return x;}return f<T>(x:x,n:n-1);}");
+    check.accepts("fn f<T>(x:T,n:uint64)->T{if n==0{return x;}return f<T>(x:x,n:n-1);}");
     check.rejects(src: "fn f<T>(x:T)->void{f<[T]>([x]);}", message: "recursive specialization");
     check.rejects(
         src: "fn a<T>(x:T)->void{b<T>(x);} fn b<U>(x:U)->void{a<[U]>([x]);}",
@@ -303,7 +306,129 @@ test template_diagnostics_use_source_names_and_are_reported_once {
         expected: ["E0102 named arguments required for 'op'"]
     );
     check.rejects(
-        src: "import std.list;fn test_op(x:bytes)->str{return \"s\";}fn f()->[size]{return list.map<bytes,size,test_op>([]);}",
-        message: "does not match fn(bytes) -> size, got fn(x: bytes) -> str"
+        src: "import std.list;fn test_op(x:bytes)->str{return \"s\";}fn f()->[uint64]{return list.map<bytes,uint64,test_op>([]);}",
+        message: "does not match fn([uint8]) -> uint64, got fn(x: [uint8]) -> str"
+    );
+}
+
+test callbacks_preserve_writes_on_normal_and_exceptional_exits {
+    var cursor: Cursor = new Cursor { data: [65, 66, 255], offset: 0 };
+    try {
+        let first: bytes = forward<byte, consume>(borrow cursor);
+        assert(first == "AB" && cursor.offset == 2);
+        let next: bytes = forward<byte, consume>(borrow cursor);
+        panic(next);
+    } catch {
+        (e: Invalid) {
+            assert(e.value == 255 && cursor.offset == 3);
+        }
+        (_: Missing) {
+            panic("wrong exception");
+        }
+    }
+    try {
+        let result_data: bytes = forward<byte, consume>(borrow cursor);
+        panic(result_data);
+    } catch {
+        (_: ReadError) {
+            assert(cursor.offset == 3);
+        }
+    }
+    edit<bytes, append>(borrow cursor.data);
+    assert(consume_last(borrow cursor) == '!');
+    let owned: Buffer = buffer(12);
+    assert(capacity<measure>(borrow owned) == 12);
+    release(move owned);
+}
+
+fn consume_last(cursor: borrow Cursor) -> byte {
+    try {
+        return consume(borrow cursor);
+    } catch {
+        (_: ReadError) {
+            panic("missing final byte");
+        }
+    }
+}
+
+test callback_exception_sets_and_borrow_modes_are_exact {
+    let prefix: bytes = check.source(
+        [
+            "struct A{}struct B{}type E=A|B;",
+            "fn run<op:fn(borrow bytes)->void throws E>(data:borrow bytes)->void throws E{try op(borrow data);}",
+            "fn start(data:borrow bytes)->void throws E{try run<change>(borrow data);}"
+        ]
+    );
+    let wrong: [bytes] = [
+        "fn change(data:bytes)->void throws E{if len(data)==0{throw new A{};}throw new B{};}",
+        "fn change(data:borrow bytes)->void{push(data,0);}",
+        "fn change(data:borrow bytes)->void throws A{push(data,0);throw new A{};}"
+    ];
+    for decl in wrong {
+        check.rejects(src: prefix + decl, message: "does not match");
+    }
+    check.accepts(prefix + "fn change(data:borrow bytes)->void throws B|A{if len(data)==0{throw new A{};}throw new B{};}");
+    check.rejects(
+        src: "struct E{}fn run<op:fn()->void throws E>()->void{op();}",
+        message: "requires try"
+    );
+    check.rejects(
+        src: "struct E{}fn run<op:fn()->void throws E>()->void{try op();}",
+        message: "unhandled exception"
+    );
+    check.rejects(
+        src: "struct E{}fn run<op:fn()->void throws E|E>()->void{}",
+        message: "duplicate exception"
+    );
+    check.rejects(
+        src: "type Bad=str|bool;fn run<op:fn()->void throws Bad>()->void{}",
+        message: "exception must be a struct"
+    );
+    check.rejects(src: "fn run<op:fn(borrow byte)->void>()->void{}", message: "E0704");
+    check.rejects(
+        src: "fn run<op:fn(borrow bytes)->void>(x:borrow bytes)->void{op(x);}",
+        message: "expected an explicit borrow"
+    );
+    check.rejects(
+        src: "fn run<op:fn(borrow bytes)->void>(x:bytes)->void{op(borrow x);}",
+        message: "cannot borrow immutable"
+    );
+    check.rejects(
+        src: "fn run<op:fn(a:borrow bytes,b:borrow bytes)->void>(x:borrow bytes)->void{op(a:borrow x,b:borrow x);}",
+        message: "already borrowed"
+    );
+    check.rejects(
+        src: "struct Hidden{}pub fn run<op:fn()->void throws Hidden>()->void{try{op();}catch{(_:Hidden){return;}}}",
+        message: "private type"
+    );
+}
+
+test callback_effects_work_across_modules_and_appear_in_inspect {
+    check.put(
+        name: "reader.sloppy",
+        src: check.source(
+            [
+                "module reader;pub struct Fault<T>{value:T}",
+                "pub fn read<T,op:fn(data:borrow [T])->T throws Fault<T>>(xs:borrow [T])->T throws Fault<T>{return try op(data:borrow xs);}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import reader;",
+                "fn next(data:borrow bytes)->byte throws reader.Fault<byte>{push(data,42);throw new reader.Fault<uint8>{value:data[0]};}",
+                "fn main()->uint8{var xs:bytes=[];try{return reader.read<byte,next>(borrow xs);}catch{(e:reader.Fault<byte>){assert(xs[0]==e.value);return e.value;}}}"
+            ]
+        )
+    );
+    cli.includes(data: cli.formatted("reader.sloppy"), parts: ["fn(data: borrow [T]) -> T throws Fault<T>>"]);
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy"]),
+        parts: ["\"mode\":\"borrow\"", "\"throws\":[\"reader.Fault<T>\"]"]
+    );
+    assert(
+        cli.invoke(argv: ["run", "app.sloppy"], code: 42, custom_std: false) == ""
     );
 }

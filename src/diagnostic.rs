@@ -109,7 +109,7 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
         ),
         "E0901" => (
             "The generic declaration or specialization is invalid.",
-            &["Supply explicit value types and matching synchronous callbacks without loans, preconditions or exceptions."],
+            &["Supply explicit value types and synchronous callbacks with matching parameter modes, result and exceptions, without preconditions."],
         ),
         _ => return None,
     })

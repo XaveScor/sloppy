@@ -67,6 +67,25 @@ impl Str {
         &bytes[self.start..self.end]
     }
 
+    fn to_vec(&self) -> Vec<u8> {
+        self.bytes().to_vec()
+    }
+
+    // A byte list can share storage with a literal, a slice or a validated str.
+    // Only a full, uniquely held allocation can be modified in place.
+    fn make_mut(&mut self) -> &mut Vec<u8> {
+        if !matches!(&self.data, Bytes::Shared(v) if self.start == 0 && self.end == v.len()) {
+            *self = Self::owned(self.to_vec());
+        }
+        let Bytes::Shared(data) = &mut self.data else { unreachable!() };
+        Rc::make_mut(data)
+    }
+
+    fn push(&mut self, value: u8) {
+        self.make_mut().push(value);
+        self.end += 1;
+    }
+
     fn len(&self) -> usize {
         self.end - self.start
     }
@@ -127,15 +146,15 @@ fn f_args() -> Rc<Vec<Str>> {
 
 struct Buffer(Vec<u8>);
 
-fn f_buffer(length: i64) -> Buffer {
+fn f_buffer(length: u64) -> Buffer {
     Buffer(vec![0; usize::try_from(length).expect("buffer too large")])
 }
 
-fn f_buffer_len(buffer: &mut Buffer) -> i64 {
-    buffer.0.len() as i64
+fn f_buffer_len(buffer: &mut Buffer) -> u64 {
+    buffer.0.len() as u64
 }
 
-fn f_buffer_prefix(buffer: &mut Buffer, length: i64) -> out_buffer_prefix {
+fn f_buffer_prefix(buffer: &mut Buffer, length: u64) -> out_buffer_prefix {
     match usize::try_from(length).ok().and_then(|n| buffer.0.get(..n)) {
         Some(data) => out_buffer_prefix::Done(Str::owned(data.to_vec())),
         None => out_buffer_prefix::err_BufferError(s_BufferError {

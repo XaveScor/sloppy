@@ -2,7 +2,6 @@
 //! The compiler never exposes a pointer as a Sloppy value. Each memory
 //! parameter expands to a pointer and its actual length, for this call only.
 use crate::ast::{Function, Pos, Result, Type};
-use crate::integer::IntKind;
 use crate::types::rust_id;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -37,7 +36,7 @@ pub fn symbol(f: &Function) -> &str {
 }
 
 pub fn validate(f: &Function) -> Result<()> {
-    let scalar = |ty: &Type| matches!(ty, Type::Number(k, None) if *k != IntKind::Size);
+    let scalar = |ty: &Type| matches!(ty, Type::Number(_, None));
     if f.public
         || !f.throws.is_empty()
         || !f.requires.is_empty()
@@ -61,7 +60,7 @@ pub fn validate(f: &Function) -> Result<()> {
                 .issue("E0801", "async C waits cannot take borrowed memory"));
         }
         if !scalar(&p.ty)
-            && p.ty != Type::Bytes
+            && !p.ty.is_bytes()
             && !matches!(&p.ty,Type::Borrow(t) if **t==Type::Buffer)
         {
             return Err(p.pos.issue(
@@ -81,7 +80,7 @@ pub fn emit(f: &Function, code: &mut String) {
     for (i, p) in f.params.iter().enumerate() {
         params.push(format!("a{i}: {}", p.ty.rust()));
         match p.ty {
-            Type::Bytes => {
+            Type::List(_) if p.ty.is_bytes() => {
                 // The guard byte is outside the advertised slice. A caller
                 // using a C string API must also reject embedded zeroes.
                 writeln!(setup, "let b{i}=[a{i}.bytes(), &[0]].concat();").unwrap();

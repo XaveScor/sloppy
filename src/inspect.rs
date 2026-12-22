@@ -66,8 +66,22 @@ fn generics(params: &[Generic], env: &Types) -> String {
                 .callback
                 .as_ref()
                 .map(|proto| {
+                    let effects = if proto.throws.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ",\"throws\":{}",
+                            strings(
+                                &proto
+                                    .throws
+                                    .iter()
+                                    .map(|(_, t)| t.to_string())
+                                    .collect::<Vec<_>>()
+                            )
+                        )
+                    };
                     format!(
-                        ",\"params\":{},\"return\":{}",
+                        ",\"params\":{},\"return\":{}{effects}",
                         fields(&proto.params, env),
                         quote(&proto.result.to_string())
                     )

@@ -247,11 +247,18 @@ impl Expander<'_> {
                 ));
             }
             self.ty(&p.pos, &mut p.ty, env)?;
-            self.value_type(&p.pos, &p.ty)?;
+            // A loan is validated against the specialized resource/aggregate
+            // declaration by Types::collect, like a function parameter.
+            if !matches!(p.ty, Type::Borrow(_)) {
+                self.value_type(&p.pos, &p.ty)?;
+            }
         }
         self.ty(pos, &mut proto.result, env)?;
         if proto.result != Type::Void {
             self.value_type(pos, &proto.result)?;
+        }
+        for (at, ty) in &mut proto.throws {
+            self.ty(at, ty, env)?;
         }
         Ok(proto)
     }
@@ -264,21 +271,16 @@ impl Expander<'_> {
                 .functions
                 .get(name)
                 .ok_or_else(|| pos.issue("E0901", format!("unknown callback '{name}'")))?;
-            if f.test
-                || !f.generics.is_empty()
-                || f.asynchronous
-                || !f.throws.is_empty()
-                || !f.requires.is_empty()
-                || f.params.iter().any(|p| matches!(p.ty, Type::Borrow(_)))
-            {
+            if f.test || !f.generics.is_empty() || f.asynchronous || !f.requires.is_empty() {
                 return Err(pos.issue(
                     "E0901",
-                    format!("'{name}' must be a synchronous, non-generic callback without throws, borrow or requires"),
+                    format!("'{name}' must be a synchronous, non-generic callback without preconditions"),
                 ));
             }
             let proto = Prototype {
                 params: f.params.clone(),
                 result: f.result.clone(),
+                throws: f.throws.clone(),
             };
             self.prototype(pos, proto, &Bindings::default())?
         };
@@ -294,6 +296,11 @@ impl Expander<'_> {
                 "E0901",
                 format!("callback '{name}' does not match {expected}, got {actual}"),
             ));
+        }
+        if !actual.throws.is_empty() || !expected.throws.is_empty() {
+            self.out
+                .callback_checks
+                .push((pos.clone(), name.into(), expected.clone(), actual));
         }
         Ok(())
     }
@@ -432,9 +439,12 @@ impl Expander<'_> {
                     self.block(b, env)?;
                     self.arms(catches, env)?;
                 }
-                Match(expr, arms) => {
+                Match(expr, arms, fallback) => {
                     self.expr(expr, env)?;
                     self.arms(arms, env)?;
+                    if let Some(body) = fallback {
+                        self.block(body, env)?;
+                    }
                 }
                 If(e, yes, no) => {
                     self.expr(e, env)?;

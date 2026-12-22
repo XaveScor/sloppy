@@ -252,13 +252,13 @@ impl Flow<'_> {
                     let Some(state) = after else { return Ok(false) };
                     self.slots = state;
                 }
-                S::Match(expr, arms) => {
+                S::Match(expr, arms, fallback) => {
                     self.expr(expr)?;
                     let before = self.slots.clone();
                     let mut after = None;
-                    for arm in arms {
+                    for branch in arms.iter().map(|a| &a.body).chain(fallback) {
                         self.slots.clone_from(&before);
-                        if self.block(&arm.body, edges)? {
+                        if self.block(branch, edges)? {
                             self.join(&mut after, pos)?;
                         }
                     }

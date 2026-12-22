@@ -29,7 +29,7 @@ fn main()->uint8{ try {
     assert(first.data==b"\x00\xff");
 
     let reopened:fs.File=fs.open_read(bytes(path));
-    let whole:fs.ReadChunk=fs.read_chunk(file: borrow reopened, limit: 9223372036854775807);
+    let whole:fs.ReadChunk=fs.read_chunk(file: borrow reopened, limit: 18446744073709551615);
     fs.close(move reopened);
     assert(!whole.eof && len(whole.data)==7);
     let empty:fs.File=fs.open_read("empty");

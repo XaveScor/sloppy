@@ -32,7 +32,7 @@ fn main()->uint8 {
         io.eprint("err");
         io.eprintln("");
     }
-    let end:io.ReadChunk = io.read_chunk(9223372036854775807);
+    let end:io.ReadChunk = io.read_chunk(18446744073709551615);
     assert(end.eof && end.data == "");
     assert(io.stdin() == "");
     return 0;

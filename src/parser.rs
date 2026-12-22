@@ -51,7 +51,7 @@ fn ty(t: &sM3_ast_Type) -> Type {
     match t {
         V0(p) => match p.m_name.text() {
             "bool" => Type::Bool,
-            "bytes" => Type::Bytes,
+            "bytes" => Type::bytes(),
             "str" => Type::Str,
             "void" => Type::Void,
             "Buffer" => Type::Buffer,
@@ -133,6 +133,13 @@ impl Source {
             .collect()
     }
 
+    fn exceptions(&self, items: &[sM3_ast_Exception]) -> Vec<(Pos, Type)> {
+        items
+            .iter()
+            .map(|e| (self.pos(&e.m_at), named(&e.m_ty)))
+            .collect()
+    }
+
     fn generics(&self, items: &[sM3_ast_Generic]) -> Vec<Generic> {
         items
             .iter()
@@ -144,6 +151,7 @@ impl Source {
                     sM3_ast_Callback::V1(p) => Some(Prototype {
                         params: self.bindings(&p.m_params),
                         result: ty(&p.m_output),
+                        throws: self.exceptions(&p.m_exceptions),
                     }),
                 },
             })
@@ -220,7 +228,7 @@ impl Source {
                 let kind = match &s.m_kind {
                     V0(t) => S::Throw(self.expr(&t.m_value)),
                     V1(t) => S::Try(self.block(&t.m_body), self.arms(&t.m_arms)),
-                    V2(m) => S::Match(self.expr(&m.m_value), self.arms(&m.m_arms)),
+                    V2(m) => S::Match(self.expr(&m.m_value), self.arms(&m.m_arms), None),
                     V3(b) => S::Bind(
                         b.m_mutable,
                         b.m_name.text().into(),
@@ -246,6 +254,11 @@ impl Source {
                     V10(r) => S::Return(self.optional_expr(&r.m_value)),
                     V11(sM3_ast_Break {}) => S::Break,
                     V12(sM3_ast_Continue {}) => S::Continue,
+                    V13(i) => S::Match(
+                        self.expr(&i.m_value),
+                        self.arms(std::slice::from_ref(&i.m_yes)),
+                        Some(self.block(&i.m_no)),
+                    ),
                 };
                 Stmt {
                     pos: self.pos(&s.m_at),
@@ -290,8 +303,9 @@ impl Source {
                 cleanup: r.m_cleanup.optional(),
                 fields: self.bindings(&r.m_fields),
             }));
-        program.functions.extend(unit.m_functions.iter().map(|f| {
-            Function {
+        program
+            .functions
+            .extend(unit.m_functions.iter().map(|f| Function {
                 pos: self.pos(&f.m_at),
                 public: f.m_public,
                 name: f.m_name.text().into(),
@@ -301,16 +315,11 @@ impl Source {
                 test: f.m_testing,
                 params: self.bindings(&f.m_params),
                 result: ty(&f.m_output),
-                throws: f
-                    .m_exceptions
-                    .iter()
-                    .map(|e| (self.pos(&e.m_at), named(&e.m_ty)))
-                    .collect(),
+                throws: self.exceptions(&f.m_exceptions),
                 requires: f.m_pre.iter().map(|e| self.expr(e)).collect(),
                 ensures: f.m_post.iter().map(|e| self.expr(e)).collect(),
                 body: self.block(&f.m_body),
-            }
-        }));
+            }));
     }
 }
 

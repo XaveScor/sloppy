@@ -217,7 +217,7 @@ impl Checker<'_> {
     fn index_value(&mut self, env: &Env, expr: &Expr) -> Result<(String, Bound)> {
         let v = self.integer_value(env, expr)?;
         let range = v.bounds();
-        if range.hi < 0 || range.lo > i64::MAX as i128 {
+        if range.hi < 0 {
             return Err(expr.pos.issue("E0101", "index out of bounds"));
         }
         let code = format!(
@@ -231,7 +231,7 @@ impl Checker<'_> {
     fn length_bound(&self, key: Option<Key>) -> Bound {
         let range = key
             .as_ref()
-            .map_or_else(|| IntKind::Size.bounds(), |k| self.facts.bounds(k));
+            .map_or_else(|| IntKind::U64.bounds(), |k| self.facts.bounds(k));
         Bound {
             key,
             range,
@@ -356,8 +356,8 @@ impl Checker<'_> {
             E::Bool(b) => Value::new(b.to_string(), Bool),
             E::Str(s) | E::Bytes(s) => Value::new(
                 format!("Str::literal(&{s:?})"),
-                if matches!(expr.kind, E::Bytes(_)) || expected == Some(&Bytes) {
-                    Bytes
+                if matches!(expr.kind, E::Bytes(_)) || expected.is_some_and(Type::is_bytes) {
+                    Type::bytes()
                 } else {
                     Str
                 },
@@ -388,7 +388,11 @@ impl Checker<'_> {
                 let Some(List(item)) = expected else {
                     return Err(pos.error("list literal requires an explicit list type"));
                 };
-                let mut code = String::from("Rc::new(vec![");
+                let mut code = String::from(if **item == Type::BYTE {
+                    "Str::owned(vec!["
+                } else {
+                    "Rc::new(vec!["
+                });
                 for expr in items {
                     let value = self.typed(env, expr, item)?;
                     write!(code, "{},", value.code).unwrap();
@@ -455,7 +459,7 @@ impl Checker<'_> {
                 let i = self.index(env, pos, base, idx)?;
                 let error = pos.site("index out of bounds");
                 match v.ty {
-                    Str | Bytes => Value::new(
+                    ref t if t.string() => Value::new(
                         format!("({}).bytes().get({i}).copied().expect({error:?})", v.code),
                         Type::BYTE,
                     ),
@@ -472,7 +476,7 @@ impl Checker<'_> {
             }
             E::Unary(op, arg) if op == "~" => {
                 let v = self.expr(env, arg, expected)?;
-                if !v.ty.numeric() || v.ty.base() == Type::SIZE {
+                if !v.ty.numeric() || matches!(v.ty, Index(..)) {
                     return Err(pos.error("bitwise complement requires a fixed-width integer"));
                 }
                 Value::new(format!("(!({}))", v.code), v.ty.base())
@@ -525,15 +529,7 @@ impl Checker<'_> {
                     } else {
                         self.expr(env, rhs, Some(&a.ty))?
                     };
-                    // Signed offsets and lengths share the same exact representation.
-                    if arith
-                        || !matches!(
-                            (a.ty.base(), b.ty.base()),
-                            (Type::INT64, Type::SIZE) | (Type::SIZE, Type::INT64)
-                        )
-                    {
-                        b.expect_base(&rhs.pos, &a.ty)?;
-                    }
+                    b.expect_base(&rhs.pos, &a.ty)?;
                     (a, b)
                 };
                 match op.as_str() {
@@ -541,7 +537,7 @@ impl Checker<'_> {
                         Value::new(format!("concat({}, {})", a.code, b.code), a.ty)
                     }
                     _ if bitwise => {
-                        if !a.ty.numeric() || a.ty.base() == Type::SIZE {
+                        if !a.ty.numeric() || matches!(a.ty, Index(..)) {
                             return Err(
                                 pos.error("bitwise operations require fixed-width integers")
                             );
@@ -656,9 +652,6 @@ impl Checker<'_> {
             "integer overflow"
         };
         let mut code = format!("({}).{method}({})", a.code, b.code);
-        if kind == IntKind::Size && op == "-" {
-            code.push_str(".filter(|&n| n >= 0)");
-        }
         write!(code, ".expect({:?})", pos.site(error)).unwrap();
         Ok(Value {
             code,
@@ -766,7 +759,7 @@ impl Checker<'_> {
             });
         }
         let conversion = match name {
-            "bytes" => Some(Bytes),
+            "bytes" => Some(Type::bytes()),
             "str" => Some(Str),
             "bool" => Some(Bool),
             _ => IntKind::parse(name).map(IntKind::ty),
@@ -774,7 +767,11 @@ impl Checker<'_> {
         if let Some(target) = conversion {
             arity(1)?;
             let e = &args[0].value;
-            let mut v = self.expr(env, e, target.numeric().then_some(&target))?;
+            let mut v = self.expr(
+                env,
+                e,
+                (target.numeric() || target.is_bytes()).then_some(&target),
+            )?;
             if let Record(n) = &v.ty {
                 if let Some(base) = self.types.scalar_base(n) {
                     if base.base() == target {
@@ -791,7 +788,7 @@ impl Checker<'_> {
                 if v.ty.base() != target {
                     v.code = format!("(({}) as {})", v.code, target.rust());
                 }
-            } else if !(v.ty == Str && target == Bytes) {
+            } else if !(target.is_bytes() && v.ty.string()) {
                 return Err(pos.error(format!("invalid conversion from {} to {target}", v.ty)));
             }
             v.ty = target;
@@ -810,8 +807,8 @@ impl Checker<'_> {
             let v = self.expr(env, base, None)?;
             if name == "len" && v.ty.indexable() {
                 return Ok(Value::new(
-                    format!("(({}).len() as i64)", v.code),
-                    Type::SIZE,
+                    format!("(({}).len() as u64)", v.code),
+                    Type::UINT64,
                 ));
             }
             if !v.ty.string() {
@@ -832,7 +829,10 @@ impl Checker<'_> {
                     let (b, hi) = self.index_value(env, end)?;
                     self.require_bound(pos, &lo, "<=", &hi)?;
                     self.require_bound(pos, &hi, "<=", &self.length_bound(length(base)))?;
-                    Value::new(format!("f_slice({}, {a}, {b}, {site:?})", v.code), Bytes)
+                    Value::new(
+                        format!("f_slice({}, {a}, {b}, {site:?})", v.code),
+                        Type::bytes(),
+                    )
                 }
                 "find_byte" | "contains_byte" => {
                     let byte = self.typed(env, &args[1].value, &Type::BYTE)?.code;
@@ -1054,8 +1054,13 @@ impl Checker<'_> {
                     };
                     let i = self.index(env, &e.pos, base, index)?;
                     write!(setup, "let idx_{k} = {i};").unwrap();
+                    let make_mut = if *item == Type::BYTE {
+                        "Str::make_mut"
+                    } else {
+                        "Rc::make_mut"
+                    };
                     target = format!(
-                        "Rc::make_mut({target}).get_mut(idx_{k}).expect({:?})",
+                        "{make_mut}({target}).get_mut(idx_{k}).expect({:?})",
                         e.pos.site("index out of bounds")
                     );
                     ty = *item;
@@ -1102,7 +1107,9 @@ impl Checker<'_> {
         {
             self.facts.bind(name, &ty, rhs);
         }
-        let update = if push {
+        let update = if push && ty == Type::BYTE {
+            format!("Str::push({target}, val);")
+        } else if push {
             format!("Rc::make_mut({target}).push(val);")
         } else {
             format!("*({target}) = val;")
@@ -1180,13 +1187,17 @@ impl Checker<'_> {
             self.facts.forget(&arm.name);
         }
         if continues {
-            if let Some(join) = after {
-                join.intersect(&self.facts);
-            } else {
-                *after = Some(self.facts.clone());
-            }
+            self.join_facts(after);
         }
         Ok((body, continues))
+    }
+
+    fn join_facts(&self, after: &mut Option<Facts>) {
+        if let Some(join) = after {
+            join.intersect(&self.facts);
+        } else {
+            *after = Some(self.facts.clone());
+        }
     }
 
     fn block(&mut self, env: &mut Env, block: &Block, depth: usize) -> Result<(String, bool)> {
@@ -1256,14 +1267,22 @@ impl Checker<'_> {
                     writeln!(code, "{jump};").unwrap();
                     falls = false;
                 }
-                S::Match(expr, arms) => {
+                S::Match(expr, arms, fallback) => {
                     let value = self.expr(env, expr, None)?;
                     let variants = match &value.ty {
                         Type::Record(name) => self.types.nominal.get(name),
                         _ => None,
                     }
                     .ok_or_else(|| {
-                        pos.error(format!("match requires a nominal type, got '{}'", value.ty))
+                        let syntax = if fallback.is_some() {
+                            "if let"
+                        } else {
+                            "match"
+                        };
+                        pos.error(format!(
+                            "{syntax} requires a nominal type, got '{}'",
+                            value.ty
+                        ))
                     })?;
                     let mut seen = BTreeSet::new();
                     let initial = self.facts.clone();
@@ -1300,13 +1319,20 @@ impl Checker<'_> {
                         )
                         .unwrap();
                     }
-                    let missing = variants
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| !seen.contains(i))
-                        .map(|(_, v)| v.ty.to_string())
-                        .collect::<Vec<_>>();
-                    if !missing.is_empty() {
+                    if let Some(other) = fallback {
+                        self.facts = initial;
+                        let (body, continues) = self.block(env, other, depth)?;
+                        if continues {
+                            self.join_facts(&mut after);
+                        }
+                        writeln!(code, "_ => {body},").unwrap();
+                    } else if seen.len() != variants.len() {
+                        let missing = variants
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !seen.contains(i))
+                            .map(|(_, v)| v.ty.to_string())
+                            .collect::<Vec<_>>();
                         return Err(pos.error(format!(
                             "non-exhaustive match on '{}', missing {}",
                             value.ty,
@@ -1414,6 +1440,10 @@ impl Checker<'_> {
                                 exits_early(body) || catches.iter().any(|c| exits_early(&c.body))
                             }
                             S::If(_, yes, no) => exits_early(yes) || exits_early(no),
+                            S::Match(_, arms, fallback) => {
+                                arms.iter().any(|a| exits_early(&a.body))
+                                    || fallback.as_ref().is_some_and(exits_early)
+                            }
                             _ => false, // A nested loop owns its own breaks.
                         })
                     }
@@ -1486,22 +1516,22 @@ impl Checker<'_> {
                     } else {
                         let list = self.expr(env, start, None)?;
                         let (ty, iter) = match list.ty {
-                            Type::List(t) => (*t, format!("({}).iter().cloned()", list.code)),
-                            Type::Bytes | Type::Str => (
+                            ref t if t.string() => (
                                 Type::BYTE,
                                 format!("({}).bytes().iter().copied()", list.code),
                             ),
+                            Type::List(t) => (*t, format!("({}).iter().cloned()", list.code)),
                             _ => return Err(pos.error("for requires a list, bytes, str or range")),
                         };
                         inner.declare(item, &ty);
                         define(env, pos, item, ty, false)?;
                         if let Some(i) = index {
-                            define(env, pos, i, Type::SIZE, false)?;
-                            inner.declare(i, &Type::SIZE);
+                            define(env, pos, i, Type::UINT64, false)?;
+                            inner.declare(i, &Type::UINT64);
                             if let Some(hi) = length(start) {
                                 inner.add(Key::Path(i.clone()), "<", hi);
                             }
-                            format!("(v_{i}, v_{item}) in (0i64..).zip({iter})")
+                            format!("(v_{i}, v_{item}) in (0u64..).zip({iter})")
                         } else {
                             format!("v_{item} in {iter}")
                         }
@@ -1764,7 +1794,7 @@ fn check_instances(program: &mut Program, executable: bool) -> Result<(String, T
         valid.push((f, checker.exceptions));
     }
     if errors.is_empty() {
-        errors.extend(exceptions::validate(&valid));
+        errors.extend(exceptions::validate(&valid, &program.callbacks));
     }
     for (f, exceptions) in valid {
         if let Err(e) = crate::ownership::check(f, &types, &exceptions.routes) {

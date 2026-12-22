@@ -401,6 +401,7 @@ fn wrap<T>(x: T) -> Box<T> { return new Box<T> { value: x }; }
 fn unused<T>(x: T) -> T { return x; }
 fn one(x: str) -> str { return wrap<str>(wrap<str>(x).value).value; }
 fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }
+fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
 "#,
             false,
         )
@@ -408,7 +409,7 @@ fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }
         let program = modules::resolve(program, Path::new("specialize.sloppy")).unwrap();
         let code = check::compile(&program, false).unwrap();
         // str and bytes share storage but have distinct Sloppy identities.
-        for ty in ["str", "bytes"] {
+        for ty in ["str", "[uint8]"] {
             let function = crate::types::rust_id("f", &format!("wrap<{ty}>"));
             let record = crate::types::rust_id("s", &format!("Box<{ty}>"));
             assert_eq!(code.matches(&format!("fn {function}(")).count(), 1);
@@ -430,7 +431,6 @@ fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }
             ("uint32", "u32"),
             ("uint64", "u64"),
             ("byte", "u8"),
-            ("size", "i64"),
         ] {
             let crate::integer::Interval { lo, hi } =
                 crate::integer::IntKind::parse(name).unwrap().bounds();
@@ -444,7 +444,12 @@ fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }
             let code = check::compile(&program, false).unwrap();
             assert!(code.contains(&format!("m_field: {rust},")));
             assert!(code.contains(&format!("fn f_identity(v_n: {rust},) -> {rust}")));
-            assert!(code.contains(&format!("fn f_limits() -> Rc<Vec<{rust}>>")));
+            let list = if rust == "u8" {
+                "Str".into()
+            } else {
+                format!("Rc<Vec<{rust}>>")
+            };
+            assert!(code.contains(&format!("fn f_limits() -> {list}")));
         }
     }
 

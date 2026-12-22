@@ -272,6 +272,9 @@ impl Scope<'_> {
                     self.ty(&b.pos, &mut b.ty, public)?;
                 }
                 self.ty(&param.pos, &mut callback.result, public)?;
+                for (pos, ty) in &mut callback.throws {
+                    self.ty(pos, ty, public)?;
+                }
             }
         }
         Ok(())
@@ -420,9 +423,12 @@ impl Scope<'_> {
                     self.block(body)?;
                     self.arms(arms)?;
                 }
-                Match(expr, arms) => {
+                Match(expr, arms, fallback) => {
                     self.expr(expr)?;
                     self.arms(arms)?;
+                    if let Some(body) = fallback {
+                        self.block(body)?;
+                    }
                 }
                 If(e, yes, no) => {
                     self.expr(e)?;

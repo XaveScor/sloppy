@@ -130,8 +130,11 @@ pub fn writes(block: &Block, visit: &mut impl FnMut(&Expr)) {
                     writes(&c.body, visit);
                 }
             }
-            S::Match(expr, arms) => {
+            S::Match(expr, arms, fallback) => {
                 borrows(expr, visit);
+                if let Some(body) = fallback {
+                    writes(body, visit);
+                }
                 for arm in arms {
                     writes(&arm.body, visit);
                 }
@@ -380,7 +383,7 @@ impl Facts {
             return Interval::point(*n);
         }
         let (mut lo, mut hi) = match k {
-            Len(_) => (0, i64::MAX as i128),
+            Len(_) => (0, u64::MAX as i128),
             Offset(base, delta) => {
                 let Interval { lo: l, hi: h } = self.bounds(base);
                 (l.saturating_add(*delta), h.saturating_add(*delta))

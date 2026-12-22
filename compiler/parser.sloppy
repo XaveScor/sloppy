@@ -27,12 +27,12 @@ struct Part {
 
 struct Span {
     start: lexer.Cursor,
-    end: size,
+    end: uint64,
 }
 
 struct Parser {
     items: [Part],
-    index: size,
+    index: uint64,
     formatting: bool,
     angles: [lexer.Cursor],
 }
@@ -150,7 +150,7 @@ fn maximum(word: bytes) -> uint64 {
     if word == "int32" {
         return 2147483647;
     }
-    if word == "int64" || word == "size" {
+    if word == "int64" {
         return 9223372036854775807;
     }
     if word == "byte" || word == "uint8" {
@@ -368,16 +368,35 @@ fn ty(p: borrow Parser) -> ast.Type throws ParseError {
     return ast.Type(try named(borrow p));
 }
 
-fn binding(p: borrow Parser, parameter: bool) -> ast.Binding throws ParseError {
-    let pos: lexer.Cursor = peek(p).at;
-    let id: bytes = try name(borrow p);
-    try expect(p: borrow p, word: ":");
+fn parameter_type(p: borrow Parser, parameter: bool) -> ast.Type throws ParseError {
     let borrowed: bool = parameter && eat(p: borrow p, word: "borrow");
     var item: ast.Type = try ty(borrow p);
     if borrowed {
         item = ast.Type(new ast.Loan { target: item });
     }
+    return item;
+}
+
+fn binding(p: borrow Parser, parameter: bool) -> ast.Binding throws ParseError {
+    let pos: lexer.Cursor = peek(p).at;
+    let id: bytes = try name(borrow p);
+    try expect(p: borrow p, word: ":");
+    let item: ast.Type = try parameter_type(p: borrow p, parameter: parameter);
     return new ast.Binding { at: pos, name: id, ty: item, hidden: false };
+}
+
+fn exception_list(p: borrow Parser) -> [ast.Exception] throws ParseError {
+    var exceptions: [ast.Exception] = [];
+    if eat(p: borrow p, word: "throws") {
+        while true {
+            let start: lexer.Cursor = peek(p).at;
+            push(exceptions, new ast.Exception { at: start, ty: try named(borrow p) });
+            if !eat(p: borrow p, word: "|") {
+                break;
+            }
+        }
+    }
+    return exceptions;
 }
 
 fn prototype(p: borrow Parser, pos: lexer.Cursor) -> ast.Prototype throws ParseError {
@@ -386,12 +405,17 @@ fn prototype(p: borrow Parser, pos: lexer.Cursor) -> ast.Prototype throws ParseE
     var params: [ast.Binding] = [];
     while !eat(p: borrow p, word: ")") {
         if next_is(p: p, word: ":") {
-            push(params, try binding(p: borrow p, parameter: false));
+            push(params, try binding(p: borrow p, parameter: true));
         } else {
             let start: lexer.Cursor = peek(p).at;
             push(
                 params,
-                new ast.Binding { at: start, name: "", ty: try ty(borrow p), hidden: false }
+                new ast.Binding {
+                    at: start,
+                    name: "",
+                    ty: try parameter_type(p: borrow p, parameter: true),
+                    hidden: false,
+                }
             );
         }
         try separator(p: borrow p, end: ")");
@@ -408,7 +432,12 @@ fn prototype(p: borrow Parser, pos: lexer.Cursor) -> ast.Prototype throws ParseE
         }
     }
     try expect(p: borrow p, word: "->");
-    return new ast.Prototype { params: params, output: try ty(borrow p) };
+    let output: ast.Type = try ty(borrow p);
+    return new ast.Prototype {
+        params: params,
+        output: output,
+        exceptions: try exception_list(borrow p),
+    };
 }
 
 fn generics(p: borrow Parser, functions: bool) -> [ast.Generic] throws ParseError {
@@ -556,7 +585,7 @@ fn call(p: borrow Parser, id: bytes, propagate: bool, awaited: bool) -> ast.Expr
 // Escapes can produce invalid UTF-8 even in a well-formed source file.
 // The lexer keeps decoded literals as byte lists, including arbitrary bytes.
 fn valid_string(data: [byte]) -> bool {
-    var remaining: size = 0;
+    var remaining: uint64 = 0;
     var low: byte = 128;
     var high: byte = 191;
     for b in data {
@@ -815,6 +844,18 @@ fn simple(p: borrow Parser) -> ast.Statement throws ParseError {
     return ast.Statement(new ast.Invoke { value: value });
 }
 
+fn else_block(p: borrow Parser) -> [ast.Stmt] throws ParseError {
+    var no: [ast.Stmt] = [];
+    if eat(p: borrow p, word: "else") {
+        if at(p: p, word: "if") {
+            push(no, try statement(borrow p));
+        } else {
+            no = try block(borrow p);
+        }
+    }
+    return no;
+}
+
 fn statement_kind(p: borrow Parser, pos: lexer.Cursor) -> ast.Statement throws ParseError {
     if at(p: p, word: "try") && next_is(p: p, word: "{") {
         advance(borrow p);
@@ -831,16 +872,21 @@ fn statement_kind(p: borrow Parser, pos: lexer.Cursor) -> ast.Statement throws P
         );
     }
     if eat(p: borrow p, word: "if") {
+        if eat(p: borrow p, word: "let") {
+            let b: ast.Binding = try binding(p: borrow p, parameter: false);
+            try expect(p: borrow p, word: "=");
+            let value: ast.Expr = try expr(borrow p);
+            let yes: ast.Arm = new ast.Arm {
+                at: b.at,
+                name: b.name,
+                ty: b.ty,
+                body: try block(borrow p),
+            };
+            return ast.Statement(new ast.IfLet { value: value, yes: yes, no: try else_block(borrow p) });
+        }
         let condition: ast.Expr = try expr(borrow p);
         let yes: [ast.Stmt] = try block(borrow p);
-        var no: [ast.Stmt] = [];
-        if eat(p: borrow p, word: "else") {
-            if at(p: p, word: "if") {
-                push(no, try statement(borrow p));
-            } else {
-                no = try block(borrow p);
-            }
-        }
+        let no: [ast.Stmt] = try else_block(borrow p);
         return ast.Statement(new ast.If { condition: condition, yes: yes, no: no });
     }
     if eat(p: borrow p, word: "while") {
@@ -1022,16 +1068,7 @@ fn function(p: borrow Parser, pos: lexer.Cursor, public: bool, tests: bool) -> a
         try expect(p: borrow p, word: "->");
         output = try ty(borrow p);
     }
-    var exceptions: [ast.Exception] = [];
-    if eat(p: borrow p, word: "throws") {
-        while true {
-            let start: lexer.Cursor = peek(p).at;
-            push(exceptions, new ast.Exception { at: start, ty: try named(borrow p) });
-            if !eat(p: borrow p, word: "|") {
-                break;
-            }
-        }
-    }
+    let exceptions: [ast.Exception] = try exception_list(borrow p);
     var pre: [ast.Expr] = [];
     var post: [ast.Expr] = [];
     while !testing && (at(p: p, word: "requires") || at(p: p, word: "ensures")) {
