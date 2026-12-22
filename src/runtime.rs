@@ -1,5 +1,5 @@
 // Embedded into the translation unit. No separate runtime or Cargo build is needed.
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::rc::Rc;
 
 fn install_panic_reporter() {
@@ -132,34 +132,6 @@ fn f_args() -> Rc<Vec<Str>> {
     Rc::new(std::env::args_os().skip(1).map(from_os).collect())
 }
 
-fn f_print(s: Str, site: &str) {
-    io::stdout()
-        .lock()
-        .write_all(s.bytes())
-        .unwrap_or_else(|e| panic!("{site}: stdout: {e}"));
-}
-fn f_eprint(s: Str, site: &str) {
-    io::stderr()
-        .lock()
-        .write_all(s.bytes())
-        .unwrap_or_else(|e| panic!("{site}: stderr: {e}"));
-}
-
-fn read_result(result: io::Result<Vec<u8>>) -> s_Input {
-    match result {
-        Ok(bytes) => s_Input {
-            m_ok: true,
-            m_data: Some(Str::owned(bytes)),
-            m_error: None,
-        },
-        Err(e) => s_Input {
-            m_ok: false,
-            m_data: None,
-            m_error: Some(Str::owned(e.to_string().into_bytes())),
-        },
-    }
-}
-
 struct Buffer(Vec<u8>);
 
 fn f_buffer(length: i64) -> Buffer {
@@ -190,24 +162,4 @@ fn f_buffer_append(buffer: &mut Buffer, data: Str) {
 
 fn f_freeze(buffer: Buffer) -> Str {
     Str::owned(buffer.0)
-}
-
-fn f_stdin() -> s_Input {
-    let mut data = Vec::new();
-    read_result(io::stdin().lock().read_to_end(&mut data).map(|_| data))
-}
-
-fn f_piped() -> bool {
-    #[cfg(unix)]
-    {
-        // A non-terminal such as /dev/null is not a redirected input stream.
-        use std::os::unix::fs::FileTypeExt;
-        std::fs::metadata("/dev/stdin")
-            .is_ok_and(|m| m.is_file() || m.file_type().is_fifo() || m.file_type().is_socket())
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::IsTerminal;
-        !io::stdin().is_terminal()
-    }
 }

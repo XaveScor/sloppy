@@ -140,6 +140,33 @@ fn file_types_and_operations_require_an_import() {
 }
 
 #[test]
+fn standard_streams_require_an_import_and_checked_results() {
+    accepts("struct Input{} fn stdin()->void{} fn piped()->void{} fn print()->void{} fn eprint()->void{}");
+    rejects("fn f(x:Input)->void{}", "unknown type");
+    for call in ["stdin()", "piped()", r#"print("x")"#, r#"eprint("x")"#] {
+        rejects(&format!("fn f()->void{{{call};}}"), "unknown function");
+    }
+    for (body, message) in [
+        ("fn f()->void{io.sl_piped();}", "private or unknown"),
+        ("fn f(s:str)->void{io.print(s);}", "expected bytes"),
+        (
+            "fn f()->bool{return io.read_chunk(1).eof;}",
+            "unchecked result field",
+        ),
+        (
+            r#"fn f()->void{let out:io.Write=io.stdout("x");}"#,
+            "unchecked result",
+        ),
+        (
+            r#"fn f()->str{return io.stderr("x").error;}"#,
+            "unchecked result field",
+        ),
+    ] {
+        rejects(&format!("import std.io; {body}"), message);
+    }
+}
+
+#[test]
 fn custom_effect_declarations_are_checked() {
     rejects("fn f()->void effects(log){}", "unknown effect");
     rejects("effect log; effect log;", "duplicate effect");

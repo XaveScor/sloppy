@@ -54,7 +54,7 @@ fn stream_with_multiple_files_short_final_chunk_and_io_errors() {
     fs::write(p.0.join("exact"), &data[..8192]).unwrap();
     p.put(
         "app.sloppy",
-        r#"import std.fs;
+        r#"import std.fs; import std.io;
 fn main()->uint8 effects(io,panic) {
     let paths:[bytes]=["missing","blob","exact","bad\0path"];
     for path in paths {
@@ -72,7 +72,7 @@ fn main()->uint8 effects(io,panic) {
                 break;
             }
             assert(len(part.data)>0 && len(part.data)<=4096);
-            print(part.data);
+            io.print(part.data);
         }
         fs.close(move f);
     }

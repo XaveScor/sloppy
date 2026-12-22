@@ -713,14 +713,7 @@ impl Checker<'_> {
         }
         if matches!(
             name,
-            "len"
-                | "lower"
-                | "slice"
-                | "find_byte"
-                | "contains_byte"
-                | "print"
-                | "eprint"
-                | "panic"
+            "len" | "lower" | "slice" | "find_byte" | "contains_byte" | "panic"
         ) {
             arity(match name {
                 "slice" | "find_byte" => 3,
@@ -739,11 +732,6 @@ impl Checker<'_> {
                 return Err(pos.error(format!("'{name}' requires str or bytes")));
             }
             return Ok(match name {
-                "print" | "eprint" => {
-                    self.effect(pos, "io");
-                    self.effect(pos, "panic");
-                    Value::new(format!("f_{name}({}, {site:?})", v.code), Void)
-                }
                 "panic" => {
                     self.effect(pos, "panic");
                     Value::new(format!("panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",v.code),Void)

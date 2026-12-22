@@ -27,8 +27,6 @@ pub fn builtin(name: &str) -> bool {
                 | "find_byte"
                 | "contains_byte"
                 | "args"
-                | "print"
-                | "eprint"
                 | "Buffer"
                 | "BufferPart"
                 | "buffer"
@@ -37,15 +35,12 @@ pub fn builtin(name: &str) -> bool {
                 | "buffer_append"
                 | "freeze"
                 | "release"
-                | "stdin"
-                | "piped"
                 | "assert"
                 | "panic"
                 | "utf8"
                 | "str"
                 | "bytes"
                 | "bool"
-                | "Input"
                 | "Decode"
         )
 }
@@ -117,17 +112,12 @@ impl Types {
             resources: BTreeMap::new(),
             private: BTreeMap::new(),
             nominal: BTreeMap::new(),
-            results: BTreeMap::from([
-                ("Input".into(), 1),
-                ("BufferPart".into(), 1),
-                ("Decode".into(), 1),
-            ]),
+            results: BTreeMap::from([("BufferPart".into(), 1), ("Decode".into(), 1)]),
             records: BTreeMap::new(),
             signatures: BTreeMap::new(),
         };
         let strings = List(Box::new(Bytes));
         for (name, fields) in [
-            ("Input", vec![("ok", Bool), ("data", Bytes), ("error", Str)]),
             (
                 "BufferPart",
                 vec![("ok", Bool), ("data", Bytes), ("error", Str)],
@@ -161,8 +151,6 @@ impl Types {
                 vec![],
             ),
             ("freeze", vec![Buffer], Bytes, vec![]),
-            ("stdin", vec![], Record("Input".into()), vec!["io"]),
-            ("piped", vec![], Bool, vec!["io"]),
             ("assert", vec![Bool], Void, vec!["panic"]),
             ("utf8", vec![Bytes], Record("Decode".into()), vec![]),
         ] {

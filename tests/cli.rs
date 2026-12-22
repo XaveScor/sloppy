@@ -46,10 +46,10 @@ fn machine_diagnostics_and_interface() {
     let p = Project::new();
     p.put(
         "app.sloppy",
-        r#"
+        r#"import std.io;
 fn bad() -> int64 {return true;}
 fn top() -> void { nested(); }
-fn nested() -> void effects(io,panic) { print("hello"); }
+fn nested() -> void effects(io,panic) { io.print("hello"); }
 fn unused(a: int64) -> int64 {return 0;}
 "#,
     );
@@ -61,7 +61,8 @@ fn unused(a: int64) -> int64 {return 0;}
         r#""code":"E0100""#,
         r#""function":"bad""#,
         r#""line":2"#,
-        r#""chain":["top","nested"]"#,
+        r#""chain":["top","nested","std.io.print","std.io.stdout"]"#,
+        r#""chain":["top","nested","std.io.print"]"#,
         r#""code":"E0201""#,
         r#""code":"E0401""#,
         r#""suggestions":[""#,
@@ -75,7 +76,7 @@ fn unused(a: int64) -> int64 {return 0;}
     p.put(
         "app.sloppy",
         r#"struct Pair { a:str,b:str }
-fn show(pair:Pair) -> void effects(io,panic) { print(pair.b); }
+fn verify(pair:Pair) -> void effects(args,panic) { assert(args()[0] == bytes(pair.b)); }
 fn head(s:bytes)->byte requires(len(s)>0){return s[0];}"#,
     );
     let out = p.cmd(&["check", "--json", "app.sloppy"]);
@@ -88,8 +89,8 @@ fn head(s:bytes)->byte requires(len(s)>0){return s[0];}"#,
         concat!(
             r#"{"module":null,"imports":[],"types":[{"name":"Pair","public":false,"fields":["#,
             r#"{"name":"a","type":"str"},{"name":"b","type":"str"}]}],"functions":["#,
-            r#"{"name":"show","public":false,"params":[{"name":"pair","type":"Pair"}],"#,
-            r#""return":"void","effects":["io","panic"],"requires":[],"ensures":[]},"#,
+            r#"{"name":"verify","public":false,"params":[{"name":"pair","type":"Pair"}],"#,
+            r#""return":"void","effects":["args","panic"],"requires":[],"ensures":[]},"#,
             r#"{"name":"head","public":false,"params":[{"name":"s","type":"bytes"}],"#,
             r#""return":"byte","effects":[],"requires":["(len(s) > 0)"],"ensures":[]}]}"#,
         )
@@ -110,8 +111,8 @@ pub fn difference(a:int64,b:int64)->int64 effects(panic) {return a-b;}"#,
     );
     p.put(
         "app.sloppy",
-        r#"module app; import lib;
-fn trace(label:str, value:int64)->int64 effects(io,panic){ print(label); return value; }
+        r#"module app; import lib; import std.io;
+fn trace(label:str, value:int64)->int64 effects(io,panic){ io.print(bytes(label)); return value; }
 fn main()->int64 effects(io,panic){
     let data:lib.Data=lib.fetch();
     if !data.ok {return 1;}
@@ -225,9 +226,9 @@ fn adjacent_tests_check_ranges_and_effects_across_modules() {
     let p = Project::new();
     p.put(
         "levels.sloppy",
-        r#"module levels;
+        r#"module levels; import std.io;
 pub fn next(n: uint8(1..9)) -> uint8(2..10) { return n + 1; }
-pub fn write(s: str) -> void effects(io, panic) { print(s); }"#,
+pub fn write(s: str) -> void effects(io, panic) { io.print(bytes(s)); }"#,
     );
     p.put(
         "app.sloppy",
@@ -243,7 +244,7 @@ fn show(n: uint8(1..9)) -> void effects(io, panic) {
             "test missing effects(panic) { show(9); }",
             "E0201",
             "missing effect 'io' in 'missing'",
-            r#"["missing","show","levels.write"]"#,
+            r#"["missing","show","levels.write","std.io.print","std.io.stdout"]"#,
         ),
         (
             "test extra effects(io, args, panic) { show(1); }",
@@ -317,7 +318,7 @@ pub fn table(n: int8) -> [int8(1..10)] effects(panic) {
     );
     p.put(
         "app.sloppy",
-        r#"import limits;
+        r#"import limits; import std.io;
 fn main() -> uint8 effects(args, io, panic) {
     let max: uint64 = 18446744073709551615;
     for arg in args() {
@@ -335,8 +336,8 @@ fn main() -> uint8 effects(args, io, panic) {
         if arg == "end" {return uint8(len(limits.part(start:0, end:4)));}
         if arg == "find" {return uint8(limits.find(4));}
     }
-    print(text(max) + " " + text(int64(-9223372036854775808)));
-    print(" " + text(uint32(4294967295)) + " " + text(uint16(65535)));
+    io.print(bytes(text(max) + " " + text(int64(-9223372036854775808))));
+    io.print(bytes(" " + text(uint32(4294967295)) + " " + text(uint16(65535))));
     assert(limits.inc(max-1) == max);
     assert(limits.small(9223372036854775807) == 9223372036854775807);
     assert(int8(limits.level(-2)) == -2 && int8(limits.level(2)) == 2);
@@ -401,6 +402,9 @@ fn main() -> uint8 effects(args, io, panic) {
     }
 }
 
+#[cfg(unix)]
+#[path = "cli/io.rs"]
+mod io;
 #[path = "cli/resources.rs"]
 mod resources;
 #[path = "cli/srg.rs"]

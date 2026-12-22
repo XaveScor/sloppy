@@ -1,0 +1,128 @@
+module io;
+import std.errno;
+
+const BLOCK: size = 65536;
+
+const STDOUT: int32 = 1;
+
+const STDERR: int32 = 2;
+
+extern "C" fn sl_piped() -> int32 effects(io);
+
+extern "C" fn sl_stdin(data: borrow Buffer) -> int64 effects(io);
+
+extern "C" fn sl_write_all(fd: int32, data: bytes) -> int32 effects(io);
+
+pub result Input {
+    success {
+        data: bytes,
+    }
+    failure {
+        error: str,
+    }
+}
+
+pub result ReadChunk {
+    success {
+        data: bytes,
+        eof: bool,
+    }
+    failure {
+        error: str,
+    }
+}
+
+pub result Write {
+    success {
+    }
+    failure {
+        error: str,
+    }
+}
+
+// Regular files, pipes and sockets count as redirected input. Devices do not.
+pub fn piped() -> bool effects(io) {
+    return sl_piped() != 0;
+}
+
+// Return after one read, even if the writer keeps the pipe open. Only an
+// empty read signals EOF. Bound the allocation independently of the limit.
+pub fn read_chunk(limit: size) -> ReadChunk effects(io) {
+    if limit == 0 {
+        return new ReadChunk.failure { error: "chunk size must be positive" };
+    }
+    var capacity: size = BLOCK;
+    if limit < BLOCK {
+        capacity = limit;
+    }
+    let buf: Buffer = buffer(capacity);
+    let n: int64 = sl_stdin(borrow buf);
+    if n < 0 {
+        release(move buf);
+        return new ReadChunk.failure { error: errno.message(n) };
+    }
+    if n == capacity {
+        return new ReadChunk.success { data: freeze(move buf), eof: false };
+    }
+    let part: BufferPart = buffer_prefix(borrow buf, size(n));
+    release(move buf);
+    if !part.ok {
+        return new ReadChunk.failure { error: part.error };
+    }
+    return new ReadChunk.success { data: part.data, eof: n == 0 };
+}
+
+// Consume the remaining bytes of stdin without closing it.
+pub fn stdin() -> Input effects(io) {
+    let output: Buffer = buffer(0);
+    while true {
+        let part: ReadChunk = read_chunk(BLOCK);
+        if !part.ok {
+            release(move output);
+            return new Input.failure { error: part.error };
+        }
+        if part.eof {
+            break;
+        }
+        buffer_append(borrow output, part.data);
+    }
+    return new Input.success { data: freeze(move output) };
+}
+
+fn status(code: int32) -> Write effects(io) {
+    if code < 0 {
+        return new Write.failure { error: errno.message(int64(code)) };
+    }
+    return new Write.success {};
+}
+
+// Success means all bytes were written. A failure can follow a partial write.
+pub fn stdout(data: bytes) -> Write effects(io) {
+    return status(sl_write_all(fd: STDOUT, data: data));
+}
+
+pub fn stderr(data: bytes) -> Write effects(io) {
+    return status(sl_write_all(fd: STDERR, data: data));
+}
+
+pub fn print(data: bytes) -> void effects(io, panic) {
+    let out: Write = stdout(data);
+    if !out.ok {
+        panic("stdout: " + out.error);
+    }
+}
+
+pub fn eprint(data: bytes) -> void effects(io, panic) {
+    let out: Write = stderr(data);
+    if !out.ok {
+        panic("stderr: " + out.error);
+    }
+}
+
+pub fn println(data: bytes) -> void effects(io, panic) {
+    print(data + "\n");
+}
+
+pub fn eprintln(data: bytes) -> void effects(io, panic) {
+    eprint(data + "\n");
+}

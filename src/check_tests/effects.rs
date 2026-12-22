@@ -2,17 +2,61 @@ use super::{accepts, diagnostics};
 
 #[test]
 fn operations_require_exactly_their_effects() {
-    let cases: &[(&str, &str, &[&str])] = &[
-        ("[bytes]", "return args();", &["args"]),
-        ("fs.Read", r#"return fs.read("a");"#, &["io"]),
-        ("fs.Info", r#"return fs.info(".");"#, &["io"]),
-        ("fs.Directory", r#"return fs.list_dir(".");"#, &["io"]),
-        ("Input", "return stdin();", &["io"]),
-        ("bool", "return piped();", &["io"]),
-        ("void", r#"print("out");"#, &["io", "panic"]),
-        ("void", r#"eprint(b"err");"#, &["io", "panic"]),
-        ("void", "assert(true);", &["panic"]),
-        ("int64", r#"panic("stop");"#, &["panic"]),
+    // Each effect is paired with the shortest path from f to its source.
+    type Requirement = (&'static str, &'static str);
+    let args = ("args", "");
+    let panic = ("panic", "");
+    let read = ("io", "std.fs.read -> std.fs.open_read");
+    let print = ("panic", "std.io.print");
+    let cases: &[(&str, &str, &[Requirement])] = &[
+        ("[bytes]", "return args();", &[args]),
+        ("fs.Read", r#"return fs.read("a");"#, &[read]),
+        (
+            "fs.Info",
+            r#"return fs.info(".");"#,
+            &[("io", "std.fs.info")],
+        ),
+        (
+            "fs.Directory",
+            r#"return fs.list_dir(".");"#,
+            &[("io", "std.fs.list_dir")],
+        ),
+        (
+            "io.Input",
+            "return io.stdin();",
+            &[("io", "std.io.stdin -> std.io.read_chunk")],
+        ),
+        (
+            "io.ReadChunk",
+            "return io.read_chunk(1);",
+            &[("io", "std.io.read_chunk")],
+        ),
+        ("bool", "return io.piped();", &[("io", "std.io.piped")]),
+        (
+            "io.Write",
+            r#"return io.stdout("out");"#,
+            &[("io", "std.io.stdout")],
+        ),
+        (
+            "io.Write",
+            r#"return io.stderr("err");"#,
+            &[("io", "std.io.stderr")],
+        ),
+        (
+            "void",
+            r#"io.print("out");"#,
+            &[("io", "std.io.print -> std.io.stdout"), print],
+        ),
+        (
+            "void",
+            r#"io.eprint(b"err");"#,
+            &[
+                ("io", "std.io.eprint -> std.io.stderr"),
+                ("panic", "std.io.eprint"),
+            ],
+        ),
+        ("void", "assert(true);", &[panic]),
+        ("int64", r#"panic("stop");"#, &[panic]),
         ("Decode", r#"return utf8(bytes(lower("ABC")));"#, &[]),
         (
             "bool",
@@ -27,8 +71,8 @@ fn operations_require_exactly_their_effects() {
         ),
         (
             "void",
-            r#"if fs.read("a").ok { print(text(len(args()))); }"#,
-            &["args", "io", "panic"],
+            r#"if fs.read("a").ok { io.print(bytes(text(len(args())))); }"#,
+            &[args, read, print],
         ),
     ];
     let effects = ["panic", "io", "args"];
@@ -41,19 +85,16 @@ fn operations_require_exactly_their_effects() {
                 if present {
                     declared.push(*effect);
                 }
-                match (present, required.contains(effect)) {
-                    (false, true) => {
-                        let chain = match (*effect, result) {
-                            ("io", "fs.Info") => " via f -> std.fs.info",
-                            ("io", "fs.Directory") => " via f -> std.fs.list_dir",
-                            ("io", "fs.Read") => " via f -> std.fs.read -> std.fs.open_read",
-                            _ => "",
-                        };
-                        expected.push(format!("E0201 missing effect '{effect}' in 'f'{chain}"))
+                let path = required.iter().find(|(name, _)| name == effect);
+                match (present, path) {
+                    (false, Some((_, path))) => {
+                        let mut message = format!("E0201 missing effect '{effect}' in 'f'");
+                        if !path.is_empty() {
+                            message.push_str(&format!(" via f -> {path}"));
+                        }
+                        expected.push(message);
                     }
-                    (true, false) => {
-                        expected.push(format!("E0202 unused effect '{effect}' in 'f'"))
-                    }
+                    (true, None) => expected.push(format!("E0202 unused effect '{effect}' in 'f'")),
                     _ => {}
                 }
             }
@@ -62,11 +103,12 @@ fn operations_require_exactly_their_effects() {
             } else {
                 format!("effects({})", declared.join(", "))
             };
-            let header = if body.contains("fs.") {
-                "import std.fs;"
-            } else {
-                ""
-            };
+            let mut header = String::new();
+            for module in ["fs", "io"] {
+                if body.contains(&format!("{module}.")) {
+                    header.push_str(&format!("import std.{module};"));
+                }
+            }
             let src = format!("{header} fn f() -> {result} {clause} {{ {body} }}");
             expected.sort();
             assert_eq!(diagnostics(&src), expected, "{src}");
@@ -136,15 +178,16 @@ fn callers_inherit_operations_even_when_a_callee_declares_the_wrong_effect() {
     assert_eq!(
         diagnostics(
             r#"
+            import std.io;
             fn top() -> void { middle(); }
             fn middle() -> void effects(args) { leaf(); }
-            fn leaf() -> void effects(panic) { print("x"); }
+            fn leaf() -> void effects(panic) { assert(io.piped()); }
         "#
         ),
         [
-            "E0201 missing effect 'io' in 'leaf'",
-            "E0201 missing effect 'io' in 'middle' via middle -> leaf",
-            "E0201 missing effect 'io' in 'top' via top -> middle -> leaf",
+            "E0201 missing effect 'io' in 'leaf' via leaf -> std.io.piped",
+            "E0201 missing effect 'io' in 'middle' via middle -> leaf -> std.io.piped",
+            "E0201 missing effect 'io' in 'top' via top -> middle -> leaf -> std.io.piped",
             "E0201 missing effect 'panic' in 'middle' via middle -> leaf",
             "E0201 missing effect 'panic' in 'top' via top -> middle -> leaf",
             "E0202 unused effect 'args' in 'middle'",
@@ -158,16 +201,17 @@ fn each_missing_effect_reports_its_shortest_call_chain_once() {
         diagnostics(
             r#"
             import std.fs;
-            fn top() -> void { middle(); if piped() { leaf(); } }
+            import std.io;
+            fn top() -> void { middle(); if io.piped() { leaf(); } }
             fn middle() -> void effects(args, io, panic) {
                 if fs.info(".").ok && len(args()) > 0 { leaf(); }
             }
-            fn leaf() -> void effects(io, panic) { print("x"); }
+            fn leaf() -> void effects(io, panic) { assert(io.piped()); }
         "#
         ),
         [
             "E0201 missing effect 'args' in 'top' via top -> middle",
-            "E0201 missing effect 'io' in 'top'",
+            "E0201 missing effect 'io' in 'top' via top -> std.io.piped",
             "E0201 missing effect 'panic' in 'top' via top -> leaf",
         ]
     );

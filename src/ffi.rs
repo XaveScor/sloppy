@@ -79,7 +79,7 @@ pub fn emit(f: &Function, code: &mut String) {
             Type::Bytes => {
                 // The guard byte is outside the advertised slice. A caller
                 // using a C string API must also reject embedded zeroes.
-                writeln!(setup, "let mut b{i}=a{i}.bytes().to_vec(); b{i}.push(0);").unwrap();
+                writeln!(setup, "let b{i}=[a{i}.bytes(), &[0]].concat();").unwrap();
                 abi.push(format!("p{i}: *const u8, n{i}: usize"));
                 args.push(format!("b{i}.as_ptr(), a{i}.len()"));
             }

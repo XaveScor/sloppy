@@ -131,6 +131,7 @@ fn type_and_control_flow_errors() {
 fn result_fields_require_evidence_on_every_path() {
     check(
         r#"
+        import std.io;
         result Fetch { success { body: bytes } failure { why: str } }
         fn fetch(ok: bool) -> Fetch {
             if ok { return new Fetch.success { body: "ok" }; }
@@ -145,7 +146,7 @@ fn result_fields_require_evidence_on_every_path() {
             return r.ok && r.body == "ok";
         }
         fn read_body() -> bytes effects(io) {
-            let r: Input = stdin();
+            let r: io.Input = io.stdin();
             if r.ok == false { return ""; }
             return r.data;
         }
@@ -154,44 +155,44 @@ fn result_fields_require_evidence_on_every_path() {
     .unwrap();
     for (src, message) in [
         (
-            r#"fn f() -> bytes { return stdin().data; }"#,
+            r#"fn f() -> bytes { return io.stdin().data; }"#,
             "unchecked result field",
         ),
         (
-            r#"fn f() -> bool { let r: Input = stdin(); return r.ok && r.error == ""; }"#,
+            r#"fn f() -> bool { let r: io.Input = io.stdin(); return r.ok && r.error == ""; }"#,
             "unchecked result field",
         ),
         (
-            r#"fn f() -> void { let r: Input = stdin(); }"#,
+            r#"fn f() -> void { let r: io.Input = io.stdin(); }"#,
             "unchecked result",
         ),
         (
-            r#"fn f(r: Input, early: bool) -> bool { if early { return false; } return r.ok; }"#,
+            r#"fn f(r: io.Input, early: bool) -> bool { if early { return false; } return r.ok; }"#,
             "unchecked result",
         ),
         (
-            r#"fn f(r: Input) -> bool { return false && r.ok; }"#,
+            r#"fn f(r: io.Input) -> bool { return false && r.ok; }"#,
             "unchecked result",
         ),
         (
-            r#"fn f() -> Input { return new Input {ok: true, data: "", error: "x"}; }"#,
+            r#"fn f() -> io.Input { return new io.Input {ok: true, data: "", error: "x"}; }"#,
             "result construction",
         ),
         (
-            r#"fn f() -> Input { return new Input.success {data:"",error:"x"}; }"#,
+            r#"fn f() -> io.Input { return new io.Input.success {data:"",error:"x"}; }"#,
             "result branch",
         ),
         (
-            r#"fn f() -> bool { var r: Input = stdin(); r.ok = true; return r.ok; }"#,
+            r#"fn f() -> bool { var r: io.Input = io.stdin(); r.ok = true; return r.ok; }"#,
             "immutable",
         ),
         (
-            r#"fn f(r: Input, b: bool) -> bytes { if b { assert(r.ok); } return r.data; }"#,
+            r#"fn f(r: io.Input, b: bool) -> bytes { if b { assert(r.ok); } return r.data; }"#,
             "unchecked result field",
         ),
-        (r#"struct S { lost: Input }"#, "check the result"),
+        (r#"struct S { lost: io.Input }"#, "check the result"),
     ] {
-        rejects(src, message);
+        rejects(&format!("import std.io; {src}"), message);
     }
 }
 
@@ -307,7 +308,7 @@ fn contracts_are_checked_at_entry_return_and_call() {
         "precondition",
     );
     rejects(
-        "fn f() -> bool requires(piped()) { return true; }",
+        "import std.io; fn f() -> bool requires(io.piped()) { return true; }",
         "contracts allow",
     );
     rejects(
