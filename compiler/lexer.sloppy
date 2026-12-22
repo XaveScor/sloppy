@@ -28,12 +28,12 @@ pub fn start() -> Cursor {
 
 // Offsets and columns count source bytes, including inside UTF-8 literals.
 fn advance(cursor: borrow Cursor, b: byte) -> void {
-    cursor.offset = cursor.offset + 1;
+    cursor.offset += 1;
     if b == '\n' {
-        cursor.line = cursor.line + 1;
+        cursor.line += 1;
         cursor.column = 1;
     } else {
-        cursor.column = cursor.column + 1;
+        cursor.column += 1;
     }
 }
 
@@ -41,15 +41,13 @@ fn take(source: bytes, cursor: borrow Cursor) -> byte
     requires(cursor.offset < len(source))
 {
     let b: byte = source[cursor.offset];
-    advance(cursor: borrow cursor, b: b);
+    advance(borrow .cursor, .b);
     return b;
 }
 
-fn hex(source: bytes, cursor: borrow Cursor, at: Cursor) -> byte throws LexError
-    ensures(result <= 15)
-{
+fn hex(source: bytes, cursor: borrow Cursor, at: Cursor) -> byte(0..=15) throws LexError {
     if cursor.offset < len(source) {
-        let b: byte = ascii.to_lower(take(source: source, cursor: borrow cursor));
+        let b: byte = ascii.to_lower(take(.source, borrow .cursor));
         if ascii.is_digit(b) {
             return b - '0';
         }
@@ -57,43 +55,48 @@ fn hex(source: bytes, cursor: borrow Cursor, at: Cursor) -> byte throws LexError
             return b - 'a' + 10;
         }
     }
-    throw new LexError { at: at, message: "expected two hex digits" };
+    throw new LexError { .at, message: "expected two hex digits" };
 }
 
 fn escape(source: bytes, cursor: borrow Cursor, at: Cursor) -> byte throws LexError {
-    if cursor.offset < len(source) {
-        let b: byte = take(source: source, cursor: borrow cursor);
-        if b == 'n' {
-            return '\n';
-        }
-        if b == 'r' {
-            return '\r';
-        }
-        if b == 't' {
-            return '\t';
-        }
-        if b == '0' {
-            return '\0';
-        }
-        if b == '"' || b == '\'' || b == '\\' {
-            return b;
-        }
-        if b == 'x' {
-            let high: byte = try hex(source: source, cursor: borrow cursor, at: at);
-            let low: byte = try hex(source: source, cursor: borrow cursor, at: at);
-            return high * 16 + low;
-        }
+    if cursor.offset == len(source) {
+        throw new LexError { at: cursor, message: "invalid backslash sequence" };
     }
-    throw new LexError { at: cursor, message: "invalid backslash sequence" };
+    let b: byte = take(.source, borrow .cursor);
+    match b {
+        'n' => {
+            return '\n';
+        },
+        'r' => {
+            return '\r';
+        },
+        't' => {
+            return '\t';
+        },
+        '0' => {
+            return '\0';
+        },
+        '"', '\'', '\\' => {
+            return b;
+        },
+        'x' => {
+            let high: byte = try hex(.source, borrow .cursor, .at);
+            let low: byte = try hex(.source, borrow .cursor, .at);
+            return high * 16 + low;
+        },
+        else => {
+            throw new LexError { at: cursor, message: "invalid backslash sequence" };
+        },
+    }
 }
 
 fn literal(source: bytes, cursor: borrow Cursor, at: Cursor, quote: byte) -> bytes throws LexError {
     var decoded: bytes = [];
     while cursor.offset < len(source) {
-        let b: byte = take(source: source, cursor: borrow cursor);
+        let b: byte = take(.source, borrow .cursor);
         if b == quote {
             if quote == '\'' && len(decoded) != 1 {
-                throw new LexError { at: at, message: "expected exactly one byte in single quotes" };
+                throw new LexError { .at, message: "expected exactly one byte in single quotes" };
             }
             return decoded;
         }
@@ -101,70 +104,63 @@ fn literal(source: bytes, cursor: borrow Cursor, at: Cursor, quote: byte) -> byt
             break;
         }
         if b == '\\' {
-            push(decoded, try escape(source: source, cursor: borrow cursor, at: at));
+            push(decoded, try escape(.source, borrow .cursor, .at));
         } else {
             push(decoded, b);
         }
     }
-    throw new LexError { at: at, message: "unterminated literal" };
+    throw new LexError { .at, message: "unterminated literal" };
 }
 
 fn integer(source: bytes, cursor: borrow Cursor, at: Cursor) -> uint64 throws IntegerOverflow {
     var n: uint64 = 0;
     while cursor.offset < len(source) && ascii.is_digit(source[cursor.offset]) {
-        let digit: uint64 = uint64(take(source: source, cursor: borrow cursor) - '0');
+        let digit: uint64 = uint64(take(.source, borrow .cursor) - '0');
         if n > (18446744073709551615 - digit) / 10 {
-            throw new IntegerOverflow { at: at };
+            throw new IntegerOverflow { .at };
         }
         n = n * 10 + digit;
     }
     return n;
 }
 
-// Stage 0 and the current compiler use different labels for contains_byte.
-fn one_of(data: bytes, needle: byte) -> bool {
-    for b in data {
-        if b == needle {
-            return true;
-        }
-    }
-    return false;
-}
-
 fn pair(a: byte, b: byte) -> bool {
-    if a == b {
-        return one_of(data: ".=&|<>", needle: a);
-    }
-    return ((a == '-' || a == '=') && b == '>') || (b == '=' && one_of(data: "!<>+-", needle: a));
+    return match b {
+        '=' => contains_byte(data: "!=<>+-", needle: a),
+        '>' => a == '-' || a == '=' || a == '>',
+        '.', '&', '|', '<' => a == b,
+        else => false,
+    };
 }
 
 // Preserve comment spans for fmt. The parser consumes only significant tokens.
 pub fn next(source: bytes, cursor: borrow Cursor) -> Token throws LexError | IntegerOverflow {
-    while cursor.offset < len(source) && one_of(data: " \t\n\r\x0c", needle: source[cursor.offset]) {
-        advance(b: source[cursor.offset], cursor: borrow cursor);
+    while cursor.offset < len(source) && contains_byte(data: " \t\n\r\x0c", needle: source[cursor.offset]) {
+        advance(b: source[cursor.offset], borrow .cursor);
     }
     let at: Cursor = cursor;
-    if at.offset == len(source) {
+    let offset: $Offset<source> = at.offset;
+    if offset == len(source) {
         return new Token { start: at, kind: token.end() };
     }
-    let first: byte = source[at.offset];
+    let first: byte = source[offset];
     if ascii.is_digit(first) {
-        let n: uint64 = try integer(source: source, cursor: borrow cursor, at: at);
+        let n: uint64 = try integer(.source, borrow .cursor, .at);
         return new Token { start: at, kind: token.integer(n) };
     }
-    advance(cursor: borrow cursor, b: first);
+    advance(borrow .cursor, b: first);
     let more: bool = cursor.offset < len(source);
     if first == '/' && more && source[cursor.offset] == '/' {
         while cursor.offset < len(source) && source[cursor.offset] != '\n' {
-            advance(b: source[cursor.offset], cursor: borrow cursor);
+            advance(b: source[cursor.offset], borrow .cursor);
         }
         return new Token { start: at, kind: token.comment() };
     } else if first == 'b' && more && source[cursor.offset] == '"' {
-        let quote: byte = take(source: source, cursor: borrow cursor);
-        let data: bytes = try literal(source: source, cursor: borrow cursor, at: at, quote: quote);
+        let quote: byte = take(.source, borrow .cursor);
+        let data: bytes = try literal(.source, borrow .cursor, .at, .quote);
         return new Token { start: at, kind: token.bytes_literal(data) };
     } else if first == '"' || first == '\'' {
-        let data: bytes = try literal(source: source, cursor: borrow cursor, at: at, quote: first);
+        let data: bytes = try literal(.source, borrow .cursor, .at, quote: first);
         if first == '\'' {
             return new Token { start: at, kind: token.byte_literal(data[0]) };
         }
@@ -175,15 +171,15 @@ pub fn next(source: bytes, cursor: borrow Cursor) -> Token throws LexError | Int
             if !ascii.is_alnum(c) && c != '_' {
                 break;
             }
-            advance(cursor: borrow cursor, b: c);
+            advance(borrow .cursor, b: c);
         }
     } else if more && pair(a: first, b: source[cursor.offset]) {
-        advance(b: source[cursor.offset], cursor: borrow cursor);
+        advance(b: source[cursor.offset], borrow .cursor);
         if first == '.' && cursor.offset < len(source) && source[cursor.offset] == '=' {
-            advance(cursor: borrow cursor, b: '=');
+            advance(borrow .cursor, b: '=');
         }
-    } else if !one_of(data: "+-*/%&|^~=!<>{}()[];,:.", needle: first) {
-        throw new LexError { at: at, message: "unexpected character" };
+    } else if !contains_byte(data: "+-*/%&|^~=!<>{}()[];,:.", needle: first) {
+        throw new LexError { .at, message: "unexpected character" };
     }
     return new Token { start: at, kind: token.word() };
 }
