@@ -1,6 +1,6 @@
 use std::{fmt, rc::Rc};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pos {
     pub file: Rc<str>,
     pub line: usize,
@@ -13,17 +13,27 @@ impl fmt::Display for Pos {
     }
 }
 
+pub use crate::diagnostic::Errors;
 impl Pos {
-    pub fn error(&self, msg: impl fmt::Display) -> String {
+    pub fn error(&self, msg: impl fmt::Display) -> Errors {
+        self.issue("E0100", msg)
+    }
+    pub fn issue(&self, code: &'static str, msg: impl fmt::Display) -> Errors {
+        Errors::new(code, Some(self.clone()), msg.to_string())
+    }
+    pub fn site(&self, msg: impl fmt::Display) -> String {
         format!("{self}: {msg}")
     }
 }
 
-pub type Result<T> = std::result::Result<T, String>;
+pub type Result<T> = std::result::Result<T, Errors>;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Type {
     Int,
+    Size,
+    Byte,
+    Bytes,
     Bool,
     Str,
     Void,
@@ -34,6 +44,9 @@ pub enum Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Size => write!(f, "size"),
+            Self::Byte => write!(f, "byte"),
+            Self::Bytes => write!(f, "bytes"),
             Self::Int => write!(f, "int"),
             Self::Bool => write!(f, "bool"),
             Self::Str => write!(f, "str"),
@@ -46,11 +59,24 @@ impl fmt::Display for Type {
 
 #[derive(Default)]
 pub struct Program {
+    pub module: Option<(Pos, String)>,
+    pub imports: Vec<(Pos, String)>,
+    pub nominal: Vec<Nominal>,
     pub records: Vec<Record>,
     pub functions: Vec<Function>,
 }
 
+pub struct Nominal {
+    pub pos: Pos,
+    pub public: bool,
+    pub name: String,
+    pub base: Type,
+}
+
 pub struct Record {
+    pub public: bool,
+    // For results: the fields before this offset belong to success, the rest to failure.
+    pub split: Option<usize>,
     pub pos: Pos,
     pub name: String,
     pub fields: Vec<Binding>,
@@ -63,6 +89,9 @@ pub struct Binding {
 }
 
 pub struct Function {
+    pub public: bool,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
     pub pos: Pos,
     pub name: String,
     pub params: Vec<Binding>,
@@ -82,29 +111,39 @@ pub struct Stmt {
 pub enum Statement {
     Bind(bool, String, Type, Expr),
     Assign(Expr, Expr),
-    Push(String, Expr),
+    Push(Expr, Expr),
     Call(Expr),
     If(Expr, Block, Block),
     While(Expr, Block),
-    For(String, Expr, Block),
+    For(Option<String>, String, Expr, Option<Expr>, Block),
     Return(Option<Expr>),
     Break,
     Continue,
 }
 
+#[derive(Clone)]
+pub struct Arg {
+    pub label: Option<String>,
+    pub value: Expr,
+}
+
+#[derive(Clone)]
 pub struct Expr {
     pub pos: Pos,
     pub kind: Expression,
 }
 
+#[derive(Clone)]
 pub enum Expression {
     Int(i64),
     Bool(bool),
     Str(Vec<u8>),
+    Bytes(Vec<u8>),
+    Byte(u8),
     List(Vec<Expr>),
     Var(String),
-    New(String, Vec<(String, Expr)>),
-    Call(String, Vec<Expr>),
+    New(String, Option<bool>, Vec<(String, Expr)>),
+    Call(String, Vec<Arg>),
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Unary(String, Box<Expr>),

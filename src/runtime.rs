@@ -26,6 +26,26 @@ struct Str {
     end: usize,
 }
 
+fn f_utf8(bytes: Str) -> s_Decode {
+    if std::str::from_utf8(bytes.bytes()).is_ok() {
+        s_Decode {
+            m_ok: true,
+            m_data: Some(bytes),
+            ..Default::default()
+        }
+    } else {
+        s_Decode {
+            m_error: Some(Str::literal(b"invalid UTF-8")),
+            ..Default::default()
+        }
+    }
+}
+
+fn bounded(value: i64, max: i64, site: &str) -> i64 {
+    assert!(value >= 0 && value <= max, "{site}: integer out of range");
+    value
+}
+
 impl Str {
     fn literal(bytes: &'static [u8]) -> Self {
         Self {
@@ -137,13 +157,13 @@ fn read_result(result: io::Result<Vec<u8>>) -> s_Read {
     match result {
         Ok(bytes) => s_Read {
             m_ok: true,
-            m_data: Str::owned(bytes),
-            m_error: Str::literal(b""),
+            m_data: Some(Str::owned(bytes)),
+            m_error: None,
         },
         Err(e) => s_Read {
             m_ok: false,
-            m_data: Str::literal(b""),
-            m_error: Str::owned(e.to_string().into_bytes()),
+            m_data: None,
+            m_error: Some(Str::owned(e.to_string().into_bytes())),
         },
     }
 }
@@ -175,19 +195,19 @@ fn f_info(path: Str) -> s_Info {
     match fs::symlink_metadata(path.path()) {
         Ok(m) => s_Info {
             m_ok: true,
-            m_file: m.is_file(),
-            m_dir: m.is_dir(),
-            m_link: m.is_symlink(),
-            m_missing: false,
-            m_error: Str::literal(b""),
+            m_file: Some(m.is_file()),
+            m_dir: Some(m.is_dir()),
+            m_link: Some(m.is_symlink()),
+            m_missing: None,
+            m_error: None,
         },
         Err(e) => s_Info {
             m_ok: false,
-            m_file: false,
-            m_dir: false,
-            m_link: false,
-            m_missing: e.kind() == io::ErrorKind::NotFound,
-            m_error: Str::owned(e.to_string().into_bytes()),
+            m_file: None,
+            m_dir: None,
+            m_link: None,
+            m_missing: Some(e.kind() == io::ErrorKind::NotFound),
+            m_error: Some(Str::owned(e.to_string().into_bytes())),
         },
     }
 }
@@ -202,14 +222,14 @@ fn f_list_dir(path: Str) -> s_Directory {
             names.sort_unstable_by(|a, b| a.bytes().cmp(b.bytes()));
             s_Directory {
                 m_ok: true,
-                m_names: Rc::new(names),
-                m_error: Str::literal(b""),
+                m_names: Some(Rc::new(names)),
+                m_error: None,
             }
         }
         Err(e) => s_Directory {
             m_ok: false,
-            m_names: Rc::new(Vec::new()),
-            m_error: Str::owned(e.to_string().into_bytes()),
+            m_names: None,
+            m_error: Some(Str::owned(e.to_string().into_bytes())),
         },
     }
 }

@@ -5,6 +5,8 @@ pub enum Kind {
     Word(String),
     Int(u64),
     Str(Vec<u8>),
+    Bytes(Vec<u8>),
+    Byte(u8),
     End,
 }
 
@@ -48,23 +50,25 @@ impl Lexer<'_> {
                             let digit = self
                                 .take()
                                 .and_then(|b| (b as char).to_digit(16))
-                                .ok_or_else(|| pos.error("expected two hex digits"))?;
+                                .ok_or_else(|| pos.issue("E0001", "expected two hex digits"))?;
                             byte = byte * 16 + digit as u8;
                         }
                         byte
                     }
-                    _ => return Err(self.pos.error("unknown escape")),
+                    _ => return Err(self.pos.issue("E0001", "unknown escape")),
                 },
-                Some(b'\n' | b'\r') | None => return Err(pos.error("unterminated literal")),
+                Some(b'\n' | b'\r') | None => {
+                    return Err(pos.issue("E0001", "unterminated literal"))
+                }
                 Some(b) => b,
             };
             bytes.push(b);
         }
         if quote == b'\'' {
             if bytes.len() != 1 {
-                return Err(pos.error("expected exactly one byte in single quotes"));
+                return Err(pos.issue("E0001", "expected exactly one byte in single quotes"));
             }
-            Ok(Kind::Int(bytes[0] as u64))
+            Ok(Kind::Byte(bytes[0]))
         } else {
             Ok(Kind::Str(bytes))
         }
@@ -87,7 +91,13 @@ impl Lexer<'_> {
                 while !matches!(self.take(), Some(b'\n') | None) {}
                 continue;
             }
-            let kind = if b == b'"' || b == b'\'' {
+            let kind = if b == b'b' && self.rest.first() == Some(&b'"') {
+                self.take();
+                let Kind::Str(bytes) = self.literal(b'"', &pos)? else {
+                    unreachable!()
+                };
+                Kind::Bytes(bytes)
+            } else if b == b'"' || b == b'\'' {
                 self.literal(b, &pos)?
             } else {
                 if b.is_ascii_alphabetic() || b == b'_' {
@@ -104,17 +114,17 @@ impl Lexer<'_> {
                     }
                 } else if matches!(
                     start.get(..2),
-                    Some(b"->" | b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||")
+                    Some(b".." | b"->" | b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||")
                 ) {
                     self.take();
                 } else if !b"+-*/%=!<>{}()[];,:.".contains(&b) {
-                    return Err(pos.error("unexpected character"));
+                    return Err(pos.issue("E0001", "unexpected character"));
                 }
                 let word = std::str::from_utf8(&start[..start.len() - self.rest.len()]).unwrap();
                 if b.is_ascii_digit() {
                     Kind::Int(
                         word.parse()
-                            .map_err(|_| pos.error("integer out of range"))?,
+                            .map_err(|_| pos.issue("E0101", "integer out of range"))?,
                     )
                 } else {
                     Kind::Word(word.into())
@@ -143,4 +153,34 @@ pub fn lex(file: &str, source: &str) -> Result<Vec<Token>> {
             return Ok(tokens);
         }
     }
+}
+
+// Keep literal spellings and line comments for the formatter. The scanner above
+// still owns token boundaries, including escaped quotes and byte strings.
+pub fn spellings<'a>(file: &str, source: &'a str) -> Result<Vec<&'a str>> {
+    let mut lexer = Lexer {
+        rest: source.as_bytes(),
+        pos: Pos {
+            file: file.into(),
+            line: 1,
+            column: 1,
+        },
+    };
+    let mut parts = vec![];
+    while let Some(b) = lexer.rest.first() {
+        if b.is_ascii_whitespace() {
+            lexer.take();
+            continue;
+        }
+        let start = source.len() - lexer.rest.len();
+        if lexer.rest.starts_with(b"//") {
+            while !matches!(lexer.rest.first(), None | Some(b'\n')) {
+                lexer.take();
+            }
+        } else {
+            lexer.next()?;
+        }
+        parts.push(source[start..source.len() - lexer.rest.len()].trim_end());
+    }
+    Ok(parts)
 }

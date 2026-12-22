@@ -1,6 +1,12 @@
 mod ast;
 mod check;
+mod diagnostic;
+mod facts;
+mod format;
+mod inspect;
 mod lexer;
+mod lint;
+mod modules;
 mod parser;
 mod types;
 
@@ -11,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage:
-  sloppy check FILE.sloppy
+  sloppy check FILE.sloppy [--json]
+  sloppy inspect FILE.sloppy
+  sloppy explain CODE
+  sloppy fmt FILE.sloppy [--check]
   sloppy build FILE.sloppy [-o OUTPUT]
   sloppy run FILE.sloppy [-- ARGS...]
   sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY]";
@@ -26,7 +35,7 @@ impl Scratch {
             match fs::create_dir(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("{}: {e}", dir.display())),
+                Err(e) => return Err(format!("{}: {e}", dir.display()).into()),
             }
         }
         Err("could not create temporary build directory".into())
@@ -60,19 +69,26 @@ fn load(program: &mut Program, path: &Path, tests: bool) -> Result<()> {
     parser::parse(program, &path.to_string_lossy(), &source, tests)
 }
 
-fn translate(path: &Path, tests: bool, binary: bool) -> Result<String> {
+fn program(path: &Path, tests: bool) -> Result<Program> {
     let (src, suite) = source_pair(path)?;
+    let source = fs::read_to_string(&src).map_err(|e| format!("{}: {e}", src.display()))?;
     let mut program = Program::default();
-    load(&mut program, &src, false)?;
+    parser::parse(&mut program, &src.to_string_lossy(), &source, false)?;
     if tests {
-        // Test-only declarations must never hide an error in the source.
-        check::compile(&program, false)?;
+        // Resolve the unmodified unit separately so tests can't hide errors in the source.
+        check::compile(&modules::resolve(program, &src)?, false)?;
+        program = Program::default();
+        parser::parse(&mut program, &src.to_string_lossy(), &source, false)?;
         load(&mut program, &suite, true)?;
         if !program.functions.iter().any(|f| f.test) {
-            return Err(format!("{}: no test declarations", suite.display()));
+            return Err(format!("{}: no test declarations", suite.display()).into());
         }
     }
-    check::compile(&program, binary)
+    modules::resolve(program, &src)
+}
+
+fn translate(path: &Path, tests: bool, binary: bool) -> Result<String> {
+    check::compile(&program(path, tests)?, binary)
 }
 
 fn native(code: &str, tests: bool, output: &Path, scratch: &Scratch) -> Result<()> {
@@ -96,7 +112,7 @@ fn native(code: &str, tests: bool, output: &Path, scratch: &Scratch) -> Result<(
         .status()
         .map_err(|e| format!("cannot start rustc: {e}"))?;
     if !status.success() {
-        return Err(format!("native compilation failed ({status})"));
+        return Err(format!("native compilation failed ({status})").into());
     }
     Ok(())
 }
@@ -155,12 +171,70 @@ fn cli() -> Result<u8> {
         }
         return test(Path::new(&path));
     }
-    let input = PathBuf::from(args.next().ok_or(HELP)?);
-    let (src, suite) = source_pair(&input)?;
-    if cmd == "check" && args.next().is_none() {
-        translate(&input, input == suite, false)?;
+    if cmd == "explain" {
+        let code = args.next().ok_or(HELP)?.into_string().map_err(|_| HELP)?;
+        if args.next().is_some() {
+            return Err(HELP.into());
+        }
+        let (reason, hints) = diagnostic::explain(&code).ok_or("unknown diagnostic code")?;
+        println!("{code} {reason}");
+        for hint in hints {
+            println!("- {hint}");
+        }
         return Ok(0);
     }
+    if cmd == "check" || cmd == "fmt" || cmd == "inspect" {
+        let args: Vec<_> = args.collect();
+        let json = cmd == "check" && args.iter().any(|s| s == "--json");
+        let verify = cmd == "fmt" && args.iter().any(|s| s == "--check");
+        let run = || -> Result<()> {
+            if args.len() != 1 + usize::from(json || verify) {
+                return Err(HELP.into());
+            }
+            let input = Path::new(
+                args.iter()
+                    .find(|a| *a != "--json" && *a != "--check")
+                    .ok_or(HELP)?,
+            );
+            let (_, suite) = source_pair(input)?;
+            let tests = input == suite;
+            if cmd == "fmt" {
+                let source =
+                    fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
+                let formatted = format::format(&input.to_string_lossy(), &source, tests)?;
+                if formatted != source {
+                    if verify {
+                        return Err(format!("{} needs formatting", input.display()).into());
+                    }
+                    fs::write(input, formatted).map_err(|e| format!("{}: {e}", input.display()))?;
+                }
+            } else {
+                let program = program(input, tests)?;
+                let output = check::analyze(&program, false)?;
+                if cmd == "inspect" {
+                    println!("{}", inspect::json(&program, &output));
+                }
+            }
+            Ok(())
+        };
+        let result = run();
+        if json {
+            match result {
+                Ok(()) => {
+                    println!("[]");
+                    return Ok(0);
+                }
+                Err(e) => {
+                    println!("{}", e.json());
+                    return Ok(2);
+                }
+            }
+        }
+        result?;
+        return Ok(0);
+    }
+    let input = PathBuf::from(args.next().ok_or(HELP)?);
+    let (src, _) = source_pair(&input)?;
     if input != src {
         return Err("use 'sloppy test' for .test.sloppy files".into());
     }
@@ -228,12 +302,12 @@ mod tests {
         parser::parse(
             &mut program,
             "errors.sloppy",
-            r#"fn main() -> int effects(args, panic) {
-    let a: [str] = args();
+            r#"fn main() -> int effects(allocate, args, panic) {
+    let a: [bytes] = args();
     if len(a) == 0 { panic("stop"); }
-    if a[0] == "overflow" { return -9223372036854775808 - 1; }
-    if a[0] == "index" { return a[0][9]; }
-    return 1 / 0;
+    if a[0] == "overflow" { return -9223372036854775807 - int(len(a[0])); }
+    if a[0] == "index" { return int(a[0][9]); }
+    return 1 / (int(len(a)) - 1);
 }"#,
             false,
         )

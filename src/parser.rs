@@ -7,17 +7,68 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
     let mut p = Parser {
         tokens: lex(file, text)?.into_iter().rev().collect(),
     };
+    let pos = p.pos();
+    if p.eat("module") {
+        if tests || program.module.is_some() {
+            return Err(pos.issue("E0001", "unexpected module header"));
+        }
+        program.module = Some((pos, p.name()?));
+        p.expect(";")?;
+    }
+    while p.at("import") {
+        let pos = p.pos();
+        p.expect("import")?;
+        program.imports.push((pos, p.name()?));
+        p.expect(";")?;
+    }
     while p.peek().kind != Kind::End {
         let pos = p.pos();
-        if p.eat("struct") {
+        let public = p.eat("pub");
+        if p.eat("type") {
+            let name = p.name()?;
+            p.expect("=")?;
+            let base = p.ty()?;
+            p.expect(";")?;
+            program.nominal.push(Nominal {
+                pos,
+                name,
+                public,
+                base,
+            });
+        } else if p.at("struct") || p.at("result") {
+            let result = p.eat("result");
+            if !result {
+                p.expect("struct")?;
+            }
             let name = p.name()?;
             p.expect("{")?;
-            let fields = p.comma_list("}", Parser::binding)?;
-            program.records.push(Record { pos, name, fields });
+            let (fields, split) = if result {
+                p.expect("success")?;
+                p.expect("{")?;
+                let mut fields = p.comma_list("}", Parser::binding)?;
+                let split = fields.len();
+                p.expect("failure")?;
+                p.expect("{")?;
+                fields.extend(p.comma_list("}", Parser::binding)?);
+                p.expect("}")?;
+                (fields, Some(split))
+            } else {
+                (p.comma_list("}", Parser::binding)?, None)
+            };
+            program.records.push(Record {
+                pos,
+                name,
+                public,
+                split,
+                fields,
+            });
         } else {
             let test = p.eat("test");
-            if test && !tests {
-                return Err(pos.error("tests belong in the adjacent .test.sloppy file"));
+            if test && (!tests || public) {
+                return Err(pos.issue(
+                    "E0001",
+                    "private tests belong in the adjacent .test.sloppy file",
+                ));
             }
             if !test {
                 p.expect("fn")?;
@@ -33,17 +84,39 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
             };
             let effects = if p.eat("effects") {
                 p.expect("(")?;
+                if p.at(")") {
+                    return Err(p.pos().issue("E0202", "empty effects clause"));
+                }
                 p.comma_list(")", |p| Ok((p.pos(), p.name()?)))?
             } else {
                 Vec::new()
             };
+            let mut requires = vec![];
+            let mut ensures = vec![];
+            while !test && (p.at("requires") || p.at("ensures")) {
+                let pre = p.eat("requires");
+                if !pre {
+                    p.expect("ensures")?;
+                }
+                p.expect("(")?;
+                let e = p.expr()?;
+                p.expect(")")?;
+                if pre {
+                    requires.push(e);
+                } else {
+                    ensures.push(e);
+                }
+            }
             let body = p.block()?;
             program.functions.push(Function {
                 pos,
+                public,
                 name,
                 params,
                 result,
                 effects,
+                requires,
+                ensures,
                 body,
                 test,
             });
@@ -77,14 +150,15 @@ impl Parser {
         if self.eat(word) {
             Ok(())
         } else {
-            Err(self.pos().error(format!("expected '{word}'")))
+            Err(self.pos().issue("E0001", format!("expected '{word}'")))
         }
     }
     fn name(&mut self) -> Result<String> {
         const KEYWORDS: &[&str] = &[
             "fn", "struct", "new", "if", "else", "for", "in", "while", "break", "continue", "true",
             "false", "let", "var", "return", "test", "effects", "int", "bool", "str", "void",
-            "push",
+            "push", "byte", "size", "bytes", "type", "module", "import", "pub", "requires",
+            "ensures",
         ];
         if let Kind::Word(w) = &self.peek().kind {
             let b = w.as_bytes()[0];
@@ -94,12 +168,45 @@ impl Parser {
                 return Ok(name);
             }
         }
-        Err(self.pos().error("expected identifier"))
+        Err(self.pos().issue("E0001", "expected identifier"))
+    }
+
+    fn next_is(&self, word: &str) -> bool {
+        matches!(self.tokens.iter().rev().nth(1).map(|t| &t.kind), Some(Kind::Word(w)) if w == word)
+    }
+
+    fn qualified(&mut self) -> Result<String> {
+        let mut name = self.name()?;
+        if self.eat(".") {
+            name.push('.');
+            name.push_str(&self.name()?);
+        }
+        Ok(name)
+    }
+
+    fn arg(&mut self) -> Result<Arg> {
+        let label = if self.next_is(":") {
+            let name = self.name()?;
+            self.expect(":")?;
+            Some(name)
+        } else {
+            None
+        };
+        Ok(Arg {
+            label,
+            value: self.expr()?,
+        })
     }
 
     fn ty(&mut self) -> Result<Type> {
         Ok(if self.eat("int") {
             Type::Int
+        } else if self.eat("byte") {
+            Type::Byte
+        } else if self.eat("size") {
+            Type::Size
+        } else if self.eat("bytes") {
+            Type::Bytes
         } else if self.eat("str") {
             Type::Str
         } else if self.eat("bool") {
@@ -111,7 +218,7 @@ impl Parser {
             self.expect("]")?;
             Type::List(Box::new(item))
         } else {
-            Type::Record(self.name()?)
+            Type::Record(self.qualified()?)
         })
     }
 
@@ -143,7 +250,7 @@ impl Parser {
         let mut body = Vec::new();
         while !self.eat("}") {
             if self.peek().kind == Kind::End {
-                return Err(self.pos().error("expected '}'"));
+                return Err(self.pos().issue("E0001", "expected '}'"));
             }
             body.push(self.statement()?);
         }
@@ -166,9 +273,20 @@ impl Parser {
         } else if self.eat("while") {
             S::While(self.expr()?, self.block()?)
         } else if self.eat("for") {
-            let name = self.name()?;
+            let first = self.name()?;
+            let (index, name) = if self.eat(",") {
+                (Some(first), self.name()?)
+            } else {
+                (None, first)
+            };
             self.expect("in")?;
-            S::For(name, self.expr()?, self.block()?)
+            let value = self.expr()?;
+            let end = if self.eat("..") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            S::For(index, name, value, end, self.block()?)
         } else {
             let simple = if self.at("var") || self.at("let") {
                 let mutable = self.eat("var");
@@ -190,7 +308,7 @@ impl Parser {
                 S::Continue
             } else if self.eat("push") {
                 self.expect("(")?;
-                let name = self.name()?;
+                let name = self.expr()?;
                 self.expect(",")?;
                 let item = self.expr()?;
                 self.expect(")")?;
@@ -245,7 +363,7 @@ impl Parser {
             let op = if self.eat("-") {
                 if let Kind::Int(n) = self.peek().kind {
                     let n = i64::try_from(-i128::from(n))
-                        .map_err(|_| pos.error("integer out of range"))?;
+                        .map_err(|_| pos.issue("E0101", "integer out of range"))?;
                     self.tokens.pop();
                     return Ok(Expr {
                         pos,
@@ -273,28 +391,66 @@ impl Parser {
         } else if self.eat("[") {
             E::List(self.comma_list("]", Parser::expr)?)
         } else if self.eat("new") {
-            let name = self.name()?;
+            let mut name = self.name()?;
+            let mut branch = None;
+            while self.eat(".") {
+                if self.eat("success") {
+                    branch = Some(true);
+                    break;
+                }
+                if self.eat("failure") {
+                    branch = Some(false);
+                    break;
+                }
+                if name.contains('.') {
+                    return Err(self.pos().issue("E0001", "expected success or failure"));
+                }
+                name.push('.');
+                name.push_str(&self.name()?);
+            }
             self.expect("{")?;
             E::New(
                 name,
+                branch,
                 self.comma_list("}", |p| {
                     let key = p.name()?;
                     p.expect(":")?;
                     Ok((key, p.expr()?))
                 })?,
             )
-        } else if matches!(self.peek().kind, Kind::Int(_) | Kind::Str(_)) {
+        } else if matches!(
+            self.peek().kind,
+            Kind::Int(_) | Kind::Str(_) | Kind::Bytes(_) | Kind::Byte(_)
+        ) {
             match self.tokens.pop().unwrap().kind {
-                Kind::Int(n) => {
-                    E::Int(i64::try_from(n).map_err(|_| pos.error("integer out of range"))?)
+                Kind::Int(n) => E::Int(
+                    i64::try_from(n).map_err(|_| pos.issue("E0101", "integer out of range"))?,
+                ),
+                Kind::Str(s) => {
+                    std::str::from_utf8(&s).map_err(|_| {
+                        pos.issue("E0001", "invalid UTF-8 in str, use a byte string")
+                    })?;
+                    E::Str(s)
                 }
-                Kind::Str(s) => E::Str(s),
+                Kind::Bytes(s) => E::Bytes(s),
+                Kind::Byte(n) => E::Byte(n),
                 _ => unreachable!(),
             }
         } else {
-            let name = self.name()?;
+            let name = if self.next_is("(")
+                && ["int", "byte", "size", "bytes", "str", "bool"]
+                    .iter()
+                    .any(|kw| self.at(kw))
+            {
+                let Kind::Word(w) = self.tokens.pop().unwrap().kind else {
+                    unreachable!()
+                };
+                w
+            } else {
+                self.name()?
+            };
             if self.eat("(") {
-                E::Call(name, self.comma_list(")", Parser::expr)?)
+                E::Call(name, self.comma_list(")", Parser::arg)?)
             } else {
                 E::Var(name)
             }
@@ -303,7 +459,18 @@ impl Parser {
         loop {
             let pos = self.pos();
             let kind = if self.eat(".") {
-                E::Field(Box::new(expr), self.name()?)
+                let field = self.name()?;
+                if self.eat("(") {
+                    let E::Var(module) = expr.kind else {
+                        return Err(pos.issue("E0001", "expected a module name"));
+                    };
+                    E::Call(
+                        format!("{module}.{field}"),
+                        self.comma_list(")", Parser::arg)?,
+                    )
+                } else {
+                    E::Field(Box::new(expr), field)
+                }
             } else if self.eat("[") {
                 let index = self.expr()?;
                 self.expect("]")?;

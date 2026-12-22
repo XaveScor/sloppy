@@ -1,281 +1,10 @@
 // srg PATTERN [PATH ...] — recursive, line-oriented byte search.
-
-struct Inst {
-    op: int,
-    arg: int,
-}
-
-struct Regex {
-    literal: str,
-    code: [Inst],
-    sets: [[bool]],
-    error: str,
-}
-
-struct Group {
-    start: int,
-    branch: int,
-    tail: int,
-}
-
-fn inst(op: int, arg: int) -> Inst {
-    return new Inst { op: op, arg: arg };
-}
-
-fn invalid(message: str) -> Regex effects(allocate) {
-    return new Regex { literal: "", code: [], sets: [], error: message };
-}
-
-fn digit(b: int) -> bool { return b >= '0' && b <= '9'; }
-
-fn word(b: int) -> bool {
-    return digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
-}
-
-fn category(op: int, b: int) -> bool {
-    if op == 'd' || op == 'D' { return digit(b) == (op == 'd'); }
-    if op == 'w' || op == 'W' { return word(b) == (op == 'w'); }
-    let space: bool = b == ' ' || (b >= 9 && b <= 13);
-    return space == (op == 's');
-}
-
-fn escaped(b: int) -> Inst {
-    if b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S' || b == 'b' || b == 'B' {
-        return inst(b, 0);
-    }
-    if b == 't' { return inst('=', '\t'); }
-    if b == 'r' { return inst('=', '\r'); }
-    if b == 'n' { return inst('=', '\n'); }
-    if word(b) && b != '_' { return inst('!', 0); }
-    return inst('=', b);
-}
-
-struct ByteSet {
-    bits: [bool],
-    end: int,
-}
-
-fn set_atom(p: str, i: int) -> Inst effects(panic) {
-    if p[i] != '\\' { return inst('=', p[i]); }
-    if i + 1 == len(p) { return inst('!', 0); }
-    return escaped(p[i + 1]);
-}
-
-fn fold(b: int) -> int effects(panic) {
-    if b >= 'A' && b <= 'Z' { return b + 32; }
-    return b;
-}
-
-fn parse_set(p: str, start: int, insensitive: bool) -> ByteSet effects(allocate, panic) {
-    var i: int = start + 1;
-    let negated: bool = i < len(p) && p[i] == '^';
-    if negated { i = i + 1; }
-    var bits: [bool] = [];
-    while len(bits) < 256 { push(bits, negated); }
-    let bad: ByteSet = new ByteSet { bits: [], end: -1 };
-    if i == len(p) || p[i] == ']' { return bad; }
-    while i < len(p) && p[i] != ']' {
-        let a: Inst = set_atom(p, i);
-        if p[i] == '\\' { i = i + 1; }
-        i = i + 1;
-        if a.op == '!' || a.op == 'b' || a.op == 'B' { return bad; }
-        if a.op == '=' {
-            var last: int = a.arg;
-            if i + 1 < len(p) && p[i] == '-' && p[i + 1] != ']' {
-                i = i + 1;
-                let b: Inst = set_atom(p, i);
-                if b.op != '=' || b.arg < a.arg { return bad; }
-                last = b.arg;
-                if p[i] == '\\' { i = i + 1; }
-                i = i + 1;
-            }
-            var j: int = a.arg;
-            while j <= last {
-                bits[j] = !negated;
-                if insensitive { bits[fold(j)] = !negated; }
-                j = j + 1;
-            }
-        } else {
-            var b: int = 0;
-            while b < 256 {
-                if category(a.op, b) { bits[b] = !negated; }
-                b = b + 1;
-            }
-        }
-    }
-    if i == len(p) { return bad; }
-    return new ByteSet { bits: bits, end: i + 1 };
-}
-
-fn is_literal(p: str) -> bool effects(panic) {
-    var i: int = 0;
-    while i < len(p) {
-        if find_byte("^$.|?*+()[]{}\\", p[i], 0) >= 0 { return false; }
-        i = i + 1;
-    }
-    return true;
-}
-
-// '>' jumps, '|' forks to both the next instruction and arg, '#' accepts.
-// Reserve a jump before each atom so a later quantifier can skip it.
-// A group's unfinished branches form a linked list of jumps to patch.
-fn compile_regex(pattern: str, fixed: bool, insensitive: bool) -> Regex effects(allocate, panic) {
-    if fixed || is_literal(pattern) {
-        var value: str = pattern;
-        if insensitive { value = lower(pattern); }
-        return new Regex { literal: value, code: [], sets: [], error: "" };
-    }
-    var code: [Inst] = [inst('>', 1)];
-    var sets: [[bool]] = [];
-    var groups: [Group] = [new Group { start: 0, branch: 0, tail: -1 }];
-    var depth: int = 0;
-    var atom: int = -1;
-    var i: int = 0;
-    while i <= len(pattern) {
-        let end: bool = i == len(pattern);
-        var c: int = ')';
-        if !end { c = pattern[i]; }
-        i = i + 1;
-        if c == '(' {
-            let start: int = len(code);
-            push(code, inst('>', start + 1));
-            push(code, inst('>', start + 2));
-            let group: Group = new Group { start: start, branch: start + 1, tail: -1 };
-            depth = depth + 1;
-            if depth == len(groups) { push(groups, group); }
-            else { groups[depth] = group; }
-            atom = -1;
-        } else if c == ')' {
-            if end != (depth == 0) { return invalid("unbalanced parentheses"); }
-            let group: Group = groups[depth];
-            var tail: int = group.tail;
-            while tail >= 0 {
-                let next: int = code[tail].arg;
-                code[tail] = inst('>', len(code));
-                tail = next;
-            }
-            depth = depth - 1;
-            atom = group.start;
-        } else if c == '|' {
-            var group: Group = groups[depth];
-            code[group.branch] = inst('|', len(code) + 1);
-            push(code, inst('>', group.tail));
-            group.tail = len(code) - 1;
-            group.branch = len(code);
-            push(code, inst('>', len(code) + 1));
-            groups[depth] = group;
-            atom = -1;
-        } else if c == '*' || c == '+' || c == '?' {
-            if atom < 0 { return invalid("repetition needs a preceding atom"); }
-            if c != '?' { push(code, inst('|', atom + 1)); }
-            if c != '+' { code[atom] = inst('|', len(code)); }
-            atom = -1;
-        } else {
-            atom = len(code);
-            push(code, inst('>', atom + 1));
-            if c == '[' {
-                let set: ByteSet = parse_set(pattern, i - 1, insensitive);
-                if set.end < 0 { return invalid("invalid character class"); }
-                push(code, inst('[', len(sets)));
-                push(sets, set.bits);
-                i = set.end;
-            } else if c == '\\' {
-                if i == len(pattern) { return invalid("trailing backslash"); }
-                let op: Inst = escaped(pattern[i]);
-                if op.op == '!' { return invalid("unsupported escape"); }
-                push(code, op);
-                i = i + 1;
-            } else if c == '.' || c == '^' || c == '$' {
-                push(code, inst(c, 0));
-            } else if c == '{' || c == '}' {
-                return invalid("counted repetitions are unsupported, use -F for literal braces");
-            } else {
-                if insensitive { c = fold(c); }
-                push(code, inst('=', c));
-            }
-        }
-    }
-    push(code, inst('#', 0));
-    return new Regex { literal: "", code: code, sets: sets, error: "" };
-}
-
-fn contains(line: str, pattern: str) -> bool effects(panic) {
-    if len(pattern) == 0 { return true; }
-    var i: int = 0;
-    while i + len(pattern) <= len(line) {
-        i = find_byte(line, pattern[0], i);
-        if i < 0 || i + len(pattern) > len(line) { return false; }
-        if slice(line, i, i + len(pattern)) == pattern { return true; }
-        i = i + 1;
-    }
-    return false;
-}
-
-fn accepts(re: Regex, ins: Inst, b: int) -> bool effects(panic) {
-    if ins.op == '=' { return b == ins.arg; }
-    if ins.op == '.' { return true; }
-    if ins.op == '[' { return re.sets[ins.arg][b]; }
-    return category(ins.op, b);
-}
-
-// Each instruction is visited at most once per byte, even with nested empty loops.
-fn matches(re: Regex, line: str) -> bool effects(panic) {
-    if len(re.code) == 0 { return contains(line, re.literal); }
-    var seen: [int] = [];
-    var queue: [int] = [0];
-    // At most one incoming state and two outgoing edges per instruction,
-    // plus the initial state. Reuse the same buffers for the whole line.
-    while len(seen) < len(re.code) {
-        push(seen, -1);
-        push(queue, 0);
-        push(queue, 0);
-        push(queue, 0);
-    }
-    var count: int = 0;
-    var i: int = 0;
-    while i <= len(line) {
-        queue[count] = 0;
-        count = count + 1;
-        var next: int = 0;
-        var j: int = 0;
-        while j < count {
-            let pc: int = queue[j];
-            j = j + 1;
-            if seen[pc] == i { continue; }
-            seen[pc] = i;
-            let ins: Inst = re.code[pc];
-            let op: int = ins.op;
-            if op == '#' { return true; }
-            var advance: bool = false;
-            if op == '>' || op == '|' {
-                queue[count] = ins.arg;
-                count = count + 1;
-                advance = op == '|';
-            } else if op == '^' || op == '$' {
-                advance = (op == '^' && i == 0) || (op == '$' && i == len(line));
-            } else if op == 'b' || op == 'B' {
-                let left: bool = i > 0 && word(line[i - 1]);
-                let right: bool = i < len(line) && word(line[i]);
-                advance = (left != right) == (op == 'b');
-            } else if i < len(line) && accepts(re, ins, line[i]) {
-                // A consuming edge can reuse a slot already read (next < j).
-                queue[next] = pc + 1;
-                next = next + 1;
-            }
-            if advance {
-                queue[count] = pc + 1;
-                count = count + 1;
-            }
-        }
-        count = next;
-        i = i + 1;
-    }
-    return false;
-}
+module srg;
+import regex;
 
 struct Options {
-    pattern: str,
-    paths: [str],
+    pattern: bytes,
+    paths: [bytes],
     numbers: bool,
     insensitive: bool,
     fixed: bool,
@@ -287,59 +16,118 @@ struct Options {
     no_ignore: bool,
     filename: int,
     help: bool,
-    error: str,
 }
 
-fn parse_args(argv: [str]) -> Options effects(allocate, panic) {
+result Parsed {
+    success {
+        options: Options,
+    }
+    failure {
+        error: bytes,
+    }
+}
+
+fn parse_args(argv: [bytes]) -> Parsed effects(allocate, escape, panic) {
     var opts: Options = new Options {
-        pattern: "", paths: [], numbers: false, insensitive: false, fixed: false,
-        invert: false, count: false, files: false, text_mode: false,
-        hidden: false, no_ignore: false, filename: 0, help: false, error: "",
+        pattern: "",
+        paths: [],
+        numbers: false,
+        insensitive: false,
+        fixed: false,
+        invert: false,
+        count: false,
+        files: false,
+        text_mode: false,
+        hidden: false,
+        no_ignore: false,
+        filename: 0,
+        help: false,
     };
     var flags: bool = true;
     var have_pattern: bool = false;
-    var paths: [str] = [];
     for arg in argv {
         if flags && len(arg) > 1 && arg[0] == '-' {
-            if arg == "--" { flags = false; continue; }
-            if arg == "--help" || arg == "-h" { opts.help = true; return opts; }
-            if arg == "--hidden" { opts.hidden = true; continue; }
-            if arg == "--no-ignore" { opts.no_ignore = true; continue; }
-            var short: str = arg;
-            if arg == "--line-number" { short = "-n"; }
-            if arg == "--ignore-case" { short = "-i"; }
-            if arg == "--fixed-strings" { short = "-F"; }
-            if arg == "--invert-match" { short = "-v"; }
-            if arg == "--count" { short = "-c"; }
-            if arg == "--files-with-matches" { short = "-l"; }
-            if arg == "--text" { short = "-a"; }
-            if arg == "--with-filename" { short = "-H"; }
-            if arg == "--no-filename" { short = "-I"; }
+            if arg == "--" {
+                flags = false;
+                continue;
+            }
+            if arg == "--help" || arg == "-h" {
+                opts.help = true;
+                return new Parsed.success { options: opts };
+            }
+            if arg == "--hidden" {
+                opts.hidden = true;
+                continue;
+            }
+            if arg == "--no-ignore" {
+                opts.no_ignore = true;
+                continue;
+            }
+            var short: bytes = arg;
+            if arg == "--line-number" {
+                short = "-n";
+            }
+            if arg == "--ignore-case" {
+                short = "-i";
+            }
+            if arg == "--fixed-strings" {
+                short = "-F";
+            }
+            if arg == "--invert-match" {
+                short = "-v";
+            }
+            if arg == "--count" {
+                short = "-c";
+            }
+            if arg == "--files-with-matches" {
+                short = "-l";
+            }
+            if arg == "--text" {
+                short = "-a";
+            }
+            if arg == "--with-filename" {
+                short = "-H";
+            }
+            if arg == "--no-filename" {
+                short = "-I";
+            }
             var i: int = 1;
             while i < len(short) {
-                let c: int = short[i];
-                if c == 'n' { opts.numbers = true; }
-                else if c == 'i' { opts.insensitive = true; }
-                else if c == 'F' { opts.fixed = true; }
-                else if c == 'v' { opts.invert = true; }
-                else if c == 'c' { opts.count = true; }
-                else if c == 'l' { opts.files = true; }
-                else if c == 'a' { opts.text_mode = true; }
-                else if c == 'H' { opts.filename = 1; }
-                else if c == 'I' { opts.filename = -1; }
-                else { opts.error = "unknown option: " + arg; return opts; }
+                let c: byte = short[i];
+                if c == 'n' {
+                    opts.numbers = true;
+                } else if c == 'i' {
+                    opts.insensitive = true;
+                } else if c == 'F' {
+                    opts.fixed = true;
+                } else if c == 'v' {
+                    opts.invert = true;
+                } else if c == 'c' {
+                    opts.count = true;
+                } else if c == 'l' {
+                    opts.files = true;
+                } else if c == 'a' {
+                    opts.text_mode = true;
+                } else if c == 'H' {
+                    opts.filename = 1;
+                } else if c == 'I' {
+                    opts.filename = -1;
+                } else {
+                    return new Parsed.failure { error: "unknown option: " + arg };
+                }
                 i = i + 1;
             }
         } else if !have_pattern {
             opts.pattern = arg;
             have_pattern = true;
         } else {
-            push(paths, arg);
+            push(opts.paths, arg);
         }
     }
-    if !have_pattern { opts.error = "expected PATTERN [PATH ...]"; }
-    opts.paths = paths;
-    return opts;
+    if !have_pattern {
+        return new Parsed.failure { error: "expected PATTERN [PATH ...]" };
+    }
+    return new Parsed.success { options: opts };
 }
 
 struct Outcome {
@@ -351,36 +139,50 @@ fn outcome(matched: bool, failed: bool) -> Outcome {
     return new Outcome { matched: matched, failed: failed };
 }
 
-fn failure(path: str, message: str) -> Outcome effects(io, panic) {
+fn failure(path: bytes, message: bytes) -> Outcome effects(allocate, io, panic) {
     eprint("srg: " + path + ": " + message + "\n");
-    return outcome(false, true);
+    return outcome(matched: false, failed: true);
 }
 
-fn scan(opts: Options, re: Regex, path: str, input: Read, multiple: bool) -> Outcome effects(io, panic) {
-    if !input.ok { return failure(path, input.error); }
-    let data: str = input.data;
-    if !opts.text_mode && find_byte(data, 0, 0) >= 0 { return outcome(false, false); }
+fn scan(opts: Options, re: regex.Regex, path: bytes, input: Read, multiple: bool) -> Outcome effects(allocate, io, panic) {
+    if !input.ok {
+        return failure(path: path, message: bytes(input.error));
+    }
+    let data: bytes = input.data;
+    if !opts.text_mode && find_byte(data, 0, 0) >= 0 {
+        return outcome(matched: false, failed: false);
+    }
     let show_path: bool = opts.filename == 1 || (multiple && opts.filename == 0);
     var count: int = 0;
     var number: int = 1;
     var start: int = 0;
     while start < len(data) {
         var end: int = find_byte(data, '\n', start);
-        if end < 0 { end = len(data); }
+        if end < 0 {
+            end = int(len(data));
+        }
         var stop: int = end;
-        if stop > start && data[stop - 1] == '\r' { stop = stop - 1; }
-        let line: str = slice(data, start, stop);
-        var candidate: str = line;
-        if opts.insensitive { candidate = lower(line); }
-        if matches(re, candidate) != opts.invert {
+        if stop > start && data[stop - 1] == '\r' {
+            stop = stop - 1;
+        }
+        let line: bytes = slice(data, start, stop);
+        var candidate: bytes = line;
+        if opts.insensitive {
+            candidate = lower(line);
+        }
+        if regex.matches(re: re, line: candidate) != opts.invert {
             count = count + 1;
             if opts.files {
                 print(path + "\n");
-                return outcome(true, false);
+                return outcome(matched: true, failed: false);
             }
             if !opts.count {
-                if show_path { print(path + ":"); }
-                if opts.numbers { print(text(number) + ":"); }
+                if show_path {
+                    print(path + ":");
+                }
+                if opts.numbers {
+                    print(text(number) + ":");
+                }
                 print(line);
                 print("\n");
             }
@@ -389,25 +191,33 @@ fn scan(opts: Options, re: Regex, path: str, input: Read, multiple: bool) -> Out
         start = end + 1;
     }
     if opts.count && count > 0 {
-        if show_path { print(path + ":"); }
+        if show_path {
+            print(path + ":");
+        }
         print(text(count) + "\n");
     }
-    return outcome(count > 0, false);
+    return outcome(matched: count > 0, failed: false);
 }
 
 // Glob matching for ignore rules. Each row records the prefixes that
 // matched after consuming one more glob token. '*' never crosses '/'.
-fn glob(pattern: str, path: str) -> bool effects(panic) {
-    if !contains(pattern, "*") && !contains(pattern, "?") { return path == pattern; }
+fn glob(pattern: bytes, path: bytes) -> bool effects(allocate, panic) {
+    if !regex.contains(line: pattern, pattern: "*") && !regex.contains(line: pattern, pattern: "?") {
+        return path == pattern;
+    }
     var row: [bool] = [true];
-    while len(row) <= len(path) { push(row, false); }
+    while len(row) <= len(path) {
+        push(row, false);
+    }
     var i: int = 0;
     while i < len(pattern) {
-        let c: int = pattern[i];
+        let c: byte = pattern[i];
         i = i + 1;
         if c == '*' {
             let recursive: bool = i < len(pattern) && pattern[i] == '*';
-            if recursive { i = i + 1; }
+            if recursive {
+                i = i + 1;
+            }
             var j: int = 1;
             if recursive && i < len(pattern) && pattern[i] == '/' {
                 i = i + 1;
@@ -424,110 +234,180 @@ fn glob(pattern: str, path: str) -> bool effects(panic) {
                 }
             }
         } else {
-            var j: int = len(path);
+            var j: int = int(len(path));
             while j > 0 {
-                let b: int = path[j - 1];
+                let b: byte = path[j - 1];
                 row[j] = row[j - 1] && (c == b || (c == '?' && b != '/'));
                 j = j - 1;
             }
             row[0] = false;
         }
     }
-    return row[len(path)];
+    return row[int(len(path))];
 }
 
 struct Rule {
-    pattern: str,
+    pattern: bytes,
     offset: int,
     directories: bool,
     negate: bool,
     relative: bool,
 }
 
-fn add_rules(parent: [Rule], data: str, offset: int) -> [Rule] effects(allocate, panic) {
+fn add_rules(parent: [Rule], data: bytes, offset: int) -> [Rule] effects(allocate, escape, panic) {
     var rules: [Rule] = parent;
     var start: int = 0;
     while start < len(data) {
         var end: int = find_byte(data, '\n', start);
-        if end < 0 { end = len(data); }
+        if end < 0 {
+            end = int(len(data));
+        }
         var i: int = start;
         start = end + 1;
-        if i == end || data[i] == '#' { continue; }
-        if data[end - 1] == '\r' { end = end - 1; }
+        if i == end || data[i] == '#' {
+            continue;
+        }
+        if data[end - 1] == '\r' {
+            end = end - 1;
+        }
         let negate: bool = data[i] == '!';
-        if negate { i = i + 1; }
-        if i >= end { continue; }
+        if negate {
+            i = i + 1;
+        }
+        if i >= end {
+            continue;
+        }
         let anchored: bool = data[i] == '/';
-        if anchored { i = i + 1; }
+        if anchored {
+            i = i + 1;
+        }
         let directories: bool = data[end - 1] == '/';
-        if directories { end = end - 1; }
-        if i >= end { continue; }
-        let pattern: str = slice(data, i, end);
-        push(rules, new Rule {
-            pattern: pattern, offset: offset, directories: directories, negate: negate,
-            relative: anchored || contains(pattern, "/"),
-        });
+        if directories {
+            end = end - 1;
+        }
+        if i >= end {
+            continue;
+        }
+        let pattern: bytes = slice(data, i, end);
+        push(
+            rules,
+            new Rule {
+                pattern: pattern,
+                offset: offset,
+                directories: directories,
+                negate: negate,
+                relative: anchored || regex.contains(line: pattern, pattern: "/"),
+            }
+        );
     }
     return rules;
 }
 
-fn ignored(rules: [Rule], path: str, name: str, directory: bool) -> bool effects(panic) {
+fn ignored(rules: [Rule], path: bytes, name: bytes, directory: bool) -> bool effects(allocate, panic) {
     var skip: bool = false;
     for rule in rules {
-        if rule.directories && !directory { continue; }
-        var target: str = name;
-        if rule.relative { target = slice(path, rule.offset, len(path)); }
-        if glob(rule.pattern, target) { skip = !rule.negate; }
+        if rule.directories && !directory {
+            continue;
+        }
+        var target: bytes = name;
+        if rule.relative {
+            target = slice(path, rule.offset, int(len(path)));
+        }
+        if glob(pattern: rule.pattern, path: target) {
+            skip = !rule.negate;
+        }
     }
     return skip;
 }
 
 fn combine(a: Outcome, b: Outcome) -> Outcome {
-    return outcome(a.matched || b.matched, a.failed || b.failed);
+    return outcome(matched: a.matched || b.matched, failed: a.failed || b.failed);
 }
 
-fn walk(opts: Options, re: Regex, path: str, inherited: [Rule], multiple: bool) -> Outcome effects(fs, io, panic) {
-    var root: str = path;
-    if root == "" { root = "."; }
+fn walk(
+    opts: Options,
+    re: regex.Regex,
+    path: bytes,
+    inherited: [Rule],
+    multiple: bool
+) -> Outcome effects(allocate, fs, io, panic) {
+    var root: bytes = path;
+    if root == "" {
+        root = ".";
+    }
     let meta: Info = info(root);
-    if !meta.ok { return failure(root, meta.error); }
-    if meta.file { return scan(opts, re, root, read(root), multiple); }
-    if !meta.dir { return outcome(false, false); }
-
+    if !meta.ok {
+        return failure(path: root, message: bytes(meta.error));
+    }
+    if meta.file {
+        return scan(opts: opts, re: re, path: root, input: read(root), multiple: multiple);
+    }
+    if !meta.dir {
+        return outcome(matched: false, failed: false);
+    }
     let dir: Directory = list_dir(root);
-    if !dir.ok { return failure(root, dir.error); }
-    var prefix: str = path;
-    if len(path) > 0 && path[len(path) - 1] != '/' { prefix = path + "/"; }
-    var result: Outcome = outcome(false, false);
+    if !dir.ok {
+        return failure(path: root, message: bytes(dir.error));
+    }
+    var prefix: bytes = path;
+    if len(path) > 0 && path[int(len(path)) - 1] != '/' {
+        prefix = path + "/";
+    }
+    var result: Outcome = outcome(matched: false, failed: false);
     var rules: [Rule] = inherited;
     if !opts.no_ignore {
-        let ignore_files: [str] = [".gitignore", ".ignore", ".rgignore"];
+        let ignore_files: [bytes] = [".gitignore", ".ignore", ".rgignore"];
         for config in ignore_files {
-            let file: str = prefix + config;
+            let file: bytes = prefix + config;
             let stat: Info = info(file);
-            if stat.file {
+            if stat.ok && stat.file {
                 let contents: Read = read(file);
-                if contents.ok { rules = add_rules(rules, contents.data, len(prefix)); }
-                else { result = combine(result, failure(file, contents.error)); }
+                if contents.ok {
+                    rules = add_rules(parent: rules, data: contents.data, offset: int(len(prefix)));
+                } else {
+                    result = combine(a: result, b: failure(path: file, message: bytes(contents.error)));
+                }
             } else if !stat.ok && !stat.missing {
-                result = combine(result, failure(file, stat.error));
+                result = combine(a: result, b: failure(path: file, message: bytes(stat.error)));
             }
         }
     }
     for name in dir.names {
-        if !opts.hidden && name[0] == '.' { continue; }
-        let child: str = prefix + name;
+        if !opts.hidden && name[0] == '.' {
+            continue;
+        }
+        let child: bytes = prefix + name;
         let entry: Info = info(child);
-        if !entry.ok { result = combine(result, failure(child, entry.error)); continue; }
-        if entry.link || ignored(rules, child, name, entry.dir) { continue; }
-        if entry.dir { result = combine(result, walk(opts, re, child, rules, true)); }
-        if entry.file { result = combine(result, scan(opts, re, child, read(child), true)); }
+        if !entry.ok {
+            result = combine(a: result, b: failure(path: child, message: bytes(entry.error)));
+            continue;
+        }
+        if entry.link || ignored(rules: rules, path: child, name: name, directory: entry.dir) {
+            continue;
+        }
+        if entry.dir {
+            result = combine(
+                a: result,
+                b: walk(opts: opts, re: re, path: child, inherited: rules, multiple: true)
+            );
+        }
+        if entry.file {
+            result = combine(
+                a: result,
+                b: scan(opts: opts, re: re, path: child, input: read(child), multiple: true)
+            );
+        }
     }
     return result;
 }
 
-fn main() -> int effects(args, fs, io, panic) {
-    let opts: Options = parse_args(args());
+fn main() -> int effects(allocate, args, fs, io, panic) {
+    let parsed: Parsed = parse_args(args());
+    if !parsed.ok {
+        eprint("srg: " + parsed.error + "\n");
+        return 2;
+    }
+    let opts: Options = parsed.options;
     if opts.help {
         print("Usage: srg [OPTIONS] PATTERN [PATH ...]\n");
         print("Search directories recursively. Use - as a path to read stdin.\n");
@@ -537,21 +417,41 @@ fn main() -> int effects(args, fs, io, panic) {
         print("  --hidden           --no-ignore             -- end of options\n");
         return 0;
     }
-    if opts.error != "" { eprint("srg: " + opts.error + "\n"); return 2; }
-    let re: Regex = compile_regex(opts.pattern, opts.fixed, opts.insensitive);
-    if re.error != "" { eprint("srg: " + re.error + "\n"); return 2; }
-    var result: Outcome = outcome(false, false);
+    let compiled: regex.Compiled = regex.compile(pattern: opts.pattern, fixed: opts.fixed, insensitive: opts.insensitive);
+    if !compiled.ok {
+        eprint("srg: " + compiled.error + "\n");
+        return 2;
+    }
+    let re: regex.Regex = compiled.re;
+    var result: Outcome = outcome(matched: false, failed: false);
     let multiple: bool = len(opts.paths) > 1;
     if len(opts.paths) == 0 {
-        if piped() { result = scan(opts, re, "<stdin>", stdin(), false); }
-        else { result = walk(opts, re, "", [], true); }
+        if piped() {
+            result = scan(opts: opts, re: re, path: "<stdin>", input: stdin(), multiple: false);
+        } else {
+            result = walk(opts: opts, re: re, path: "", inherited: [], multiple: true);
+        }
     }
     for path in opts.paths {
-        if path == "-" { result = combine(result, scan(opts, re, "<stdin>", stdin(), multiple)); }
-        else if path == "" { result = combine(result, failure(path, "empty path")); }
-        else { result = combine(result, walk(opts, re, path, [], multiple)); }
+        if path == "-" {
+            result = combine(
+                a: result,
+                b: scan(opts: opts, re: re, path: "<stdin>", input: stdin(), multiple: multiple)
+            );
+        } else if path == "" {
+            result = combine(a: result, b: failure(path: path, message: "empty path"));
+        } else {
+            result = combine(
+                a: result,
+                b: walk(opts: opts, re: re, path: path, inherited: [], multiple: multiple)
+            );
+        }
     }
-    if result.failed { return 2; }
-    if result.matched { return 0; }
+    if result.failed {
+        return 2;
+    }
+    if result.matched {
+        return 0;
+    }
     return 1;
 }

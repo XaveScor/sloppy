@@ -1,0 +1,361 @@
+module regex;
+
+pub struct Inst {
+    op: byte,
+    arg: int,
+}
+
+pub struct Regex {
+    literal: bytes,
+    code: [Inst],
+    sets: [[bool]],
+}
+
+pub result Compiled {
+    success {
+        re: Regex,
+    }
+    failure {
+        error: bytes,
+    }
+}
+
+struct Group {
+    start: int,
+    branch: int,
+    tail: int,
+}
+
+fn inst(op: byte, arg: int) -> Inst {
+    return new Inst { op: op, arg: arg };
+}
+
+fn invalid(message: bytes) -> Compiled {
+    return new Compiled.failure { error: message };
+}
+
+fn digit(b: byte) -> bool {
+    return b >= '0' && b <= '9';
+}
+
+fn word(b: byte) -> bool {
+    return digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+}
+
+fn category(op: byte, b: byte) -> bool {
+    if op == 'd' || op == 'D' {
+        return digit(b) == (op == 'd');
+    }
+    if op == 'w' || op == 'W' {
+        return word(b) == (op == 'w');
+    }
+    let space: bool = b == ' ' || (b >= 9 && b <= 13);
+    return space == (op == 's');
+}
+
+fn escaped(b: byte) -> Inst {
+    if b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S' || b == 'b' || b == 'B' {
+        return inst(op: b, arg: 0);
+    }
+    if b == 't' {
+        return inst(op: '=', arg: int('\t'));
+    }
+    if b == 'r' {
+        return inst(op: '=', arg: int('\r'));
+    }
+    if b == 'n' {
+        return inst(op: '=', arg: int('\n'));
+    }
+    if word(b) && b != '_' {
+        return inst(op: '!', arg: 0);
+    }
+    return inst(op: '=', arg: int(b));
+}
+
+struct ByteSet {
+    bits: [bool],
+    end: int,
+}
+
+fn set_atom(p: bytes, i: int) -> Inst effects(panic) {
+    if p[i] != '\\' {
+        return inst(op: '=', arg: int(p[i]));
+    }
+    if i + 1 == len(p) {
+        return inst(op: '!', arg: 0);
+    }
+    return escaped(p[i + 1]);
+}
+
+fn fold(b: byte) -> byte {
+    if b >= 'A' && b <= 'Z' {
+        return b + 32;
+    }
+    return b;
+}
+
+fn parse_set(p: bytes, start: int, insensitive: bool) -> ByteSet effects(allocate, escape, panic) {
+    var i: int = start + 1;
+    let negated: bool = i < len(p) && p[i] == '^';
+    if negated {
+        i = i + 1;
+    }
+    var bits: [bool] = [];
+    while len(bits) < 256 {
+        push(bits, negated);
+    }
+    let bad: ByteSet = new ByteSet { bits: [], end: -1 };
+    if i == len(p) || p[i] == ']' {
+        return bad;
+    }
+    while i < len(p) && p[i] != ']' {
+        let a: Inst = set_atom(p: p, i: i);
+        if p[i] == '\\' {
+            i = i + 1;
+        }
+        i = i + 1;
+        if a.op == '!' || a.op == 'b' || a.op == 'B' {
+            return bad;
+        }
+        if a.op == '=' {
+            var last: int = a.arg;
+            if i + 1 < len(p) && p[i] == '-' && p[i + 1] != ']' {
+                i = i + 1;
+                let b: Inst = set_atom(p: p, i: i);
+                if b.op != '=' || b.arg < a.arg {
+                    return bad;
+                }
+                last = b.arg;
+                if p[i] == '\\' {
+                    i = i + 1;
+                }
+                i = i + 1;
+            }
+            var j: int = a.arg;
+            while j <= last {
+                bits[j] = !negated;
+                if insensitive {
+                    bits[int(fold(byte(j)))] = !negated;
+                }
+                j = j + 1;
+            }
+        } else {
+            var b: int = 0;
+            while b < 256 {
+                if category(op: a.op, b: byte(b)) {
+                    bits[b] = !negated;
+                }
+                b = b + 1;
+            }
+        }
+    }
+    if i == len(p) {
+        return bad;
+    }
+    return new ByteSet { bits: bits, end: i + 1 };
+}
+
+fn is_literal(p: bytes) -> bool {
+    for b in p {
+        if contains_byte("^$.|?*+()[]{}\\", b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// '>' jumps, '|' forks to both the next instruction and arg, '#' accepts.
+// Reserve a jump before each atom so a later quantifier can skip it.
+// A group's unfinished branches form a linked list of jumps to patch.
+pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Compiled effects(allocate, escape, panic) {
+    if fixed || is_literal(pattern) {
+        var value: bytes = pattern;
+        if insensitive {
+            value = lower(pattern);
+        }
+        return new Compiled.success { re: new Regex { literal: value, code: [], sets: [] } };
+    }
+    var code: [Inst] = [inst(op: '>', arg: 1)];
+    var sets: [[bool]] = [];
+    var groups: [Group] = [new Group { start: 0, branch: 0, tail: -1 }];
+    var depth: int = 0;
+    var atom: int = -1;
+    var i: int = 0;
+    while i <= len(pattern) {
+        let end: bool = i == len(pattern);
+        var c: byte = ')';
+        if !end {
+            c = pattern[i];
+        }
+        i = i + 1;
+        if c == '(' {
+            let start: int = int(len(code));
+            push(code, inst(op: '>', arg: start + 1));
+            push(code, inst(op: '>', arg: start + 2));
+            let group: Group = new Group { start: start, branch: start + 1, tail: -1 };
+            depth = depth + 1;
+            if depth == len(groups) {
+                push(groups, group);
+            } else {
+                groups[depth] = group;
+            }
+            atom = -1;
+        } else if c == ')' {
+            if end != (depth == 0) {
+                return invalid("unbalanced parentheses");
+            }
+            let group: Group = groups[depth];
+            var tail: int = group.tail;
+            while tail >= 0 {
+                let next: int = code[tail].arg;
+                code[tail] = inst(op: '>', arg: int(len(code)));
+                tail = next;
+            }
+            depth = depth - 1;
+            atom = group.start;
+        } else if c == '|' {
+            code[groups[depth].branch] = inst(op: '|', arg: int(len(code)) + 1);
+            push(code, inst(op: '>', arg: groups[depth].tail));
+            groups[depth].tail = int(len(code)) - 1;
+            groups[depth].branch = int(len(code));
+            push(code, inst(op: '>', arg: int(len(code)) + 1));
+            atom = -1;
+        } else if c == '*' || c == '+' || c == '?' {
+            if atom < 0 {
+                return invalid("repetition needs a preceding atom");
+            }
+            if c != '?' {
+                push(code, inst(op: '|', arg: atom + 1));
+            }
+            if c != '+' {
+                code[atom] = inst(op: '|', arg: int(len(code)));
+            }
+            atom = -1;
+        } else {
+            atom = int(len(code));
+            push(code, inst(op: '>', arg: atom + 1));
+            if c == '[' {
+                let set: ByteSet = parse_set(p: pattern, start: i - 1, insensitive: insensitive);
+                if set.end < 0 {
+                    return invalid("invalid character class");
+                }
+                push(code, inst(op: '[', arg: int(len(sets))));
+                push(sets, set.bits);
+                i = set.end;
+            } else if c == '\\' {
+                if i == len(pattern) {
+                    return invalid("trailing backslash");
+                }
+                let op: Inst = escaped(pattern[i]);
+                if op.op == '!' {
+                    return invalid("unsupported escape");
+                }
+                push(code, op);
+                i = i + 1;
+            } else if c == '.' || c == '^' || c == '$' {
+                push(code, inst(op: c, arg: 0));
+            } else if c == '{' || c == '}' {
+                return invalid("counted repetitions are unsupported, use -F for literal braces");
+            } else {
+                if insensitive {
+                    c = fold(c);
+                }
+                push(code, inst(op: '=', arg: int(c)));
+            }
+        }
+    }
+    push(code, inst(op: '#', arg: 0));
+    return new Compiled.success { re: new Regex { literal: "", code: code, sets: sets } };
+}
+
+pub fn contains(line: bytes, pattern: bytes) -> bool effects(panic) {
+    if len(pattern) == 0 {
+        return true;
+    }
+    var i: int = 0;
+    while i + int(len(pattern)) <= len(line) {
+        i = find_byte(line, pattern[0], i);
+        if i < 0 || i + int(len(pattern)) > len(line) {
+            return false;
+        }
+        if slice(line, i, i + int(len(pattern))) == pattern {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn accepts(re: Regex, ins: Inst, b: byte) -> bool effects(panic) {
+    if ins.op == '=' {
+        return int(b) == ins.arg;
+    }
+    if ins.op == '.' {
+        return true;
+    }
+    if ins.op == '[' {
+        return re.sets[ins.arg][int(b)];
+    }
+    return category(op: ins.op, b: b);
+}
+
+// Each instruction is visited at most once per byte, even with nested empty loops.
+pub fn matches(re: Regex, line: bytes) -> bool effects(allocate, panic) {
+    if len(re.code) == 0 {
+        return contains(line: line, pattern: re.literal);
+    }
+    var seen: [int] = [];
+    var queue: [int] = [0];
+    // At most one incoming state and two outgoing edges per instruction,
+    // plus the initial state. Reuse the same buffers for the whole line.
+    while len(seen) < len(re.code) {
+        push(seen, -1);
+        push(queue, 0);
+        push(queue, 0);
+        push(queue, 0);
+    }
+    var count: int = 0;
+    var i: int = 0;
+    while i <= len(line) {
+        queue[count] = 0;
+        count = count + 1;
+        var next: int = 0;
+        var j: int = 0;
+        while j < count {
+            let pc: int = queue[j];
+            j = j + 1;
+            if seen[pc] == i {
+                continue;
+            }
+            seen[pc] = i;
+            let ins: Inst = re.code[pc];
+            let op: byte = ins.op;
+            if op == '#' {
+                return true;
+            }
+            var advance: bool = false;
+            if op == '>' || op == '|' {
+                queue[count] = ins.arg;
+                count = count + 1;
+                advance = op == '|';
+            } else if op == '^' || op == '$' {
+                advance = (op == '^' && i == 0) || (op == '$' && i == len(line));
+            } else if op == 'b' || op == 'B' {
+                let left: bool = i > 0 && word(line[i - 1]);
+                let right: bool = i < len(line) && word(line[i]);
+                advance = (left != right) == (op == 'b');
+            } else if i < len(line) && accepts(re: re, ins: ins, b: line[i]) {
+                // A consuming edge can reuse a slot already read (next < j).
+                queue[next] = pc + 1;
+                next = next + 1;
+            }
+            if advance {
+                queue[count] = pc + 1;
+                count = count + 1;
+            }
+        }
+        count = next;
+        i = i + 1;
+    }
+    return false;
+}

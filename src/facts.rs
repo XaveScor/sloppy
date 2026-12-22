@@ -1,0 +1,338 @@
+//! Facts are about stable local paths only. Calls and indexed loads are never
+//! treated as repeatable. Writes invalidate all relations mentioning their root.
+use crate::ast::*;
+use std::collections::{BTreeMap, BTreeSet};
+use Expression as E;
+use Statement as S;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    Num(i64),
+    Path(String),
+    Len(String),
+    Offset(Box<Key>, i64),
+}
+use Key::*;
+
+pub fn path(e: &Expr) -> Option<String> {
+    match &e.kind {
+        E::Var(n) => Some(n.clone()),
+        E::Field(base, key) => Some(format!("{}.{key}", path(base)?)),
+        _ => None,
+    }
+}
+
+pub fn root(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        E::Var(n) => Some(n),
+        E::Field(b, _) | E::Index(b, _) => root(b),
+        _ => None,
+    }
+}
+
+pub fn length(e: &Expr) -> Option<Key> {
+    match &e.kind {
+        E::Str(s) | E::Bytes(s) => Some(Num(s.len() as i64)),
+        E::List(xs) => Some(Num(xs.len() as i64)),
+        _ => path(e).map(Len),
+    }
+}
+
+pub fn key(e: &Expr) -> Option<Key> {
+    match &e.kind {
+        E::Int(n) => Some(Num(*n)),
+        E::Bool(b) => Some(Num(*b as i64)),
+        E::Byte(b) => Some(Num(*b as i64)),
+        E::Call(n, args) if n == "len" && args.len() == 1 => length(&args[0].value),
+        E::Call(n, args) if matches!(n.as_str(), "size" | "int" | "byte") && args.len() == 1 => {
+            key(&args[0].value)
+        }
+        E::Unary(op, x) if op == "-" => number(x)?.checked_neg().map(Num),
+        E::Binary(op, a, b) => {
+            let (base, b) = (key(a)?, number(b)?);
+            let Num(a) = base else {
+                let delta = match op.as_str() {
+                    "+" => b,
+                    "-" => b.checked_neg()?,
+                    _ => return None,
+                };
+                return Some(Offset(Box::new(base), delta));
+            };
+            match op.as_str() {
+                "+" => a.checked_add(b),
+                "-" => a.checked_sub(b),
+                "*" => a.checked_mul(b),
+                "/" => a.checked_div(b),
+                "%" => a.checked_rem(b),
+                _ => None,
+            }
+            .map(Num)
+        }
+        _ => path(e).map(Path),
+    }
+}
+
+pub fn number(e: &Expr) -> Option<i64> {
+    match key(e)? {
+        Num(n) => Some(n),
+        _ => None,
+    }
+}
+
+fn reverse(op: &str) -> &str {
+    match op {
+        ">" => "<",
+        ">=" => "<=",
+        "<" => ">",
+        "<=" => ">=",
+        _ => op,
+    }
+}
+fn negate(op: &str) -> &str {
+    match op {
+        ">" => "<=",
+        ">=" => "<",
+        "<" => ">=",
+        "<=" => ">",
+        "==" => "!=",
+        _ => "==",
+    }
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Facts(BTreeSet<(Key, String, Key)>);
+
+impl Facts {
+    pub fn intersect(&mut self, other: &Self) {
+        self.0.retain(|r| other.0.contains(r));
+    }
+
+    pub fn forget(&mut self, name: &str) {
+        fn depends(k: &Key, name: &str) -> bool {
+            match k {
+                Path(p) | Len(p) => p.split('.').next() == Some(name),
+                Offset(k, _) => depends(k, name),
+                Num(_) => false,
+            }
+        }
+        self.0
+            .retain(|(a, _, b)| !depends(a, name) && !depends(b, name));
+    }
+
+    pub fn write(&mut self, target: &Expr) {
+        // Facts never refer to indexed values. Mutating an element cannot
+        // change the length of the outer snapshot or its unindexed siblings.
+        if path(target).is_some() {
+            if let Some(n) = root(target) {
+                self.forget(n);
+            }
+        }
+    }
+
+    pub fn forget_writes(&mut self, block: &Block) {
+        for s in block {
+            match &s.kind {
+                S::Push(e, _) | S::Assign(e, _) => {
+                    self.write(e);
+                }
+                S::If(_, yes, no) => {
+                    self.forget_writes(yes);
+                    self.forget_writes(no);
+                }
+                S::While(_, b) | S::For(_, _, _, _, b) => self.forget_writes(b),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn add(&mut self, a: Key, op: &str, b: Key) {
+        self.0.insert((a.clone(), op.into(), b.clone()));
+        self.0.insert((b, reverse(op).into(), a));
+    }
+
+    pub fn declare(&mut self, name: &str, ty: &Type) {
+        if matches!(ty, Type::Byte | Type::Size) {
+            self.add(Path(name.into()), ">=", Num(0));
+            if *ty == Type::Byte {
+                self.add(Path(name.into()), "<=", Num(255));
+            }
+        }
+    }
+
+    pub fn bind(&mut self, name: &str, ty: &Type, value: &Expr) {
+        self.declare(name, ty);
+        if let Some(k) = key(value) {
+            let (lo, hi) = self.bounds(&k);
+            self.add(Path(name.into()), "==", k);
+            self.add(Path(name.into()), ">=", Num(lo));
+            self.add(Path(name.into()), "<=", Num(hi));
+        }
+        if ty.string() || matches!(ty, Type::List(_)) {
+            if let Some(k) = length(value) {
+                self.add(Len(name.into()), "==", k);
+            }
+        }
+    }
+
+    pub fn bounds(&self, k: &Key) -> (i64, i64) {
+        if let Num(n) = k {
+            return (*n, *n);
+        }
+        let (mut lo, mut hi) = match k {
+            Len(_) => (0, i64::MAX),
+            Offset(base, delta) => {
+                let (l, h) = self.bounds(base);
+                (l.saturating_add(*delta), h.saturating_add(*delta))
+            }
+            _ => (i64::MIN, i64::MAX),
+        };
+        for (a, op, b) in &self.0 {
+            if a != k {
+                continue;
+            }
+            // A strict inequality also excludes the endpoint of the domain.
+            match op.as_str() {
+                "<" => hi = hi.min(i64::MAX - 1),
+                ">" if matches!(b, Len(_)) => lo = lo.max(1),
+                ">=" | "==" if matches!(b, Len(_)) => lo = lo.max(0),
+                ">" => lo = lo.max(i64::MIN + 1),
+                _ => {}
+            }
+            if let Num(n) = *b {
+                match op.as_str() {
+                    "==" => {
+                        lo = lo.max(n);
+                        hi = hi.min(n);
+                    }
+                    ">" => lo = lo.max(n.saturating_add(1)),
+                    ">=" => lo = lo.max(n),
+                    "<" => hi = hi.min(n.saturating_sub(1)),
+                    "<=" => hi = hi.min(n),
+                    _ => {}
+                }
+            }
+        }
+        if self.has(k, "!=", &Num(lo)) {
+            lo = lo.saturating_add(1);
+        }
+        if self.has(k, "!=", &Num(hi)) {
+            hi = hi.saturating_sub(1);
+        }
+        (lo, hi)
+    }
+
+    fn has(&self, a: &Key, op: &str, b: &Key) -> bool {
+        self.0.contains(&(a.clone(), op.to_string(), b.clone()))
+    }
+
+    pub fn proves(&self, a: &Key, op: &str, b: &Key) -> bool {
+        if let Offset(base, delta) = a {
+            if *delta < 0 && matches!(op, "<" | "<=") && self.proves(base, "<=", b) {
+                return true;
+            }
+        }
+        if self.has(a, op, b) {
+            return true;
+        }
+        let (al, ah) = self.bounds(a);
+        let (bl, bh) = self.bounds(b);
+        match op {
+            "<" => ah < bl || (self.has(a, "<=", b) && self.has(a, "!=", b)),
+            "<=" => ah <= bl || a == b || self.has(a, "<", b) || self.has(a, "==", b),
+            ">" | ">=" => self.proves(b, reverse(op), a),
+            "==" => a == b || (al == ah && bl == bh && al == bl),
+            "!=" => ah < bl || bh < al || self.has(a, "<", b) || self.has(a, ">", b),
+            _ => false,
+        }
+    }
+
+    pub fn compare(&self, a: Option<Key>, op: &str, b: Option<Key>) -> Option<bool> {
+        let (a, b) = (a?, b?);
+        if self.proves(&a, op, &b) {
+            Some(true)
+        } else if self.proves(&a, negate(op), &b) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn truth(&self, e: &Expr) -> Option<bool> {
+        match &e.kind {
+            E::Unary(op, a) if op == "!" => Some(!self.truth(a)?),
+            E::Binary(op, a, b) if op == "&&" || op == "||" => {
+                let decisive = op == "||";
+                match (self.truth(a), self.truth(b)) {
+                    (Some(x), _) if x == decisive => Some(x),
+                    (_, Some(y)) if y == decisive => Some(y),
+                    (Some(x), Some(_)) => Some(x),
+                    _ => None,
+                }
+            }
+            E::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") => {
+                if let (E::Str(x) | E::Bytes(x), E::Str(y) | E::Bytes(y)) = (&a.kind, &b.kind) {
+                    return Some((x == y) == (op == "=="));
+                }
+                self.compare(key(a), op, key(b))
+            }
+            _ => self.compare(key(e), "==", Some(Num(1))),
+        }
+    }
+
+    pub fn assume(&mut self, e: &Expr, value: bool) {
+        match &e.kind {
+            E::Unary(op, a) if op == "!" => self.assume(a, !value),
+            E::Binary(op, a, b) if (op == "&&" && value) || (op == "||" && !value) => {
+                self.assume(a, value);
+                self.assume(b, value);
+            }
+            E::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") => {
+                if let E::Bool(b) = b.kind {
+                    self.assume(a, (op == "==") == (value == b));
+                } else if let E::Bool(a) = a.kind {
+                    self.assume(b, (op == "==") == (value == a));
+                } else if let (Some(x), Some(y)) = (key(a), key(b)) {
+                    self.add(x, if value { op } else { negate(op) }, y);
+                }
+            }
+            _ => {
+                if let Some(p) = path(e) {
+                    self.add(Path(p), "==", Num(value as i64));
+                }
+            }
+        }
+    }
+}
+
+// Contract syntax deliberately excludes arbitrary calls and mutable expressions.
+pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
+    let mut out = e.clone();
+    match &mut out.kind {
+        E::Var(name) => {
+            if let Some(v) = values.get(name) {
+                return Ok((*v).clone());
+            }
+        }
+        E::Field(a, _) | E::Unary(_, a) => **a = substitute(a, values)?,
+        E::Binary(op, a, b)
+            if matches!(
+                op.as_str(),
+                "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
+            ) =>
+        {
+            **a = substitute(a, values)?;
+            **b = substitute(b, values)?;
+        }
+        E::Call(n, args) if n == "len" && args.len() == 1 => {
+            args[0].value = substitute(&args[0].value, values)?;
+        }
+        E::Int(_) | E::Byte(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) => {}
+        _ => {
+            return Err(e.pos.issue(
+                "E0501",
+                "contracts allow only values, fields, len and comparisons",
+            ))
+        }
+    }
+    Ok(out)
+}

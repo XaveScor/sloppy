@@ -1,5 +1,6 @@
 use crate::ast::*;
-use crate::types::Types;
+use crate::facts::{self, key, length, number, Facts, Key};
+use crate::types::{rust_id, Types};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -23,7 +24,7 @@ fn merge(target: &mut [Origins], extra: &[Origins]) {
 #[derive(PartialEq, Eq)]
 struct Summary {
     result: Flow,
-    effects: BTreeSet<&'static str>,
+    effects: BTreeMap<&'static str, Vec<String>>,
 }
 
 struct Value {
@@ -99,14 +100,28 @@ struct Checker<'a> {
     f: &'a Function,
     summaries: &'a BTreeMap<String, Summary>,
     result: Flow,
-    effects: BTreeMap<&'static str, Pos>,
+    effects: BTreeMap<&'static str, (Pos, Vec<String>)>,
+    facts: Facts,
     escapes: Option<Pos>,
     loops: Vec<LoopEdges>,
 }
 
 impl Checker<'_> {
     fn effect(&mut self, pos: &Pos, effect: &'static str) {
-        self.effects.entry(effect).or_insert_with(|| pos.clone());
+        self.trace(pos, effect, &[]);
+    }
+
+    fn trace(&mut self, pos: &Pos, effect: &'static str, tail: &[String]) {
+        if self
+            .effects
+            .get(effect)
+            .is_none_or(|(_, old)| old.len() > tail.len() + 1)
+        {
+            let chain = std::iter::once(self.f.name.clone())
+                .chain(tail.iter().cloned())
+                .collect();
+            self.effects.insert(effect, (pos.clone(), chain));
+        }
     }
 
     fn typed(&mut self, env: &Env, expr: &Expr, ty: &Type) -> Result<Value> {
@@ -115,15 +130,55 @@ impl Checker<'_> {
         Ok(value)
     }
 
+    fn index_value(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
+        let v = self.expr(env, expr, None)?;
+        if !matches!(v.ty, Type::Int | Type::Size) {
+            return Err(expr.pos.error("index requires int or size"));
+        }
+        Ok(v)
+    }
+
+    fn require_bound(&mut self, pos: &Pos, a: Option<Key>, op: &str, b: Option<Key>) -> Result<()> {
+        match self.facts.compare(a, op, b) {
+            Some(false) => Err(pos.issue("E0101", "index out of bounds")),
+            None => {
+                self.effect(pos, "panic");
+                Ok(())
+            }
+            Some(true) => Ok(()),
+        }
+    }
+
+    fn index(&mut self, env: &Env, pos: &Pos, base: &Expr, idx: &Expr) -> Result<String> {
+        let i = self.index_value(env, idx)?;
+        if i.ty != Type::Size {
+            self.require_bound(pos, key(idx), ">=", Some(Key::Num(0)))?;
+        }
+        self.require_bound(pos, key(idx), "<", length(base))?;
+        Ok(i.code)
+    }
+
     fn expr(&mut self, env: &Env, expr: &Expr, expected: Option<&Type>) -> Result<Value> {
         use Type::*;
         let pos = &expr.pos;
         Ok(match &expr.kind {
-            E::Int(n) => Value::scalar(format!("{n}i64"), Int),
+            E::Int(n) => {
+                let ty = expected.filter(|t| t.numeric()).cloned().unwrap_or(Int);
+                let (min, max) = ty.bounds();
+                if *n < min || *n > max {
+                    return Err(pos.issue("E0101", format!("literal out of range for {ty}")));
+                }
+                Value::scalar(format!("{n}i64"), ty)
+            }
+            E::Byte(n) => Value::scalar(format!("{n}i64"), Byte),
             E::Bool(b) => Value::scalar(b.to_string(), Bool),
-            E::Str(s) => Value {
+            E::Str(s) | E::Bytes(s) => Value {
                 code: format!("Str::literal(&{s:?})"),
-                ty: Str,
+                ty: if matches!(expr.kind, E::Bytes(_)) || expected == Some(&Bytes) {
+                    Bytes
+                } else {
+                    Str
+                },
                 flow: vec![Origins::new()],
             },
             E::Var(name) => {
@@ -141,6 +196,7 @@ impl Checker<'_> {
                 let Some(List(item)) = expected else {
                     return Err(pos.error("list literal requires an explicit list type"));
                 };
+                self.effect(pos, "allocate");
                 let mut flow = vec![Origins::new(); 1 + self.types.width(item)];
                 flow[0].insert(FRESH);
                 let mut code = String::from("Rc::new(vec![");
@@ -156,25 +212,47 @@ impl Checker<'_> {
                     flow,
                 }
             }
-            E::New(name, fields) => {
+            E::New(name, branch, fields) => {
                 let ty = Record(name.clone());
                 self.types.validate(pos, &ty)?;
+                let Some(decl) = self.types.records.get(name) else {
+                    return Err(pos.error("use an explicit conversion for nominal types"));
+                };
+                if branch.is_some() != self.types.is_result(&ty) {
+                    return Err(pos.issue(
+                        "E0301",
+                        "result construction requires exactly one .success or .failure branch",
+                    ));
+                }
                 let mut seen = BTreeSet::new();
                 let mut flow = vec![Origins::new(); self.types.width(&ty)];
-                let mut code = format!("s_{name} {{");
+                let mut code = format!("{} {{", rust_id("s", name));
                 for (key, expr) in fields {
                     if !seen.insert(key) {
                         return Err(expr.pos.error(format!("duplicate field '{key}'")));
                     }
                     let (field, offset) = self.types.field(&expr.pos, &ty, key)?;
+                    if *branch != self.types.branch(&ty, key) {
+                        return Err(expr.pos.issue(
+                            "E0301",
+                            format!("field '{key}' does not belong to this result branch"),
+                        ));
+                    }
                     let v = self.typed(env, expr, &field)?;
                     flow[offset..offset + v.flow.len()].clone_from_slice(&v.flow);
-                    write!(code, "m_{key}: {},", v.code).unwrap();
+                    if branch.is_some() {
+                        write!(code, "m_{key}: Some({}),", v.code).unwrap();
+                    } else {
+                        write!(code, "m_{key}: {},", v.code).unwrap();
+                    }
                 }
-                for (key, _) in &self.types.records[name] {
-                    if !seen.contains(key) {
+                for (key, _) in decl {
+                    if *branch == self.types.branch(&ty, key) && !seen.contains(key) {
                         return Err(pos.error(format!("missing field '{key}'")));
                     }
+                }
+                if let Some(ok) = branch {
+                    write!(code, "m_ok: {ok}, ..Default::default()").unwrap();
                 }
                 code.push('}');
                 Value { code, ty, flow }
@@ -182,25 +260,38 @@ impl Checker<'_> {
             E::Field(base, name) => {
                 let v = self.expr(env, base, None)?;
                 let (ty, offset) = self.types.field(pos, &v.ty, name)?;
+                let branch = self.types.branch(&v.ty, name);
+                if let Some(ok) = branch {
+                    let state = facts::path(base).map(|p| Key::Path(format!("{p}.ok")));
+                    if self.facts.compare(state, "==", Some(Key::Num(ok as i64))) != Some(true) {
+                        return Err(pos.issue(
+                            "E0301",
+                            format!("unchecked result field '{name}', prove ok == {ok} first"),
+                        ));
+                    }
+                }
                 let flow = v.flow[offset..offset + self.types.width(&ty)].to_vec();
                 Value {
-                    code: format!("({}).m_{name}", v.code),
+                    code: if branch.is_some() {
+                        format!("({}).m_{name}.expect(\"invalid result branch\")", v.code)
+                    } else {
+                        format!("({}).m_{name}", v.code)
+                    },
                     ty,
                     flow,
                 }
             }
             E::Index(base, idx) => {
                 let v = self.expr(env, base, None)?;
-                let i = self.typed(env, idx, &Int)?.code;
-                self.effect(pos, "panic");
-                let error = pos.error("index out of bounds");
+                let i = self.index(env, pos, base, idx)?;
+                let error = pos.site("index out of bounds");
                 match v.ty {
-                    Str => Value::scalar(
+                    Str | Bytes => Value::scalar(
                         format!(
                             "(({}).bytes().get(({i}) as usize).copied().expect({error:?}) as i64)",
                             v.code
                         ),
-                        Int,
+                        Byte,
                     ),
                     List(inner) => Value {
                         code: format!(
@@ -213,104 +304,341 @@ impl Checker<'_> {
                     _ => return Err(pos.error("only lists and strings can be indexed")),
                 }
             }
-            E::Unary(op, arg) => {
-                if op == "!" {
-                    let v = self.typed(env, arg, &Bool)?;
-                    Value::scalar(format!("(!({}))", v.code), Bool)
-                } else {
-                    self.effect(pos, "panic");
-                    let v = self.typed(env, arg, &Int)?;
-                    Value::scalar(
-                        format!(
-                            "({}).checked_neg().expect({:?})",
-                            v.code,
-                            pos.error("integer overflow")
-                        ),
-                        Int,
-                    )
-                }
+            E::Unary(op, arg) if op == "!" => {
+                let v = self.typed(env, arg, &Bool)?;
+                Value::scalar(format!("(!({}))", v.code), Bool)
+            }
+            E::Unary(_, arg) => {
+                let v = self.typed(env, arg, &Int)?;
+                self.require_range(pos, arg, &Int, i64::MIN + 1, i64::MAX)?;
+                Value::scalar(
+                    format!(
+                        "({}).checked_neg().expect({:?})",
+                        v.code,
+                        pos.site("integer overflow")
+                    ),
+                    Int,
+                )
             }
             E::Binary(op, lhs, rhs) => {
-                let a = self.expr(env, lhs, None)?;
-                let b = self.typed(env, rhs, &a.ty)?;
-                let ty = match (op.as_str(), &a.ty) {
-                    ("+" | "-" | "*" | "/" | "%", Int) => {
-                        self.effect(pos, "panic");
-                        let method = match op.as_str() {
-                            "+" => "checked_add",
-                            "-" => "checked_sub",
-                            "*" => "checked_mul",
-                            "/" => "checked_div",
-                            _ => "checked_rem",
-                        };
-                        let error = pos.error(if op == "/" || op == "%" {
-                            "division by zero or integer overflow"
-                        } else {
-                            "integer overflow"
-                        });
-                        return Ok(Value::scalar(
-                            format!("({}).{method}({}).expect({error:?})", a.code, b.code),
-                            Int,
-                        ));
+                let arith = matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
+                let (a, b) = if matches!(lhs.kind, E::Int(_) | E::Str(_))
+                    && !matches!(rhs.kind, E::Int(_) | E::Str(_))
+                {
+                    let b = self.expr(env, rhs, if arith { expected } else { None })?;
+                    let a = self.typed(env, lhs, &b.ty)?;
+                    (a, b)
+                } else {
+                    let a = self.expr(env, lhs, if arith { expected } else { None })?;
+                    let old = self.facts.clone();
+                    if op == "&&" || op == "||" {
+                        self.facts.assume(lhs, op == "&&");
                     }
-                    ("+", Str) => {
-                        return Ok(Value {
+                    let b = self.expr(env, rhs, Some(&a.ty))?;
+                    // Signed offsets and lengths share the same exact representation.
+                    if arith || !matches!((&a.ty, &b.ty), (Int, Size) | (Size, Int)) {
+                        b.expect(&rhs.pos, &a.ty)?;
+                    }
+                    self.facts = old;
+                    (a, b)
+                };
+                match op.as_str() {
+                    "+" if a.ty.string() => {
+                        self.effect(pos, "allocate");
+                        Value {
                             code: format!("concat({}, {})", a.code, b.code),
-                            ty: Str,
+                            ty: a.ty,
                             flow: vec![Origins::from([FRESH])],
-                        })
+                        }
                     }
-                    ("<" | "<=" | ">" | ">=", Int)
-                    | ("==" | "!=", Int | Bool | Str)
-                    | ("&&" | "||", Bool) => Bool,
+                    _ if arith && a.ty.numeric() => self.arithmetic(pos, op, lhs, rhs, a, b)?,
+                    "<" | "<=" | ">" | ">=" if a.ty.numeric() => {
+                        Value::scalar(format!("(({}) {op} ({}))", a.code, b.code), Bool)
+                    }
+                    "==" | "!="
+                        if a.ty.numeric()
+                            || a.ty.string()
+                            || a.ty == Bool
+                            || matches!(&a.ty, Record(n) if self.types.nominal.contains_key(n)) =>
+                    {
+                        Value::scalar(format!("(({}) {op} ({}))", a.code, b.code), Bool)
+                    }
+                    "&&" | "||" if a.ty == Bool => {
+                        Value::scalar(format!("(({}) {op} ({}))", a.code, b.code), Bool)
+                    }
                     _ => {
                         return Err(
                             pos.error(format!("operator '{op}' is not defined for {}", a.ty))
                         )
                     }
-                };
-                Value::scalar(format!("(({}) {op} ({}))", a.code, b.code), ty)
+                }
             }
             E::Call(name, args) => self.call(env, pos, name, args)?,
         })
     }
 
-    fn call(&mut self, env: &Env, pos: &Pos, name: &str, args: &[Expr]) -> Result<Value> {
-        if name == "len" {
-            if args.len() != 1 {
-                return Err(pos.error("len requires one argument"));
+    fn interval(&self, e: &Expr, ty: &Type) -> (i64, i64) {
+        let (min, max) = ty.bounds();
+        if let Some(k) = key(e) {
+            let (l, h) = self.facts.bounds(&k);
+            (min.max(l), max.min(h))
+        } else {
+            (min, max)
+        }
+    }
+
+    fn require_range(&mut self, pos: &Pos, e: &Expr, ty: &Type, min: i64, max: i64) -> Result<()> {
+        let (lo, hi) = self.interval(e, ty);
+        if lo > max || hi < min {
+            return Err(pos.issue("E0101", "integer out of range"));
+        }
+        if lo < min || hi > max {
+            self.effect(pos, "panic");
+        }
+        Ok(())
+    }
+
+    fn arithmetic(
+        &mut self,
+        pos: &Pos,
+        op: &str,
+        lhs: &Expr,
+        rhs: &Expr,
+        a: Value,
+        b: Value,
+    ) -> Result<Value> {
+        let (l, h) = self.interval(lhs, &a.ty);
+        let (r, s) = self.interval(rhs, &a.ty);
+        let (min, max) = a.ty.bounds();
+        let (method, safe) = match op {
+            "/" | "%" => {
+                if r == 0 && s == 0 {
+                    return Err(pos.issue("E0101", "division by zero"));
+                }
+                if l == i64::MIN && h == l && r == -1 && s == r {
+                    return Err(pos.issue("E0101", "integer overflow"));
+                }
+                let nonzero = r > 0
+                    || s < 0
+                    || self.facts.compare(key(rhs), "!=", Some(Key::Num(0))) == Some(true);
+                (
+                    if op == "/" {
+                        "checked_div"
+                    } else {
+                        "checked_rem"
+                    },
+                    nonzero && !(l == i64::MIN && r <= -1 && s >= -1),
+                )
             }
-            let v = self.expr(env, &args[0], None)?;
-            if !matches!(v.ty, Type::Str | Type::List(_)) {
-                return Err(pos.error("len requires a string or list"));
+            _ => {
+                let (x, y, z, w) = (l as i128, h as i128, r as i128, s as i128);
+                let (method, lo, hi) = match op {
+                    "+" => ("checked_add", x + z, y + w),
+                    "-" => ("checked_sub", x - w, y - z),
+                    _ => {
+                        let ends = [x * z, x * w, y * z, y * w];
+                        (
+                            "checked_mul",
+                            *ends.iter().min().unwrap(),
+                            *ends.iter().max().unwrap(),
+                        )
+                    }
+                };
+                if lo > max as i128 || hi < min as i128 {
+                    return Err(pos.issue("E0101", "integer overflow"));
+                }
+                (method, lo >= min as i128 && hi <= max as i128)
             }
-            return Ok(Value::scalar(
-                format!("(({}).len() as i64)", v.code),
-                Type::Int,
-            ));
+        };
+        if !safe {
+            self.effect(pos, "panic");
+        }
+        let error = if op == "/" || op == "%" {
+            "division by zero or integer overflow"
+        } else {
+            "integer overflow"
+        };
+        let mut code = format!(
+            "({}).{method}({}).expect({:?})",
+            a.code,
+            b.code,
+            pos.site(error)
+        );
+        if a.ty != Type::Int {
+            code = format!("bounded({code},{max},{:?})", pos.to_string());
+        }
+        Ok(Value::scalar(code, a.ty))
+    }
+
+    fn call(&mut self, env: &Env, pos: &Pos, name: &str, args: &[Arg]) -> Result<Value> {
+        use Type::*;
+        let arity = |n| {
+            if args.len() != n {
+                return Err(pos.issue(
+                    "E0102",
+                    format!("'{name}' takes {n} arguments, got {}", args.len()),
+                ));
+            }
+            if args.iter().any(|a| a.label.is_some()) {
+                return Err(pos.issue("E0102", "built-in arguments are positional"));
+            }
+            Ok(())
+        };
+        let site = pos.to_string();
+        let conversion = match name {
+            "int" => Some(Int),
+            "size" => Some(Size),
+            "byte" => Some(Byte),
+            "bytes" => Some(Bytes),
+            "str" => Some(Str),
+            "bool" => Some(Bool),
+            _ if self.types.nominal.contains_key(name) => Some(Record(name.into())),
+            _ => None,
+        };
+        if let Some(target) = conversion {
+            arity(1)?;
+            let e = &args[0].value;
+            let mut v = self.expr(env, e, None)?;
+            if target.numeric() && v.ty.numeric() {
+                let (min, max) = target.bounds();
+                self.require_range(pos, e, &v.ty, min, max)?;
+                if target != Int {
+                    v.code = format!("bounded({},{max},{site:?})", v.code);
+                }
+            } else if !(v.ty == Str && target == Bytes
+                || matches!(&target,Record(n) if self.types.nominal.get(n)==Some(&v.ty))
+                || matches!(&v.ty,Record(n) if self.types.nominal.get(n)==Some(&target)))
+            {
+                return Err(pos.error(format!("invalid conversion from {} to {target}", v.ty)));
+            }
+            v.ty = target;
+            return Ok(v);
+        }
+        if matches!(
+            name,
+            "len"
+                | "lower"
+                | "slice"
+                | "find_byte"
+                | "contains_byte"
+                | "print"
+                | "eprint"
+                | "panic"
+        ) {
+            arity(match name {
+                "slice" | "find_byte" => 3,
+                "contains_byte" => 2,
+                _ => 1,
+            })?;
+            let base = &args[0].value;
+            let v = self.expr(env, base, None)?;
+            if name == "len" && (v.ty.string() || matches!(v.ty, List(_))) {
+                return Ok(Value::scalar(format!("(({}).len() as i64)", v.code), Size));
+            }
+            if !v.ty.string() {
+                return Err(pos.error(format!("'{name}' requires str or bytes")));
+            }
+            return Ok(match name {
+                "print" | "eprint" => {
+                    self.effect(pos, "io");
+                    self.effect(pos, "panic");
+                    Value::scalar(format!("f_{name}({}, {site:?})", v.code), Void)
+                }
+                "panic" => {
+                    self.effect(pos, "panic");
+                    Value::scalar(format!("panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",v.code),Void)
+                }
+                "lower" => {
+                    self.effect(pos, "allocate");
+                    Value {
+                        code: format!("f_lower({})", v.code),
+                        ty: v.ty,
+                        flow: vec![Origins::from([FRESH])],
+                    }
+                }
+                "slice" => {
+                    let (start, end) = (&args[1].value, &args[2].value);
+                    let a = self.index_value(env, start)?;
+                    let b = self.index_value(env, end)?;
+                    if a.ty != Size {
+                        self.require_bound(pos, key(start), ">=", Some(Key::Num(0)))?;
+                    }
+                    self.require_bound(pos, key(start), "<=", key(end))?;
+                    self.require_bound(pos, key(end), "<=", length(base))?;
+                    Value {
+                        code: format!("f_slice({}, {}, {}, {site:?})", v.code, a.code, b.code),
+                        ty: Bytes,
+                        flow: v.flow,
+                    }
+                }
+                "find_byte" | "contains_byte" => {
+                    let byte = self.typed(env, &args[1].value, &Byte)?.code;
+                    if name == "contains_byte" {
+                        Value::scalar(
+                            format!("({}).bytes().contains(&(({byte}) as u8))", v.code),
+                            Bool,
+                        )
+                    } else {
+                        let start = &args[2].value;
+                        let i = self.index_value(env, start)?;
+                        if i.ty != Size {
+                            self.require_bound(pos, key(start), ">=", Some(Key::Num(0)))?;
+                        }
+                        if number(start) != Some(0) {
+                            self.require_bound(pos, key(start), "<=", length(base))?;
+                        }
+                        Value::scalar(
+                            format!("f_find_byte({}, {byte}, {}, {site:?})", v.code, i.code),
+                            Int,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            });
         }
         let sig = self
             .types
             .signatures
             .get(name)
             .ok_or_else(|| pos.error(format!("unknown function '{name}'")))?;
-        if args.len() != sig.params.len() {
-            return Err(pos.error(format!(
-                "'{name}' takes {} arguments, got {}",
-                sig.params.len(),
-                args.len()
-            )));
-        }
+        let order = argument_order(pos, name, args, sig)?;
+        let mut values = Vec::new();
+        let mut bindings = BTreeMap::new();
+        let mut temporaries = vec![String::new(); args.len()];
         let mut inputs = vec![Origins::from([FRESH])];
-        let mut code = Vec::new();
-        for (expr, ty) in args.iter().zip(&sig.params) {
-            let arg = self.typed(env, expr, ty)?;
-            code.push(arg.code);
-            inputs.extend(arg.flow);
+        for (i, &j) in order.iter().enumerate() {
+            let e = &args[j].value;
+            let v = self.expr(env, e, Some(&sig.params[i]))?;
+            if !(matches!(name, "read" | "list_dir" | "info") && v.ty == Str) {
+                v.expect(&e.pos, &sig.params[i])?;
+            }
+            inputs.extend(v.flow);
+            if args.len() > 1 {
+                temporaries[j] = format!("let arg_{j} = {};", v.code);
+                values.push(format!("arg_{j}"));
+            } else {
+                values.push(v.code);
+            }
+            if let Some(label) = sig.labels.get(i) {
+                bindings.insert(label.clone(), e);
+            }
+        }
+        for pre in &sig.requires {
+            let condition = facts::substitute(pre, &bindings)?;
+            match self.facts.truth(&condition) {
+                Some(false) => {
+                    return Err(pos.issue(
+                        "E0501",
+                        format!("precondition of '{name}' is false ({})", pre.pos),
+                    ))
+                }
+                None => self.effect(pos, "panic"),
+                Some(true) => {}
+            }
         }
         let flow = if let Some(summary) = self.summaries.get(name) {
-            for effect in &summary.effects {
-                self.effect(pos, effect);
+            for (effect, chain) in &summary.effects {
+                self.trace(pos, effect, chain);
             }
             summary
                 .result
@@ -326,28 +654,24 @@ impl Checker<'_> {
             for effect in &sig.effects {
                 self.effect(pos, effect);
             }
-            if name == "slice" {
-                vec![inputs[1].clone()]
+            if name == "utf8" {
+                vec![inputs[1].clone(), Origins::new()]
             } else {
                 vec![Origins::from([FRESH]); self.types.width(&sig.result)]
             }
         };
-        let code = match name {
-            "assert" => format!(
+        let mut code = if name == "assert" {
+            format!(
                 "assert!({}, \"{{}}\", {:?})",
-                code[0],
-                pos.error("assertion failed")
-            ),
-            "panic" => format!(
-                "panic!(\"{{}}: {{}}\", {:?}, String::from_utf8_lossy(({}).bytes()))",
-                pos.to_string(),
-                code[0]
-            ),
-            "find_byte" | "slice" | "print" | "eprint" => {
-                format!("f_{name}({}, {:?})", code.join(", "), pos.to_string())
-            }
-            _ => format!("f_{name}({})", code.join(", ")),
+                values[0],
+                pos.site("assertion failed")
+            )
+        } else {
+            format!("{}({})", rust_id("f", name), values.join(", "))
         };
+        if args.len() > 1 {
+            code = format!("{{ {} {code} }}", temporaries.join(" "));
+        }
         Ok(Value {
             code,
             ty: sig.result.clone(),
@@ -355,49 +679,168 @@ impl Checker<'_> {
         })
     }
 
-    fn assign(&mut self, env: &mut Env, lhs: &Expr, rhs: &Expr) -> Result<String> {
-        let pos = &lhs.pos;
-        let name = match &lhs.kind {
-            E::Field(base, _) | E::Index(base, _) => &base.kind,
-            other => other,
-        };
-        let E::Var(name) = name else {
-            return Err(
-                pos.error("assignment requires a mutable local, its field or its list element")
-            );
-        };
-        let ty = writable(env, pos, name)?.ty.clone();
-        match &lhs.kind {
-            E::Var(_) => {
-                let v = self.typed(env, rhs, &ty)?;
-                writable(env, pos, name)?.flow = v.flow;
-                Ok(format!("v_{name} = {};", v.code))
+    fn bind_facts(&mut self, name: &str, ty: &Type, e: &Expr) -> Result<()> {
+        self.facts.bind(name, ty, e);
+        if let E::Call(n, args) = &e.kind {
+            if let Some(sig) = self.types.signatures.get(n) {
+                if !sig.ensures.is_empty() {
+                    let order = argument_order(&e.pos, n, args, sig)?;
+                    let mut bindings: BTreeMap<_, _> = sig
+                        .labels
+                        .iter()
+                        .cloned()
+                        .zip(order.iter().map(|&i| &args[i].value))
+                        .collect();
+                    let value = Expr {
+                        pos: e.pos.clone(),
+                        kind: E::Var(name.into()),
+                    };
+                    bindings.insert("result".into(), &value);
+                    for post in &sig.ensures {
+                        self.facts
+                            .assume(&facts::substitute(post, &bindings)?, true);
+                    }
+                }
             }
-            E::Field(_, field) => {
-                let (t, offset) = self.types.field(pos, &ty, field)?;
-                let v = self.typed(env, rhs, &t)?;
-                writable(env, pos, name)?.flow[offset..offset + v.flow.len()]
-                    .clone_from_slice(&v.flow);
-                Ok(format!("v_{name}.m_{field} = {};", v.code))
-            }
-            E::Index(_, index) => {
-                let Type::List(t) = ty else {
-                    return Err(pos.error("index assignment requires a list"));
-                };
-                let i = self.typed(env, index, &Type::Int)?.code;
-                let v = self.typed(env, rhs, &t)?;
-                self.effect(pos, "panic");
-                let flow = &mut writable(env, pos, name)?.flow;
-                flow[0].insert(FRESH);
-                merge(&mut flow[1..], &v.flow);
-                let error = pos.error("index out of bounds");
-                Ok(format!("{{ let i = ({i}) as usize; let val = {}; *Rc::make_mut(&mut v_{name}).get_mut(i).expect({error:?}) = val; }}", v.code))
-            }
-            _ => unreachable!(),
         }
+        Ok(())
     }
 
-    // Return the emitted block and whether execution can reach its end.
+    fn assign(&mut self, env: &mut Env, lhs: &Expr, rhs: &Expr, push: bool) -> Result<String> {
+        let pos = &lhs.pos;
+        let mut projections = vec![];
+        let mut base = lhs;
+        let name = loop {
+            match &base.kind {
+                E::Var(n) => break n,
+                E::Field(x, _) | E::Index(x, _) => {
+                    projections.push(base);
+                    base = x;
+                }
+                _ => return Err(pos.error("assignment requires a mutable local")),
+            }
+        };
+        let local = writable(env, pos, name)?;
+        let mut ty = local.ty.clone();
+        let mut offset = 0;
+        let mut indexed = false;
+        let mut target = format!("&mut v_{name}");
+        let mut setup = String::new();
+        for (k, e) in projections.iter().rev().enumerate() {
+            match &e.kind {
+                E::Field(_, field) => {
+                    let (member, delta) = self.types.field(&e.pos, &ty, field)?;
+                    target = format!("&mut (*({target})).m_{field}");
+                    ty = member;
+                    offset += delta;
+                }
+                E::Index(base, index) => {
+                    let Type::List(item) = ty else {
+                        return Err(e.pos.error("index assignment requires a list"));
+                    };
+                    let i = self.index(env, &e.pos, base, index)?;
+                    write!(setup, "let idx_{k} = ({i}) as usize;").unwrap();
+                    target = format!(
+                        "Rc::make_mut({target}).get_mut(idx_{k}).expect({:?})",
+                        e.pos.site("index out of bounds")
+                    );
+                    writable(env, pos, name)?.flow[offset].insert(FRESH);
+                    self.effect(&e.pos, "allocate");
+                    indexed = true;
+                    offset += 1;
+                    ty = *item;
+                }
+                _ => unreachable!(),
+            }
+        }
+        if push {
+            let Type::List(item) = ty else {
+                return Err(pos.error("push requires a mutable list"));
+            };
+            writable(env, pos, name)?.flow[offset].insert(FRESH);
+            self.effect(pos, "allocate");
+            indexed = true;
+            offset += 1;
+            ty = *item;
+        }
+        let v = self.typed(env, rhs, &ty)?;
+        let flow = &mut writable(env, pos, name)?.flow[offset..offset + v.flow.len()];
+        if indexed {
+            merge(flow, &v.flow);
+        } else {
+            flow.clone_from_slice(&v.flow);
+        }
+        self.facts.write(lhs);
+        self.facts.declare(name, &writable(env, pos, name)?.ty);
+        if projections.is_empty()
+            && !push
+            && (number(rhs).is_some() || matches!(rhs.kind, E::List(_) | E::Str(_) | E::Bytes(_)))
+        {
+            self.facts.bind(name, &ty, rhs);
+        }
+        let update = if push {
+            format!("Rc::make_mut({target}).push(val);")
+        } else {
+            format!("*({target}) = val;")
+        };
+        Ok(format!(
+            "{{ {setup} let val: {} = {}; {update} }}",
+            ty.rust(),
+            v.code
+        ))
+    }
+
+    fn postconditions(&mut self, env: &Env, value: Option<&Expr>) -> Result<String> {
+        let mut checks = String::new();
+        if self.f.ensures.is_empty() {
+            return Ok(checks);
+        }
+        let mut params = env[..self.f.params.len()].to_vec();
+        let saved = self.facts.clone();
+        if let Some(e) = value {
+            define(
+                &mut params,
+                &e.pos,
+                "result",
+                self.f.result.clone(),
+                false,
+                vec![Origins::new(); self.types.width(&self.f.result)],
+            )?;
+            self.facts.bind("result", &self.f.result, e);
+        }
+        for post in &self.f.ensures {
+            let condition = self.typed(&params, post, &Type::Bool)?;
+            let mut vars = BTreeMap::new();
+            if let Some(e) = value {
+                vars.insert("result".into(), e);
+            }
+            let actual = facts::substitute(post, &vars)?;
+            match self.facts.truth(&actual).or_else(|| self.facts.truth(post)) {
+                Some(false) => return Err(post.pos.issue("E0501", "postcondition is false")),
+                None => self.effect(&post.pos, "panic"),
+                Some(true) => {}
+            }
+            self.facts.assume(post, true);
+            writeln!(
+                checks,
+                "assert!({}, \"{{}}\", {:?});",
+                condition.code,
+                post.pos.site("postcondition failed")
+            )
+            .unwrap();
+        }
+        self.facts = saved;
+        Ok(checks)
+    }
+
+    fn condition(&mut self, env: &Env, e: &Expr) -> Result<String> {
+        let value = self.typed(env, e, &Type::Bool)?;
+        if self.facts.truth(e) == Some(false) {
+            return Err(e.pos.issue("E0402", "condition is always false"));
+        }
+        Ok(value.code)
+    }
+
     fn block(&mut self, env: &mut Env, block: &Block) -> Result<(String, bool)> {
         let size = env.len();
         let mut code = String::from("{\n");
@@ -405,13 +848,20 @@ impl Checker<'_> {
         for stmt in block {
             let pos = &stmt.pos;
             if !falls {
-                return Err(pos.error("unreachable statement"));
+                return Err(pos.issue("E0402", "unreachable statement"));
             }
             match &stmt.kind {
                 S::Bind(mutable, name, ty, init) => {
                     self.types.validate(pos, ty)?;
+                    if *mutable && self.types.is_result(ty) {
+                        return Err(pos.issue("E0301", "result bindings must be immutable"));
+                    }
+                    if name == "result" && !self.f.ensures.is_empty() {
+                        return Err(pos.issue("E0501", "result is reserved in postconditions"));
+                    }
                     let value = self.typed(env, init, ty)?;
                     define(env, pos, name, ty.clone(), *mutable, value.flow)?;
+                    self.bind_facts(name, ty, init)?;
                     let qualifier = if *mutable { "mut " } else { "" };
                     writeln!(
                         code,
@@ -421,40 +871,54 @@ impl Checker<'_> {
                     )
                     .unwrap();
                 }
-                S::Assign(lhs, rhs) => writeln!(code, "{}", self.assign(env, lhs, rhs)?).unwrap(),
-                S::Push(name, expr) => {
-                    let Type::List(t) = writable(env, pos, name)?.ty.clone() else {
-                        return Err(pos.error("push requires a mutable list"));
-                    };
-                    let v = self.typed(env, expr, &t)?;
-                    let flow = &mut writable(env, pos, name)?.flow;
-                    flow[0].insert(FRESH);
-                    merge(&mut flow[1..], &v.flow);
-                    writeln!(
-                        code,
-                        "{{ let val = {}; Rc::make_mut(&mut v_{name}).push(val); }}",
-                        v.code
-                    )
-                    .unwrap();
-                }
+                S::Assign(lhs, rhs) | S::Push(lhs, rhs) => writeln!(
+                    code,
+                    "{}",
+                    self.assign(env, lhs, rhs, matches!(stmt.kind, S::Push(..)))?
+                )
+                .unwrap(),
                 S::Call(expr) => {
-                    if !matches!(expr.kind, E::Call(..)) {
+                    let E::Call(name, args) = &expr.kind else {
                         return Err(pos.error("expected a call or assignment"));
-                    }
+                    };
                     let v = self.typed(env, expr, &Type::Void)?;
-                    falls = !matches!(&expr.kind, E::Call(name, _) if name == "panic");
+                    falls = name != "panic";
+                    if name == "assert" {
+                        self.facts.assume(&args[0].value, true);
+                    }
                     writeln!(code, "{};", v.code).unwrap();
                 }
                 S::Return(expr) => {
                     match expr {
-                        None if self.f.result == Type::Void => code.push_str("return;\n"),
+                        None if self.f.result == Type::Void => {
+                            code.push_str(&self.postconditions(env, None)?);
+                            code.push_str("return;\n");
+                        }
                         Some(e) if self.f.result != Type::Void => {
-                            let value = self.typed(env, e, &self.f.result)?;
-                            if value.flow.iter().any(|o| o.contains(&FRESH)) {
+                            let v = self.typed(env, e, &self.f.result)?;
+                            if self.f.name == "main" {
+                                self.require_range(pos, e, &Type::Int, 0, 255)
+                                    .map_err(|_| {
+                                        pos.issue("E0101", "exit code must be in 0..255")
+                                    })?;
+                            }
+                            if v.flow.iter().any(|o| o.contains(&FRESH)) {
                                 self.escapes.get_or_insert_with(|| pos.clone());
                             }
-                            merge(&mut self.result, &value.flow);
-                            writeln!(code, "return {};", value.code).unwrap();
+                            merge(&mut self.result, &v.flow);
+                            let checks = self.postconditions(env, Some(e))?;
+                            let exit = if self.f.name == "main" {
+                                format!("bounded(v_result,255,{:?})", pos.to_string())
+                            } else {
+                                "v_result".into()
+                            };
+                            writeln!(
+                                code,
+                                "{{ let v_result: {} = {}; {checks} return {exit}; }}",
+                                v.ty.rust(),
+                                v.code
+                            )
+                            .unwrap();
                         }
                         _ => {
                             return Err(pos.error(format!("expected return type {}", self.f.result)))
@@ -463,32 +927,104 @@ impl Checker<'_> {
                     falls = false;
                 }
                 S::If(cond, yes, no) => {
-                    let cond = self.typed(env, cond, &Type::Bool)?;
+                    let condition = self.condition(env, cond)?;
                     let mut other = env.clone();
+                    let initial = self.facts.clone();
+                    self.facts.assume(cond, true);
                     let (yes, yes_falls) = self.block(env, yes)?;
+                    let yes_facts = std::mem::replace(&mut self.facts, initial);
+                    self.facts.assume(cond, false);
                     let (no, no_falls) = self.block(&mut other, no)?;
                     if !yes_falls {
                         *env = other;
                     } else if no_falls {
                         join(env, &other);
+                        self.facts.intersect(&yes_facts);
+                    } else {
+                        self.facts = yes_facts;
                     }
                     falls = yes_falls || no_falls;
-                    writeln!(code, "if ({}) {yes} else {no}", cond.code).unwrap();
+                    writeln!(code, "if ({condition}) {yes} else {no}").unwrap();
                 }
                 S::While(cond, body) => {
-                    let cond = self.typed(env, cond, &Type::Bool)?;
-                    let body = self.loop_body(env, body, None)?;
-                    writeln!(code, "while ({}) {body}", cond.code).unwrap();
+                    if self.facts.truth(cond) == Some(false) {
+                        return Err(cond
+                            .pos
+                            .issue("E0402", "condition is always false on loop entry"));
+                    }
+                    self.facts.forget_writes(body);
+                    let condition = self.condition(env, cond)?;
+                    let after = self.facts.clone();
+                    self.facts.assume(cond, true);
+                    let body = self.loop_body(env, body, &[])?;
+                    self.facts = after;
+                    writeln!(code, "while ({condition}) {body}").unwrap();
                 }
-                S::For(name, list, body) => {
-                    let v = self.expr(env, list, None)?;
-                    let Type::List(item) = v.ty else {
-                        return Err(pos.error("for requires a list"));
-                    };
+                S::For(index, item, start, end, body) => {
+                    if !self.f.ensures.is_empty()
+                        && (item == "result" || index.as_deref() == Some("result"))
+                    {
+                        return Err(pos.issue("E0501", "result is reserved in postconditions"));
+                    }
                     let mut scope = env.clone();
-                    define(&mut scope, pos, name, *item, false, v.flow[1..].to_vec())?;
-                    let body = self.loop_body(env, body, scope.pop())?;
-                    writeln!(code, "for v_{name} in ({}).iter().cloned() {body}", v.code).unwrap();
+                    let mut inner = self.facts.clone();
+                    let header = if let Some(end) = end {
+                        if index.is_some() {
+                            return Err(pos.error("range loops take exactly one binding"));
+                        }
+                        let (a, b) =
+                            if matches!(end.kind, E::Int(_)) && !matches!(start.kind, E::Int(_)) {
+                                let a = self.index_value(env, start)?;
+                                let b = self.typed(env, end, &a.ty)?;
+                                (a, b)
+                            } else {
+                                let b = self.index_value(env, end)?;
+                                let a = self.typed(env, start, &b.ty)?;
+                                (a, b)
+                            };
+                        define(&mut scope, pos, item, b.ty.clone(), false, vec![])?;
+                        inner.declare(item, &b.ty);
+                        if let Some(lo) = key(start) {
+                            inner.add(Key::Path(item.clone()), ">=", lo);
+                        }
+                        if let Some(hi) = key(end) {
+                            inner.add(Key::Path(item.clone()), "<", hi);
+                        }
+                        format!("v_{item} in ({})..({})", a.code, b.code)
+                    } else {
+                        let list = self.expr(env, start, None)?;
+                        let (ty, iter, flow) = match list.ty {
+                            Type::List(t) => (
+                                *t,
+                                format!("({}).iter().cloned()", list.code),
+                                list.flow[1..].to_vec(),
+                            ),
+                            Type::Bytes | Type::Str => (
+                                Type::Byte,
+                                format!("({}).bytes().iter().copied().map(i64::from)", list.code),
+                                vec![],
+                            ),
+                            _ => return Err(pos.error("for requires a list, bytes, str or range")),
+                        };
+                        inner.declare(item, &ty);
+                        define(&mut scope, pos, item, ty, false, flow)?;
+                        if let Some(i) = index {
+                            define(&mut scope, pos, i, Type::Size, false, vec![])?;
+                            inner.declare(i, &Type::Size);
+                            if let Some(hi) = length(start) {
+                                inner.add(Key::Path(i.clone()), "<", hi);
+                            }
+                            format!("(v_{i}, v_{item}) in (0i64..).zip({iter})")
+                        } else {
+                            format!("v_{item} in {iter}")
+                        }
+                    };
+                    inner.forget_writes(body);
+                    self.facts.forget_writes(body);
+                    let after = std::mem::replace(&mut self.facts, inner);
+                    let body = self.loop_body(env, body, &scope[env.len()..])?;
+                    self.facts = after;
+                    writeln!(code, "for {header} {body}").unwrap();
                 }
                 S::Break | S::Continue => {
                     let edges = self
@@ -506,16 +1042,19 @@ impl Checker<'_> {
                 }
             }
         }
-        env.truncate(size);
+        for local in env.drain(size..) {
+            self.facts.forget(&local.name);
+        }
         code.push_str("}\n");
         Ok((code, falls))
     }
 
-    fn loop_body(&mut self, env: &mut Env, body: &Block, item: Option<Local>) -> Result<String> {
-        // Include zero iterations and propagate assignments around the back edge.
+    fn loop_body(&mut self, env: &mut Env, body: &Block, items: &[Local]) -> Result<String> {
+        let entry = self.facts.clone();
         loop {
+            self.facts = entry.clone();
             let mut next = env.clone();
-            next.extend(item.clone());
+            next.extend_from_slice(items);
             self.loops.push(LoopEdges {
                 repeat: env.clone(),
                 exit: env.clone(),
@@ -535,46 +1074,173 @@ impl Checker<'_> {
 
     fn function(&mut self) -> Result<String> {
         let f = self.f;
-        let mut env = Vec::new();
+        let mut env = vec![];
         let mut next = 1;
         let mut code = String::new();
         if f.test {
             code.push_str("#[test]\n");
         }
-        write!(code, "fn f_{}(", f.name).unwrap();
+        write!(code, "fn {}(", rust_id("f", &f.name)).unwrap();
         for p in &f.params {
             let end = next + self.types.width(&p.ty);
             let flow = (next..end).map(|n| Origins::from([n])).collect();
             next = end;
             define(&mut env, &p.pos, &p.name, p.ty.clone(), false, flow)?;
+            self.facts.declare(&p.name, &p.ty);
             write!(code, "v_{}: {},", p.name, p.ty.rust()).unwrap();
         }
+        writeln!(code, ") -> {} {{", f.result.rust()).unwrap();
+        for e in f.requires.iter().chain(&f.ensures) {
+            facts::substitute(e, &BTreeMap::new())?;
+        }
+        for pre in &f.requires {
+            let cond = self.typed(&env, pre, &Type::Bool)?;
+            if self.facts.truth(pre) == Some(false) {
+                return Err(pre.pos.issue("E0501", "precondition is false"));
+            }
+            self.facts.assume(pre, true);
+            writeln!(
+                code,
+                "assert!({}, \"{{}}\", {:?});",
+                cond.code,
+                pre.pos.site("precondition failed")
+            )
+            .unwrap();
+        }
+        if f.name == "main" && !f.requires.is_empty() {
+            return Err(f.pos.issue("E0501", "main cannot have preconditions"));
+        }
+        let mut post_env = env.clone();
+        if f.result != Type::Void && !f.ensures.is_empty() {
+            define(
+                &mut post_env,
+                &f.pos,
+                "result",
+                f.result.clone(),
+                false,
+                vec![Origins::new(); self.types.width(&f.result)],
+            )?;
+        }
+        let entry = self.facts.clone();
+        for post in &f.ensures {
+            self.typed(&post_env, post, &Type::Bool)?;
+            self.facts.assume(post, true);
+        }
+        self.facts = entry;
         let (body, falls) = self.block(&mut env, &f.body)?;
         if falls && f.result != Type::Void {
             return Err(f.pos.error(format!("'{}' can end without return", f.name)));
         }
-        writeln!(code, ") -> {} {body}", f.result.rust()).unwrap();
+        code.push_str(&body);
+        if falls {
+            code.push_str(&self.postconditions(&env, None)?);
+        }
+        code.push_str("}\n");
         Ok(code)
     }
 
-    fn check_effects(&self) -> Result<()> {
+    fn check_effects(&self) -> Vec<Errors> {
+        let mut errors = vec![];
         let mut required = self.effects.clone();
         if let Some(pos) = &self.escapes {
-            required.insert("allocate", pos.clone());
+            required.insert("escape", (pos.clone(), vec![self.f.name.clone()]));
         }
         for (pos, name) in &self.f.effects {
             if required.remove(name.as_str()).is_none() {
-                return Err(pos.error(format!("unused effect '{name}' in '{}'", self.f.name)));
+                errors.push(pos.issue(
+                    "E0202",
+                    format!("unused effect '{name}' in '{}'", self.f.name),
+                ));
             }
         }
-        if let Some((effect, pos)) = required.first_key_value() {
-            return Err(pos.error(format!("missing effect '{effect}' in '{}'", self.f.name)));
+        for (effect, (pos, chain)) in required {
+            errors.push(
+                pos.issue(
+                    "E0201",
+                    format!("missing effect '{effect}' in '{}'", self.f.name),
+                )
+                .via(chain),
+            );
         }
-        Ok(())
+        errors
     }
 }
 
-pub fn compile(program: &Program, executable: bool) -> Result<String> {
+fn argument_order(
+    pos: &Pos,
+    name: &str,
+    args: &[Arg],
+    sig: &crate::types::Signature,
+) -> Result<Vec<usize>> {
+    if args.len() != sig.params.len() {
+        return Err(pos.issue(
+            "E0102",
+            format!(
+                "'{name}' takes {} arguments, got {}",
+                sig.params.len(),
+                args.len()
+            ),
+        ));
+    }
+    if sig.labels.is_empty() {
+        if args.iter().any(|a| a.label.is_some()) {
+            return Err(pos.issue("E0102", "built-in arguments are positional"));
+        }
+        return Ok((0..args.len()).collect());
+    }
+    if args.len() == 1 && args[0].label.is_none() {
+        return Ok(vec![0]);
+    }
+    let mut order = vec![usize::MAX; args.len()];
+    for (j, arg) in args.iter().enumerate() {
+        let Some(label) = &arg.label else {
+            return Err(arg
+                .value
+                .pos
+                .issue("E0102", format!("named arguments required for '{name}'")));
+        };
+        let i = sig.labels.iter().position(|l| l == label).ok_or_else(|| {
+            arg.value
+                .pos
+                .issue("E0102", format!("unknown argument '{label}' for '{name}'"))
+        })?;
+        if order[i] != usize::MAX {
+            return Err(arg
+                .value
+                .pos
+                .issue("E0102", format!("duplicate argument '{label}'")));
+        }
+        order[i] = j;
+    }
+    Ok(order)
+}
+
+pub struct Output {
+    pub code: String,
+    pub origins: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+}
+
+fn buffers(types: &Types, ty: &Type, path: &str, names: &mut Vec<String>) {
+    match ty {
+        Type::Str | Type::Bytes => names.push(path.into()),
+        Type::List(t) => {
+            names.push(path.into());
+            buffers(types, t, &format!("{path}[]"), names);
+        }
+        Type::Record(n) => {
+            if let Some(base) = types.nominal.get(n) {
+                buffers(types, base, path, names);
+            } else {
+                for (key, field) in &types.records[n] {
+                    buffers(types, field, &format!("{path}.{key}"), names);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn analyze(program: &Program, executable: bool) -> Result<Output> {
     let types = Types::collect(program)?;
     if executable && !types.signatures.contains_key("main") {
         return Err("expected fn main() -> int".into());
@@ -585,19 +1251,19 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
             f.name.clone(),
             Summary {
                 result: vec![Origins::new(); types.width(&f.result)],
-                effects: BTreeSet::new(),
+                effects: BTreeMap::new(),
             },
         );
     }
-
-    // Least fixed point across calls (including mutually recursive functions).
-    // Never trust a callee's declared effects when inferring its caller's effects.
+    // Solve calls and recursive origins using inferred summaries, never declarations.
     loop {
         let mut changed = false;
         let mut code = String::from("#![allow(warnings)]\n");
         code.push_str(include_str!("runtime.rs"));
         types.emit_records(&mut code);
-        let mut effect_error = None;
+        let mut errors = vec![];
+        let mut valid = vec![];
+        let mut effects = vec![];
         for f in &program.functions {
             let mut checker = Checker {
                 types: &types,
@@ -605,209 +1271,79 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
                 summaries: &summaries,
                 result: vec![Origins::new(); types.width(&f.result)],
                 effects: BTreeMap::new(),
+                facts: Facts::default(),
                 escapes: None,
                 loops: vec![],
             };
-            code.push_str(&checker.function()?);
-            if effect_error.is_none() {
-                effect_error = checker.check_effects().err();
+            match checker.function() {
+                Ok(body) => code.push_str(&body),
+                Err(e) => {
+                    errors.push(e.in_function(&f.name));
+                    continue;
+                }
             }
+            valid.push(f);
+            effects.extend(
+                checker
+                    .check_effects()
+                    .into_iter()
+                    .map(|e| e.in_function(&f.name)),
+            );
             let summary = Summary {
                 result: checker.result,
-                effects: checker.effects.into_keys().collect(),
+                effects: checker
+                    .effects
+                    .into_iter()
+                    .map(|(n, (_, chain))| (n, chain))
+                    .collect(),
             };
             if summaries[&f.name] != summary {
                 summaries.insert(f.name.clone(), summary);
                 changed = true;
             }
         }
-        if !changed {
-            if let Some(err) = effect_error {
-                return Err(err);
-            }
-            if executable {
-                code.push_str("fn main() { install_panic_reporter(); std::process::exit(f_main() as i32); }\n");
-            }
-            return Ok(code);
+        if changed {
+            continue;
         }
+        for f in valid {
+            effects.extend(
+                crate::lint::check(f, &types)
+                    .into_iter()
+                    .map(|e| e.in_function(&f.name)),
+            );
+        }
+        errors.extend(effects);
+        if !errors.is_empty() {
+            return Err(Errors::collect(errors));
+        }
+        if executable {
+            code.push_str(
+                "fn main() { install_panic_reporter(); std::process::exit(f_main() as i32); }\n",
+            );
+        }
+        let mut origins = BTreeMap::new();
+        for f in &program.functions {
+            let mut inputs = vec!["fresh".to_string()];
+            let mut outputs = vec![];
+            for p in &f.params {
+                buffers(&types, &p.ty, &p.name, &mut inputs);
+            }
+            buffers(&types, &f.result, "result", &mut outputs);
+            let fields = outputs
+                .into_iter()
+                .zip(&summaries[&f.name].result)
+                .map(|(field, flow)| (field, flow.iter().map(|&i| inputs[i].clone()).collect()))
+                .collect();
+            origins.insert(f.name.clone(), fields);
+        }
+        return Ok(Output { code, origins });
     }
+}
+
+pub fn compile(program: &Program, executable: bool) -> Result<String> {
+    Ok(analyze(program, executable)?.code)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::parser;
-
-    fn check(src: &str) -> Result<String> {
-        let mut program = Program::default();
-        parser::parse(&mut program, "case.sloppy", src, false)?;
-        compile(&program, false)
-    }
-
-    fn rejects(src: &str, message: &str) {
-        let error = check(src).unwrap_err();
-        assert!(
-            error.starts_with("case.sloppy:") && error.contains(message),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn no_escaping_allocation_for_local_buffers_or_views() {
-        check(
-            r#"
-            struct Pair { first: str, second: str }
-            fn pick(p: Pair) -> str { return p.first; }
-            fn wrap(s: str) -> str effects(allocate) { return "[" + s + "]"; }
-            fn view(s: str) -> str effects(panic) {
-                let tmp: str = wrap(s);
-                let pair: Pair = new Pair { second: tmp, first: slice(s, 0, 1) };
-                return pick(pair);
-            }
-            fn overwrite() -> str {
-                var s: str = wrap("tmp");
-                s = "static";
-                return s;
-            }
-            fn break_once(b: bool) -> str {
-                var x: str = "before";
-                var y: str = "before";
-                while b { x = y; y = wrap("after"); break; }
-                return x;
-            }
-            fn size() -> int { return len(wrap("x")); }
-        "#,
-        )
-        .unwrap();
-        rejects(
-            r#"fn f() -> int effects(allocate) { return len(text(1)); }"#,
-            "unused effect 'allocate'",
-        );
-    }
-
-    #[test]
-    fn escaping_allocations_through_calls_and_aggregates() {
-        for src in [
-            r#"fn f() -> str { return "a" + "b"; }"#,
-            r#"fn id(s: str) -> str { return s; }
-               fn f() -> str { return id(text(1)); }"#,
-            r#"fn f() -> str effects(panic) { return slice(text(1), 0, 1); }"#,
-            r#"struct S { x: [str] }
-               fn f() -> S { return new S { x: [] }; }"#,
-            r#"fn f(xs: [str]) -> [str] { var ys: [str] = xs; push(ys, "x"); return ys; }"#,
-            r#"fn f() -> str effects(panic) { let xs: [str] = [text(1)]; return xs[0]; }"#,
-            r#"fn f(s: str, b: bool) -> str {
-                    var t: str = s;
-                    if b { t = text(2); }
-                    return t;
-                }"#,
-            r#"fn f(b: bool) -> str {
-                    var x: str = "";
-                    var y: str = "";
-                    while b { x = y; y = text(1); continue; }
-                    return x;
-                }"#,
-            r#"fn f(b: bool) -> str { var x: str = ""; while b { x = text(1); break; } return x; }"#,
-            r#"fn f(path: str) -> str effects(fs) { return read(path).data; }"#,
-        ] {
-            rejects(src, "missing effect 'allocate'");
-        }
-    }
-
-    #[test]
-    fn effects_propagate_across_recursive_calls() {
-        rejects(
-            r#"
-            fn first(s: str) -> int { return second(s); }
-            fn second(s: str) -> int effects(panic) {
-                if len(s) == 0 { return first("a"); }
-                return s[0];
-            }"#,
-            "missing effect 'panic' in 'first'",
-        );
-        rejects(
-            r#"
-            fn f() -> str { return a(text(1), true); }
-            fn a(v: str, b: bool) -> str { return c(v, b); }
-            fn c(v: str, b: bool) -> str { if b { return v; } return a(v, true); }"#,
-            "missing effect 'allocate' in 'f'",
-        );
-        rejects("fn f() -> void effects(io) { f(); }", "unused effect 'io'");
-    }
-
-    #[test]
-    fn every_effect_is_checked() {
-        for (source, msg) in [
-            ("fn f() -> int { return 2 / 0; }", "missing effect 'panic'"),
-            (
-                "fn f() -> int { panic(\"stop\"); }",
-                "missing effect 'panic'",
-            ),
-            (
-                "fn f() -> int { return len(args()); }",
-                "missing effect 'args'",
-            ),
-            (
-                "fn f() -> bool { return stdin().ok; }",
-                "missing effect 'io'",
-            ),
-            (
-                "fn f() -> bool { return info(\".\").dir; }",
-                "missing effect 'fs'",
-            ),
-            (
-                "fn f() -> void effects(panic) { print(\"hi\"); }",
-                "missing effect 'io'",
-            ),
-            ("fn f() -> void effects(io, io) {}", "duplicate effect 'io'"),
-            (
-                "fn f() -> void effects(network) {}",
-                "unknown effect 'network'",
-            ),
-        ] {
-            rejects(source, msg);
-        }
-    }
-
-    #[test]
-    fn type_and_control_flow_errors() {
-        for (source, msg) in [
-            ("fn f() -> int { return true; }", "expected int, got bool"),
-            ("fn f() -> int { if true { return 1; } }", "without return"),
-            ("fn f() -> void { if 1 {} }", "expected bool"),
-            ("fn f(a: int, a: int) -> void {}", "duplicate binding"),
-            ("fn f(a: int) -> void { a = 1; }", "immutable"),
-            (
-                "fn f() -> void { let a: [int] = []; push(a, 1); }",
-                "immutable",
-            ),
-            (
-                "fn f() -> void { var x: int = 0; x = true; }",
-                "expected int",
-            ),
-            ("fn f() -> void { let a: [int] = [false]; }", "expected int"),
-            ("fn f() -> void { let a: void = f(); }", "void is only"),
-            ("fn f() -> void { return; f(); }", "unreachable"),
-            ("fn f() -> void { continue; }", "outside a loop"),
-            ("fn f() -> void { unknown(); }", "unknown function"),
-            ("fn f() -> void { text(1); }", "expected void"),
-            ("fn main() -> void {}", "expected fn main"),
-            ("struct S { s: [S] }", "recursive"),
-            (
-                "struct S { n: int } fn f() -> S { return new S {}; }",
-                "missing field",
-            ),
-            (
-                "struct S { n: int } fn f(s: S) -> int { return s.x; }",
-                "no field",
-            ),
-            ("fn f(s: Typo) -> int { return 1; }", "unknown type"),
-            ("fn f() -> int { return 'ab'; }", "one byte"),
-            ("fn f() -> str { return \"abc; }", "unterminated"),
-            ("fn f() -> int { return 1 }", "expected ';'"),
-            ("test test_in_source {}", "adjacent .test.sloppy"),
-        ] {
-            rejects(source, msg);
-        }
-    }
-}
+#[path = "check_tests.rs"]
+mod tests;
