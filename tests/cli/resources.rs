@@ -8,7 +8,7 @@ fn cursor_moves_reborrows_chunks_and_eof() {
     p.put(
         "app.sloppy",
         r#"import std.fs;
-fn main()->uint8 effects(fs,panic){
+fn main()->uint8 effects(io,panic){
     let path:str="input.bin";
     let opened:fs.OpenFile=fs.open_read(bytes(path));
     if !opened.ok {panic(opened.error);}
@@ -55,7 +55,7 @@ fn stream_with_multiple_files_short_final_chunk_and_io_errors() {
     p.put(
         "app.sloppy",
         r#"import std.fs;
-fn main()->uint8 effects(fs,io,panic) {
+fn main()->uint8 effects(io,panic) {
     let paths:[bytes]=["missing","blob","exact","bad\0path"];
     for path in paths {
         let r:fs.OpenFile=fs.open_read(path);
@@ -111,8 +111,8 @@ pub fn wrap(r:fs.OpenFile)->Handle{
     return new Handle.success{item:move r.file,label:"input"};
 }
 pub fn pass(f:fs.File)->fs.File{return move f;}
-pub fn chunk(f:borrow fs.File,n:size)->fs.ReadChunk effects(fs){return fs.read_chunk(file: borrow f, limit: n);}
-pub fn remaining(f:fs.File)->fs.Read effects(fs){
+pub fn chunk(f:borrow fs.File,n:size)->fs.ReadChunk effects(io){return fs.read_chunk(file: borrow f, limit: n);}
+pub fn remaining(f:fs.File)->fs.Read effects(io){
     let data:fs.Read=fs.read_all(borrow f);
     fs.close(move f);
     return data;
@@ -121,14 +121,14 @@ pub fn remaining(f:fs.File)->fs.Read effects(fs){
     p.put(
         "app.sloppy",
         r#"import files; import std.fs;
-fn open(path:bytes)->files.Handle effects(fs){
+fn open(path:bytes)->files.Handle effects(io){
     let r:fs.OpenFile=fs.open_read(path);
     return files.wrap(move r);
 }
-fn next(f:borrow fs.File)->fs.ReadChunk effects(fs){
+fn next(f:borrow fs.File)->fs.ReadChunk effects(io){
     return files.chunk(n:2,f:borrow f);
 }
-fn finish(h:files.Handle)->fs.Read effects(fs,panic){
+fn finish(h:files.Handle)->fs.Read effects(io,panic){
     if !h.ok {return new fs.Read.failure{error:h.reason};}
     assert(h.label=="input" && h.label=="input");
     let a:fs.ReadChunk=next(borrow h.item);
@@ -141,11 +141,11 @@ fn finish(h:files.Handle)->fs.Read effects(fs,panic){
     p.put(
         "app.test.sloppy",
         r#"
-test success effects(fs,panic){
+test success effects(io,panic){
     let data:fs.Read=finish(open("input"));
     assert(data.ok && data.data=="efgh");
 }
-test failure effects(fs,panic){
+test failure effects(io,panic){
     let data:fs.Read=finish(open("absent"));
     assert(!data.ok && len(data.error)>0);
 }"#,
@@ -168,6 +168,7 @@ test failure effects(fs,panic){
         r#""type":"std.fs.File","linear":true,"mode":"move""#,
         r#""type":"std.fs.OpenFile","linear":true,"mode":"move""#,
         r#""return":"files.Handle","return_linear":true"#,
+        r#""return":"std.fs.ReadChunk","effects":["io"]"#,
     ] {
         assert!(json.contains(fragment), "{json}");
     }
@@ -175,7 +176,7 @@ test failure effects(fs,panic){
     assert!(out.status.success(), "{out:?}");
     p.put(
         "app.test.sloppy",
-        r#"test leak effects(fs) {let h:files.Handle=open("input");if !h.ok{return;}}"#,
+        r#"test leak effects(io) {let h:files.Handle=open("input");if !h.ok{return;}}"#,
     );
     let out = p.cmd(&["check", "app.test.sloppy", "--json"]);
     assert_eq!(out.status.code(), Some(2));
@@ -194,19 +195,19 @@ fn native_nested_argument_order_and_distinct_loans() {
     p.put(
         "app.sloppy",
         r#"import std.fs;
-fn one(f:borrow fs.File)->bytes effects(fs,panic){
+fn one(f:borrow fs.File)->bytes effects(io,panic){
     let r:fs.ReadChunk=fs.read_chunk(file: borrow f, limit: 1);
     assert(r.ok);
     return r.data;
 }
-fn pair(first:borrow fs.File,previous:bytes)->bytes effects(fs,panic){
+fn pair(first:borrow fs.File,previous:bytes)->bytes effects(io,panic){
     return previous+one(borrow first);
 }
-fn both(first:borrow fs.File,second:borrow fs.File)->bytes effects(fs,panic){
+fn both(first:borrow fs.File,second:borrow fs.File)->bytes effects(io,panic){
     return one(borrow first)+one(borrow second);
 }
-fn finish(f:fs.File)->bool effects(fs){fs.close(move f);return true;}
-fn main()->uint8 effects(fs,panic){
+fn finish(f:fs.File)->bool effects(io){fs.close(move f);return true;}
+fn main()->uint8 effects(io,panic){
     let a:fs.OpenFile=fs.open_read("a");
     let b:fs.OpenFile=fs.open_read("b");
     assert(a.ok && b.ok);
@@ -231,7 +232,7 @@ fn ownership_diagnostics_include_original_locations() {
     let p = Project::new();
     p.put(
         "app.sloppy",
-        r#"import std.fs;fn bad(f:fs.File)->void effects(fs){
+        r#"import std.fs;fn bad(f:fs.File)->void effects(io){
     fs.close(move f);
     fs.close(move f);
 }
@@ -259,7 +260,7 @@ fn top(f:borrow fs.File)->fs.Read{return reader(borrow f);}"#,
         assert!(out.status.success(), "{out:?}");
     }
     p.check_error(
-        "import std.fs; fn f(x:fs.File)->void effects(fs){fs.close(move x);fs.close(move x);}",
+        "import std.fs; fn f(x:fs.File)->void effects(io){fs.close(move x);fs.close(move x);}",
         "move at app.sloppy:",
     );
     for name in [
@@ -285,7 +286,7 @@ fn byte_paths_are_not_converted_to_utf8() {
     p.put(
         "app.sloppy",
         r#"import std.fs;
-fn main()->uint8 effects(fs,panic){
+fn main()->uint8 effects(io,panic){
     let invalid:fs.OpenFile=fs.open_read(b"raw-\xff");
     assert(!invalid.ok && len(invalid.error)>0);
     let r:fs.OpenFile=fs.open_read(b"raw-\xef\xbf\xbd");

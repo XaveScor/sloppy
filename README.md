@@ -249,7 +249,7 @@ pub fn redeem(ticket: Ticket) -> uint32 {
 ```sloppy
 import std.fs;
 
-fn copy(file: borrow fs.File) -> bool effects(fs, io, panic) {
+fn copy(file: borrow fs.File) -> bool effects(io, panic) {
     while true {
         let part: fs.ReadChunk = fs.read_chunk(file: borrow file, limit: 4096);
         if !part.ok {
@@ -264,7 +264,7 @@ fn copy(file: borrow fs.File) -> bool effects(fs, io, panic) {
     return true;
 }
 
-fn main() -> uint8 effects(fs, io, panic) {
+fn main() -> uint8 effects(io, panic) {
     let opened: fs.OpenFile = fs.open_read("input.bin");
     if !opened.ok {
         eprint(opened.error + "\n");
@@ -365,8 +365,7 @@ fn main() -> uint8 effects(fs, io, panic) {
 | --- | --- |
 | `panic` | Возможна паника при арифметике, индексации, преобразовании, проверке контракта, записи в поток, `assert` или `panic`. |
 | `args` | Чтение аргументов процесса. |
-| `fs` | Эффект из `std.fs` для работы с файлами, метаданными и каталогами. |
-| `io` | Работа со стандартными потоками. |
+| `io` | Работа со стандартными потоками, файлами, метаданными и каталогами. |
 
 Модуль объявляет эффект через `effect device_io;` или `pub effect device_io;`.
 Имя публичного эффекта доступно без префикса после прямого импорта модуля.
@@ -463,7 +462,7 @@ extern "C" fn transfer(src: bytes, dst: borrow Buffer) -> int32 effects(device_i
 [Адаптер POSIX](std/fs.unix.c) изолирует макросы, системные структуры и
 получение кода ошибки ОС. Пути задаются в `bytes`. Для переменной `path: str`
 нужно явное преобразование `bytes(path)`. Литерал `"input.bin"` получает тип
-из параметра. Все операции требуют эффекта `fs`.
+из параметра. Все операции требуют эффекта `io`.
 
 | Сигнатура | Результат |
 | --- | --- |

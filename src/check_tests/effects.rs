@@ -4,9 +4,9 @@ use super::{accepts, diagnostics};
 fn operations_require_exactly_their_effects() {
     let cases: &[(&str, &str, &[&str])] = &[
         ("[bytes]", "return args();", &["args"]),
-        ("fs.Read", r#"return fs.read("a");"#, &["fs"]),
-        ("fs.Info", r#"return fs.info(".");"#, &["fs"]),
-        ("fs.Directory", r#"return fs.list_dir(".");"#, &["fs"]),
+        ("fs.Read", r#"return fs.read("a");"#, &["io"]),
+        ("fs.Info", r#"return fs.info(".");"#, &["io"]),
+        ("fs.Directory", r#"return fs.list_dir(".");"#, &["io"]),
         ("Input", "return stdin();", &["io"]),
         ("bool", "return piped();", &["io"]),
         ("void", r#"print("out");"#, &["io", "panic"]),
@@ -28,10 +28,10 @@ fn operations_require_exactly_their_effects() {
         (
             "void",
             r#"if fs.read("a").ok { print(text(len(args()))); }"#,
-            &["args", "fs", "io", "panic"],
+            &["args", "io", "panic"],
         ),
     ];
-    let effects = ["panic", "io", "fs", "args"];
+    let effects = ["panic", "io", "args"];
     for &(result, body, required) in cases {
         for mask in 0..1 << effects.len() {
             let mut declared = Vec::new();
@@ -44,9 +44,9 @@ fn operations_require_exactly_their_effects() {
                 match (present, required.contains(effect)) {
                     (false, true) => {
                         let chain = match (*effect, result) {
-                            ("fs", "fs.Info") => " via f -> std.fs.info",
-                            ("fs", "fs.Directory") => " via f -> std.fs.list_dir",
-                            ("fs", _) => " via f -> std.fs.read -> std.fs.open_read",
+                            ("io", "fs.Info") => " via f -> std.fs.info",
+                            ("io", "fs.Directory") => " via f -> std.fs.list_dir",
+                            ("io", "fs.Read") => " via f -> std.fs.read -> std.fs.open_read",
                             _ => "",
                         };
                         expected.push(format!("E0201 missing effect '{effect}' in 'f'{chain}"))
@@ -65,7 +65,7 @@ fn operations_require_exactly_their_effects() {
             let header = if body.contains("fs.") {
                 "import std.fs;"
             } else {
-                "effect fs;"
+                ""
             };
             let src = format!("{header} fn f() -> {result} {clause} {{ {body} }}");
             expected.sort();
@@ -79,9 +79,9 @@ fn invalid_effect_clauses_are_rejected_before_inference() {
     for (clause, error) in [
         ("", "E0202 empty effects clause"),
         ("io, panic, io", "E0202 duplicate effect 'io'"),
-        ("fs, network", "E0202 unknown effect 'network'"),
+        ("io, network", "E0202 unknown effect 'network'"),
     ] {
-        let src = format!("effect fs; fn f() -> void effects({clause}) {{}}");
+        let src = format!("fn f() -> void effects({clause}) {{}}");
         assert_eq!(diagnostics(&src), [error], "{src}");
     }
 }
@@ -90,21 +90,21 @@ fn invalid_effect_clauses_are_rejected_before_inference() {
 fn recursion_propagates_real_effects_in_both_directions() {
     let src = r#"
         import std.fs;
-        fn first(n: uint8) -> bool effects(io, fs) {
-            if n == 0 { return piped(); }
+        fn first(n: uint8) -> bool effects(args, io) {
+            if n == 0 { return len(args()) > 0; }
             return second(n - 1);
         }
-        fn second(n: uint8) -> bool effects(fs, io) {
+        fn second(n: uint8) -> bool effects(io, args) {
             if n == 0 { return fs.info(".").ok; }
             return first(n - 1);
         }"#;
     accepts(src);
-    let missing = src.replace("io, fs", "io").replace("fs, io", "fs");
+    let missing = src.replace("args, io", "args").replace("io, args", "io");
     assert_eq!(
         diagnostics(&missing),
         [
-            "E0201 missing effect 'fs' in 'first' via first -> second -> std.fs.info",
-            "E0201 missing effect 'io' in 'second' via second -> first",
+            "E0201 missing effect 'args' in 'second' via second -> first",
+            "E0201 missing effect 'io' in 'first' via first -> second -> std.fs.info",
         ]
     );
     assert_eq!(
@@ -159,14 +159,14 @@ fn each_missing_effect_reports_its_shortest_call_chain_once() {
             r#"
             import std.fs;
             fn top() -> void { middle(); if piped() { leaf(); } }
-            fn middle() -> void effects(io, panic, fs) {
-                if fs.info(".").ok { leaf(); }
+            fn middle() -> void effects(args, io, panic) {
+                if fs.info(".").ok && len(args()) > 0 { leaf(); }
             }
             fn leaf() -> void effects(io, panic) { print("x"); }
         "#
         ),
         [
-            "E0201 missing effect 'fs' in 'top' via top -> middle -> std.fs.info",
+            "E0201 missing effect 'args' in 'top' via top -> middle",
             "E0201 missing effect 'io' in 'top'",
             "E0201 missing effect 'panic' in 'top' via top -> leaf",
         ]

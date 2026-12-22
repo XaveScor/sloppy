@@ -238,7 +238,7 @@ fn native_declarations_are_restricted_and_checked_before_linking() {
     }
     p.put(
         "app.sloppy",
-        "import std.fs; fn f()->fs.Info effects(fs){return fs.info(\".\");}",
+        "import std.fs; fn f()->fs.Info effects(io){return fs.info(\".\");}",
     );
     let out = sys(&p, &["check", "app.sloppy", "--json"]);
     assert!(
@@ -257,7 +257,7 @@ fn files_are_a_library_and_paths_preserve_byte_order_and_links() {
     std::os::unix::fs::symlink("absent", p.0.join("items/broken")).unwrap();
     std::os::unix::fs::symlink("A", p.0.join("items/link")).unwrap();
     p.put("app.sloppy",r#"import std.fs;
-fn main()->uint8 effects(fs,panic) {
+fn main()->uint8 effects(io,panic) {
     let entries:fs.Directory=fs.list_dir("items");
     assert(entries.ok && len(entries.names)==5);
     let names:[bytes]=entries.names;
@@ -288,7 +288,7 @@ fn main()->uint8 effects(fs,panic) {
             "private field",
         ),
         (
-            "fn x()->int32 effects(fs){return fs.sl_open(\".\");}",
+            "fn x()->int32 effects(io){return fs.sl_open(\".\");}",
             "private or unknown",
         ),
         (
@@ -296,11 +296,11 @@ fn main()->uint8 effects(fs,panic) {
             "only the defining module",
         ),
         (
-            "fn bad(path:str)->fs.Read effects(fs){return fs.read(path);}",
+            "fn bad(path:str)->fs.Read effects(io){return fs.read(path);}",
             "expected bytes",
         ),
         (
-            "fn bad(f:borrow fs.File)->fs.ReadChunk effects(fs){return fs.read_chunk(borrow f,2);}",
+            "fn bad(f:borrow fs.File)->fs.ReadChunk effects(io){return fs.read_chunk(borrow f,2);}",
             "named arguments",
         ),
     ] {

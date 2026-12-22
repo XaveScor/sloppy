@@ -140,7 +140,7 @@ fn batch_reader_leaves_later_blocks_unread() {
     p.put(
         "srg.test.sloppy",
         r#"
-test cursor effects(fs, panic) {
+test cursor effects(io, panic) {
     let r: fs.OpenFile = fs.open_read("input");
     assert(r.ok);
     let f: fs.File = move r.file;

@@ -133,11 +133,15 @@ fn buffers_require_exclusive_access_and_one_consumer() {
 }
 
 #[test]
-fn old_file_names_and_effect_are_not_predeclared() {
+fn file_types_and_operations_require_an_import() {
     accepts("struct File{} struct Read{} fn read()->void{} fn close()->void{}");
     rejects("fn f()->File{return new File{};}", "unknown type");
     rejects("fn f()->bool{return read(\"x\").ok;}", "unknown function");
-    rejects("fn f()->void effects(fs){}", "unknown effect");
+}
+
+#[test]
+fn custom_effect_declarations_are_checked() {
+    rejects("fn f()->void effects(log){}", "unknown effect");
     rejects("effect log; effect log;", "duplicate effect");
     rejects("effect panic;", "duplicate effect");
     rejects(

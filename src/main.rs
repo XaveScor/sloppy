@@ -336,7 +336,7 @@ mod tests {
             r#"
 import std.fs;
 fn crash(f: fs.File) -> void effects(panic) { panic("stop"); }
-fn run(path: bytes, early: bool) -> void effects(fs, panic) {
+fn run(path: bytes, early: bool) -> void effects(io, panic) {
     let r: fs.OpenFile = fs.open_read(path);
     if early { panic("stop"); }
     if !r.ok { return; }
