@@ -55,6 +55,10 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
             "The exception declaration or handler is invalid.",
             &["Use distinct struct types and remove unused throws, redundant try or unreachable handlers."],
         ),
+        "E0301" => (
+            "The call does not match the function's async declaration.",
+            &["Use await only on async calls inside an async function or test. To propagate an exception use try await."],
+        ),
         "E0401" => (
             "A binding or write has no observable use.",
             &["Remove the dead write, use the value or replace var with let."],

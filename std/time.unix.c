@@ -1,0 +1,22 @@
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <stdint.h>
+#include <time.h>
+
+int64_t sl_time_monotonic_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -errno;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int32_t sl_time_sleep(int64_t ms) {
+    // Keep each interval representable even with a 32-bit time_t.
+    while (ms > 0) {
+        int64_t part = ms > 86400000 ? 86400000 : ms;
+        struct timespec left = {part / 1000, (part % 1000) * 1000000};
+        while (nanosleep(&left, &left) < 0)
+            if (errno != EINTR) return -errno;
+        ms -= part;
+    }
+    return 0;
+}

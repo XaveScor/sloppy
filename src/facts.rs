@@ -73,8 +73,10 @@ pub fn key(e: &Expr) -> Option<Key> {
         E::Int(n) | E::Constant(_, n) => Some(Num(*n)),
         E::Bool(b) => Some(Num(*b as i128)),
         E::Byte(b) => Some(Num(*b as i128)),
-        E::Call(n, args, false) if n == "len" && args.len() == 1 => length(&args[0].value),
-        E::Call(n, args, false) if IntKind::parse(n).is_some() && args.len() == 1 => {
+        E::Call(n, args, CallMode::PLAIN) if n == "len" && args.len() == 1 => {
+            length(&args[0].value)
+        }
+        E::Call(n, args, CallMode::PLAIN) if IntKind::parse(n).is_some() && args.len() == 1 => {
             key(&args[0].value)
         }
         E::Unary(op, x) if op == "-" => number(x)?.checked_neg().map(Num),
@@ -274,7 +276,7 @@ impl Facts {
         self.declare(name, ty);
         // A failed search returns -1, which is also strictly below the
         // length. The caller still has to prove nonnegativity before indexing.
-        if let E::Call(n, args, false) = &value.kind {
+        if let E::Call(n, args, CallMode::PLAIN) = &value.kind {
             if n == "find_byte" {
                 self.add(Path(name.into()), ">=", Num(-1));
                 if let Some(len) = length(&args[0].value) {
@@ -448,7 +450,7 @@ pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
             **a = substitute(a, values)?;
             **b = substitute(b, values)?;
         }
-        E::Call(n, args, false) if n == "len" && args.len() == 1 => {
+        E::Call(n, args, CallMode::PLAIN) if n == "len" && args.len() == 1 => {
             args[0].value = substitute(&args[0].value, values)?;
         }
         E::Int(_) | E::Constant(..) | E::Byte(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) => {}

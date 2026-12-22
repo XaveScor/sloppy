@@ -94,6 +94,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                     "return"
                         | "throw"
                         | "try"
+                        | "await"
                         | "catch"
                         | "in"
                         | "if"

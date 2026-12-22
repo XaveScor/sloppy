@@ -583,16 +583,28 @@ impl Checker<'_> {
                     }
                 }
             }
-            E::Call(name, args, explicit) => {
+            E::Call(name, args, mode) => {
+                let sig = self.types.signatures.get(name);
+                let asynchronous = sig.is_some_and(|s| s.asynchronous);
+                if mode.awaited && !self.f.asynchronous {
+                    return Err(pos.issue("E0301", "await requires an async function or test"));
+                }
+                if asynchronous && !mode.awaited {
+                    return Err(
+                        pos.issue("E0301", format!("async call to '{name}' requires await"))
+                    );
+                }
                 let mut v = self.call(env, pos, name, args)?;
-                let throws = self
-                    .types
-                    .signatures
-                    .get(name)
-                    .map_or(&[][..], |sig| &sig.throws[..]);
+                if mode.awaited && !asynchronous {
+                    return Err(pos.issue(
+                        "E0301",
+                        format!("cannot await synchronous call to '{name}'"),
+                    ));
+                }
+                let throws = sig.map_or(&[][..], |sig| &sig.throws[..]);
                 v.code = self
                     .exceptions
-                    .call(self.f, pos, name, *explicit, throws, v.code)?;
+                    .call(self.f, pos, name, mode.propagate, throws, v.code)?;
                 if !throws.is_empty() {
                     self.exceptional(env, pos);
                 }
@@ -864,7 +876,15 @@ impl Checker<'_> {
                 ));
             }
         }
-        let mut code = if name == "assert" {
+        let mut code = if sig.asynchronous {
+            // Keep the loan and any argument temporaries alive until completion.
+            // Indirection also permits recursive and mutually recursive calls.
+            format!(
+                "Box::pin({}(events, {})).await",
+                rust_id("f", name),
+                values.join(", ")
+            )
+        } else if name == "assert" {
             format!(
                 "assert!({}, \"{{}}\", {:?})",
                 values[0],
@@ -1348,13 +1368,13 @@ impl Checker<'_> {
         let mut code = String::new();
         if f.test {
             code.push_str("#[test]\n");
+            let entry = entry_call(&f.name, f.asynchronous);
             if !f.throws.is_empty() {
                 let out = rust_id("out", &f.name);
                 writeln!(
                     code,
-                    "fn test_{}() {{ match {}() {{ {out}::Done(()) => (),",
+                    "fn test_{}() {{ match {entry} {{ {out}::Done(()) => (),",
                     f.name,
-                    rust_id("f", &f.name)
                 )
                 .unwrap();
                 for (_, ty) in &f.throws {
@@ -1366,9 +1386,17 @@ impl Checker<'_> {
                     .unwrap();
                 }
                 code.push_str("} }\n");
+            } else if f.asynchronous {
+                writeln!(code, "fn test_{}() {{ {entry} }}", f.name).unwrap();
             }
         }
+        if f.asynchronous {
+            code.push_str("async ");
+        }
         write!(code, "fn {}(", rust_id("f", &f.name)).unwrap();
+        if f.asynchronous {
+            code.push_str("events: &Events,");
+        }
         for p in &f.params {
             define(&mut env, &p.pos, &p.name, p.ty.clone(), false)?;
             self.facts.declare(&p.name, &p.ty);
@@ -1477,6 +1505,15 @@ fn argument_order(
     Ok(order)
 }
 
+fn entry_call(name: &str, asynchronous: bool) -> String {
+    let function = rust_id("f", name);
+    if asynchronous {
+        format!("drive({function})")
+    } else {
+        format!("{function}()")
+    }
+}
+
 pub fn compile(program: &Program, executable: bool) -> Result<String> {
     let types = Types::collect(program)?;
     if executable && !types.signatures.contains_key("main") {
@@ -1484,6 +1521,9 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
     }
     let mut code = String::from("#![allow(warnings)]\n");
     code.push_str(include_str!("runtime.rs"));
+    if program.functions.iter().any(|f| f.asynchronous) {
+        code.push_str(include_str!("async_runtime.rs"));
+    }
     types.emit_records(&mut code);
     for (name, sig) in &types.signatures {
         exceptions::emit(&mut code, name, &sig.result, &sig.throws);
@@ -1533,9 +1573,12 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
         return Err(Errors::collect(errors));
     }
     if executable {
-        code.push_str(
-            "fn main() { install_panic_reporter(); std::process::exit(f_main() as i32); }\n",
-        );
+        let entry = entry_call("main", types.signatures["main"].asynchronous);
+        writeln!(
+            code,
+            "fn main() {{ install_panic_reporter(); std::process::exit({entry} as i32); }}"
+        )
+        .unwrap();
     }
     Ok(code)
 }

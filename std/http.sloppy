@@ -1,0 +1,78 @@
+module http;
+import std.ascii;
+import std.process;
+
+pub struct Error {
+    message: str,
+}
+
+pub struct Response {
+    status: uint16(100..599),
+    body: bytes,
+}
+
+// curl appends exactly three status digits after the raw response body.
+fn response(data: bytes) -> Response throws Error {
+    if len(data) < 3 {
+        throw new Error { message: "missing HTTP status" };
+    }
+    let end: size = len(data) - 3;
+    var status: uint16 = 0;
+    for b in slice(data, end, len(data)) {
+        if !ascii.is_digit(b) {
+            throw new Error { message: "invalid HTTP status" };
+        }
+        status = status * 10 + uint16(b - '0');
+    }
+    if status < 100 || status > 599 {
+        throw new Error { message: "invalid HTTP status" };
+    }
+    return new Response { status: status, body: slice(data, 0, end) };
+}
+
+fn valid(url: str) -> bool {
+    for b in url {
+        if b <= 32 || b == 127 {
+            return false;
+        }
+    }
+    return (len(url) > 7 && slice(url, 0, 7) == "http://") || (len(url) > 8 && slice(url, 0, 8) == "https://");
+}
+
+// One GET, with normal certificate verification, no redirects or URL globbing.
+// HTTP error statuses are responses. Only transport failures throw.
+pub async fn get(url: str) -> Response throws Error {
+    if !valid(url) {
+        throw new Error { message: "expected an HTTP or HTTPS URL" };
+    }
+    try {
+        let out: process.Output = await process.output_async(
+            program: "/usr/bin/curl",
+            args: [
+                "--disable",
+                "--silent",
+                "--show-error",
+                "--globoff",
+                "--proto",
+                "=http,https",
+                "--max-time",
+                "30",
+                "--write-out",
+                "%{http_code}",
+                "--url",
+                bytes(url)
+            ]
+        );
+        if out.status.code != 0 {
+            if len(out.stderr) > 0 {
+                throw new Error { message: utf8(out.stderr) };
+            }
+            throw new Error { message: "HTTP request failed" };
+        }
+        return try response(out.stdout);
+    } catch (e: process.ProcessError) {
+        throw new Error { message: e.message };
+    } catch (_: Utf8Error) {
+        throw new Error { message: "HTTP request failed" };
+    }
+}

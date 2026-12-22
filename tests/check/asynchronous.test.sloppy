@@ -1,0 +1,182 @@
+import check;
+import cli;
+
+test explicit_await_is_required_in_both_directions {
+    let prefix: bytes = "async fn task()->void{} fn sync()->void{} ";
+    check.accepts(prefix + "async fn caller()->void{sync();await task();}");
+    check.rejects(src: prefix + "fn caller()->void{task();}", message: "requires await");
+    check.rejects(src: prefix + "async fn caller()->void{task();}", message: "requires await");
+    check.rejects(
+        src: prefix + "fn caller()->void{await task();}",
+        message: "await requires an async"
+    );
+    check.rejects(
+        src: prefix + "async fn caller()->void{await sync();}",
+        message: "cannot await synchronous"
+    );
+    check.rejects(src: "async fn f()->void{await assert(true);}", message: "E0301");
+    check.rejects(src: "async fn f()->void{await await f();}", message: "E0001");
+    check.rejects(src: "async fn f()->void{await try f();}", message: "E0001");
+    check.rejects(src: "fn async()->void{}", message: "E0001");
+    check.rejects(src: "fn f(await:int32)->int32{return await;}", message: "E0001");
+    check.rejects(src: "async test t{}", message: "adjacent .test.sloppy");
+    check.rejects(src: "async fn main()->void{}", message: "integer result");
+    check.rejects(src: "async fn main()->uint8{return 256;}", message: "E0101");
+    check.rejects(src: "async fn main()->uint8 throws Utf8Error{return 1;}", message: "must handle");
+    check.rejects(
+        src: "async fn f()->int32{return 1;} async fn g()->void{await f();}",
+        message: "expected void"
+    );
+    check.rejects(
+        src: "import std.time; async fn f()->void{await time.sleep(-1);}",
+        message: "E0101"
+    );
+}
+
+test await_obeys_exception_and_contract_rules {
+    let prefix: bytes = "struct E{} async fn fail()->void throws E {throw new E{};} ";
+    check.accepts(prefix + "async fn f()->void throws E{try await fail();}");
+    check.accepts(prefix + "async fn f()->void {try {await fail();} catch(_:E){return;}}");
+    check.rejects(
+        src: prefix + "async fn f()->void throws E{await fail();}",
+        message: "requires try"
+    );
+    check.rejects(
+        src: prefix + "async fn f()->void{try await fail();}",
+        message: "unhandled exception"
+    );
+    check.rejects(
+        src: prefix + "async fn f()->void throws E{try fail();}",
+        message: "requires await"
+    );
+    check.rejects(src: "async fn f()->void{try await f();}", message: "does not throw");
+    check.rejects(src: "async fn f(s:bytes)->void requires(await len(s)>0){}", message: "E0501");
+    check.rejects(src: "async fn f()->int32 ensures(result>0){return 0;}", message: "E0501");
+    check.rejects(
+        src: "async fn f(x:int32)->int32 requires(x>0){return x;} async fn g()->int32{return await f(0);}",
+        message: "precondition"
+    );
+    check.rejects(
+        src: "async fn f()->int32 ensures(result>0){return 1;} async fn g()->int32{let x:int32=await f(); if x<=0{return 3;} return x;}",
+        message: "E0402"
+    );
+}
+
+test await_keeps_ownership_checks {
+    check.rejects(
+        src: "resource R cleanup done{} async fn done(r:borrow R)->void{}",
+        message: "E0705"
+    );
+    check.rejects(
+        src: "async fn take(b:Buffer)->void{release(move b);} async fn f(b:Buffer)->void{await take(move b);release(move b);}",
+        message: "E0701"
+    );
+    check.rejects(
+        src: "async fn f(b:Buffer)->void{await pause();} async fn pause()->void{}",
+        message: "E0702"
+    );
+    check.rejects(
+        src: check.source(
+            [
+                "async fn length(b:borrow Buffer)->size{return buffer_len(borrow b);}",
+                "async fn use(b:borrow Buffer,n:size)->void{assert(buffer_len(borrow b)==n);}",
+                "async fn f(b:Buffer)->void{await use(b:borrow b,n:await length(borrow b));release(move b);}"
+            ]
+        ),
+        message: "E0704"
+    );
+    check.rejects(
+        src: "import std.process; async fn f(c:process.Child)->void throws process.ProcessError {let x:process.Status=try await process.wait_async(move c);assert(process.pid(borrow c)==x.code);}",
+        message: "E0701"
+    );
+}
+
+async test calls_resume_in_source_order_and_release_loans {
+    let buf: Buffer = buffer(0);
+    assert(
+        await pair(
+            b: await step(buf: borrow buf, data: "b"),
+            a: await step(buf: borrow buf, data: "a")
+        )
+    );
+    assert(buffer_len(borrow buf) == 2);
+    let next: Buffer = await transfer(move buf);
+    assert(freeze(move next) == "ba");
+    assert(await even(8) && await odd(9));
+}
+
+async test checked_exceptions_resume_at_the_handler throws Failure {
+    assert(try await checked(12) == 12);
+    let buf: Buffer = buffer(0);
+    try {
+        assert(await step(buf: borrow buf, data: "x") == 1);
+        panic(text(await checked(0)));
+    } catch (e: Failure) {
+        assert(e.code == 0);
+        assert(await step(buf: borrow buf, data: "y") == 2);
+    }
+    assert(freeze(move buf) == "xy");
+}
+
+test async_modules_main_format_inspect_and_diagnostics {
+    check.put(
+        name: "lib.sloppy",
+        src: "module lib;import std.time;pub async fn answer()->uint8{await time.sleep(1);return 17;}"
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "import lib;async fn main()->uint8{return await lib.answer();}"
+    );
+    cli.includes(data: cli.formatted("app.sloppy"), parts: ["async fn main() -> uint8", "return await lib.answer();"]);
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy"]),
+        parts: [
+            "\"name\":\"lib.answer\",\"public\":true,\"async\":true",
+            "\"name\":\"main\",\"public\":false,\"async\":true"
+        ]
+    );
+    assert(
+        cli.invoke(argv: ["run", "app.sloppy"], code: 17, custom_std: false) == ""
+    );
+    check.put(name: "app.test.sloppy", src: "test bad {assert(await lib.answer()==17);}");
+    cli.includes(
+        data: cli.invoke(argv: ["check", "--json", "app.test.sloppy"], code: 2, custom_std: false),
+        parts: ["E0301", "await requires an async"]
+    );
+    cli.includes(data: cli.success(["explain", "E0301"]), parts: ["await"]);
+}
+
+test async_standard_library_signatures_are_strict {
+    let prefix: bytes = "import std.net; ";
+    check.rejects(
+        src: prefix + "async fn f()->net.TcpStream{return new net.TcpStream{fd:1};}",
+        message: "opaque type"
+    );
+    check.rejects(
+        src: prefix + "async fn f()->net.TcpStream throws net.Error{return try await net.connect(host:\"localhost\",port:0);}",
+        message: "E0101"
+    );
+    check.rejects(
+        src: prefix + "async fn f(s:net.TcpStream)->void throws net.Error{net.close(move s);try await net.write(stream:borrow s,data:\"x\");}",
+        message: "E0701"
+    );
+    check.rejects(
+        src: "import std.http;async fn f()->bytes{return await http.get(\"https://example.com/\").body;}",
+        message: "E0201"
+    );
+}
+
+async test exceptions_in_arguments_end_loans_and_skip_the_call {
+    let buf: Buffer = buffer(0);
+    try {
+        assert(await step(buf: borrow buf, data: bytes(text(await checked(0)))) == 1);
+        panic("failed argument returned");
+    } catch (_: Failure) {
+        assert(buffer_len(borrow buf) == 0);
+    }
+    let parts: [bytes] = ["x", "y"];
+    for data in parts {
+        assert(await step(buf: borrow buf, data: data) > 0);
+    }
+    assert(freeze(move buf) == "xy");
+}

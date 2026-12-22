@@ -76,3 +76,72 @@ fn main()->uint8{
     assert_eq!(out.stdout, b"from stdin");
     assert_eq!(out.stderr, b"from env");
 }
+
+#[cfg(unix)]
+#[test]
+fn async_http_get_preserves_binary_data_and_error_status() {
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let p = Project::new();
+    p.put(
+        "app.sloppy",
+        r#"import std.http;
+async fn main()->uint8 {
+    try {
+        let res:http.Response=await http.get(utf8(args()[0]));
+        assert(res.status==404 && res.body==b"a\0\xff200");
+        return 0;
+    } catch(e:http.Error){panic(e.message);}
+      catch(e:Utf8Error){panic(e.message);}
+}"#,
+    );
+    let out = p.cmd(&["build", "app.sloppy", "-o", "app"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/items?x=[1-2]", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Command::new(p.0.join("app"))
+        .arg(url)
+        .env_clear()
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if let Some(status) = child.try_wait().unwrap() {
+                    panic!("client exited before connecting: {status}");
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timeout waiting for local client");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut lines = BufReader::new(&socket).lines();
+    assert_eq!(
+        lines.next().unwrap().unwrap(),
+        "GET /items?x=[1-2] HTTP/1.1"
+    );
+    for line in lines {
+        if line.unwrap().is_empty() {
+            break;
+        }
+    }
+    socket
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 6\r\n\r\na\0\xff200")
+        .unwrap();
+    drop(socket);
+    assert!(child.wait().unwrap().success());
+}

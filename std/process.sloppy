@@ -15,6 +15,8 @@ extern "C" fn sl_process_env(name: bytes, data: borrow Buffer) -> int64;
 
 extern "C" fn sl_process_wait(handle: int64, block: int32) -> int32;
 
+extern "C" async fn sl_process_wait_async(handle: int64) -> int32;
+
 extern "C" fn sl_process_code(handle: int64) -> int32;
 
 extern "C" fn sl_process_signal(handle: int64) -> int32;
@@ -22,6 +24,8 @@ extern "C" fn sl_process_signal(handle: int64) -> int32;
 extern "C" fn sl_process_stop(handle: int64, force: int32) -> int32;
 
 extern "C" fn sl_process_ready(handle: int64) -> int32;
+
+extern "C" async fn sl_process_ready_async(handle: int64) -> int32;
 
 extern "C" fn sl_process_read(handle: int64, stream: int32, data: borrow Buffer) -> int64;
 
@@ -117,6 +121,15 @@ pub fn running(child: borrow Child) -> bool throws ProcessError {
 // Consume the handle even if waiting fails. Every exit code is a valid status.
 pub fn wait(child: Child) -> Status throws ProcessError {
     let state: int32 = sl_process_wait(handle: child.handle, block: 1);
+    return try finish(child: move child, state: state);
+}
+
+pub async fn wait_async(child: Child) -> Status throws ProcessError {
+    let state: int32 = await sl_process_wait_async(child.handle);
+    return try finish(child: move child, state: state);
+}
+
+fn finish(child: Child, state: int32) -> Status throws ProcessError {
     if state < 0 {
         throw new ProcessError { message: errno.message(int64(state)) };
     }
@@ -151,37 +164,40 @@ pub fn run(program: bytes, args: [bytes]) -> Status throws ProcessError {
     return try wait(move child);
 }
 
+pub async fn run_async(program: bytes, args: [bytes]) -> Status throws ProcessError {
+    let child: Child = try spawn(program: program, args: args);
+    return try await wait_async(move child);
+}
+
 // Drain both pipes as data arrives. Waiting first or reading one to EOF
 // before the other can block a writer on a full pipe.
-fn drain(child: borrow Child, stdout: borrow Buffer, stderr: borrow Buffer) -> void throws ProcessError {
-    let buf: Buffer = buffer(BLOCK);
-    while true {
-        let stream: int32 = sl_process_ready(child.handle);
-        if stream < 0 {
-            throw new ProcessError { message: errno.message(int64(stream)) };
-        }
-        if stream == 0 {
-            break;
-        }
-        let n: int64 = sl_process_read(handle: child.handle, stream: stream, data: borrow buf);
-        if n < 0 {
-            throw new ProcessError { message: errno.message(n) };
-        }
-        if n == 0 {
-            continue;
-        }
-        try {
-            let part: bytes = buffer_prefix(borrow buf, size(n));
-            if stream == 1 {
-                buffer_append(borrow stdout, part);
-            } else {
-                buffer_append(borrow stderr, part);
-            }
-        } catch (e: BufferError) {
-            throw new ProcessError { message: e.message };
-        }
+fn drain(
+    child: borrow Child,
+    stream: int32,
+    buf: borrow Buffer,
+    stdout: borrow Buffer,
+    stderr: borrow Buffer
+) -> void throws ProcessError {
+    if stream < 0 {
+        throw new ProcessError { message: errno.message(int64(stream)) };
     }
-    release(move buf);
+    let n: int64 = sl_process_read(handle: child.handle, stream: stream, data: borrow buf);
+    if n < 0 {
+        throw new ProcessError { message: errno.message(n) };
+    }
+    if n == 0 {
+        return;
+    }
+    try {
+        let part: bytes = buffer_prefix(borrow buf, size(n));
+        if stream == 1 {
+            buffer_append(borrow stdout, part);
+        } else {
+            buffer_append(borrow stderr, part);
+        }
+    } catch (e: BufferError) {
+        throw new ProcessError { message: e.message };
+    }
 }
 
 // Give stdin EOF and collect the complete, separate byte streams in memory.
@@ -189,8 +205,49 @@ pub fn output(program: bytes, args: [bytes]) -> Output throws ProcessError {
     let child: Child = try start(program: program, args: args, capture: 1);
     let stdout: Buffer = buffer(0);
     let stderr: Buffer = buffer(0);
-    try drain(child: borrow child, stdout: borrow stdout, stderr: borrow stderr);
+    let buf: Buffer = buffer(BLOCK);
+    while true {
+        let stream: int32 = sl_process_ready(child.handle);
+        if stream == 0 {
+            break;
+        }
+        try drain(
+            child: borrow child,
+            stream: stream,
+            buf: borrow buf,
+            stdout: borrow stdout,
+            stderr: borrow stderr
+        );
+    }
+    release(move buf);
     let done: Status = try wait(move child);
+    return new Output {
+        status: done,
+        stdout: freeze(move stdout),
+        stderr: freeze(move stderr),
+    };
+}
+
+pub async fn output_async(program: bytes, args: [bytes]) -> Output throws ProcessError {
+    let child: Child = try start(program: program, args: args, capture: 1);
+    let stdout: Buffer = buffer(0);
+    let stderr: Buffer = buffer(0);
+    let buf: Buffer = buffer(BLOCK);
+    while true {
+        let stream: int32 = await sl_process_ready_async(child.handle);
+        if stream == 0 {
+            break;
+        }
+        try drain(
+            child: borrow child,
+            stream: stream,
+            buf: borrow buf,
+            stdout: borrow stdout,
+            stderr: borrow stderr
+        );
+    }
+    release(move buf);
+    let done: Status = try await wait_async(move child);
     return new Output {
         status: done,
         stdout: freeze(move stdout),

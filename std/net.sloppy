@@ -1,0 +1,126 @@
+module net;
+import std.errno;
+
+const BLOCK: size = 65536;
+
+extern "C" fn sl_net_listen(host: bytes, port: uint16) -> int32;
+
+extern "C" fn sl_net_port(fd: int32) -> int32;
+
+extern "C" fn sl_net_close(fd: int32) -> void;
+
+extern "C" async fn sl_net_accept(fd: int32) -> int32;
+
+extern "C" async fn sl_net_connect(host: bytes, port: uint16) -> int32;
+
+extern "C" async fn sl_net_readable(fd: int32) -> int32;
+
+extern "C" fn sl_net_read(fd: int32, data: borrow Buffer) -> int32;
+
+extern "C" fn sl_net_again() -> int32;
+
+extern "C" async fn sl_net_write(fd: int32, data: bytes) -> int32;
+
+pub resource TcpListener cleanup dispose_listener {
+    fd: int32,
+}
+
+pub resource TcpStream cleanup dispose_stream {
+    fd: int32,
+}
+
+pub struct Error {
+    message: str,
+}
+
+pub struct ReadChunk {
+    data: bytes,
+    eof: bool,
+}
+
+fn dispose_listener(listener: borrow TcpListener) -> void {
+    sl_net_close(listener.fd);
+}
+
+fn dispose_stream(stream: borrow TcpStream) -> void {
+    sl_net_close(stream.fd);
+}
+
+pub fn close_listener(listener: TcpListener) -> void {
+    release(move listener);
+}
+
+pub fn close(stream: TcpStream) -> void {
+    release(move stream);
+}
+
+fn address(host: str) -> bytes throws Error {
+    if len(host) == 0 || contains_byte(host, 0) {
+        throw new Error { message: "invalid host" };
+    }
+    return bytes(host);
+}
+
+fn check(code: int32) -> void throws Error {
+    if code < 0 {
+        throw new Error { message: errno.message(int64(code)) };
+    }
+}
+
+// Bind a numeric IPv4 or IPv6 address. Port zero lets the OS choose a port.
+pub fn listen(host: str, port: uint16) -> TcpListener throws Error {
+    let fd: int32 = sl_net_listen(host: try address(host), port: port);
+    try check(fd);
+    return new TcpListener { fd: fd };
+}
+
+pub fn port(listener: borrow TcpListener) -> uint16(1..65535) throws Error {
+    let number: int32 = sl_net_port(listener.fd);
+    try check(number);
+    return uint16(number);
+}
+
+pub async fn accept(listener: borrow TcpListener) -> TcpStream throws Error {
+    let fd: int32 = await sl_net_accept(listener.fd);
+    try check(fd);
+    return new TcpStream { fd: fd };
+}
+
+pub async fn connect(host: str, port: uint16(1..65535)) -> TcpStream throws Error {
+    let fd: int32 = await sl_net_connect(host: try address(host), port: port);
+    try check(fd);
+    return new TcpStream { fd: fd };
+}
+
+pub async fn write(stream: borrow TcpStream, data: bytes) -> void throws Error {
+    try check(await sl_net_write(fd: stream.fd, data: data));
+}
+
+// Wait for readiness without passing a borrowed buffer to the event loop.
+// A short read is data. Only a zero-byte read signals the end of the stream.
+pub async fn read_chunk(stream: borrow TcpStream, limit: size) -> ReadChunk throws Error {
+    if limit == 0 {
+        throw new Error { message: "chunk size must be positive" };
+    }
+    var capacity: size = BLOCK;
+    if limit < BLOCK {
+        capacity = limit;
+    }
+    let buf: Buffer = buffer(capacity);
+    var n: int32 = sl_net_again();
+    while n == sl_net_again() {
+        try check(await sl_net_readable(stream.fd));
+        n = sl_net_read(fd: stream.fd, data: borrow buf);
+    }
+    try check(n);
+    if size(n) == capacity {
+        return new ReadChunk { data: freeze(move buf), eof: false };
+    }
+    try {
+        let data: bytes = buffer_prefix(borrow buf, size(n));
+        release(move buf);
+        return new ReadChunk { data: data, eof: n == 0 };
+    } catch (e: BufferError) {
+        throw new Error { message: e.message };
+    }
+}

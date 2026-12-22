@@ -1,0 +1,52 @@
+async test tcp_loopback_bytes_and_eof throws Error {
+    let listener: TcpListener = try listen(host: "127.0.0.1", port: 0);
+    let number: uint16 = try port(borrow listener);
+    let client: TcpStream = try await connect(host: "127.0.0.1", port: number);
+    let server: TcpStream = try await accept(borrow listener);
+    close_listener(move listener);
+    try {
+        panic(await read_chunk(stream: borrow server, limit: 0).data);
+    } catch (e: Error) {
+        assert(e.message == "chunk size must be positive");
+    }
+    try await write(stream: borrow client, data: "");
+    try await write(stream: borrow client, data: b"a\0\xff");
+    let first: ReadChunk = try await read_chunk(stream: borrow server, limit: 1);
+    assert(!first.eof && first.data == "a");
+    try await write(stream: borrow server, data: "x");
+    let reply: ReadChunk = try await read_chunk(stream: borrow client, limit: 1024);
+    assert(!reply.eof && reply.data == "x");
+    close(move client);
+    let buf: Buffer = buffer(0);
+    while true {
+        let part: ReadChunk = try await read_chunk(stream: borrow server, limit: 2);
+        if part.eof {
+            assert(part.data == "");
+            break;
+        }
+        buffer_append(borrow buf, part.data);
+    }
+    assert(freeze(move buf) == b"\0\xff");
+    close(move server);
+}
+
+async test invalid_addresses_and_refused_connections throws Error {
+    let hosts: [str] = ["", "127.0.0.1\0suffix"];
+    for host in hosts {
+        try {
+            close(await connect(host: host, port: 80));
+            panic("invalid host accepted");
+        } catch (e: Error) {
+            assert(e.message == "invalid host");
+        }
+    }
+    let listener: TcpListener = try listen(host: "127.0.0.1", port: 0);
+    let number: uint16 = try port(borrow listener);
+    close_listener(move listener);
+    try {
+        close(await connect(host: "127.0.0.1", port: number));
+        panic("connection to closed listener succeeded");
+    } catch (e: Error) {
+        assert(len(e.message) > 0);
+    }
+}

@@ -227,3 +227,12 @@ int64_t sl_process_read(int64_t handle, int32_t stream, uint8_t *data, size_t le
     }
     return n;
 }
+
+// The driver invokes these waits only after the calling procedure suspends.
+int32_t sl_process_wait_async(int64_t handle) {
+    return sl_process_wait(handle, 1);
+}
+
+int32_t sl_process_ready_async(int64_t handle) {
+    return sl_process_ready(handle);
+}

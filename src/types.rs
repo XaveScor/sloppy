@@ -123,6 +123,7 @@ impl Type {
 }
 
 pub struct Signature {
+    pub asynchronous: bool,
     pub labels: Vec<String>,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
@@ -185,6 +186,7 @@ impl Types {
             types.signatures.insert(
                 name.into(),
                 Signature {
+                    asynchronous: false,
                     labels: vec![],
                     requires: vec![],
                     ensures: vec![],
@@ -302,6 +304,7 @@ impl Types {
             types.signatures.insert(
                 f.name.clone(),
                 Signature {
+                    asynchronous: f.asynchronous,
                     labels: f.params.iter().map(|p| p.name.clone()).collect(),
                     requires: f.requires.clone(),
                     ensures: f.ensures.clone(),
@@ -316,6 +319,7 @@ impl Types {
                 let borrowed = Type::Borrow(Box::new(Type::Record(r.name.clone())));
                 if !program.functions.iter().any(|f| {
                     f.name == *cleanup
+                        && !f.asynchronous
                         && !f.test
                         && !f.public
                         && !f.external
@@ -326,7 +330,7 @@ impl Types {
                         && f.ensures.is_empty()
                         && f.throws.is_empty()
                 }) {
-                    return Err(r.pos.issue("E0705","cleanup requires a private non-throwing function with one borrowed resource and void result"));
+                    return Err(r.pos.issue("E0705","cleanup requires a private non-throwing synchronous function with one borrowed resource and void result"));
                 }
             }
         }

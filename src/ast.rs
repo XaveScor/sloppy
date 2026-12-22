@@ -118,6 +118,7 @@ pub struct Binding {
 }
 
 pub struct Function {
+    pub asynchronous: bool,
     pub external: bool,
     pub public: bool,
     pub requires: Vec<Expr>,
@@ -172,6 +173,19 @@ pub struct Expr {
     pub kind: Expression,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CallMode {
+    pub propagate: bool,
+    pub awaited: bool,
+}
+
+impl CallMode {
+    pub const PLAIN: Self = Self {
+        propagate: false,
+        awaited: false,
+    };
+}
+
 #[derive(Clone)]
 pub enum Expression {
     Int(i128),
@@ -185,8 +199,7 @@ pub enum Expression {
     Move(Box<Expr>),
     Borrow(Box<Expr>),
     New(String, Vec<(String, Expr)>),
-    // The last field records an explicit try at this call site.
-    Call(String, Vec<Arg>, bool),
+    Call(String, Vec<Arg>, CallMode),
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Unary(String, Box<Expr>),

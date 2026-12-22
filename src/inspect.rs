@@ -65,8 +65,13 @@ pub fn json(program: &Program) -> Result<String> {
         } else {
             ""
         };
+        let asynchronous = if f.asynchronous {
+            r#","async":true"#
+        } else {
+            ""
+        };
         functions.push(format!(
-            "{{\"name\":{},\"public\":{},\"params\":{},\"return\":{}{linear},\"throws\":{},\"requires\":{},\"ensures\":{}}}",
+            "{{\"name\":{},\"public\":{}{asynchronous},\"params\":{},\"return\":{}{linear},\"throws\":{},\"requires\":{},\"ensures\":{}}}",
             quote(&f.name),
             f.public,
             fields(&f.params, &env),

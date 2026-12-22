@@ -55,6 +55,11 @@ pub fn validate(f: &Function) -> Result<()> {
             .issue("E0801", "C result must be a fixed-width integer or void"));
     }
     for p in &f.params {
+        if f.asynchronous && matches!(p.ty, Type::Borrow(_)) {
+            return Err(p
+                .pos
+                .issue("E0801", "async C waits cannot take borrowed memory"));
+        }
         if !scalar(&p.ty)
             && p.ty != Type::Bytes
             && !matches!(&p.ty,Type::Borrow(t) if **t==Type::Buffer)
@@ -94,18 +99,23 @@ pub fn emit(f: &Function, code: &mut String) {
         }
     }
     let result = f.result.rust();
+    let mut call = format!("{setup} unsafe {{ foreign({}) }}", args.join(","));
+    let mut prefix = "";
+    if f.asynchronous {
+        prefix = "async ";
+        params.insert(0, "events: &Events".into());
+        call = format!("wait_native(events, move || {{ {call} }}).await");
+    }
     writeln!(
         code,
-        "fn {}({}) -> {result} {{
+        "{prefix}fn {}({}) -> {result} {{
         extern \"C\" {{ #[link_name = {:?}] fn foreign({}) -> {result}; }}
-        {setup}
-        unsafe {{ foreign({}) }}
+        {call}
     }}",
         rust_id("f", &f.name),
         params.join(","),
         symbol(f),
         abi.join(","),
-        args.join(",")
     )
     .unwrap();
 }

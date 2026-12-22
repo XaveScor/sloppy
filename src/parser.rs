@@ -97,6 +97,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 }
                 p.tokens.pop();
             }
+            let asynchronous = p.eat("async");
             let test = !external && p.eat("test");
             if test && (!tests || public) {
                 return Err(pos.issue(
@@ -148,6 +149,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 p.block()?
             };
             program.functions.push(Function {
+                asynchronous,
                 external,
                 pos,
                 public,
@@ -199,6 +201,7 @@ impl Parser {
             "false", "let", "var", "return", "test", "try", "catch", "throw", "throws", "bool",
             "str", "void", "push", "bytes", "type", "module", "import", "pub", "requires",
             "ensures", "move", "borrow", "Buffer", "resource", "private", "extern", "const",
+            "async", "await",
         ];
         if let Kind::Word(w) = &self.peek().kind {
             let b = w.as_bytes()[0];
@@ -544,10 +547,14 @@ impl Parser {
                 kind: E::Unary(op.into(), Box::new(self.prefix()?)),
             });
         }
-        let kind = if self.eat("try") {
+        let kind = if self.at("try") || self.at("await") {
+            let mode = CallMode {
+                propagate: self.eat("try"),
+                awaited: self.eat("await"),
+            };
             let name = self.qualified()?;
             self.expect("(")?;
-            E::Call(name, self.comma_list(")", Parser::arg)?, true)
+            E::Call(name, self.comma_list(")", Parser::arg)?, mode)
         } else if self.eat("(") {
             let expr = self.expr()?;
             self.expect(")")?;
@@ -600,7 +607,7 @@ impl Parser {
                 self.name()?
             };
             if self.eat("(") {
-                E::Call(name, self.comma_list(")", Parser::arg)?, false)
+                E::Call(name, self.comma_list(")", Parser::arg)?, CallMode::PLAIN)
             } else {
                 E::Var(name)
             }
@@ -617,7 +624,7 @@ impl Parser {
                     E::Call(
                         format!("{module}.{field}"),
                         self.comma_list(")", Parser::arg)?,
-                        false,
+                        CallMode::PLAIN,
                     )
                 } else {
                     E::Field(Box::new(expr), field)
