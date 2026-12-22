@@ -33,6 +33,7 @@ pub type Result<T> = std::result::Result<T, Errors>;
 pub enum IndexKind {
     Index,
     LastIndex,
+    Offset,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -57,10 +58,11 @@ impl fmt::Display for Type {
             Self::Number(kind, bounds) => {
                 f.write_str(kind.name())?;
                 if let Some(Interval { lo, hi }) = bounds {
-                    write!(f, "({lo}..{hi})")?;
+                    write!(f, "({lo}..={hi})")?;
                 }
                 Ok(())
             }
+            Self::Index(IndexKind::Offset, name) => write!(f, "$Offset<{name}>"),
             Self::Index(IndexKind::Index, name) => write!(f, "$Index<{name}>"),
             Self::Index(IndexKind::LastIndex, name) => write!(f, "$LastIndex<{name}>"),
             Self::Bool => write!(f, "bool"),
@@ -205,18 +207,48 @@ pub struct Arm {
 }
 
 #[derive(Clone)]
+pub struct Pattern {
+    pub start: Expr,
+    pub end: Option<Expr>,
+    pub inclusive: bool,
+}
+
+#[derive(Clone)]
+pub enum Selector {
+    Variant(String, Type),
+    Values(Vec<Pattern>),
+    Else,
+}
+
+#[derive(Clone)]
+pub struct Case<T> {
+    pub pos: Pos,
+    pub selector: Selector,
+    pub action: T,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Assignment {
+    Set,
+    Add,
+    Subtract,
+    Push,
+}
+
+#[derive(Clone)]
 pub enum Statement {
     Throw(Expr),
     Try(Block, Vec<Arm>),
     // Only if let has a fallback, including the implicit empty else.
     Match(Expr, Vec<Arm>, Option<Block>),
     Bind(bool, String, Type, Expr),
-    Assign(Expr, Expr),
-    Push(Expr, Expr),
+    Guard(String, Type, Expr, Block),
+    Select(Expr, Vec<Case<Block>>),
+    Assign(Expr, Assignment, Expr),
     Call(Expr),
     If(Expr, Block, Block),
     While(Expr, Block),
-    For(Option<String>, String, Expr, Option<Expr>, Block),
+    For(Option<String>, String, Expr, Option<Expr>, bool, Block),
     Return(Option<Expr>),
     Break,
     Continue,
@@ -263,6 +295,8 @@ pub enum Expression {
     Call(String, Vec<Type>, Vec<Arg>, CallMode),
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>, bool),
+    Choice(Box<Expr>, Vec<Case<Expr>>),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
 }

@@ -53,13 +53,39 @@ impl Analysis<'_> {
         }
     }
 
-    fn expr(&self, live: &mut Live, e: &Expr) {
+    fn expr(&mut self, live: &mut Live, e: &Expr) {
         use Expression::*;
         if let Some(p) = path(e) {
             live.reads.insert(p);
             return;
         }
         match &e.kind {
+            Slice(base, start, end, _) => {
+                self.expr(live, base);
+                for bound in start.iter().chain(end) {
+                    self.expr(live, bound);
+                }
+            }
+            Choice(value, cases) => {
+                for case in cases {
+                    let mut branch = Live::default();
+                    self.expr(&mut branch, &case.action);
+                    if let Selector::Variant(name, ty) = &case.selector {
+                        if name != "_" {
+                            self.binding(
+                                &mut branch,
+                                &case.pos,
+                                name,
+                                "match binding",
+                                false,
+                                Some(ty),
+                            );
+                        }
+                    }
+                    live.branch(&branch);
+                }
+                self.expr(live, value);
+            }
             List(xs) => {
                 for x in xs {
                     self.expr(live, x);
@@ -144,7 +170,7 @@ impl Analysis<'_> {
                     live.read_bound(ty);
                     self.expr(&mut live, e);
                 }
-                Assign(place, e) | Push(place, e) => {
+                Assign(place, op, e) => {
                     let name = root(place).unwrap();
                     let target = path(place);
                     if !live.used(target.as_deref().unwrap_or(name)) {
@@ -157,7 +183,7 @@ impl Analysis<'_> {
                         ));
                     }
                     live.mutations.insert(name.into());
-                    if let (Some(p), Assign(..)) = (target, &stmt.kind) {
+                    if let (Some(p), Assignment::Set) = (target, op) {
                         live.kill(&p);
                         if let Some(source) = self.index_sources.get(&p) {
                             live.reads.insert(source.clone());
@@ -201,6 +227,22 @@ impl Analysis<'_> {
                         self.expr(&mut live, e);
                     }
                 }
+                Guard(name, ty, value, failure) => {
+                    if name != "_" {
+                        self.binding(&mut live, pos, name, "guard binding", false, Some(ty));
+                    }
+                    live.read_bound(ty);
+                    live.branch(&self.block(failure, Live::default(), edges));
+                    self.expr(&mut live, value);
+                }
+                Select(value, cases) => {
+                    let mut before = Live::default();
+                    for case in cases {
+                        before.branch(&self.block(&case.action, live.clone(), edges));
+                    }
+                    self.expr(&mut before, value);
+                    live = before;
+                }
                 Match(expr, arms, fallback) => {
                     let mut before = fallback
                         .as_ref()
@@ -208,6 +250,7 @@ impl Analysis<'_> {
                         .unwrap_or_default();
                     for a in arms {
                         let mut branch = self.block(&a.body, live.clone(), edges);
+                        branch.read_bound(&a.ty);
                         if a.name != "_" {
                             self.binding(
                                 &mut branch,
@@ -233,12 +276,12 @@ impl Analysis<'_> {
                     live.branch(&other);
                     self.expr(&mut live, cond);
                 }
-                While(cond, body) | For(_, _, cond, _, body) => {
+                While(cond, body) | For(_, _, cond, _, _, body) => {
                     let after = live.clone();
                     loop {
                         let mark = self.errors.len();
                         let mut before = self.block(body, live.clone(), Some((&after, &live)));
-                        if let For(index, item, _, _, _) = &stmt.kind {
+                        if let For(index, item, _, _, _, _) = &stmt.kind {
                             self.binding(&mut before, pos, item, "loop binding", false, None);
                             if let Some(i) = index {
                                 self.binding(&mut before, pos, i, "loop binding", false, None);
@@ -254,7 +297,7 @@ impl Analysis<'_> {
                         self.errors.truncate(mark);
                         live = before;
                     }
-                    if let For(_, _, _, end, _) = &stmt.kind {
+                    if let For(_, _, _, end, _, _) = &stmt.kind {
                         self.expr(&mut live, cond);
                         if let Some(end) = end {
                             self.expr(&mut live, end);

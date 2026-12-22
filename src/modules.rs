@@ -383,6 +383,19 @@ impl Scope<'_> {
                 }
             }
             Field(a, _) | Unary(_, a) | Move(a) | Borrow(a) => self.expr(a)?,
+            Slice(base, start, end, _) => {
+                self.expr(base)?;
+                for e in start.iter_mut().chain(end) {
+                    self.expr(e)?;
+                }
+            }
+            Choice(value, cases) => {
+                self.expr(value)?;
+                for case in cases {
+                    self.selector(&case.pos, &mut case.selector)?;
+                    self.expr(&mut case.action)?;
+                }
+            }
             Binary(_, a, b) | Index(a, b) => {
                 self.expr(a)?;
                 self.expr(b)?;
@@ -396,6 +409,25 @@ impl Scope<'_> {
         }
         Ok(())
     }
+    fn selector(&mut self, pos: &Pos, selector: &mut Selector) -> Result<()> {
+        match selector {
+            Selector::Variant(name, ty) => {
+                self.binding(pos, name)?;
+                self.ty(pos, ty, false)?;
+            }
+            Selector::Values(items) => {
+                for item in items {
+                    self.expr(&mut item.start)?;
+                    if let Some(end) = &mut item.end {
+                        self.expr(end)?;
+                    }
+                }
+            }
+            Selector::Else => {}
+        }
+        Ok(())
+    }
+
     fn arms(&mut self, arms: &mut [Arm]) -> Result<()> {
         for a in arms {
             self.binding(&a.pos, &a.name)?;
@@ -414,7 +446,20 @@ impl Scope<'_> {
                     self.ty(&s.pos, ty, false)?;
                     self.expr(e)?;
                 }
-                Assign(a, b) | Push(a, b) => {
+                Guard(name, ty, value, failure) => {
+                    self.binding(&s.pos, name)?;
+                    self.ty(&s.pos, ty, false)?;
+                    self.expr(value)?;
+                    self.block(failure)?;
+                }
+                Select(value, cases) => {
+                    self.expr(value)?;
+                    for case in cases {
+                        self.selector(&case.pos, &mut case.selector)?;
+                        self.block(&mut case.action)?;
+                    }
+                }
+                Assign(a, _, b) => {
                     self.expr(a)?;
                     self.expr(b)?;
                 }
@@ -439,7 +484,7 @@ impl Scope<'_> {
                     self.expr(e)?;
                     self.block(body)?;
                 }
-                For(i, name, e, end, body) => {
+                For(i, name, e, end, _, body) => {
                     self.binding(&s.pos, name)?;
                     if let Some(i) = i {
                         self.binding(&s.pos, i)?;

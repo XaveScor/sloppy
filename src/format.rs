@@ -6,6 +6,7 @@ use std::fmt::Write;
 #[derive(Clone, Copy, PartialEq)]
 enum Group {
     Block,
+    Cases,
     Fields,
     Inline,
     Wrapped,
@@ -87,6 +88,22 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
     };
     let (parts, angles) = tokens(source)?;
     let widths = lengths(&parts);
+    // A comma separates alternatives until the arrow, then ends the arm.
+    let mut cases = BTreeSet::new();
+    let mut braces = vec![];
+    for (i, token) in parts.iter().enumerate() {
+        match *token {
+            "{" => braces.push(i),
+            "}" => {
+                braces.pop();
+            }
+            "=>" => {
+                cases.insert(*braces.last().unwrap());
+            }
+            _ => {}
+        }
+    }
+    let mut actions = BTreeSet::new();
     let mut p = Printer::default();
     let mut prev = "";
     let mut prefix = false;
@@ -130,8 +147,9 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
         let space = !prefix
             && !angle
             && !(prev_angle && prev == "<")
-            && !matches!(prev, "(" | "[" | "." | "..")
-            && !matches!(t, ")" | "]" | "," | ";" | ":" | "." | "..");
+            && !matches!(prev, "(" | "[" | "." | ".." | "..=")
+            && !matches!(t, ")" | "]" | "," | ";" | ":" | ".." | "..=")
+            && (t != "." || matches!(prev, "{" | "," | "borrow" | "move"));
         match t {
             "<" if angle => {
                 groups.push(Group::Inline);
@@ -147,7 +165,9 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                     p.depth -= 1;
                     contract = false;
                 }
-                let group = if new {
+                let group = if cases.contains(&i) {
+                    Group::Cases
+                } else if new {
                     new = false;
                     if widths[i] <= 72 {
                         Group::Inline
@@ -185,9 +205,10 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                 groups.push(if wrap { Group::Wrapped } else { Group::Inline });
             }
             "}" | ")" | "]" => {
+                actions.remove(&groups.len());
                 let group = groups.pop().unwrap();
                 if group != Group::Inline {
-                    if group == Group::Fields && !matches!(prev, "{" | ",") {
+                    if matches!(group, Group::Fields | Group::Cases) && !matches!(prev, "{" | ",") {
                         p.add(",", false);
                     }
                     p.flush();
@@ -195,7 +216,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                 }
                 p.add(t, t == "}" && prev != "{");
                 if t == "}"
-                    && (group == Group::Block
+                    && (group == Group::Block && !matches!(groups.last(), Some(Group::Cases))
                         || groups.is_empty()
                         || matches!(groups.last(), Some(Group::Block))
                             && !matches!(
@@ -211,11 +232,19 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                     }
                 }
             }
+            "=>" => {
+                actions.insert(groups.len());
+                p.add(t, true);
+            }
             "," => {
-                if !matches!(next, ")" | "]" | "}") || groups.last() == Some(&Group::Fields) {
+                if !matches!(next, ")" | "]" | "}")
+                    || matches!(groups.last(), Some(Group::Fields | Group::Cases))
+                {
                     p.add(t, false);
                 }
-                if matches!(groups.last(), Some(Group::Fields | Group::Wrapped)) {
+                if actions.remove(&groups.len())
+                    || matches!(groups.last(), Some(Group::Fields | Group::Wrapped))
+                {
                     p.flush();
                 }
             }

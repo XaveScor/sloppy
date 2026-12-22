@@ -1,0 +1,318 @@
+import check;
+import cli;
+
+test shorthand_keeps_labels_modes_and_source_order {
+    let left: uint64 = 2;
+    let right: uint64 = 4;
+    assert(pair(.right, .left) == 24);
+    let n: uint64 = 0;
+    var c: Counter = new Counter { .n };
+    assert(pair(right: tick(borrow .c), left: tick(borrow .c)) == 21);
+    let output: Buffer = buffer(0);
+    let data: bytes = "ok";
+    assert(consume(.data, move .output) == "ok");
+    assert(len(.data) == 2);
+    assert(contains_byte(needle: 'o', .data));
+    assert(find_byte(start: 1, needle: 'k', .data) == 1);
+    assert(slice(end: tick(borrow .c), data: read_data(borrow .c), start: 1) == "bc");
+    assert(c.n == 4);
+}
+
+test shorthand_does_not_infer_unnamed_parameters_or_loans {
+    let f: bytes = "fn f(x:bytes,y:bytes)->bytes{return x+y;}fn g(x:bytes,y:bytes)->bytes{return ";
+    check.rejects(src: f + "f(.x,x:y);}", message: "duplicate argument");
+    check.rejects(src: f + "f(.x,.z);}", message: "unknown argument");
+    check.rejects(src: f + "f(.x,y);}", message: "named arguments");
+    check.rejects(
+        src: "struct S{x:bool}fn f(x:bool)->S{return new S{.x,.x};}",
+        message: "duplicate field"
+    );
+    check.rejects(src: "struct S{x:bool}fn f()->S{return new S{.x};}", message: "unknown variable");
+    check.rejects(
+        src: "fn g(xs:borrow bytes)->void{push(xs,1);}fn f(xs:borrow bytes)->void{g(.xs);}",
+        message: "explicit borrow"
+    );
+    check.rejects(src: "fn f(buffer:Buffer)->bytes{return freeze(.buffer);}", message: "use move");
+    check.rejects(
+        src: "fn f(buffer:Buffer)->void{buffer_append(output:borrow buffer,data:freeze(move .buffer));}",
+        message: "E0704"
+    );
+}
+
+test builtins_require_their_declared_labels {
+    let invalid: [bytes] = [
+        "find_byte(s,0,' ')",
+        "find_byte(data:s,needle:0,needle:0)",
+        "find_byte(data:s,needle:0,offset:0)",
+        "contains_byte(s,0)",
+        "slice(s,0,1)",
+        "len(wrong:s)"
+    ];
+    for call in invalid {
+        check.rejects(src: "fn f(s:bytes)->bool{return " + call + "==0;}", message: "E0102");
+    }
+    check.rejects(
+        src: "fn f(b:Buffer)->void{buffer_append(borrow b,\"x\");release(move b);}",
+        message: "E0102"
+    );
+    check.rejects(
+        src: "fn f(b:borrow Buffer)->bytes throws BufferError{return try buffer_prefix(borrow b,1);}",
+        message: "E0102"
+    );
+    check.rejects(
+        src: "fn f()->int64{return find_byte(start:2,data:\"a\",needle:0);}",
+        message: "index out of bounds"
+    );
+}
+
+test comparisons_and_specializations_use_distinct_parentheses {
+    assert(compare(a: 0, b: 3, c: 1));
+    assert(!compare(a: 0, b: 2, c: 1));
+    assert(id<uint8(0..=1)>(1) == 1);
+    check.accepts("fn score(b:bool)->int64{return match b{true=>1,false=>0};}fn f(a:int64,b:int64,c:int64)->bool{return a<score(b>(c));}");
+}
+
+test half_open_and_inclusive_ranges {
+    let a: int8(-3..0) = -1;
+    let b: int8(-3..-1) = -2;
+    let c: byte(0..256) = 255;
+    assert(a == -1 && b == -2 && c == 255);
+    var xs: [byte] = [];
+    for i in byte(253)..=255 {
+        push(xs, i);
+    }
+    assert(xs == b"\xfd\xfe\xff");
+    var sum: int64 = 0;
+    for i in -1..1 {
+        sum += i;
+    }
+    for i in 2..=2 {
+        sum += i;
+    }
+    assert(sum == 1);
+    check.rejects(src: "fn f()->int8(0..3){return 3;}", message: "E0101");
+    check.rejects(src: "type Bad=byte(0..0);", message: "empty range");
+    check.rejects(src: "type Bad=byte(0..=256);", message: "out of range");
+    check.rejects(
+        src: "fn f()->void{for i in 1..3{if i==3{panic(\"end\");}}}",
+        message: "always false"
+    );
+}
+
+test slice_bounds_order_and_snapshots {
+    let s: str = "AλZ";
+    assert(s[1..3] == "λ" && s[..=1] == b"A\xce");
+    assert(s[3..] == "Z" && s[..] == bytes(s));
+    assert(s[4..] == "" && s[..0] == "" && s[2..2] == "");
+    var c: Counter = new Counter { n: 0 };
+    assert(read_data(borrow c)[tick(borrow c)..=tick(borrow c)] == "cd");
+    assert(c.n == 3);
+    var items: [uint64] = [1, 2, 3];
+    var copy: [uint64] = tail<uint64>(items);
+    items[1] = 7;
+    copy[1] = 9;
+    assert(copy[0] == 2 && items[1] == 7 && items[2] == 3 && copy[1] == 9);
+    let invalid: [bytes] = ["s[3..=3]", "s[4..]", "s[..4]", "s[-1..2]", "s[2..1]", "s[2..=1]"];
+    for expr in invalid {
+        check.rejects(
+            src: "fn f()->bytes{let s:bytes=\"abc\";return " + expr + ";}",
+            message: "index out of bounds"
+        );
+    }
+    check.rejects(src: "fn f(s:bytes)->bytes{return s[..=];}", message: "E0001");
+    check.rejects(src: "fn f(s:str)->str{return s[..];}", message: "expected str");
+}
+
+test checked_offsets_and_narrowing {
+    assert(checked(data: "", n: 0) == "");
+    assert(checked(data: "abc", n: 3) == "");
+    assert(checked(data: "abc", n: 2) == "c");
+    assert(checked(data: "abc", n: -1) == "bad");
+    assert(checked(data: "abc", n: 4) == "bad");
+    assert(parse_port(-1) == 0 && parse_port(65536) == 0);
+    assert(parse_port(1) == 1 && parse_port(65535) == 65535);
+    let data: bytes = "abc";
+    assert(suffix(from: end(data), .data) == "");
+    assert(suffix(from: 0, data: "") == "");
+    var c: Counter = new Counter { n: 0 };
+    let i: $LastIndex<data> = tick(borrow c) + 1 else {
+        panic("missing last byte");
+    }
+    assert(data[i] == 'c' && c.n == 1);
+    let some: Maybe<uint64> = Maybe<uint64>(7);
+    let value: uint64 = some else {
+        panic("missing");
+    }
+    assert(value == 7);
+    check.rejects(
+        src: "fn f(x:int64)->uint8{let n:uint8=x else{assert(true);}return n;}",
+        message: "must exit"
+    );
+    check.rejects(src: "fn f(s:bytes)->$Offset<s>{return len(s)+1;}", message: "E0101");
+    check.rejects(
+        src: "fn f(i:uint64)->void{if let _:$Offset<missing>=i{return;}}",
+        message: "unknown collection"
+    );
+    check.rejects(
+        src: "fn f()->byte{let s:bytes=\"\";let i:$Offset<s>=0;return s[i];}",
+        message: "index out of bounds"
+    );
+    check.rejects(
+        src: "fn f()->void{let x:$Offset<s>=0 else{return;}assert(x==0);}",
+        message: "unknown collection"
+    );
+}
+
+test literal_and_typed_match_values {
+    assert(word("=") == 1 && word("==") == 1 && word(b"\xff") == 2 && word("") == 0);
+    assert(category(-3) == "negative" && category(0) == "zero" && category(3) == "positive");
+    assert(unwrap<uint8>(x: Maybe<uint8>(3), fallback: 2) == 3);
+    assert(unwrap<uint8>(x: Maybe<uint8>(new Missing {}), fallback: 2) == 2);
+    var c: Counter = new Counter { n: 0 };
+    let result: uint64 = match tick(borrow c) {
+        1 => tick(borrow c),
+        2 => 100,
+        else => tick(borrow c) + 10,
+    };
+    assert(c.n == 2 && result == 2);
+    var hits: uint64 = 0;
+    for b in b"ac19!" {
+        match b {
+            'a', 'b' => {
+                hits += 1;
+            },
+            '0'..='9' => {
+                hits += 2;
+            },
+            else => {
+                continue;
+            },
+        }
+    }
+    assert(hits == 5);
+}
+
+test match_rejects_overlap_gaps_bad_types_and_unbalanced_moves {
+    let f: bytes = "fn f(x:byte)->byte{return match x{";
+    check.rejects(src: f + "1..=2=>1,2=>2,else=>3};}", message: "overlapping");
+    check.rejects(src: f + "'a',97=>1,else=>0};}", message: "duplicate");
+    check.rejects(src: f + "0..255=>1};}", message: "non-exhaustive");
+    check.rejects(src: f + "0..=255=>1,else=>2};}", message: "unreachable");
+    check.rejects(src: f + "else=>2,1=>1};}", message: "unreachable");
+    check.rejects(src: f + "1..1=>1,else=>2};}", message: "empty match range");
+    check.rejects(src: f + "x=>1,else=>2};}", message: "literal");
+    check.rejects(src: f + "1=>true,else=>2};}", message: "expected");
+    check.rejects(
+        src: "fn f(x:bytes)->bool{return match x{\"x\"=>true,b\"x\"=>false,else=>true};}",
+        message: "duplicate"
+    );
+    check.rejects(
+        src: "type T=bool|str;fn f(x:T)->bool{return match x{(b:bool)=>b,else=>false};}",
+        message: "explicit alternatives"
+    );
+    check.rejects(
+        src: "fn f(flag:bool,b:Buffer)->bytes{return match flag{true=>freeze(move b),false=>\"\"};}",
+        message: "E0706"
+    );
+}
+
+test match_checks_each_arm_against_the_destination {
+    let expr: bytes = "match b{true=>0,false=>1}";
+    check.rejects(src: "fn f(b:bool)->byte(1..=3){return " + expr + ";}", message: "out of range");
+    check.rejects(
+        src: "fn g(n:byte(1..=3))->byte{return n;}fn f(b:bool)->byte{return g(" + expr + ");}",
+        message: "out of range"
+    );
+    check.accepts("fn f(b:bool)->byte(1..=3){return 1+" + expr + ";}");
+}
+
+test compound_updates_evaluate_the_place_once {
+    var xs: [uint64] = [0, 10, 20];
+    var c: Counter = new Counter { n: 0 };
+    xs[tick(borrow c)] += tick(borrow c);
+    xs[2] -= xs[1];
+    assert(c.n == 2 && xs[1] == 12 && xs[2] == 8);
+    var s: bytes = "a";
+    s += "b";
+    assert(s == "ab");
+    check.rejects(src: "fn f()->byte{var b:byte=255;b+=1;return b;}", message: "integer overflow");
+    check.rejects(src: "fn f()->byte{var b:byte=0;b-=1;return b;}", message: "integer overflow");
+    check.rejects(src: "fn f()->byte{let b:byte=1;b+=1;return b;}", message: "immutable");
+    check.rejects(src: "fn f()->byte{var b:byte(0..=1)=1;b+=1;return b;}", message: "out of range");
+    check.rejects(src: "fn f()->void{var b:byte=1;b+=1;}", message: "unread assignment");
+}
+
+test updated_syntax_round_trips {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "fn f(data:bytes,x:$Offset<data>)->uint8(0..4){",
+                "let i:$Index<data>=x else{return 0;}",
+                "var n:uint8=match data[i..=i]{\"a\",\"b\"=>1,else=>0};",
+                "if contains_byte(.data,needle:'x'){n+=1;}return n;}"
+            ]
+        )
+    );
+    cli.includes(data: cli.formatted("app.sloppy"), parts: [
+        "data[i..=i]",
+        "\"a\", \"b\" => 1,",
+        "contains_byte(.data, needle: 'x')",
+        "n += 1;",
+        "$Index<data> = x else {"
+    ]);
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy"]),
+        parts: ["$Offset<data>", "uint8(0..=3)"]
+    );
+}
+
+async test match_arms_and_updates_keep_exception_paths {
+    var c: Counter = new Counter { n: 0 };
+    var hits: uint64 = 3;
+    try {
+        hits += match tick(borrow c) {
+            1 => await fail(borrow c),
+            else => 1,
+        };
+        panic(text(hits));
+    } catch {
+        (_: Missing) {
+            assert(c.n == 2 && hits == 3);
+        }
+    }
+    let flag: bool = c.n == 2;
+    let value: uint64 = match flag {
+        true => tick(borrow c),
+        false => 100,
+    };
+    assert(value == 3);
+}
+
+test guards_exit_through_loops_and_keep_resources_linear {
+    let xs: [int64] = [-1, 0, 1, 256];
+    var total: uint64 = 0;
+    for x in xs {
+        let byte_value: byte = x else {
+            continue;
+        }
+        total += uint64(byte_value);
+    }
+    assert(total == 1);
+    assert(last_or(data: "", n: -1) == 0);
+    assert(last_or(data: "ab", n: 0) == 0);
+    assert(last_or(data: "ab", n: 1) == 'b');
+    check.rejects(
+        src: "fn f(x:int64,b:Buffer)->void{let n:byte=x else{return;}assert(n==1);release(move b);}",
+        message: "unconsumed resource"
+    );
+    check.accepts("fn f(x:int64,b:Buffer)->void{let n:byte=x else{release(move b);return;}assert(n==1);release(move b);}");
+    check.rejects(
+        src: "fn f(x:int64)->byte{let n:byte=x else{return n;}return n;}",
+        message: "unknown variable"
+    );
+    check.rejects(
+        src: "fn f(x:int64)->byte{if let n:byte=x{n+=1;return n;}return 0;}",
+        message: "immutable"
+    );
+}

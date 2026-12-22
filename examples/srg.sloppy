@@ -21,7 +21,7 @@ struct Options {
     text_mode: bool,
     hidden: bool,
     no_ignore: bool,
-    filename: int8(-1..1),
+    filename: int8(-1..=1),
     help: bool,
 }
 
@@ -65,37 +65,19 @@ fn parse_args(argv: [bytes]) -> Options throws ArgumentError {
                 opts.no_ignore = true;
                 continue;
             }
-            var short: bytes = arg;
-            if arg == "--line-number" {
-                short = "-n";
-            }
-            if arg == "--ignore-case" {
-                short = "-i";
-            }
-            if arg == "--fixed-strings" {
-                short = "-F";
-            }
-            if arg == "--invert-match" {
-                short = "-v";
-            }
-            if arg == "--count" {
-                short = "-c";
-            }
-            if arg == "--files-with-matches" {
-                short = "-l";
-            }
-            if arg == "--text" {
-                short = "-a";
-            }
-            if arg == "--with-filename" {
-                short = "-H";
-            }
-            if arg == "--no-filename" {
-                short = "-I";
-            }
-            var i: uint64 = 1;
-            while i < len(short) {
-                let c: byte = short[i];
+            let short: bytes = match arg {
+                "--line-number" => "-n",
+                "--ignore-case" => "-i",
+                "--fixed-strings" => "-F",
+                "--invert-match" => "-v",
+                "--count" => "-c",
+                "--files-with-matches" => "-l",
+                "--text" => "-a",
+                "--with-filename" => "-H",
+                "--no-filename" => "-I",
+                else => arg,
+            };
+            for c in short[1..] {
                 if c == 'n' {
                     opts.numbers = true;
                 } else if c == 'i' {
@@ -117,7 +99,6 @@ fn parse_args(argv: [bytes]) -> Options throws ArgumentError {
                 } else {
                     throw new ArgumentError { message: "unknown option: " + arg };
                 }
-                i = i + 1;
             }
         } else if !have_pattern {
             opts.pattern = arg;
@@ -158,7 +139,7 @@ fn search(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Search
     if opts.filename == 1 || (multiple && opts.filename == 0) {
         prefix = path + ":";
     }
-    return new Search { opts: opts, re: re, path: path, prefix: prefix };
+    return new Search { .opts, .re, .path, .prefix };
 }
 
 struct Progress {
@@ -176,7 +157,7 @@ fn scan_lines(scratch: borrow regex.Scratch, job: Search, previous: Progress, da
     while start < len(data) {
         let line: lines.Line = lines.next(data: data, start: start);
         if regex.matches(scratch: borrow scratch, re: re, line: line.data) != opts.invert {
-            count = count + 1;
+            count += 1;
             if opts.files {
                 break;
             }
@@ -190,7 +171,7 @@ fn scan_lines(scratch: borrow regex.Scratch, job: Search, previous: Progress, da
                 try io.println(line.data);
             }
         }
-        number = number + 1;
+        number += 1;
         start = line.next;
     }
     return new Progress { count: count, number: number };
@@ -211,7 +192,7 @@ fn scan_buffer(scratch: borrow regex.Scratch, job: Search, data: bytes) -> Outco
     let initial: Progress = new Progress { count: 0, number: 1 };
     return try finish(
         job: job,
-        progress: try scan_lines(scratch: borrow scratch, job: job, previous: initial, data: data)
+        progress: try scan_lines(borrow .scratch, .job, previous: initial, .data)
     );
 }
 
@@ -223,7 +204,7 @@ fn scan_stdin(
 ) -> Outcome throws io.WriteError {
     try {
         let input: bytes = io.stdin();
-        if !opts.text_mode && contains_byte(input, 0) {
+        if !opts.text_mode && contains_byte(data: input, needle: 0) {
             return outcome(matched: false, failed: false);
         }
         let job: Search = search(opts: opts, re: re, path: "<stdin>", multiple: multiple);
@@ -251,7 +232,7 @@ fn probe(file: borrow fs.File) -> Probe throws fs.FileError {
         if chunk.eof {
             break;
         }
-        if contains_byte(chunk.data, 0) {
+        if contains_byte(data: chunk.data, needle: 0) {
             return new Probe { first: "", more: false, binary: true };
         }
         if len(first) == 0 {
@@ -276,7 +257,9 @@ fn scan_chunks(scratch: borrow regex.Scratch, job: Search, file: borrow fs.File)
             break;
         }
         // With -l the next probe starts after the tail already read here.
-        if !job.opts.text_mode && (contains_byte(block.data, 0) || contains_byte(block.tail, 0)) {
+        if !job.opts.text_mode && (
+            contains_byte(data: block.data, needle: 0) || contains_byte(data: block.tail, needle: 0)
+        ) {
             return outcome(matched: false, failed: false);
         }
         tail = block.tail;
@@ -363,7 +346,7 @@ fn add_rules(parent: [Rule], data: bytes, offset: uint64) -> [Rule] {
         if i >= end {
             continue;
         }
-        let pattern: bytes = byteops.copy(slice(rule, i, end));
+        let pattern: bytes = byteops.copy(rule[i..end]);
         push(
             rules,
             new Rule {
@@ -371,7 +354,7 @@ fn add_rules(parent: [Rule], data: bytes, offset: uint64) -> [Rule] {
                 offset: offset,
                 directories: directories,
                 negate: negate,
-                relative: anchored || contains_byte(pattern, '/'),
+                relative: anchored || contains_byte(data: pattern, needle: '/'),
             }
         );
     }
@@ -400,7 +383,7 @@ fn ignored(rules: [Rule], path: bytes, name: bytes, directory: bool) -> bool {
         }
         var target: bytes = name;
         if rule.relative {
-            target = slice(path, rule.offset, len(path));
+            target = path[rule.offset..];
         }
         if glob.matches(pattern: rule.pattern, path: target) {
             skip = !rule.negate;
@@ -435,7 +418,7 @@ fn walk(
         }
         let dir: [bytes] = fs.list_dir(root);
         var prefix: bytes = path;
-        if len(path) > 0 && path[int64(len(path)) - 1] != '/' {
+        if len(path) > 0 && path[len(path) - 1] != '/' {
             prefix = path + "/";
         }
         var result: Outcome = outcome(matched: false, failed: false);

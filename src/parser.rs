@@ -65,10 +65,11 @@ fn ty(t: &sM3_ast_Type) -> Type {
             }),
         ),
         V2(i) => Type::Index(
-            if i.m_last {
-                IndexKind::LastIndex
-            } else {
-                IndexKind::Index
+            match i.m_kind.text() {
+                "$LastIndex" => IndexKind::LastIndex,
+                "$Offset" => IndexKind::Offset,
+                "$Index" => IndexKind::Index,
+                _ => unreachable!(),
             },
             i.m_source.text().into(),
         ),
@@ -194,6 +195,21 @@ impl Source {
             V8(i) => E::Index(boxed(&i.m_base), boxed(&i.m_index)),
             V9(u) => E::Unary(u.m_op.text().into(), boxed(&u.m_value)),
             V10(b) => E::Binary(b.m_op.text().into(), boxed(&b.m_left), boxed(&b.m_right)),
+            V11(s) => E::Slice(
+                boxed(&s.m_base),
+                self.optional_expr(&s.m_start).map(Box::new),
+                self.optional_expr(&s.m_end).map(Box::new),
+                s.m_inclusive,
+            ),
+            V12(c) => E::Choice(
+                boxed(&c.m_value),
+                self.cases(&c.m_cases, |action| {
+                    let sM3_ast_Consequence::V0(e) = action else {
+                        unreachable!()
+                    };
+                    self.expr(e)
+                }),
+            ),
         };
         Expr {
             pos: self.pos(&e.m_at),
@@ -206,6 +222,36 @@ impl Source {
             sM3_ast_OptionalExpr::V0(_) => None,
             sM3_ast_OptionalExpr::V1(e) => Some(self.expr(e)),
         }
+    }
+
+    fn cases<T>(
+        &self,
+        cases: &[sM3_ast_Case],
+        action: impl Fn(&sM3_ast_Consequence) -> T,
+    ) -> Vec<Case<T>> {
+        cases
+            .iter()
+            .map(|case| Case {
+                pos: self.pos(&case.m_at),
+                selector: match &case.m_selector {
+                    sM3_ast_Selector::V0(b) => {
+                        Selector::Variant(b.m_name.text().into(), ty(&b.m_ty))
+                    }
+                    sM3_ast_Selector::V1(items) if items.is_empty() => Selector::Else,
+                    sM3_ast_Selector::V1(items) => Selector::Values(
+                        items
+                            .iter()
+                            .map(|p| Pattern {
+                                start: self.expr(&p.m_start),
+                                end: self.optional_expr(&p.m_end),
+                                inclusive: p.m_inclusive,
+                            })
+                            .collect(),
+                    ),
+                },
+                action: action(&case.m_action),
+            })
+            .collect()
     }
 
     fn arms(&self, items: &[sM3_ast_Arm]) -> Vec<Arm> {
@@ -235,8 +281,21 @@ impl Source {
                         ty(&b.m_ty),
                         self.expr(&b.m_value),
                     ),
-                    V4(a) => S::Assign(self.expr(&a.m_target), self.expr(&a.m_value)),
-                    V5(p) => S::Push(self.expr(&p.m_target), self.expr(&p.m_item)),
+                    V4(a) => S::Assign(
+                        self.expr(&a.m_target),
+                        match a.m_op.text() {
+                            "=" => Assignment::Set,
+                            "+=" => Assignment::Add,
+                            "-=" => Assignment::Subtract,
+                            _ => unreachable!(),
+                        },
+                        self.expr(&a.m_value),
+                    ),
+                    V5(p) => S::Assign(
+                        self.expr(&p.m_target),
+                        Assignment::Push,
+                        self.expr(&p.m_item),
+                    ),
                     V6(c) => S::Call(self.expr(&c.m_value)),
                     V7(i) => S::If(
                         self.expr(&i.m_condition),
@@ -249,6 +308,7 @@ impl Source {
                         f.m_name.text().into(),
                         self.expr(&f.m_value),
                         self.optional_expr(&f.m_end),
+                        f.m_inclusive,
                         self.block(&f.m_body),
                     ),
                     V10(r) => S::Return(self.optional_expr(&r.m_value)),
@@ -258,6 +318,21 @@ impl Source {
                         self.expr(&i.m_value),
                         self.arms(std::slice::from_ref(&i.m_yes)),
                         Some(self.block(&i.m_no)),
+                    ),
+                    V14(g) => S::Guard(
+                        g.m_binding.m_name.text().into(),
+                        ty(&g.m_binding.m_ty),
+                        self.expr(&g.m_value),
+                        self.block(&g.m_failure),
+                    ),
+                    V15(c) => S::Select(
+                        self.expr(&c.m_value),
+                        self.cases(&c.m_cases, |action| {
+                            let sM3_ast_Consequence::V1(body) = action else {
+                                unreachable!()
+                            };
+                            self.block(body)
+                        }),
                     ),
                 };
                 Stmt {
@@ -330,11 +405,9 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
     Ok(())
 }
 
-pub fn spellings<'a>(
-    file: &str,
-    text: &'a str,
-    tests: bool,
-) -> Result<(Vec<(Pos, &'a str)>, BTreeSet<Pos>)> {
+type Spellings<'a> = (Vec<(Pos, &'a str)>, BTreeSet<Pos>);
+
+pub fn spellings<'a>(file: &str, text: &'a str, tests: bool) -> Result<Spellings<'a>> {
     let source = Source(file.into());
     let parsed = source.read(text, tests, false, true)?;
     let raw = parsed

@@ -117,6 +117,7 @@ impl Type {
     pub fn bounds(&self) -> Option<Interval> {
         match self {
             Self::Number(kind, bounds) => Some(bounds.unwrap_or_else(|| kind.bounds())),
+            Self::Index(IndexKind::Offset, _) => Some(IntKind::U64.bounds()),
             Self::Index(..) => Some(Interval {
                 lo: 0,
                 hi: IntKind::U64.bounds().hi - 1,
@@ -186,34 +187,49 @@ impl Types {
         }
         for (name, params, result, error) in [
             ("args", vec![], strings, None),
-            ("buffer", vec![Type::UINT64], Buffer, None),
+            ("buffer", vec![("length", Type::UINT64)], Buffer, None),
             (
                 "buffer_len",
-                vec![Borrow(Box::new(Buffer))],
+                vec![("buffer", Borrow(Box::new(Buffer)))],
                 Type::UINT64,
                 None,
             ),
             (
                 "buffer_prefix",
-                vec![Borrow(Box::new(Buffer)), Type::UINT64],
+                vec![
+                    ("buffer", Borrow(Box::new(Buffer))),
+                    ("length", Type::UINT64),
+                ],
                 Type::bytes(),
                 Some("BufferError"),
             ),
             (
                 "buffer_append",
-                vec![Borrow(Box::new(Buffer)), Type::bytes()],
+                vec![
+                    ("output", Borrow(Box::new(Buffer))),
+                    ("data", Type::bytes()),
+                ],
                 Void,
                 None,
             ),
-            ("freeze", vec![Buffer], Type::bytes(), None),
-            ("assert", vec![Bool], Void, None),
-            ("utf8", vec![Type::bytes()], Str, Some("Utf8Error")),
+            ("freeze", vec![("buffer", Buffer)], Type::bytes(), None),
+            ("assert", vec![("condition", Bool)], Void, None),
+            (
+                "utf8",
+                vec![("data", Type::bytes())],
+                Str,
+                Some("Utf8Error"),
+            ),
         ] {
+            let (labels, params) = params
+                .into_iter()
+                .map(|(label, ty)| (String::from(label), ty))
+                .unzip();
             types.signatures.insert(
                 name.into(),
                 Signature {
                     asynchronous: false,
-                    labels: vec![],
+                    labels,
                     requires: vec![],
                     ensures: vec![],
                     params,

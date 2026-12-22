@@ -1,3 +1,5 @@
+mod pattern;
+
 use crate::ast::*;
 use crate::facts::{self, key, length, number, Facts, IndexFact, Key};
 use crate::integer::{IntKind, Interval};
@@ -63,12 +65,12 @@ struct Bound {
 impl Bound {
     fn indices(&self, kind: IndexKind) -> Interval {
         let lo = match kind {
-            IndexKind::Index => 0,
+            IndexKind::Index | IndexKind::Offset => 0,
             IndexKind::LastIndex => (self.range.lo - 1).max(0),
         };
         Interval {
             lo,
-            hi: self.range.hi - 1,
+            hi: self.range.hi - i128::from(kind != IndexKind::Offset),
         }
     }
 }
@@ -140,7 +142,13 @@ impl Checker<'_> {
     }
 
     fn typed(&mut self, env: &Env, expr: &Expr, ty: &Type) -> Result<Value> {
-        let value = self.expr(env, expr, Some(ty))?;
+        // A union of the arm intervals could hide a statically impossible
+        // assignment in one branch. Fit each result at its own source site.
+        let value = if let E::Choice(subject, cases) = &expr.kind {
+            self.choice(env, &expr.pos, subject, cases, Some(ty), true)?
+        } else {
+            self.expr(env, expr, Some(ty))?
+        };
         self.fit(expr, value, ty, None)
     }
 
@@ -176,8 +184,9 @@ impl Checker<'_> {
                 } else {
                     "0"
                 };
+                let adjust = i128::from(*kind != IndexKind::Offset);
                 value.code = format!(
-                    "{{ let value = {}; let end = {source}.len() as i128 - 1; bounded(value, {lo}, end, {:?}) }}",
+                    "{{ let value = {}; let end = {source}.len() as i128 - {adjust}; bounded(value, {lo}, end, {:?}) }}",
                     value.code,
                     pos.to_string()
                 );
@@ -197,7 +206,7 @@ impl Checker<'_> {
     fn restrict(&mut self, pos: &Pos, value: &mut Value, bounds: Interval) -> Result<()> {
         let Interval { lo, hi } = bounds;
         let Some(valid) = value.bounds().intersect(bounds) else {
-            return Err(pos.issue("E0101", format!("integer out of range {lo}..{hi}")));
+            return Err(pos.issue("E0101", format!("integer out of range {lo}..={hi}")));
         };
         if valid != value.bounds() {
             value.code = format!("bounded({}, {lo}, {hi}, {:?})", value.code, pos.to_string());
@@ -248,7 +257,9 @@ impl Checker<'_> {
             return Some(false);
         }
         if let (Some(index), Some(limit)) = (&a.index, &b.key) {
-            if self.facts.proves(&index.length, "<=", limit) {
+            if (index.kind != IndexKind::Offset || op == "<=")
+                && self.facts.proves(&index.length, "<=", limit)
+            {
                 return Some(true);
             }
         }
@@ -256,6 +267,9 @@ impl Checker<'_> {
     }
 
     fn prove_index(&self, kind: IndexKind, value: &Bound, length: &Bound) -> Option<bool> {
+        if kind == IndexKind::Offset {
+            return self.compare_bounds(value, "<=", length);
+        }
         let within = self.compare_bounds(value, "<", length);
         if kind == IndexKind::Index || within == Some(false) {
             return within;
@@ -453,6 +467,17 @@ impl Checker<'_> {
                     let ty = self.field(pos, &v.ty, name)?;
                     Value::new(format!("({}).m_{name}", v.code), ty)
                 }
+            }
+            E::Choice(subject, cases) => self.choice(env, pos, subject, cases, expected, false)?,
+            E::Slice(base, start, end, inclusive) => {
+                let mut operands = vec![("data", base.as_ref())];
+                if let Some(start) = start {
+                    operands.push(("start", start));
+                }
+                if let Some(end) = end {
+                    operands.push(("end", end));
+                }
+                self.data_operation(env, pos, "slice", operands, *inclusive)?
             }
             E::Index(base, idx) => {
                 let v = self.expr(env, base, None)?;
@@ -661,23 +686,106 @@ impl Checker<'_> {
         })
     }
 
+    // Bracket slices and named built-ins share byte offsets and source-order
+    // evaluation. Save the collection before evaluating any subsequent bound.
+    fn data_operation(
+        &mut self,
+        env: &Env,
+        pos: &Pos,
+        name: &str,
+        operands: Vec<(&str, &Expr)>,
+        inclusive: bool,
+    ) -> Result<Value> {
+        let mut setup = String::new();
+        let mut ty = Type::Void;
+        let mut start = None;
+        let mut end = None;
+        let mut len = None;
+        let effects = operands.iter().any(|(_, e)| facts::has_borrow(e));
+        for (label, expr) in operands {
+            let code = match label {
+                "data" => {
+                    let v = self.expr(env, expr, None)?;
+                    if !v.ty.string() && !(name == "slice" && matches!(v.ty, Type::List(_))) {
+                        return Err(pos.error(format!("'{name}' requires str or bytes")));
+                    }
+                    ty = v.ty;
+                    if !effects {
+                        len = length(expr);
+                    }
+                    v.code
+                }
+                "needle" => self.typed(env, expr, &Type::BYTE)?.code,
+                "start" | "end" => {
+                    let (code, mut bound) = self.index_value(env, expr)?;
+                    if effects {
+                        bound.key = None;
+                        bound.index = None;
+                    }
+                    if label == "start" {
+                        start = Some(bound);
+                    } else {
+                        end = Some(bound);
+                    }
+                    code
+                }
+                _ => unreachable!(),
+            };
+            write!(setup, "let part_{label} = {code};").unwrap();
+        }
+        let length = self.length_bound(len);
+        let site = pos.to_string();
+        if let Some(lo) = &start {
+            self.require_bound(pos, lo, "<=", end.as_ref().unwrap_or(&length))?;
+        }
+        if let Some(hi) = &end {
+            self.require_bound(pos, hi, if inclusive { "<" } else { "<=" }, &length)?;
+        }
+        let (result, code) = match name {
+            "contains_byte" => (
+                Type::Bool,
+                "part_data.bytes().contains(&part_needle)".into(),
+            ),
+            "find_byte" => (
+                Type::INT64,
+                format!("f_find_byte(part_data, part_needle, part_start, {site:?})"),
+            ),
+            "slice" => {
+                if start.is_none() {
+                    setup.push_str("let part_start = 0;");
+                }
+                if end.is_none() {
+                    setup.push_str("let part_end = part_data.len();");
+                }
+                if inclusive {
+                    write!(setup, "assert!(part_start <= part_end && part_end < part_data.len(), {:?}); let part_end = part_end + 1;", pos.site("slice out of bounds")).unwrap();
+                }
+                if ty.string() {
+                    (
+                        Type::bytes(),
+                        format!("f_slice(part_data, part_start, part_end, {site:?})"),
+                    )
+                } else {
+                    (
+                        ty,
+                        format!(
+                            "Rc::new(part_data.get(part_start..part_end).expect({:?}).to_vec())",
+                            pos.site("slice out of bounds")
+                        ),
+                    )
+                }
+            }
+            _ => unreachable!(),
+        };
+        Ok(Value::new(format!("{{ {setup} {code} }}"), result))
+    }
+
     fn call(&mut self, env: &Env, pos: &Pos, name: &str, args: &[Arg]) -> Result<Value> {
         use Type::*;
-        let arity = |n| {
-            if args.len() != n {
-                return Err(pos.issue(
-                    "E0102",
-                    format!("'{name}' takes {n} arguments, got {}", args.len()),
-                ));
-            }
-            if args.iter().any(|a| a.label.is_some()) {
-                return Err(pos.issue("E0102", "built-in arguments are positional"));
-            }
-            Ok(())
-        };
         let site = pos.to_string();
+        let unary = |label: &str| labelled_order(pos, name, args, &[label]).map(|_| ());
         if name == "release" {
-            arity(1)?;
+            unary("resource")?;
             let v = self.expr(env, &args[0].value, None)?;
             if !self.types.resource(&v.ty) {
                 return Err(pos.issue("E0703", "release requires an owned resource"));
@@ -704,12 +812,12 @@ impl Checker<'_> {
             ));
         }
         if name == "text" {
-            arity(1)?;
+            unary("value")?;
             let v = self.integer_value(env, &args[0].value)?;
             return Ok(Value::new(format!("f_text({})", v.code), Str));
         }
         if let Some(variants) = self.types.nominal.get(name) {
-            arity(1)?;
+            unary("value")?;
             let expr = &args[0].value;
             // Only a unique contextual type can give a literal its width or
             // element type. Otherwise use the ordinary expression type.
@@ -765,7 +873,7 @@ impl Checker<'_> {
             _ => IntKind::parse(name).map(IntKind::ty),
         };
         if let Some(target) = conversion {
-            arity(1)?;
+            unary("value")?;
             let e = &args[0].value;
             let mut v = self.expr(
                 env,
@@ -794,17 +902,22 @@ impl Checker<'_> {
             v.ty = target;
             return Ok(v);
         }
-        if matches!(
-            name,
-            "len" | "lower" | "slice" | "find_byte" | "contains_byte" | "panic"
-        ) {
-            arity(match name {
-                "slice" | "find_byte" => 3,
-                "contains_byte" => 2,
-                _ => 1,
-            })?;
-            let base = &args[0].value;
-            let v = self.expr(env, base, None)?;
+        if matches!(name, "slice" | "contains_byte" | "find_byte") {
+            let labels: &[&str] = match name {
+                "slice" => &["data", "start", "end"],
+                "find_byte" => &["data", "needle", "start"],
+                _ => &["data", "needle"],
+            };
+            labelled_order(pos, name, args, labels)?;
+            let operands = args
+                .iter()
+                .map(|a| (a.label.as_deref().unwrap(), &a.value))
+                .collect();
+            return self.data_operation(env, pos, name, operands, false);
+        }
+        if matches!(name, "len" | "lower" | "panic") {
+            unary(if name == "panic" { "message" } else { "data" })?;
+            let v = self.expr(env, &args[0].value, None)?;
             if name == "len" && v.ty.indexable() {
                 return Ok(Value::new(
                     format!("(({}).len() as u64)", v.code),
@@ -814,41 +927,16 @@ impl Checker<'_> {
             if !v.ty.string() {
                 return Err(pos.error(format!("'{name}' requires str or bytes")));
             }
-            return Ok(match name {
-                "panic" => Value::new(
+            return Ok(if name == "panic" {
+                Value::new(
                     format!(
                         "panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",
                         v.code
                     ),
                     Void,
-                ),
-                "lower" => Value::new(format!("f_lower({})", v.code), v.ty),
-                "slice" => {
-                    let (start, end) = (&args[1].value, &args[2].value);
-                    let (a, lo) = self.index_value(env, start)?;
-                    let (b, hi) = self.index_value(env, end)?;
-                    self.require_bound(pos, &lo, "<=", &hi)?;
-                    self.require_bound(pos, &hi, "<=", &self.length_bound(length(base)))?;
-                    Value::new(
-                        format!("f_slice({}, {a}, {b}, {site:?})", v.code),
-                        Type::bytes(),
-                    )
-                }
-                "find_byte" | "contains_byte" => {
-                    let byte = self.typed(env, &args[1].value, &Type::BYTE)?.code;
-                    if name == "contains_byte" {
-                        Value::new(format!("({}).bytes().contains(&({byte}))", v.code), Bool)
-                    } else {
-                        let start = &args[2].value;
-                        let (i, bound) = self.index_value(env, start)?;
-                        self.require_bound(pos, &bound, "<=", &self.length_bound(length(base)))?;
-                        Value::new(
-                            format!("f_find_byte({}, {byte}, {i}, {site:?})", v.code),
-                            Type::INT64,
-                        )
-                    }
-                }
-                _ => unreachable!(),
+                )
+            } else {
+                Value::new(format!("f_lower({})", v.code), v.ty)
             });
         }
         let sig = self
@@ -878,15 +966,18 @@ impl Checker<'_> {
         let mut range_checks = String::new();
         for (j, i) in formals.into_iter().enumerate() {
             let e = &args[j].value;
-            let mut v = if matches!(sig.params[i], Borrow(_)) {
-                let E::Borrow(place) = &e.kind else {
-                    return Err(e.pos.issue("E0704", "expected an explicit borrow argument"));
-                };
-                self.borrow(env, place)?
-            } else {
-                self.expr(env, e, Some(&sig.params[i]))?
-            };
             let param = &sig.params[i];
+            let mut v = match param {
+                Borrow(_) => {
+                    let E::Borrow(place) = &e.kind else {
+                        return Err(e.pos.issue("E0704", "expected an explicit borrow argument"));
+                    };
+                    let value = self.borrow(env, place)?;
+                    self.fit(e, value, param, None)?
+                }
+                Index(..) => self.expr(env, e, Some(param))?,
+                _ => self.typed(env, e, param)?,
+            };
             if let Some(source) = param.index_source() {
                 // Both arguments must be evaluated exactly once, in source
                 // order, before checking the length and moving the collection.
@@ -898,14 +989,11 @@ impl Checker<'_> {
                     write!(range_checks, "{};", v.code).unwrap();
                 }
                 values[i] = temp;
+            } else if args.len() > 1 {
+                temporaries[j] = format!("let arg_{j} = {};", v.code);
+                values[i] = format!("arg_{j}");
             } else {
-                v = self.fit(e, v, param, None)?;
-                if args.len() > 1 {
-                    temporaries[j] = format!("let arg_{j} = {};", v.code);
-                    values[i] = format!("arg_{j}");
-                } else {
-                    values[i] = v.code;
-                }
+                values[i] = v.code;
             }
             if let Some(label) = sig.labels.get(i) {
                 bindings.insert(label.clone(), e);
@@ -1071,7 +1159,8 @@ impl Checker<'_> {
         Ok(Place { setup, target, ty })
     }
 
-    fn assign(&mut self, env: &Env, lhs: &Expr, rhs: &Expr, push: bool) -> Result<String> {
+    fn assign(&mut self, env: &Env, lhs: &Expr, rhs: &Expr, op: Assignment) -> Result<String> {
+        let push = op == Assignment::Push;
         let pos = &lhs.pos;
         let Place {
             setup,
@@ -1086,7 +1175,38 @@ impl Checker<'_> {
             };
             ty = *item;
         }
-        let v = self.typed(env, rhs, &ty)?;
+        let compound = matches!(op, Assignment::Add | Assignment::Subtract);
+        let v = if compound {
+            let mut old = Value::new("old".into(), ty.clone());
+            if let (Some(k), Some(bounds)) = (key(lhs), old.range) {
+                old.range = bounds.intersect(self.facts.bounds(&k)).or(Some(bounds));
+            }
+            let rhs_value = self.typed(env, rhs, &ty.base())?;
+            let result = if op == Assignment::Add && ty.string() {
+                Value::new(format!("concat(old, {})", rhs_value.code), ty.clone())
+            } else if ty.numeric() {
+                self.arithmetic(
+                    pos,
+                    if op == Assignment::Add { "+" } else { "-" },
+                    old,
+                    rhs_value,
+                )?
+            } else {
+                return Err(pos.error(format!("invalid compound assignment for {ty}")));
+            };
+            // Neither operand alone is a proof about the updated value.
+            let computed = Expr {
+                pos: pos.clone(),
+                kind: E::Binary(
+                    if op == Assignment::Add { "+" } else { "-" }.into(),
+                    Box::new(lhs.clone()),
+                    Box::new(rhs.clone()),
+                ),
+            };
+            self.fit(&computed, result, &ty, None)?
+        } else {
+            self.typed(env, rhs, &ty)?
+        };
         if push {
             self.facts.append(lhs);
         } else {
@@ -1102,7 +1222,7 @@ impl Checker<'_> {
             }
         }
         if whole
-            && !push
+            && op == Assignment::Set
             && (number(rhs).is_some() || matches!(rhs.kind, E::List(_) | E::Str(_) | E::Bytes(_)))
         {
             self.facts.bind(name, &ty, rhs);
@@ -1114,8 +1234,13 @@ impl Checker<'_> {
         } else {
             format!("*({target}) = val;")
         };
+        let read = if compound {
+            format!("let old = (*({target})).clone();")
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "{{ {setup} let val: {} = {}; {update} }}",
+            "{{ {setup} {read} let val: {} = {}; {update} }}",
             ty.rust(),
             v.code
         ))
@@ -1165,6 +1290,18 @@ impl Checker<'_> {
         Ok(value.code)
     }
 
+    fn bind_pattern(&mut self, env: &mut Env, pos: &Pos, name: &str, ty: &Type) -> Result<()> {
+        if name == "result" && !self.f.ensures.is_empty() {
+            return Err(pos.issue("E0501", "result is reserved in postconditions"));
+        }
+        if name != "_" {
+            define(env, pos, name, ty.clone(), false)?;
+            self.facts.declare(name, ty);
+            self.facts.declare_index(name, ty);
+        }
+        Ok(())
+    }
+
     fn arm(
         &mut self,
         env: &mut Env,
@@ -1172,15 +1309,7 @@ impl Checker<'_> {
         depth: usize,
         after: &mut Option<Facts>,
     ) -> Result<(String, bool)> {
-        if arm.name == "result" && !self.f.ensures.is_empty() {
-            return Err(arm
-                .pos
-                .issue("E0501", "result is reserved in postconditions"));
-        }
-        if arm.name != "_" {
-            define(env, &arm.pos, &arm.name, arm.ty.clone(), false)?;
-            self.facts.declare(&arm.name, &arm.ty);
-        }
+        self.bind_pattern(env, &arm.pos, &arm.name, &arm.ty)?;
         let (body, continues) = self.block(env, &arm.body, depth)?;
         if arm.name != "_" {
             env.pop();
@@ -1240,12 +1369,9 @@ impl Checker<'_> {
                     )
                     .unwrap();
                 }
-                S::Assign(lhs, rhs) | S::Push(lhs, rhs) => writeln!(
-                    code,
-                    "{}",
-                    self.assign(env, lhs, rhs, matches!(stmt.kind, S::Push(..)))?
-                )
-                .unwrap(),
+                S::Assign(lhs, op, rhs) => {
+                    writeln!(code, "{}", self.assign(env, lhs, rhs, *op)?).unwrap()
+                }
                 S::Call(expr) => {
                     let E::Call(name, _, args, _) = &expr.kind else {
                         return Err(pos.error("expected a call or assignment"));
@@ -1267,22 +1393,53 @@ impl Checker<'_> {
                     writeln!(code, "{jump};").unwrap();
                     falls = false;
                 }
+                S::Select(subject, cases) => {
+                    let (body, continues) = self.select(env, pos, subject, cases, depth)?;
+                    code.push_str(&body);
+                    falls = continues;
+                }
+                S::Guard(name, ty, expr, failure) => {
+                    let value = self.expr(env, expr, None)?;
+                    let (pattern, payload) = self.checked_pattern(env, pos, &value.ty, ty)?;
+                    let success = self.facts.clone();
+                    let (body, continues) = self.block(env, failure, depth)?;
+                    if continues {
+                        return Err(pos.issue("E0402", "let else must exit the current block"));
+                    }
+                    self.facts = success;
+                    self.bind_pattern(env, pos, name, ty)?;
+                    writeln!(
+                        code,
+                        "let v_{name} = match {} {{ {pattern} => {payload}, _ => {body} }};",
+                        value.code
+                    )
+                    .unwrap();
+                }
                 S::Match(expr, arms, fallback) => {
                     let value = self.expr(env, expr, None)?;
+                    if let Some(other) = fallback {
+                        let arm = &arms[0];
+                        let (pattern, payload) =
+                            self.checked_pattern(env, &arm.pos, &value.ty, &arm.ty)?;
+                        let initial = self.facts.clone();
+                        let mut after = None;
+                        let (yes, _) = self.arm(env, arm, depth, &mut after)?;
+                        self.facts = initial;
+                        let (no, continues) = self.block(env, other, depth)?;
+                        if continues {
+                            self.join_facts(&mut after);
+                        }
+                        falls = after.is_some();
+                        self.facts = after.unwrap_or_default();
+                        writeln!(code, "match {} {{ {pattern} => {{ let {} = {payload}; {yes} }}, _ => {no} }}", value.code, arm_binding(arm)).unwrap();
+                        continue;
+                    }
                     let variants = match &value.ty {
                         Type::Record(name) => self.types.nominal.get(name),
                         _ => None,
                     }
                     .ok_or_else(|| {
-                        let syntax = if fallback.is_some() {
-                            "if let"
-                        } else {
-                            "match"
-                        };
-                        pos.error(format!(
-                            "{syntax} requires a nominal type, got '{}'",
-                            value.ty
-                        ))
+                        pos.error(format!("match requires a nominal type, got '{}'", value.ty))
                     })?;
                     let mut seen = BTreeSet::new();
                     let initial = self.facts.clone();
@@ -1319,14 +1476,7 @@ impl Checker<'_> {
                         )
                         .unwrap();
                     }
-                    if let Some(other) = fallback {
-                        self.facts = initial;
-                        let (body, continues) = self.block(env, other, depth)?;
-                        if continues {
-                            self.join_facts(&mut after);
-                        }
-                        writeln!(code, "_ => {body},").unwrap();
-                    } else if seen.len() != variants.len() {
+                    if seen.len() != variants.len() {
                         let missing = variants
                             .iter()
                             .enumerate()
@@ -1397,7 +1547,7 @@ impl Checker<'_> {
                             if self.f.name == "main" {
                                 self.restrict(pos, &mut v, IntKind::U8.bounds())
                                     .map_err(|_| {
-                                        pos.issue("E0101", "exit code must be in 0..255")
+                                        pos.issue("E0101", "exit code must be in 0..=255")
                                     })?;
                             }
                             let checks = self.postconditions(env, Some((e, &v)))?;
@@ -1439,6 +1589,8 @@ impl Checker<'_> {
                             S::Try(body, catches) => {
                                 exits_early(body) || catches.iter().any(|c| exits_early(&c.body))
                             }
+                            S::Guard(_, _, _, failure) => exits_early(failure),
+                            S::Select(_, cases) => cases.iter().any(|c| exits_early(&c.action)),
                             S::If(_, yes, no) => exits_early(yes) || exits_early(no),
                             S::Match(_, arms, fallback) => {
                                 arms.iter().any(|a| exits_early(&a.body))
@@ -1471,7 +1623,7 @@ impl Checker<'_> {
                     )
                     .unwrap();
                 }
-                S::For(index, item, start, end, body) => {
+                S::For(index, item, start, end, inclusive, body) => {
                     if !self.f.ensures.is_empty()
                         && (item == "result" || index.as_deref() == Some("result"))
                     {
@@ -1503,16 +1655,25 @@ impl Checker<'_> {
                             item,
                             Interval {
                                 lo: a.bounds().lo,
-                                hi: b.bounds().hi - 1,
+                                hi: b.bounds().hi - i128::from(!*inclusive),
                             },
                         );
                         if let Some(lo) = key(start).filter(|_| !facts::has_borrow(end)) {
                             inner.add(Key::Path(item.clone()), ">=", lo);
                         }
                         if let Some(hi) = key(end) {
-                            inner.add(Key::Path(item.clone()), "<", hi);
+                            inner.add(
+                                Key::Path(item.clone()),
+                                if *inclusive { "<=" } else { "<" },
+                                hi,
+                            );
                         }
-                        format!("v_{item} in ({})..({})", a.code, b.code)
+                        format!(
+                            "v_{item} in ({}){}({})",
+                            a.code,
+                            if *inclusive { "..=" } else { ".." },
+                            b.code
+                        )
                     } else {
                         let list = self.expr(env, start, None)?;
                         let (ty, iter) = match list.ty {
@@ -1682,21 +1843,24 @@ fn argument_order(
     args: &[Arg],
     sig: &crate::types::Signature,
 ) -> Result<Vec<usize>> {
-    if args.len() != sig.params.len() {
+    labelled_order(pos, name, args, &sig.labels)
+}
+
+fn labelled_order(
+    pos: &Pos,
+    name: &str,
+    args: &[Arg],
+    labels: &[impl AsRef<str>],
+) -> Result<Vec<usize>> {
+    if args.len() != labels.len() {
         return Err(pos.issue(
             "E0102",
             format!(
                 "'{name}' takes {} arguments, got {}",
-                sig.params.len(),
+                labels.len(),
                 args.len()
             ),
         ));
-    }
-    if sig.labels.is_empty() {
-        if args.iter().any(|a| a.label.is_some()) {
-            return Err(pos.issue("E0102", "built-in arguments are positional"));
-        }
-        return Ok((0..args.len()).collect());
     }
     if args.len() == 1 && args[0].label.is_none() {
         return Ok(vec![0]);
@@ -1709,11 +1873,14 @@ fn argument_order(
                 .pos
                 .issue("E0102", format!("named arguments required for '{name}'")));
         };
-        let i = sig.labels.iter().position(|l| l == label).ok_or_else(|| {
-            arg.value
-                .pos
-                .issue("E0102", format!("unknown argument '{label}' for '{name}'"))
-        })?;
+        let i = labels
+            .iter()
+            .position(|l| l.as_ref() == label)
+            .ok_or_else(|| {
+                arg.value
+                    .pos
+                    .issue("E0102", format!("unknown argument '{label}' for '{name}'"))
+            })?;
         if order[i] != usize::MAX {
             return Err(arg
                 .value

@@ -405,11 +405,40 @@ impl Expander<'_> {
                 }
             }
             Unary(_, a) | Field(a, _) | Borrow(a) | Move(a) => self.expr(a, env)?,
+            Slice(base, start, end, _) => {
+                self.expr(base, env)?;
+                for e in start.iter_mut().chain(end) {
+                    self.expr(e, env)?;
+                }
+            }
+            Choice(value, cases) => {
+                self.expr(value, env)?;
+                for case in cases {
+                    self.selector(&case.pos, &mut case.selector, env)?;
+                    self.expr(&mut case.action, env)?;
+                }
+            }
             Binary(_, a, b) | Index(a, b) => {
                 self.expr(a, env)?;
                 self.expr(b, env)?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn selector(&mut self, pos: &Pos, selector: &mut Selector, env: &Bindings) -> Result<()> {
+        match selector {
+            Selector::Variant(_, ty) => self.ty(pos, ty, env)?,
+            Selector::Values(items) => {
+                for item in items {
+                    self.expr(&mut item.start, env)?;
+                    if let Some(end) = &mut item.end {
+                        self.expr(end, env)?;
+                    }
+                }
+            }
+            Selector::Else => {}
         }
         Ok(())
     }
@@ -430,7 +459,19 @@ impl Expander<'_> {
                     self.ty(&s.pos, ty, env)?;
                     self.expr(e, env)?;
                 }
-                Assign(a, b) | Push(a, b) => {
+                Guard(_, ty, value, failure) => {
+                    self.ty(&s.pos, ty, env)?;
+                    self.expr(value, env)?;
+                    self.block(failure, env)?;
+                }
+                Select(value, cases) => {
+                    self.expr(value, env)?;
+                    for case in cases {
+                        self.selector(&case.pos, &mut case.selector, env)?;
+                        self.block(&mut case.action, env)?;
+                    }
+                }
+                Assign(a, _, b) => {
                     self.expr(a, env)?;
                     self.expr(b, env)?;
                 }
@@ -455,7 +496,7 @@ impl Expander<'_> {
                     self.expr(e, env)?;
                     self.block(b, env)?;
                 }
-                For(_, _, e, end, b) => {
+                For(_, _, e, end, _, b) => {
                     self.expr(e, env)?;
                     if let Some(end) = end {
                         self.expr(end, env)?;

@@ -431,7 +431,7 @@ fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
             let crate::integer::Interval { lo, hi } =
                 crate::integer::IntKind::parse(name).unwrap().bounds();
             let src = format!(
-                "struct Pair {{ field: {name}({lo}..{hi}) }}
+                "struct Pair {{ field: {name}({lo}..={hi}) }}
                  fn limits() -> [{name}] {{ return [{lo}, {hi}]; }}
                  fn identity(n: {name}) -> {name} {{ return n; }}"
             );

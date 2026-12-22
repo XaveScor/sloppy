@@ -163,6 +163,23 @@ impl Flow<'_> {
                 self.expr(b)?;
                 merge(&before, &self.slots, &e.pos)?;
             }
+            E::Choice(value, cases) => {
+                self.expr(value)?;
+                let before = self.slots.clone();
+                let mut after = None;
+                for case in cases {
+                    self.slots.clone_from(&before);
+                    self.expr(&case.action)?;
+                    self.join(&mut after, &case.pos)?;
+                }
+                self.slots = after.unwrap();
+            }
+            E::Slice(base, start, end, _) => {
+                self.expr(base)?;
+                for bound in start.iter().chain(end) {
+                    self.expr(bound)?;
+                }
+            }
             E::Field(base, _) | E::Unary(_, base) => self.expr(base)?,
             E::Binary(_, a, b) | E::Index(a, b) => {
                 self.expr(a)?;
@@ -211,7 +228,7 @@ impl Flow<'_> {
                     self.expr(init)?;
                     self.bind(pos, name, ty);
                 }
-                S::Assign(lhs, rhs) | S::Push(lhs, rhs) => {
+                S::Assign(lhs, _, rhs) => {
                     self.expr(lhs)?;
                     self.expr(rhs)?;
                 }
@@ -252,6 +269,26 @@ impl Flow<'_> {
                     let Some(state) = after else { return Ok(false) };
                     self.slots = state;
                 }
+                S::Guard(name, ty, value, failure) => {
+                    self.expr(value)?;
+                    let success = self.slots.clone();
+                    self.block(failure, edges)?;
+                    self.slots = success;
+                    self.bind(pos, name, ty);
+                }
+                S::Select(value, cases) => {
+                    self.expr(value)?;
+                    let before = self.slots.clone();
+                    let mut after = None;
+                    for case in cases {
+                        self.slots.clone_from(&before);
+                        if self.block(&case.action, edges)? {
+                            self.join(&mut after, pos)?;
+                        }
+                    }
+                    let Some(state) = after else { return Ok(false) };
+                    self.slots = state;
+                }
                 S::Match(expr, arms, fallback) => {
                     self.expr(expr)?;
                     let before = self.slots.clone();
@@ -284,7 +321,7 @@ impl Flow<'_> {
                     self.expr(cond)?;
                     self.loop_body(body, pos, &next)?;
                 }
-                S::For(_, _, start, end, body) => {
+                S::For(_, _, start, end, _, body) => {
                     self.expr(start)?;
                     if let Some(end) = end {
                         self.expr(end)?;

@@ -71,6 +71,18 @@ fn visit_expr(e: &Expr, visit: &mut impl FnMut(&Expr)) {
             visit_expr(a, visit);
             visit_expr(b, visit);
         }
+        E::Choice(value, cases) => {
+            visit_expr(value, visit);
+            for case in cases {
+                visit_expr(&case.action, visit);
+            }
+        }
+        E::Slice(base, start, end, _) => {
+            visit_expr(base, visit);
+            for e in start.iter().chain(end) {
+                visit_expr(e, visit);
+            }
+        }
         E::Call(_, _, args, _) => args.iter().for_each(|arg| visit_expr(&arg.value, visit)),
         E::List(items) => items.iter().for_each(|item| visit_expr(item, visit)),
         E::New(_, fields) => fields
@@ -116,13 +128,23 @@ pub fn has_borrow(e: &Expr) -> bool {
 pub fn writes(block: &Block, visit: &mut impl FnMut(&Expr)) {
     for stmt in block {
         match &stmt.kind {
-            S::Push(place, e) | S::Assign(place, e) => {
+            S::Assign(place, _, e) => {
                 borrows(place, visit);
                 borrows(e, visit);
                 visit(place);
             }
             S::Bind(_, _, _, e) | S::Call(e) | S::Return(Some(e)) | S::Throw(e) => {
                 borrows(e, visit)
+            }
+            S::Guard(_, _, value, failure) => {
+                borrows(value, visit);
+                writes(failure, visit);
+            }
+            S::Select(value, cases) => {
+                borrows(value, visit);
+                for case in cases {
+                    writes(&case.action, visit);
+                }
             }
             S::Try(body, catches) => {
                 writes(body, visit);
@@ -148,7 +170,7 @@ pub fn writes(block: &Block, visit: &mut impl FnMut(&Expr)) {
                 borrows(cond, visit);
                 writes(body, visit);
             }
-            S::For(_, _, start, end, body) => {
+            S::For(_, _, start, end, _, body) => {
                 borrows(start, visit);
                 if let Some(end) = end {
                     borrows(end, visit);
@@ -315,6 +337,10 @@ impl Facts {
     pub fn add_index(&mut self, name: &str, index: Option<IndexFact>) {
         if let Some(IndexFact { kind, length }) = index {
             let key = Path(name.into());
+            if kind == IndexKind::Offset {
+                self.add(key, "<=", length);
+                return;
+            }
             self.add(key.clone(), "<", length.clone());
             let end = Offset(Box::new(key.clone()), 1);
             if kind == IndexKind::LastIndex {
@@ -329,7 +355,10 @@ impl Facts {
     pub fn index_fact(&self, key: &Key, source: &str) -> Option<IndexFact> {
         let length = Len(source.into());
         if !self.has(key, "<", &length) {
-            return None;
+            return self.has(key, "<=", &length).then_some(IndexFact {
+                kind: IndexKind::Offset,
+                length,
+            });
         }
         let kind = if self.has(key, "==", &length.last_index()) {
             IndexKind::LastIndex
@@ -363,7 +392,12 @@ impl Facts {
         if let E::Call(n, _, args, CallMode::PLAIN) = &value.kind {
             if n == "find_byte" {
                 self.add(Path(name.into()), ">=", Num(-1));
-                if let Some(len) = length(&args[0].value).filter(|_| !has_borrow(value)) {
+                if let Some(len) = args
+                    .iter()
+                    .find(|a| a.label.as_deref() == Some("data"))
+                    .and_then(|a| length(&a.value))
+                    .filter(|_| !has_borrow(value))
+                {
                     self.add(Path(name.into()), "<", len);
                 }
             }

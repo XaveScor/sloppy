@@ -37,7 +37,7 @@ fn bounded<T: Copy + Into<i128>>(value: T, min: i128, max: i128, site: &str) -> 
     let n = value.into();
     assert!(
         (min..=max).contains(&n),
-        "{site}: integer out of range {min}..{max}"
+        "{site}: integer out of range {min}..={max}"
     );
     value
 }
