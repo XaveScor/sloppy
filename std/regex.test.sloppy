@@ -7,17 +7,23 @@ fn valid(pattern: bytes, fixed: bool, insensitive: bool) -> Regex {
 }
 
 fn found(pattern: bytes, line: bytes) -> bool {
+    var work: Scratch = scratch();
     let re: Regex = valid(pattern: pattern, fixed: false, insensitive: false);
-    return matches(re: re, line: line);
+    return matches(scratch: borrow work, re: re, line: line);
 }
 
 test literals {
+    var work: Scratch = scratch();
     assert(found(pattern: "aab", line: "aaab"));
     assert(found(pattern: "", line: ""));
     assert(!found(pattern: "needle", line: "need"));
     assert(found(pattern: "Привет", line: "Привет, мир!"));
     assert(
-        matches(re: valid(pattern: "[.", fixed: true, insensitive: false), line: "abc[.")
+        matches(
+            scratch: borrow work,
+            re: valid(pattern: "[.", fixed: true, insensitive: false),
+            line: "abc[."
+        )
     );
 }
 
@@ -45,6 +51,7 @@ test alternatives_and_cycles {
 }
 
 test classes {
+    var work: Scratch = scratch();
     assert(found(pattern: "^[a-zA-Z_][\\w]*$", line: "abc_123"));
     assert(found(pattern: "^\\d+\\.\\d+$", line: "12.5"));
     assert(found(pattern: "[^0-9]+\\s\\D$", line: "xx a"));
@@ -52,21 +59,27 @@ test classes {
     assert(found(pattern: "^[\\]\\-]+$", line: "-]-"));
     assert(
         matches(
+            scratch: borrow work,
             re: valid(pattern: "^[A-Z]+\\D$", fixed: false, insensitive: true),
             line: "ab!"
         )
     );
     assert(
-        !matches(re: valid(pattern: "[^A-Z]", fixed: false, insensitive: true), line: "b")
+        !matches(
+            scratch: borrow work,
+            re: valid(pattern: "[^A-Z]", fixed: false, insensitive: true),
+            line: "b"
+        )
     );
 }
 
 test invalid_patterns {
+    var work: Scratch = scratch();
     let bad: [bytes] = ["(", ")", "[", "[]", "[z-a]", "\\", "*a", "a+*", "\\1", "a{3}"];
     for pattern in bad {
         try {
             let re: Regex = compile(pattern: pattern, fixed: false, insensitive: false);
-            assert(!matches(re: re, line: ""));
+            assert(!matches(scratch: borrow work, re: re, line: ""));
             panic("accepted invalid regex");
         } catch (e: RegexError) {
             assert(len(e.message) > 0);
@@ -75,25 +88,37 @@ test invalid_patterns {
 }
 
 test compiled_case_mode {
+    var work: Scratch = scratch();
     let literal: Regex = valid(pattern: "hIt", fixed: false, insensitive: true);
-    assert(matches(re: literal, line: "HiT"));
-    assert(matches(re: literal, line: "a HIT!"));
+    assert(matches(scratch: borrow work, re: literal, line: "HiT"));
+    assert(matches(scratch: borrow work, re: literal, line: "a HIT!"));
     let fixed: Regex = valid(pattern: "[A].", fixed: true, insensitive: true);
-    assert(matches(re: fixed, line: "[a]."));
-    assert(!matches(re: fixed, line: "ab"));
+    assert(matches(scratch: borrow work, re: fixed, line: "[a]."));
+    assert(!matches(scratch: borrow work, re: fixed, line: "ab"));
     let expr: Regex = valid(pattern: "^(Hit|miss)\\b$", fixed: false, insensitive: true);
-    assert(matches(re: expr, line: "HiT") && matches(re: expr, line: "MISS"));
+    assert(
+        matches(scratch: borrow work, re: expr, line: "HiT") && matches(scratch: borrow work, re: expr, line: "MISS")
+    );
     assert(
         matches(
+            scratch: borrow work,
             re: valid(pattern: "^[a-z]+$", fixed: false, insensitive: true),
             line: "ABC"
         )
     );
     assert(
-        !matches(re: valid(pattern: "[^a-z]", fixed: false, insensitive: true), line: "ABC")
+        !matches(
+            scratch: borrow work,
+            re: valid(pattern: "[^a-z]", fixed: false, insensitive: true),
+            line: "ABC"
+        )
     );
     assert(
-        !matches(re: valid(pattern: "Я", fixed: false, insensitive: true), line: "я")
+        !matches(
+            scratch: borrow work,
+            re: valid(pattern: "Я", fixed: false, insensitive: true),
+            line: "я"
+        )
     );
     assert(!found(pattern: "hit", line: "HiT"));
 }
@@ -117,6 +142,7 @@ test empty_branches_and_reused_states {
 }
 
 test class_endpoints_and_truncated_escapes {
+    var work: Scratch = scratch();
     assert(found(pattern: b"^[\x00-\xff]+$", line: b"\xff\x00\x80"));
     assert(found(pattern: "^[a-]$", line: "-"));
     assert(found(pattern: "^[\\n-\\r]$", line: "\n"));
@@ -124,10 +150,53 @@ test class_endpoints_and_truncated_escapes {
     for pattern in bad {
         try {
             let re: Regex = compile(pattern: pattern, fixed: false, insensitive: false);
-            assert(!matches(re: re, line: ""));
+            assert(!matches(scratch: borrow work, re: re, line: ""));
             panic("accepted invalid regex");
         } catch (e: RegexError) {
             assert(len(e.message) > 0);
         }
     }
+}
+
+test scratch_reuses_storage_across_patterns_and_early_returns {
+    var work: Scratch = scratch();
+    let simple: Regex = valid(pattern: "^x$", fixed: false, insensitive: false);
+    let cycles: Regex = valid(pattern: "^((a?|b*)*)*z$", fixed: false, insensitive: false);
+    let early: Regex = valid(pattern: "(abc|a|b)*", fixed: false, insensitive: false);
+    assert(matches(re: simple, line: "x", scratch: borrow work));
+    assert(matches(re: cycles, line: "baabbz", scratch: borrow work));
+    let seen: size = len(work.seen);
+    let queued: size = len(work.queue);
+    assert(seen >= len(cycles.code) && queued > 1);
+    let inputs: [bytes] = ["abc", "", "zzz", b"\xff\0"];
+    for line in inputs {
+        assert(matches(re: early, line: line, scratch: borrow work));
+        assert(!matches(re: simple, line: line, scratch: borrow work));
+        assert(matches(re: simple, line: "x", scratch: borrow work));
+        assert(len(work.seen) >= seen && len(work.queue) >= queued);
+        assert(!matches(re: cycles, line: "baabb", scratch: borrow work));
+        assert(matches(re: cycles, line: "baabbz", scratch: borrow work));
+    }
+}
+
+test literal_search_leaves_scratch_untouched {
+    var work: Scratch = scratch();
+    let literal: Regex = valid(pattern: "[a]", fixed: true, insensitive: true);
+    assert(matches(re: literal, line: "[A]", scratch: borrow work));
+    assert(!matches(re: literal, line: "a", scratch: borrow work));
+    assert(len(work.seen) == 0 && len(work.queue) == 0 && work.generation == 0);
+}
+
+test generation_rollover_clears_old_marks_including_eof {
+    var work: Scratch = scratch();
+    let empty: Regex = valid(pattern: "^$", fixed: false, insensitive: false);
+    let single: Regex = valid(pattern: "^a$", fixed: false, insensitive: false);
+    assert(matches(re: single, line: "a", scratch: borrow work));
+    work.generation = MAX_GENERATION - 1;
+    assert(matches(re: empty, line: "", scratch: borrow work));
+    assert(work.generation == MAX_GENERATION);
+    assert(matches(re: single, line: "a", scratch: borrow work));
+    assert(work.generation == 2);
+    assert(!matches(re: single, line: "", scratch: borrow work));
+    assert(matches(re: empty, line: "", scratch: borrow work));
 }

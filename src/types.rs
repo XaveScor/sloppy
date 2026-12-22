@@ -67,7 +67,9 @@ impl Type {
     }
 
     pub fn indexable(&self) -> bool {
-        self.string() || matches!(self, Self::List(_))
+        self.string()
+            || matches!(self, Self::List(_))
+            || matches!(self, Self::Borrow(t) if matches!(**t, Self::List(_)))
     }
 
     pub fn index_source(&self) -> Option<&str> {
@@ -349,13 +351,23 @@ impl Types {
             || matches!(ty, Type::Record(n) if self.resources.contains_key(n))
     }
 
+    pub fn aggregate(&self, ty: &Type) -> bool {
+        matches!(ty, Type::List(_))
+            || matches!(ty, Type::Record(n) if self.records.contains_key(n) && !self.resources.contains_key(n))
+    }
+
     pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
         match ty {
             Type::List(inner) if inner.index_source().is_some() => {
                 Err(pos.error("collection-dependent indices cannot be list elements"))
             }
-            Type::Borrow(inner) if !self.resource(inner) => {
-                Err(pos.issue("E0704", "only resources can be borrowed"))
+            Type::Borrow(inner) => {
+                self.validate(pos, inner)?;
+                if self.resource(inner) || self.aggregate(inner) {
+                    Ok(())
+                } else {
+                    Err(pos.issue("E0704", "borrow requires a resource, struct or list"))
+                }
             }
             Type::List(inner) if self.resource(inner) => {
                 Err(pos.issue("E0705", "a list cannot contain linear values"))

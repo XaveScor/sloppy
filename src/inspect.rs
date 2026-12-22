@@ -38,7 +38,10 @@ fn fields(items: &[Binding], env: &Types) -> String {
         .iter()
         .map(|p| {
             let (ty, extra) = match &p.ty {
-                Type::Borrow(t) => (t.as_ref(), r#","linear":true,"mode":"borrow""#),
+                Type::Borrow(t) if env.resource(t) => {
+                    (t.as_ref(), r#","linear":true,"mode":"borrow""#)
+                }
+                Type::Borrow(t) => (t.as_ref(), r#","mode":"borrow""#),
                 ty if env.resource(ty) => (ty, r#","linear":true,"mode":"move""#),
                 ty => (ty, ""),
             };

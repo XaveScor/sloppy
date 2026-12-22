@@ -100,12 +100,10 @@ fn lookup<'a>(env: &'a Env, pos: &Pos, name: &str) -> Result<&'a Local> {
         .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))
 }
 
-fn writable<'a>(env: &'a Env, pos: &Pos, name: &str) -> Result<&'a Local> {
-    let local = lookup(env, pos, name)?;
-    if !local.mutable {
-        return Err(pos.error(format!("cannot modify immutable '{name}'")));
-    }
-    Ok(local)
+struct Place {
+    setup: String,
+    target: String,
+    ty: Type,
 }
 
 struct Checker<'a> {
@@ -145,13 +143,13 @@ impl Checker<'_> {
         expr: &Expr,
         mut value: Value,
         ty: &Type,
-        len_arg: Option<(&Expr, usize)>,
+        len_arg: Option<(Option<Key>, usize)>,
     ) -> Result<Value> {
         let pos = &expr.pos;
         value.expect_base(pos, ty)?;
         if let Type::Index(kind, name) = ty {
             let (len_key, source) = match len_arg {
-                Some((actual, j)) => (length(actual), format!("arg_{j}")),
+                Some((length, j)) => (length, format!("arg_{j}")),
                 None => (Some(Key::Len(name.clone())), format!("v_{name}")),
             };
             let limit = self.length_bound(len_key);
@@ -171,7 +169,7 @@ impl Checker<'_> {
                     "0"
                 };
                 value.code = format!(
-                    "{{ let end = {source}.len() as i128 - 1; bounded({}, {lo}, end, {:?}) }}",
+                    "{{ let value = {}; let end = {source}.len() as i128 - 1; bounded(value, {lo}, end, {:?}) }}",
                     value.code,
                     pos.to_string()
                 );
@@ -298,43 +296,32 @@ impl Checker<'_> {
         self.types.field(pos, ty, name)
     }
 
-    fn resource(&self, env: &Env, place: &Expr, borrow: bool) -> Result<Value> {
+    fn move_resource(&self, env: &Env, place: &Expr) -> Result<Value> {
         let pos = &place.pos;
-        let invalid = || {
-            if borrow {
-                pos.issue("E0704", "borrow requires a resource binding")
-            } else {
-                pos.issue("E0703", "move requires a linear binding")
-            }
+        let invalid = || pos.issue("E0703", "move requires a linear binding");
+        let E::Var(name) = &place.kind else {
+            return Err(invalid());
         };
-        let (code, ty) = match &place.kind {
-            E::Var(name) => {
-                let ty = &lookup(env, pos, name)?.ty;
-                if borrow {
-                    match ty {
-                        ty if self.types.resource(ty) => (format!("&mut v_{name}"), ty.clone()),
-                        Type::Borrow(inner) => (format!("&mut *v_{name}"), *inner.clone()),
-                        _ => return Err(invalid()),
-                    }
-                } else if matches!(ty, Type::Borrow(_)) {
-                    return Err(
-                        pos.issue("E0704", format!("cannot move borrowed parameter '{name}'"))
-                    );
-                } else if self.types.resource(ty) {
-                    (format!("v_{name}"), ty.clone())
-                } else {
-                    return Err(invalid());
-                }
-            }
-            _ => return Err(invalid()),
-        };
+        let ty = &lookup(env, pos, name)?.ty;
+        if matches!(ty, Type::Borrow(_)) {
+            return Err(pos.issue("E0704", format!("cannot move borrowed parameter '{name}'")));
+        }
+        if !self.types.resource(ty) {
+            return Err(invalid());
+        }
+        Ok(Value::new(format!("v_{name}"), ty.clone()))
+    }
+
+    fn borrow(&mut self, env: &Env, place: &Expr) -> Result<Value> {
+        let Place { setup, target, ty } = self.place(env, place, true)?;
+        if !self.types.resource(&ty) && !self.types.aggregate(&ty) {
+            return Err(place
+                .pos
+                .issue("E0704", "borrow requires a resource, struct or list"));
+        }
         Ok(Value::new(
-            code,
-            if borrow {
-                Type::Borrow(Box::new(ty))
-            } else {
-                ty
-            },
+            format!("{{ {setup} {target} }}"),
+            Type::Borrow(Box::new(ty)),
         ))
     }
 
@@ -365,6 +352,12 @@ impl Checker<'_> {
             ),
             E::Var(name) => {
                 let l = lookup(env, pos, name)?;
+                if let Borrow(inner) = &l.ty {
+                    if self.types.aggregate(inner) {
+                        // An ordinary read copies the value, never the loan.
+                        return Ok(Value::new(format!("(*v_{name}).clone()"), *inner.clone()));
+                    }
+                }
                 if self.types.resource(&l.ty) || matches!(l.ty, Borrow(_)) {
                     return Err(
                         pos.issue("E0703", format!("cannot copy '{name}', use move or borrow"))
@@ -372,7 +365,7 @@ impl Checker<'_> {
                 }
                 Value::new(format!("v_{name}.clone()"), l.ty.clone())
             }
-            E::Move(place) => self.resource(env, place, false)?,
+            E::Move(place) => self.move_resource(env, place)?,
             E::Borrow(_) => {
                 return Err(pos.issue(
                     "E0704",
@@ -424,15 +417,11 @@ impl Checker<'_> {
                 Value::new(code, ty)
             }
             E::Field(base, name) => {
-                let v = if let E::Var(n) = &base.kind {
+                if let E::Var(n) = &base.kind {
                     let ty = &lookup(env, &base.pos, n)?.ty;
-                    if let Borrow(inner) = ty {
-                        Value::new(format!("v_{n}"), *inner.clone())
-                    } else if self.types.resource(ty) {
-                        Value::new(format!("v_{n}"), ty.clone())
-                    } else {
-                        self.expr(env, base, None)?
-                    }
+                    let ty = if let Borrow(inner) = ty { inner } else { ty };
+                    let field = self.field(pos, ty, name)?;
+                    Value::new(format!("v_{n}.m_{name}.clone()"), field)
                 } else {
                     let v = self.expr(env, base, None)?;
                     if self.types.resource(&v.ty) {
@@ -440,14 +429,9 @@ impl Checker<'_> {
                             pos.issue("E0702", "bind the resource before accessing its fields")
                         );
                     }
-                    v
-                };
-                let ty = self.field(pos, &v.ty, name)?;
-                let mut code = format!("({}).m_{name}", v.code);
-                if self.types.resource(&v.ty) {
-                    code.push_str(".clone()");
+                    let ty = self.field(pos, &v.ty, name)?;
+                    Value::new(format!("({}).m_{name}", v.code), ty)
                 }
-                Value::new(code, ty)
             }
             E::Index(base, idx) => {
                 let v = self.expr(env, base, None)?;
@@ -519,6 +503,7 @@ impl Checker<'_> {
                         self.facts.assume(lhs, op == "&&");
                         let b = self.expr(env, rhs, Some(&a.ty))?;
                         self.facts = old;
+                        self.facts.forget_borrows(rhs);
                         b
                     } else {
                         self.expr(env, rhs, Some(&a.ty))?
@@ -809,25 +794,32 @@ impl Checker<'_> {
             .get(name)
             .ok_or_else(|| pos.error(format!("unknown function '{name}'")))?;
         let order = argument_order(pos, name, args, sig)?;
+        // Both type/range analysis and evaluation follow source order, even
+        // when named arguments are given out of declaration order.
+        let mut formals = vec![0; args.len()];
+        for (i, &j) in order.iter().enumerate() {
+            formals[j] = i;
+        }
+        let nested = nested_loans(args);
         // Resolve the collection through the formal parameter, even if a
         // different local has the same name in the caller.
         let len_arg = |name: &str| {
             let i = sig.labels.iter().position(|n| n == name).unwrap();
             let j = order[i];
-            (&args[j].value, j)
+            (length(&args[j].value).filter(|_| !nested), j)
         };
-        let mut values = Vec::new();
+        let mut values = vec![String::new(); args.len()];
         let mut bindings = BTreeMap::new();
         let mut arguments = Facts::default();
         let mut temporaries = vec![String::new(); args.len()];
         let mut range_checks = String::new();
-        for (i, &j) in order.iter().enumerate() {
+        for (j, i) in formals.into_iter().enumerate() {
             let e = &args[j].value;
             let mut v = if matches!(sig.params[i], Borrow(_)) {
                 let E::Borrow(place) = &e.kind else {
                     return Err(e.pos.issue("E0704", "expected an explicit borrow argument"));
                 };
-                self.resource(env, place, true)?
+                self.borrow(env, place)?
             } else {
                 self.expr(env, e, Some(&sig.params[i]))?
             };
@@ -842,14 +834,14 @@ impl Checker<'_> {
                 if v.code != temp {
                     write!(range_checks, "{};", v.code).unwrap();
                 }
-                values.push(temp);
+                values[i] = temp;
             } else {
                 v = self.fit(e, v, param, None)?;
                 if args.len() > 1 {
                     temporaries[j] = format!("let arg_{j} = {};", v.code);
-                    values.push(format!("arg_{j}"));
+                    values[i] = format!("arg_{j}");
                 } else {
-                    values.push(v.code);
+                    values[i] = v.code;
                 }
             }
             if let Some(label) = sig.labels.get(i) {
@@ -864,16 +856,23 @@ impl Checker<'_> {
         }
         for pre in &sig.requires {
             let condition = facts::substitute(pre, &bindings)?;
-            if self
-                .facts
-                .truth(&condition)
-                .or_else(|| arguments.truth(pre))
-                == Some(false)
-            {
+            let known = if nested {
+                None
+            } else {
+                self.facts.truth(&condition)
+            };
+            if known.or_else(|| arguments.truth(pre)) == Some(false) {
                 return Err(pos.issue(
                     "E0501",
                     format!("precondition of '{name}' is false ({})", pre.pos),
                 ));
+            }
+        }
+        // A callee may modify the target before throwing. Invalidate the
+        // incoming facts before recording either continuation of the call.
+        for arg in args {
+            if let E::Borrow(place) = &arg.value.kind {
+                self.facts.write(place);
             }
         }
         let mut code = if sig.asynchronous {
@@ -898,7 +897,9 @@ impl Checker<'_> {
         }
         let mut result = Value::new(code, sig.result.clone());
         if let Type::Index(kind, source) = &sig.result {
-            let limit = self.length_bound(length(len_arg(source).0));
+            let (key, j) = len_arg(source);
+            let snapshot = facts::snapshot(&args[j].value, args);
+            let limit = self.length_bound(key.filter(|_| !snapshot));
             let range = limit.indices(*kind);
             if range.hi < range.lo {
                 return Err(pos.issue("E0101", format!("empty return range for {}", sig.result)));
@@ -912,34 +913,44 @@ impl Checker<'_> {
         Ok(result)
     }
 
-    fn bind_facts(&mut self, name: &str, ty: &Type, e: &Expr) -> Result<()> {
-        self.facts.bind(name, ty, e);
-        if let E::Call(n, args, _) = &e.kind {
-            if let Some(sig) = self.types.signatures.get(n) {
-                if !sig.ensures.is_empty() {
-                    let order = argument_order(&e.pos, n, args, sig)?;
-                    let mut bindings: BTreeMap<_, _> = sig
-                        .labels
-                        .iter()
-                        .cloned()
-                        .zip(order.iter().map(|&i| &args[i].value))
-                        .collect();
-                    let value = Expr {
-                        pos: e.pos.clone(),
-                        kind: E::Var(name.into()),
-                    };
-                    bindings.insert("result".into(), &value);
-                    for post in &sig.ensures {
-                        self.facts
-                            .assume(&facts::substitute(post, &bindings)?, true);
-                    }
-                }
-            }
+    fn assume_postconditions(&mut self, e: &Expr, result: Option<&str>) -> Result<()> {
+        let E::Call(n, args, _) = &e.kind else {
+            return Ok(());
+        };
+        let Some(sig) = self.types.signatures.get(n) else {
+            return Ok(());
+        };
+        if sig.ensures.is_empty()
+            || nested_loans(args)
+            || args.iter().any(|a| facts::snapshot(&a.value, args))
+        {
+            return Ok(());
+        }
+        let order = argument_order(&e.pos, n, args, sig)?;
+        let mut bindings: BTreeMap<_, _> = sig
+            .labels
+            .iter()
+            .cloned()
+            .zip(order.iter().map(|&i| &args[i].value))
+            .collect();
+        let value;
+        if let Some(name) = result {
+            value = Expr {
+                pos: e.pos.clone(),
+                kind: E::Var(name.into()),
+            };
+            bindings.insert("result".into(), &value);
+        }
+        for post in &sig.ensures {
+            self.facts
+                .assume(&facts::substitute(post, &bindings)?, true);
         }
         Ok(())
     }
 
-    fn assign(&mut self, env: &Env, lhs: &Expr, rhs: &Expr, push: bool) -> Result<String> {
+    // Resolve the same writable paths for assignments, push and loans. Evaluate
+    // indices exactly once before taking a mutable reference into a list.
+    fn place(&mut self, env: &Env, lhs: &Expr, loan: bool) -> Result<Place> {
         let pos = &lhs.pos;
         let mut projections = vec![];
         let mut base = lhs;
@@ -950,12 +961,23 @@ impl Checker<'_> {
                     projections.push(base);
                     base = x;
                 }
+                _ if loan => {
+                    return Err(pos.issue("E0704", "borrow requires a binding or writable path"))
+                }
                 _ => return Err(pos.error("assignment requires a mutable local")),
             }
         };
-        let local = writable(env, pos, name)?;
-        let mut ty = local.ty.clone();
-        let mut target = format!("&mut v_{name}");
+        let local = lookup(env, pos, name)?;
+        let (mut ty, mut target) = match &local.ty {
+            Type::Borrow(inner) => (*inner.clone(), format!("&mut *v_{name}")),
+            ty => (ty.clone(), format!("&mut v_{name}")),
+        };
+        if !local.mutable && !(loan && projections.is_empty() && self.types.resource(&ty)) {
+            if loan {
+                return Err(pos.issue("E0704", format!("cannot borrow immutable '{name}'")));
+            }
+            return Err(pos.error(format!("cannot modify immutable '{name}'")));
+        }
         let mut setup = String::new();
         for (k, e) in projections.iter().rev().enumerate() {
             match &e.kind {
@@ -978,6 +1000,18 @@ impl Checker<'_> {
                 _ => unreachable!(),
             }
         }
+        Ok(Place { setup, target, ty })
+    }
+
+    fn assign(&mut self, env: &Env, lhs: &Expr, rhs: &Expr, push: bool) -> Result<String> {
+        let pos = &lhs.pos;
+        let Place {
+            setup,
+            target,
+            mut ty,
+        } = self.place(env, lhs, false)?;
+        let name = facts::root(lhs).unwrap();
+        let whole = matches!(lhs.kind, E::Var(_));
         if push {
             let Type::List(item) = ty else {
                 return Err(pos.error("push requires a mutable list"));
@@ -990,16 +1024,16 @@ impl Checker<'_> {
         } else {
             self.facts.write(lhs);
         }
-        self.facts.declare(name, &local.ty);
+        self.facts.declare(name, &lookup(env, pos, name)?.ty);
         if !push {
-            if projections.is_empty() {
+            if whole {
                 self.facts.add_index(name, v.index);
             }
             if let (Some(bounds), Some(path)) = (v.range, facts::path(lhs)) {
                 self.facts.restrict(&path, bounds);
             }
         }
-        if projections.is_empty()
+        if whole
             && !push
             && (number(rhs).is_some() || matches!(rhs.kind, E::List(_) | E::Str(_) | E::Bytes(_)))
         {
@@ -1082,7 +1116,8 @@ impl Checker<'_> {
                     }
                     let value = self.typed(env, init, ty)?;
                     define(env, pos, name, ty.clone(), *mutable)?;
-                    self.bind_facts(name, ty, init)?;
+                    self.facts.bind(name, ty, init);
+                    self.assume_postconditions(init, Some(name))?;
                     self.facts.add_index(name, value.index);
                     if let Some(bounds) = value.range {
                         self.facts.restrict(name, bounds);
@@ -1115,6 +1150,7 @@ impl Checker<'_> {
                     if name == "assert" {
                         self.facts.assume(&args[0].value, true);
                     }
+                    self.assume_postconditions(expr, None)?;
                     writeln!(code, "{};", v.code).unwrap();
                 }
                 S::Throw(e) => {
@@ -1244,6 +1280,9 @@ impl Checker<'_> {
                             _ => false, // A nested loop owns its own breaks.
                         })
                     }
+                    // A call on the left of && or || can change a later test
+                    // even on the very first evaluation of the condition.
+                    self.facts.forget_borrows(cond);
                     if self.facts.truth(cond) == Some(false) {
                         return Err(cond
                             .pos
@@ -1272,6 +1311,10 @@ impl Checker<'_> {
                         return Err(pos.issue("E0501", "result is reserved in postconditions"));
                     }
                     let outer = env.len();
+                    self.facts.forget_borrows(start);
+                    if let Some(end) = end {
+                        self.facts.forget_borrows(end);
+                    }
                     let mut inner = self.facts.clone();
                     let header = if let Some(end) = end {
                         if index.is_some() {
@@ -1296,7 +1339,7 @@ impl Checker<'_> {
                                 hi: b.bounds().hi - 1,
                             },
                         );
-                        if let Some(lo) = key(start) {
+                        if let Some(lo) = key(start).filter(|_| !facts::has_borrow(end)) {
                             inner.add(Key::Path(item.clone()), ">=", lo);
                         }
                         if let Some(hi) = key(end) {
@@ -1398,7 +1441,8 @@ impl Checker<'_> {
             code.push_str("events: &Events,");
         }
         for p in &f.params {
-            define(&mut env, &p.pos, &p.name, p.ty.clone(), false)?;
+            let mutable = matches!(&p.ty, Type::Borrow(t) if self.types.aggregate(t));
+            define(&mut env, &p.pos, &p.name, p.ty.clone(), mutable)?;
             self.facts.declare(&p.name, &p.ty);
             self.facts.declare_index(&p.name, &p.ty);
             if self.types.resource(&p.ty) {
@@ -1454,6 +1498,15 @@ impl Checker<'_> {
         code.push_str("}\n");
         Ok(code)
     }
+}
+
+// Nested calls can change the source of an earlier by-value argument.
+// In that case check against the actual temporaries, not the current locals.
+fn nested_loans(args: &[Arg]) -> bool {
+    args.iter().any(|arg| match &arg.value.kind {
+        E::Borrow(place) => facts::has_borrow(place),
+        _ => facts::has_borrow(&arg.value),
+    })
 }
 
 fn argument_order(

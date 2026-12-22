@@ -2,7 +2,7 @@
 //! jumps to a handler before a later assignment on the normal path.
 use crate::ast::*;
 use crate::exceptions::Routes;
-use crate::facts::{path, root};
+use crate::facts::{path, root, writes};
 use crate::types::Types;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +40,7 @@ impl Live {
 struct Analysis<'a> {
     types: &'a Types,
     routes: &'a Routes,
+    outputs: Live,
     handlers: BTreeMap<Pos, Live>,
     errors: Vec<Errors>,
     index_sources: BTreeMap<String, String>,
@@ -69,13 +70,22 @@ impl Analysis<'_> {
                     self.expr(live, x);
                 }
             }
-            Call(_, args, _) => {
+            Call(name, args, _) => {
                 self.exceptional(live, &e.pos);
+                if self.types.signatures.get(name).is_some_and(|sig| {
+                    sig.throws.len() > self.routes.get(&e.pos).map_or(0, Vec::len)
+                }) {
+                    live.branch(&self.outputs);
+                }
                 for a in args {
                     self.expr(live, &a.value);
                 }
             }
-            Field(x, _) | Unary(_, x) | Move(x) | Borrow(x) => self.expr(live, x),
+            Borrow(x) => {
+                live.mutations.insert(root(x).unwrap().into());
+                self.expr(live, x);
+            }
+            Field(x, _) | Unary(_, x) | Move(x) => self.expr(live, x),
             Binary(_, x, y) | Index(x, y) => {
                 self.expr(live, x);
                 self.expr(live, y);
@@ -96,10 +106,12 @@ impl Analysis<'_> {
         // The forward pass checks linear bindings on every normal exit.
         // Unwinding consumes their owners even without a source-level read.
         if ty.is_some_and(|t| self.types.resource(t)) {
+            live.mutations.remove(name);
             live.kill(name);
             return;
         }
-        if !live.used(name) {
+        let output = matches!(ty, Some(Type::Borrow(_))) && live.mutations.contains(name);
+        if !live.used(name) && !output {
             let message = if live.mutations.contains(name) {
                 format!("unread initial value of '{name}'")
             } else {
@@ -164,7 +176,11 @@ impl Analysis<'_> {
                     self.expr(&mut live, e);
                 }
                 Throw(e) => {
-                    live = Live::default();
+                    live = if self.routes.contains_key(pos) {
+                        Live::default()
+                    } else {
+                        self.outputs.clone()
+                    };
                     self.exceptional(&mut live, pos);
                     self.expr(&mut live, e);
                 }
@@ -180,7 +196,7 @@ impl Analysis<'_> {
                     }
                 }
                 Return(e) => {
-                    live = Live::default();
+                    live = self.outputs.clone();
                     if let Some(e) = e {
                         self.expr(&mut live, e);
                     }
@@ -228,14 +244,29 @@ impl Analysis<'_> {
 }
 
 pub fn check(f: &Function, types: &Types, routes: &Routes) -> Vec<Errors> {
+    // Writes through loans are observable by the caller on both normal
+    // and exceptional exits. Unused parameters must still be diagnosed.
+    let mut outputs = Live::default();
+    writes(&f.body, &mut |place| {
+        let name = root(place).unwrap();
+        if f.params
+            .iter()
+            .any(|p| p.name == name && matches!(&p.ty, Type::Borrow(t) if types.aggregate(t)))
+        {
+            outputs
+                .reads
+                .insert(path(place).unwrap_or_else(|| name.into()));
+        }
+    });
     let mut analysis = Analysis {
         types,
         routes,
+        outputs: outputs.clone(),
         handlers: BTreeMap::new(),
         errors: vec![],
         index_sources: BTreeMap::new(),
     };
-    let mut live = analysis.block(&f.body, Live::default(), None);
+    let mut live = analysis.block(&f.body, outputs, None);
     live.read_bound(&f.result);
     for p in &f.params {
         live.read_bound(&p.ty);

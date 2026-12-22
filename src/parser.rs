@@ -304,7 +304,7 @@ impl Parser {
         } else if self.at("borrow") {
             return Err(self
                 .pos()
-                .issue("E0704", "borrow is only allowed on resource parameters"));
+                .issue("E0704", "borrow types are only allowed on parameters"));
         } else if self.eat("bytes") {
             Type::Bytes
         } else if self.eat("str") {

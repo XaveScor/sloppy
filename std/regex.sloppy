@@ -14,6 +14,19 @@ pub struct Regex {
     private sets: [[bool]],
 }
 
+// One workspace per search worker. It can be reused with different patterns.
+pub struct Scratch {
+    private seen: [uint64],
+    private queue: [size],
+    private generation: uint64,
+}
+
+pub fn scratch() -> Scratch {
+    return new Scratch { seen: [], queue: [], generation: 0 };
+}
+
+const MAX_GENERATION: uint64 = 18446744073709551615;
+
 pub struct RegexError {
     message: str,
 }
@@ -267,11 +280,11 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Regex throws R
     return new Regex { insensitive: insensitive, literal: "", code: code, sets: sets };
 }
 
-pub fn matches(re: Regex, line: bytes) -> bool {
+pub fn matches(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
     if re.insensitive {
-        return search(re: re, line: lower(line));
+        return search(re: re, line: lower(line), scratch: borrow scratch);
     }
-    return search(re: re, line: line);
+    return search(re: re, line: line, scratch: borrow scratch);
 }
 
 fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
@@ -292,38 +305,48 @@ fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
 }
 
 // Each instruction is visited at most once per byte, even with nested empty loops.
-fn search(re: Regex, line: bytes) -> bool {
+fn search(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
     let code: [Inst] = re.code;
     if len(code) == 0 {
         return byteops.contains(data: line, pattern: re.literal);
     }
     let sets: [[bool]] = re.sets;
-    var seen: [int64] = [];
-    while len(seen) < len(code) {
-        push(seen, -1);
+    while len(scratch.seen) < len(code) {
+        push(scratch.seen, 0);
     }
+    // Reserve distinct marks for every byte and EOF before any early return.
+    // Zero means unseen. Only a counter rollover requires clearing old marks.
+    let steps: uint64 = uint64(len(line)) + 1;
+    if scratch.generation > MAX_GENERATION - steps {
+        for k in 0..len(scratch.seen) {
+            scratch.seen[k] = 0;
+        }
+        scratch.generation = 0;
+    }
+    let first: uint64 = scratch.generation + 1;
+    scratch.generation = scratch.generation + steps;
     // Reuse queue slots across bytes. The front holds
     // consuming edges for the next byte, the back grows during this step.
-    var queue: [size] = [];
     var count: size = 0;
     var i: size = 0;
     while i <= len(line) {
-        if count < len(queue) {
-            queue[count] = 0;
+        let mark: uint64 = first + uint64(i);
+        if count < len(scratch.queue) {
+            scratch.queue[count] = 0;
             count = count + 1;
         } else {
-            push(queue, 0);
-            count = len(queue);
+            push(scratch.queue, 0);
+            count = len(scratch.queue);
         }
         var next: size = 0;
         var j: size = 0;
-        while j < count && j < len(queue) {
-            var pc: size = queue[j];
+        while j < count && j < len(scratch.queue) {
+            var pc: size = scratch.queue[j];
             j = j + 1;
             // Follow jumps and fall-through edges in place. Only forks
             // need a second queue entry. Mark before following any cycle.
-            while pc < len(code) && pc < len(seen) && seen[pc] != i {
-                seen[pc] = int64(i);
+            while pc < len(code) && pc < len(scratch.seen) && scratch.seen[pc] != mark {
+                scratch.seen[pc] = mark;
                 let ins: Inst = code[pc];
                 let op: byte = ins.op;
                 if op == '#' {
@@ -334,12 +357,12 @@ fn search(re: Regex, line: bytes) -> bool {
                     continue;
                 }
                 if op == '|' {
-                    if count < len(queue) {
-                        queue[count] = ins.arg;
+                    if count < len(scratch.queue) {
+                        scratch.queue[count] = ins.arg;
                         count = count + 1;
                     } else {
-                        push(queue, ins.arg);
-                        count = len(queue);
+                        push(scratch.queue, ins.arg);
+                        count = len(scratch.queue);
                     }
                 } else if op == '^' || op == '$' {
                     if (op == '^' && i != 0) || (op == '$' && i != len(line)) {
@@ -354,12 +377,12 @@ fn search(re: Regex, line: bytes) -> bool {
                 } else if op != ':' {
                     if i < len(line) && accepts(sets: sets, ins: ins, b: line[i]) {
                         // One consuming edge at most per entry already read.
-                        if next < len(queue) {
-                            queue[next] = pc + 1;
+                        if next < len(scratch.queue) {
+                            scratch.queue[next] = pc + 1;
                             next = next + 1;
                         } else {
-                            push(queue, pc + 1);
-                            next = len(queue);
+                            push(scratch.queue, pc + 1);
+                            next = len(scratch.queue);
                         }
                     }
                     break;

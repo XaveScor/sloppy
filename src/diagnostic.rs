@@ -88,8 +88,8 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
             &["Use move on a linear binding or borrow a resource for one call."],
         ),
         "E0704" => (
-            "A resource loan must be exclusive and end with the call.",
-            &["Pass an explicit borrow to a borrowing parameter. Do not move or store a loan."],
+            "A loan must be exclusive and end with the call.",
+            &["Pass borrow explicitly on a resource, mutable struct or mutable list. Do not move or store a loan."],
         ),
         "E0705" => (
             "This storage location cannot own a linear value.",

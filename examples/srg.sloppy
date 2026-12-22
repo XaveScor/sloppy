@@ -166,7 +166,7 @@ struct Progress {
     number: int64,
 }
 
-fn scan_lines(job: Search, previous: Progress, data: bytes) -> Progress throws io.WriteError {
+fn scan_lines(scratch: borrow regex.Scratch, job: Search, previous: Progress, data: bytes) -> Progress throws io.WriteError {
     let opts: Options = job.opts;
     let re: regex.Regex = job.re;
     let prefix: bytes = job.prefix;
@@ -175,7 +175,7 @@ fn scan_lines(job: Search, previous: Progress, data: bytes) -> Progress throws i
     var start: size = 0;
     while start < len(data) {
         let line: lines.Line = lines.next(data: data, start: start);
-        if regex.matches(re: re, line: line.data) != opts.invert {
+        if regex.matches(scratch: borrow scratch, re: re, line: line.data) != opts.invert {
             count = count + 1;
             if opts.files {
                 break;
@@ -207,22 +207,27 @@ fn finish(job: Search, progress: Progress) -> Outcome throws io.WriteError {
     return outcome(matched: progress.count > 0, failed: false);
 }
 
-fn scan_buffer(job: Search, data: bytes) -> Outcome throws io.WriteError {
+fn scan_buffer(scratch: borrow regex.Scratch, job: Search, data: bytes) -> Outcome throws io.WriteError {
     let initial: Progress = new Progress { count: 0, number: 1 };
     return try finish(
         job: job,
-        progress: try scan_lines(job: job, previous: initial, data: data)
+        progress: try scan_lines(scratch: borrow scratch, job: job, previous: initial, data: data)
     );
 }
 
-fn scan_stdin(opts: Options, re: regex.Regex, multiple: bool) -> Outcome throws io.WriteError {
+fn scan_stdin(
+    scratch: borrow regex.Scratch,
+    opts: Options,
+    re: regex.Regex,
+    multiple: bool
+) -> Outcome throws io.WriteError {
     try {
         let input: bytes = io.stdin();
         if !opts.text_mode && contains_byte(input, 0) {
             return outcome(matched: false, failed: false);
         }
         let job: Search = search(opts: opts, re: re, path: "<stdin>", multiple: multiple);
-        return try scan_buffer(job: job, data: input);
+        return try scan_buffer(scratch: borrow scratch, job: job, data: input);
     } catch (e: io.ReadError) {
         return try failure(path: "<stdin>", message: bytes(e.message));
     }
@@ -256,7 +261,7 @@ fn probe(file: borrow fs.File) -> Probe throws fs.FileError {
     return new Probe { first: first, more: more, binary: false };
 }
 
-fn scan_chunks(job: Search, file: borrow fs.File) -> Outcome throws io.WriteError, fs.FileError {
+fn scan_chunks(scratch: borrow regex.Scratch, job: Search, file: borrow fs.File) -> Outcome throws io.WriteError, fs.FileError {
     var tail: bytes = "";
     var progress: Progress = new Progress { count: 0, number: 1 };
     var stop: byte = 0;
@@ -273,7 +278,7 @@ fn scan_chunks(job: Search, file: borrow fs.File) -> Outcome throws io.WriteErro
             return outcome(matched: false, failed: false);
         }
         tail = block.tail;
-        progress = try scan_lines(job: job, previous: progress, data: block.data);
+        progress = try scan_lines(scratch: borrow scratch, job: job, previous: progress, data: block.data);
         if job.opts.files && progress.count > 0 {
             if !job.opts.text_mode {
                 let rest: Probe = try probe(borrow file);
@@ -287,7 +292,13 @@ fn scan_chunks(job: Search, file: borrow fs.File) -> Outcome throws io.WriteErro
     return try finish(job: job, progress: progress);
 }
 
-fn scan_file(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Outcome throws io.WriteError {
+fn scan_file(
+    scratch: borrow regex.Scratch,
+    opts: Options,
+    re: regex.Regex,
+    path: bytes,
+    multiple: bool
+) -> Outcome throws io.WriteError {
     try {
         let job: Search = search(opts: opts, re: re, path: path, multiple: multiple);
         if !opts.text_mode && !opts.count && !opts.files {
@@ -298,11 +309,11 @@ fn scan_file(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Out
                 return outcome(matched: false, failed: false);
             }
             if !checked.more {
-                return try scan_buffer(job: job, data: checked.first);
+                return try scan_buffer(scratch: borrow scratch, job: job, data: checked.first);
             }
         }
         let opened: fs.File = fs.open_read(path);
-        let found: Outcome = try scan_chunks(job: job, file: borrow opened);
+        let found: Outcome = try scan_chunks(scratch: borrow scratch, job: job, file: borrow opened);
         fs.close(move opened);
         return found;
     } catch (e: fs.FileError) {
@@ -399,6 +410,7 @@ fn combine(a: Outcome, b: Outcome) -> Outcome {
 }
 
 fn walk(
+    scratch: borrow regex.Scratch,
     opts: Options,
     re: regex.Regex,
     path: bytes,
@@ -412,7 +424,7 @@ fn walk(
     try {
         let meta: fs.Info = fs.info(root);
         if meta.file {
-            return try scan_file(opts: opts, re: re, path: root, multiple: multiple);
+            return try scan_file(scratch: borrow scratch, opts: opts, re: re, path: root, multiple: multiple);
         }
         if !meta.dir {
             return outcome(matched: false, failed: false);
@@ -455,13 +467,20 @@ fn walk(
                 if entry.dir {
                     result = combine(
                         a: result,
-                        b: try walk(opts: opts, re: re, path: child, inherited: rules, multiple: true)
+                        b: try walk(
+                            scratch: borrow scratch,
+                            opts: opts,
+                            re: re,
+                            path: child,
+                            inherited: rules,
+                            multiple: true
+                        )
                     );
                 }
                 if entry.file {
                     result = combine(
                         a: result,
-                        b: try scan_file(opts: opts, re: re, path: child, multiple: true)
+                        b: try scan_file(scratch: borrow scratch, opts: opts, re: re, path: child, multiple: true)
                     );
                 }
             } catch (e: fs.FileError) {
@@ -486,23 +505,41 @@ fn run(opts: Options) -> uint8 throws io.WriteError, regex.RegexError {
     }
     let re: regex.Regex = try regex.compile(pattern: opts.pattern, fixed: opts.fixed, insensitive: opts.insensitive);
     var result: Outcome = outcome(matched: false, failed: false);
+    var scratch: regex.Scratch = regex.scratch();
     let multiple: bool = len(opts.paths) > 1;
     if len(opts.paths) == 0 {
         if io.piped() {
-            result = try scan_stdin(opts: opts, re: re, multiple: false);
+            result = try scan_stdin(scratch: borrow scratch, opts: opts, re: re, multiple: false);
         } else {
-            result = try walk(opts: opts, re: re, path: "", inherited: [], multiple: true);
+            result = try walk(
+                scratch: borrow scratch,
+                opts: opts,
+                re: re,
+                path: "",
+                inherited: [],
+                multiple: true
+            );
         }
     }
     for path in opts.paths {
         if path == "-" {
-            result = combine(a: result, b: try scan_stdin(opts: opts, re: re, multiple: multiple));
+            result = combine(
+                a: result,
+                b: try scan_stdin(scratch: borrow scratch, opts: opts, re: re, multiple: multiple)
+            );
         } else if path == "" {
             result = combine(a: result, b: try failure(path: path, message: "empty path"));
         } else {
             result = combine(
                 a: result,
-                b: try walk(opts: opts, re: re, path: path, inherited: [], multiple: multiple)
+                b: try walk(
+                    scratch: borrow scratch,
+                    opts: opts,
+                    re: re,
+                    path: path,
+                    inherited: [],
+                    multiple: multiple
+                )
             );
         }
     }

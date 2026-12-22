@@ -56,9 +56,98 @@ pub fn root(e: &Expr) -> Option<&str> {
 
 pub fn length(e: &Expr) -> Option<Key> {
     match &e.kind {
+        E::Borrow(place) => length(place),
         E::Str(s) | E::Bytes(s) => Some(Num(s.len() as i128)),
         E::List(xs) => Some(Num(xs.len() as i128)),
         _ => path(e).map(Len),
+    }
+}
+
+fn visit_expr(e: &Expr, visit: &mut impl FnMut(&Expr)) {
+    visit(e);
+    match &e.kind {
+        E::Field(a, _) | E::Unary(_, a) | E::Move(a) | E::Borrow(a) => visit_expr(a, visit),
+        E::Index(a, b) | E::Binary(_, a, b) => {
+            visit_expr(a, visit);
+            visit_expr(b, visit);
+        }
+        E::Call(_, args, _) => args.iter().for_each(|arg| visit_expr(&arg.value, visit)),
+        E::List(items) => items.iter().for_each(|item| visit_expr(item, visit)),
+        E::New(_, fields) => fields
+            .iter()
+            .for_each(|(_, value)| visit_expr(value, visit)),
+        _ => {}
+    }
+}
+
+// A call can change a borrowed place even in a condition, an index or a
+// nested argument. Its projections may themselves contain calls.
+fn borrows(e: &Expr, visit: &mut impl FnMut(&Expr)) {
+    visit_expr(e, &mut |expr| {
+        if let E::Borrow(place) = &expr.kind {
+            visit(place);
+        }
+    });
+}
+
+// An argument passed by value is a snapshot. It cannot be substituted
+// for a current local if another argument lends that local to the callee.
+pub fn snapshot(e: &Expr, args: &[Arg]) -> bool {
+    if matches!(e.kind, E::Borrow(_)) {
+        return false;
+    }
+    let mut changed = false;
+    visit_expr(e, &mut |expr| {
+        if let E::Var(name) = &expr.kind {
+            changed |= args
+                .iter()
+                .any(|a| matches!(&a.value.kind, E::Borrow(place) if root(place)==Some(name)));
+        }
+    });
+    changed
+}
+
+pub fn has_borrow(e: &Expr) -> bool {
+    let mut found = false;
+    borrows(e, &mut |_| found = true);
+    found
+}
+
+pub fn writes(block: &Block, visit: &mut impl FnMut(&Expr)) {
+    for stmt in block {
+        match &stmt.kind {
+            S::Push(place, e) | S::Assign(place, e) => {
+                borrows(place, visit);
+                borrows(e, visit);
+                visit(place);
+            }
+            S::Bind(_, _, _, e) | S::Call(e) | S::Return(Some(e)) | S::Throw(e) => {
+                borrows(e, visit)
+            }
+            S::Try(body, catches) => {
+                writes(body, visit);
+                for c in catches {
+                    writes(&c.body, visit);
+                }
+            }
+            S::If(cond, yes, no) => {
+                borrows(cond, visit);
+                writes(yes, visit);
+                writes(no, visit);
+            }
+            S::While(cond, body) => {
+                borrows(cond, visit);
+                writes(body, visit);
+            }
+            S::For(_, _, start, end, body) => {
+                borrows(start, visit);
+                if let Some(end) = end {
+                    borrows(end, visit);
+                }
+                writes(body, visit);
+            }
+            S::Return(None) | S::Break | S::Continue => {}
+        }
     }
 }
 
@@ -177,25 +266,11 @@ impl Facts {
     }
 
     pub fn forget_writes(&mut self, block: &Block) {
-        for s in block {
-            match &s.kind {
-                S::Push(e, _) | S::Assign(e, _) => {
-                    self.write(e);
-                }
-                S::Try(body, catches) => {
-                    self.forget_writes(body);
-                    for c in catches {
-                        self.forget_writes(&c.body);
-                    }
-                }
-                S::If(_, yes, no) => {
-                    self.forget_writes(yes);
-                    self.forget_writes(no);
-                }
-                S::While(_, b) | S::For(_, _, _, _, b) => self.forget_writes(b),
-                _ => {}
-            }
-        }
+        writes(block, &mut |place| self.write(place));
+    }
+
+    pub fn forget_borrows(&mut self, e: &Expr) {
+        borrows(e, &mut |place| self.write(place));
     }
 
     pub fn add(&mut self, a: Key, op: &str, b: Key) {
@@ -279,7 +354,7 @@ impl Facts {
         if let E::Call(n, args, CallMode::PLAIN) = &value.kind {
             if n == "find_byte" {
                 self.add(Path(name.into()), ">=", Num(-1));
-                if let Some(len) = length(&args[0].value) {
+                if let Some(len) = length(&args[0].value).filter(|_| !has_borrow(value)) {
                     self.add(Path(name.into()), "<", len);
                 }
             }
@@ -407,6 +482,7 @@ impl Facts {
             E::Unary(op, a) if op == "!" => self.assume(a, !value),
             E::Binary(op, a, b) if (op == "&&" && value) || (op == "||" && !value) => {
                 self.assume(a, value);
+                self.forget_borrows(b);
                 self.assume(b, value);
             }
             E::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") => {
@@ -433,8 +509,7 @@ pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
     match &mut out.kind {
         E::Var(name) => {
             if let Some(v) = values.get(name) {
-                // Contracts reason about the value before the transfer.
-                if let E::Move(place) = &v.kind {
+                if let E::Move(place) | E::Borrow(place) = &v.kind {
                     return Ok(*place.clone());
                 }
                 return Ok((*v).clone());

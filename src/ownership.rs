@@ -76,7 +76,7 @@ fn merge(a: &[Slot], b: &[Slot], pos: &Pos) -> Result<()> {
 impl Flow<'_> {
     fn bind(&mut self, pos: &Pos, name: &str, ty: &Type) {
         let owned = self.types.resource(ty);
-        if owned || matches!(ty, Type::Borrow(_)) {
+        if owned || matches!(ty, Type::Borrow(_)) || self.types.aggregate(ty) {
             self.slots.push(Slot {
                 name: name.into(),
                 origin: pos.clone(),
@@ -129,6 +129,11 @@ impl Flow<'_> {
                 }
             }
             E::Move(place) | E::Borrow(place) => {
+                // A projected loan reserves the root binding. Its indices run
+                // before the loan starts and can have effects of their own.
+                if !matches!(place.kind, E::Var(_)) {
+                    self.expr(place)?;
+                }
                 let name = root(place).unwrap();
                 let s = self.slots.iter_mut().find(|s| s.name == name).unwrap();
                 s.available(&e.pos)?;
