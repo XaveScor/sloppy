@@ -1,23 +1,71 @@
 //! Resolve file-local names before type checking. Only direct imports are visible.
 use crate::ast::*;
+use crate::integer::IntKind;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+type Constants = BTreeMap<String, (IntKind, i128)>;
+
+fn standard_root() -> Option<PathBuf> {
+    std::env::var_os("SLOPPY_STD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("std"))
+        .canonicalize()
+        .ok()
+}
+
+// Tests run in the source module and therefore get access to its private
+// functions. A symlink must not grant this access to an unrelated suite.
+pub fn check_suite(source: &Path, suite: &Path) -> Result<()> {
+    let Some(base) = standard_root() else {
+        return Ok(());
+    };
+    if source
+        .canonicalize()
+        .is_ok_and(|path| path.starts_with(&base))
+    {
+        let test = suite
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", suite.display()))?;
+        if !test.starts_with(base) {
+            return Err(Pos {
+                file: suite.to_string_lossy().as_ref().into(),
+                line: 1,
+                column: 1,
+            }
+            .issue(
+                "E0801",
+                "standard library tests must be inside the trusted directory",
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct Loader {
-    active: BTreeSet<String>,
+    active: BTreeSet<PathBuf>,
+    base: PathBuf,
+    standard: Option<PathBuf>,
+    constants: Constants,
+    effects: BTreeMap<String, BTreeSet<String>>,
     exports: BTreeMap<String, BTreeSet<String>>,
     program: Program,
 }
 
 pub fn resolve(root: Program, path: &Path) -> Result<Program> {
-    let mut loader = Loader::default();
-    loader.load(root, path, true)?;
+    let mut loader = Loader {
+        base: path.parent().unwrap_or(Path::new(".")).into(),
+        standard: standard_root(),
+        ..Loader::default()
+    };
+    loader.load(root, path, None)?;
     Ok(loader.program)
 }
 
 impl Loader {
-    fn load(&mut self, mut unit: Program, path: &Path, root: bool) -> Result<()> {
+    fn load(&mut self, mut unit: Program, path: &Path, id: Option<&str>) -> Result<()> {
         let module = unit
             .module
             .as_ref()
@@ -28,18 +76,64 @@ impl Loader {
                 return Err(pos.issue("E0601", format!("module name '{name}' must match its file")));
             }
         }
-        self.active.insert(module.clone());
+        let root = id.is_none();
+        let module = id.unwrap_or(&module).to_string();
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let trusted = self
+            .standard
+            .as_ref()
+            .is_some_and(|base| canonical.starts_with(base));
+        if id.is_some() && module.starts_with("std.") != trusted {
+            return Err(unit
+                .module
+                .as_ref()
+                .unwrap()
+                .0
+                .issue("E0601", "module outside its import root"));
+        }
+        if let Some(f) = unit.functions.iter().find(|f| f.external) {
+            if let Some(adapter) =
+                crate::ffi::adapter(&f.pos, &canonical, self.standard.as_deref())?
+            {
+                self.program.adapters.push(adapter);
+            }
+        }
+        self.active.insert(canonical.clone());
         let mut imports = BTreeMap::new();
         for (pos, name) in &unit.imports {
-            if imports.insert(name.clone(), pos.clone()).is_some() {
-                return Err(pos.issue("E0601", format!("duplicate import '{name}'")));
+            let alias = name.rsplit('.').next().unwrap().to_string();
+            if imports
+                .insert(alias.clone(), (pos.clone(), name.clone()))
+                .is_some()
+            {
+                return Err(pos.issue("E0601", format!("duplicate import '{alias}'")));
             }
-            if self.active.contains(name) {
-                return Err(pos.issue("E0601", format!("cyclic import of '{name}'")));
+            if trusted && !name.starts_with("std.") {
+                return Err(pos.issue("E0601", "standard modules may only import std modules"));
             }
             if !self.exports.contains_key(name) {
-                let src = path.with_file_name(format!("{name}.sloppy"));
-                let text = std::fs::read_to_string(&src)
+                let (base, rel) = if let Some(rel) = name.strip_prefix("std.") {
+                    (
+                        self.standard.as_ref().ok_or_else(|| {
+                            pos.issue("E0601", "cannot locate std, set SLOPPY_STD")
+                        })?,
+                        rel,
+                    )
+                } else {
+                    (&self.base, name.as_str())
+                };
+                let src = base
+                    .join(rel.split('.').collect::<PathBuf>())
+                    .with_extension("sloppy");
+                let resolved = fs::canonicalize(&src)
+                    .map_err(|e| pos.issue("E0601", format!("cannot import '{name}': {e}")))?;
+                if self.active.contains(&resolved) {
+                    return Err(pos.issue("E0601", format!("cyclic import of '{name}'")));
+                }
+                if name.starts_with("std.") && !resolved.starts_with(base) {
+                    return Err(pos.issue("E0601", "module outside the standard library"));
+                }
+                let text = fs::read_to_string(&resolved)
                     .map_err(|e| pos.issue("E0601", format!("cannot import '{name}': {e}")))?;
                 let mut dep = Program::default();
                 crate::parser::parse(&mut dep, &src.to_string_lossy(), &text, false)?;
@@ -49,7 +143,7 @@ impl Loader {
                         format!("expected module {name} in {}", src.display()),
                     ));
                 }
-                self.load(dep, &src, false)?;
+                self.load(dep, &src, Some(name))?;
             }
         }
         let mut locals = BTreeSet::new();
@@ -58,6 +152,7 @@ impl Loader {
             .records
             .iter()
             .map(|r| (&r.pos, &r.name, r.public))
+            .chain(unit.constants.iter().map(|c| (&c.pos, &c.name, c.public)))
             .chain(unit.nominal.iter().map(|n| (&n.pos, &n.name, n.public)))
             .chain(unit.functions.iter().map(|f| (&f.pos, &f.name, f.public)))
         {
@@ -74,16 +169,60 @@ impl Loader {
                 public.insert(name.clone());
             }
         }
+        let prefix = if root {
+            String::new()
+        } else {
+            format!("{module}.")
+        };
+        for c in &mut unit.constants {
+            c.name.insert_str(0, &prefix);
+            self.constants.insert(c.name.clone(), (c.kind, c.value));
+        }
+        let declared: BTreeMap<_, _> = unit
+            .effects
+            .iter()
+            .map(|(_, n, public)| (n.as_str(), *public))
+            .collect();
+        let mut used = BTreeSet::new();
+        for f in &unit.functions {
+            for (pos, effect) in &f.effects {
+                if matches!(effect.as_str(), "io" | "args" | "panic") {
+                    continue;
+                }
+                if let Some(&public) = declared.get(effect.as_str()) {
+                    if f.public && !public {
+                        return Err(pos.issue(
+                            "E0601",
+                            format!("private effect '{effect}' exposed in public interface"),
+                        ));
+                    }
+                    continue;
+                }
+                if let Some((alias, _)) = imports
+                    .iter()
+                    .find(|(_, (_, id))| self.effects[id].contains(effect))
+                {
+                    used.insert(alias.clone());
+                } else {
+                    return Err(pos.issue("E0202", format!("unknown effect '{effect}'")));
+                }
+            }
+        }
+        self.effects.insert(
+            module.clone(),
+            unit.effects
+                .iter()
+                .filter(|e| e.2)
+                .map(|e| e.1.clone())
+                .collect(),
+        );
         let mut scope = Scope {
-            prefix: if root {
-                String::new()
-            } else {
-                format!("{module}.")
-            },
+            constants: &self.constants,
+            prefix,
             locals,
             public: &public,
             imports,
-            used: BTreeSet::new(),
+            used,
             exports: &self.exports,
         };
         for n in &mut unit.nominal {
@@ -92,12 +231,16 @@ impl Loader {
         }
         for r in &mut unit.records {
             for field in &mut r.fields {
-                scope.ty(&field.pos, &mut field.ty, r.public)?;
+                scope.ty(&field.pos, &mut field.ty, r.public && !field.private)?;
+            }
+            if let Some(cleanup) = &mut r.cleanup {
+                cleanup.insert_str(0, &scope.prefix);
             }
             r.name.insert_str(0, &scope.prefix);
         }
         for f in &mut unit.functions {
             for p in &mut f.params {
+                scope.binding(&p.pos, &p.name)?;
                 scope.ty(&p.pos, &mut p.ty, f.public)?;
             }
             scope.ty(&f.pos, &mut f.result, f.public)?;
@@ -107,17 +250,19 @@ impl Loader {
             scope.block(&mut f.body)?;
             f.name.insert_str(0, &scope.prefix);
         }
-        for (name, pos) in scope.imports {
+        for (name, (pos, _)) in scope.imports {
             if !scope.used.contains(&name) {
                 return Err(pos.issue("E0601", format!("unused import '{name}'")));
             }
         }
-        self.active.remove(&module);
+        self.active.remove(&canonical);
         self.exports.insert(module, public);
         if root {
             self.program.module = unit.module;
             self.program.imports = unit.imports;
         }
+        self.program.constants.extend(unit.constants);
+        self.program.effects.extend(unit.effects);
         self.program.records.extend(unit.records);
         self.program.nominal.extend(unit.nominal);
         self.program.functions.extend(unit.functions);
@@ -129,21 +274,37 @@ struct Scope<'a> {
     prefix: String,
     locals: BTreeSet<String>,
     public: &'a BTreeSet<String>,
-    imports: BTreeMap<String, Pos>,
+    imports: BTreeMap<String, (Pos, String)>,
+    constants: &'a Constants,
     used: BTreeSet<String>,
     exports: &'a BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Scope<'_> {
+    fn binding(&self, pos: &Pos, name: &str) -> Result<()> {
+        if self
+            .constants
+            .contains_key(&format!("{}{name}", self.prefix))
+            || self.imports.contains_key(name)
+        {
+            return Err(pos.issue(
+                "E0601",
+                format!("binding shadows an import or constant '{name}'"),
+            ));
+        }
+        Ok(())
+    }
     fn name(&mut self, pos: &Pos, name: &mut String, public: bool) -> Result<()> {
         if let Some((module, member)) = name.split_once('.') {
             if !self.imports.contains_key(module) {
                 return Err(pos.issue("E0601", format!("unknown module '{module}'")));
             }
-            if !self.exports[module].contains(member) {
+            let id = &self.imports[module].1;
+            if !self.exports[id].contains(member) {
                 return Err(pos.issue("E0601", format!("private or unknown declaration '{name}'")));
             }
             self.used.insert(module.to_string());
+            *name = format!("{id}.{member}");
         } else if self.locals.contains(name) {
             if public && !self.public.contains(name) {
                 return Err(pos.issue(
@@ -167,6 +328,26 @@ impl Scope<'_> {
     }
     fn expr(&mut self, e: &mut Expr) -> Result<()> {
         use Expression::*;
+        // Resolve references to typed constants so contracts and range analysis
+        // see both the exact integer and its declared width.
+        let constant = match &e.kind {
+            Var(name) => self.constants.get(&format!("{}{name}", self.prefix)),
+            Field(base, field) if matches!(&base.kind, Var(m) if self.imports.contains_key(m)) => {
+                let Var(m) = &base.kind else { unreachable!() };
+                let mut name = format!("{m}.{field}");
+                self.name(&e.pos, &mut name, false)?;
+                Some(
+                    self.constants
+                        .get(&name)
+                        .ok_or_else(|| e.pos.error("expected a constant"))?,
+                )
+            }
+            _ => None,
+        };
+        if let Some(&(kind, value)) = constant {
+            e.kind = Constant(kind, value);
+            return Ok(());
+        }
         match &mut e.kind {
             Call(n, args) => {
                 self.name(&e.pos, n, false)?;
@@ -198,7 +379,8 @@ impl Scope<'_> {
         use Statement::*;
         for s in b {
             match &mut s.kind {
-                Bind(_, _, ty, e) => {
+                Bind(_, name, ty, e) => {
+                    self.binding(&s.pos, name)?;
                     self.ty(&s.pos, ty, false)?;
                     self.expr(e)?;
                 }
@@ -216,7 +398,11 @@ impl Scope<'_> {
                     self.expr(e)?;
                     self.block(body)?;
                 }
-                For(_, _, e, end, body) => {
+                For(i, name, e, end, body) => {
+                    self.binding(&s.pos, name)?;
+                    if let Some(i) = i {
+                        self.binding(&s.pos, i)?;
+                    }
                     self.expr(e)?;
                     if let Some(end) = end {
                         self.expr(end)?;

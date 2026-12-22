@@ -114,10 +114,21 @@ impl Lexer<'_> {
                     }
                 } else if matches!(
                     start.get(..2),
-                    Some(b".." | b"->" | b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||")
+                    Some(
+                        b".."
+                            | b"->"
+                            | b"=="
+                            | b"!="
+                            | b"<="
+                            | b">="
+                            | b"&&"
+                            | b"||"
+                            | b"<<"
+                            | b">>"
+                    )
                 ) {
                     self.take();
-                } else if !b"+-*/%=!<>{}()[];,:.".contains(&b) {
+                } else if !b"+-*/%&|^~=!<>{}()[];,:.".contains(&b) {
                     return Err(pos.issue("E0001", "unexpected character"));
                 }
                 let word = std::str::from_utf8(&start[..start.len() - self.rest.len()]).unwrap();

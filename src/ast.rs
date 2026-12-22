@@ -36,7 +36,7 @@ pub enum Type {
     Bool,
     Str,
     Void,
-    File,
+    Buffer,
     // An exclusive loan, only valid in a parameter position.
     Borrow(Box<Type>),
     List(Box<Type>),
@@ -57,7 +57,7 @@ impl fmt::Display for Type {
             Self::Bool => write!(f, "bool"),
             Self::Str => write!(f, "str"),
             Self::Void => write!(f, "void"),
-            Self::File => write!(f, "File"),
+            Self::Buffer => write!(f, "Buffer"),
             Self::Borrow(t) => write!(f, "borrow {t}"),
             Self::List(t) => write!(f, "[{t}]"),
             Self::Record(name) => write!(f, "{name}"),
@@ -69,9 +69,20 @@ impl fmt::Display for Type {
 pub struct Program {
     pub module: Option<(Pos, String)>,
     pub imports: Vec<(Pos, String)>,
+    pub constants: Vec<Constant>,
+    pub effects: Vec<(Pos, String, bool)>,
+    pub adapters: Vec<std::path::PathBuf>,
     pub nominal: Vec<Nominal>,
     pub records: Vec<Record>,
     pub functions: Vec<Function>,
+}
+
+pub struct Constant {
+    pub pos: Pos,
+    pub public: bool,
+    pub name: String,
+    pub kind: IntKind,
+    pub value: i128,
 }
 
 pub struct Nominal {
@@ -82,6 +93,8 @@ pub struct Nominal {
 }
 
 pub struct Record {
+    pub resource: bool,
+    pub cleanup: Option<String>,
     pub public: bool,
     // For results: the fields before this offset belong to success, the rest to failure.
     pub split: Option<usize>,
@@ -90,13 +103,16 @@ pub struct Record {
     pub fields: Vec<Binding>,
 }
 
+#[derive(Clone)]
 pub struct Binding {
+    pub private: bool,
     pub pos: Pos,
     pub name: String,
     pub ty: Type,
 }
 
 pub struct Function {
+    pub external: bool,
     pub public: bool,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
@@ -144,6 +160,7 @@ pub struct Expr {
 #[derive(Clone)]
 pub enum Expression {
     Int(i128),
+    Constant(IntKind, i128),
     Bool(bool),
     Str(Vec<u8>),
     Bytes(Vec<u8>),

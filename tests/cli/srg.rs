@@ -141,12 +141,12 @@ fn batch_reader_leaves_later_blocks_unread() {
         "srg.test.sloppy",
         r#"
 test cursor effects(fs, panic) {
-    let r: OpenFile = open_read("input");
+    let r: fs.OpenFile = fs.open_read("input");
     assert(r.ok);
-    let f: File = move r.file;
+    let f: fs.File = move r.file;
     let first: Batch = read_batch(file: borrow f, tail: "", skip_binary: true);
     assert(first.ok && len(first.data) == 65532 && first.tail == "need");
-    let next: ReadChunk = read_chunk(borrow f, 2);
+    let next: fs.ReadChunk = fs.read_chunk(file: borrow f, limit: 2);
     assert(next.ok && next.data == "le");
     let second: Batch = read_batch(file: borrow f, tail: first.tail + next.data, skip_binary: true);
     assert(second.ok && second.data == "needle\nnext\n" && second.tail == "last");
@@ -154,7 +154,7 @@ test cursor effects(fs, panic) {
     assert(final.ok && final.data == "last" && final.tail == "");
     let end: Batch = read_batch(file: borrow f, tail: final.tail, skip_binary: true);
     assert(end.ok && !end.binary && end.data == "");
-    close(move f);
+    fs.close(move f);
 }"#,
     );
     let out = p.cmd(&["test", "srg.sloppy"]);

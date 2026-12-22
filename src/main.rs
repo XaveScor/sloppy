@@ -2,6 +2,7 @@ mod ast;
 mod check;
 mod diagnostic;
 mod facts;
+mod ffi;
 mod format;
 mod inspect;
 mod integer;
@@ -81,6 +82,7 @@ fn program(path: &Path, tests: bool) -> Result<Program> {
         check::compile(&modules::resolve(program, &src)?, false)?;
         program = Program::default();
         parser::parse(&mut program, &src.to_string_lossy(), &source, false)?;
+        modules::check_suite(&src, &suite)?;
         load(&mut program, &suite, true)?;
         if !program.functions.iter().any(|f| f.test) {
             return Err(format!("{}: no test declarations", suite.display()).into());
@@ -89,14 +91,39 @@ fn program(path: &Path, tests: bool) -> Result<Program> {
     modules::resolve(program, &src)
 }
 
-fn translate(path: &Path, tests: bool, binary: bool) -> Result<String> {
-    check::compile(&program(path, tests)?, binary)
+struct Translation {
+    code: String,
+    adapters: Vec<PathBuf>,
 }
 
-fn native(code: &str, tests: bool, output: &Path, scratch: &Scratch) -> Result<()> {
+fn translate(path: &Path, tests: bool, binary: bool) -> Result<Translation> {
+    let program = program(path, tests)?;
+    Ok(Translation {
+        code: check::compile(&program, binary)?,
+        adapters: program.adapters,
+    })
+}
+
+fn native(unit: &Translation, tests: bool, output: &Path, scratch: &Scratch) -> Result<()> {
     let input = scratch.0.join("program.rs");
-    fs::write(&input, code).map_err(|e| e.to_string())?;
+    fs::write(&input, &unit.code).map_err(|e| e.to_string())?;
     let mut rustc = Command::new("rustc");
+    for (i, source) in unit.adapters.iter().enumerate() {
+        let object = scratch.0.join(format!("adapter{i}.o"));
+        let status = Command::new("cc")
+            .args(["-std=c11", "-O2", "-c"])
+            .arg(source)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .map_err(|e| format!("cannot start cc: {e}"))?;
+        if !status.success() {
+            return Err(format!("cannot compile adapter {}", source.display()).into());
+        }
+        rustc
+            .arg("-C")
+            .arg(format!("link-arg={}", object.display()));
+    }
     rustc.args([
         "--edition=2021",
         "-C",
@@ -290,6 +317,7 @@ mod tests {
     #[test]
     fn examples_with_adjacent_suites() {
         assert_eq!(test(Path::new("examples")).unwrap(), 0);
+        assert_eq!(test(Path::new("std")).unwrap(), 0);
         assert!(source_pair(Path::new("unit.txt")).is_err());
         let (source, suite) = source_pair(Path::new("a/b.test.sloppy")).unwrap();
         assert_eq!(source, Path::new("a/b.sloppy"));
@@ -306,9 +334,10 @@ mod tests {
             &mut program,
             "unwind.sloppy",
             r#"
-fn crash(f: File) -> void effects(panic) { panic("stop"); }
+import std.fs;
+fn crash(f: fs.File) -> void effects(panic) { panic("stop"); }
 fn run(path: bytes, early: bool) -> void effects(fs, panic) {
-    let r: OpenFile = open_read(path);
+    let r: fs.OpenFile = fs.open_read(path);
     if early { panic("stop"); }
     if !r.ok { return; }
     crash(move r.file);
@@ -318,13 +347,14 @@ fn run(path: bytes, early: bool) -> void effects(fs, panic) {
         )
         .unwrap();
         // Keep the process alive to distinguish unwinding from OS cleanup.
+        let program = modules::resolve(program, Path::new("unwind.sloppy")).unwrap();
         let mut code = check::compile(&program, false).unwrap();
         code.push_str(
             r#"
 fn main() {
     use std::os::fd::AsRawFd;
     let path = std::env::current_exe().unwrap();
-    let free = || fs::File::open(&path).unwrap().as_raw_fd();
+    let free = || std::fs::File::open(&path).unwrap().as_raw_fd();
     let first = free();
     for early in [true, false] {
         let err = std::panic::catch_unwind(|| f_run(from_os(path.clone().into_os_string()), early));
@@ -334,7 +364,16 @@ fn main() {
 }
 "#,
         );
-        native(&code, false, &binary, &scratch).unwrap();
+        native(
+            &Translation {
+                code,
+                adapters: program.adapters,
+            },
+            false,
+            &binary,
+            &scratch,
+        )
+        .unwrap();
         let out = Command::new(binary).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     }
@@ -358,7 +397,10 @@ fn main() {
         )
         .unwrap();
         native(
-            &check::compile(&program, true).unwrap(),
+            &Translation {
+                code: check::compile(&program, true).unwrap(),
+                adapters: vec![],
+            },
             false,
             &binary,
             &scratch,

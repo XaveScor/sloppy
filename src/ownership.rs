@@ -8,7 +8,7 @@ use Expression as E;
 use Statement as S;
 
 // Joins retain the stronger obligation. A known failure still needs
-// examination, even though it has no open file.
+// examination, even though it has no owned resource.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Duty {
     None,
@@ -20,7 +20,7 @@ enum Duty {
 struct Slot {
     name: String,
     origin: Pos,
-    // A result only owns a file on success. Its failure branch can still
+    // A result only owns a resource on success. Its failure branch can still
     // be read or forwarded until a move consumes the entire binding.
     conditional: bool,
     duty: Duty,
@@ -170,7 +170,7 @@ impl Flow<'_> {
                 }
             }
             E::Move(place) | E::Borrow(place) => {
-                // The type checker permits only a binding or its File field.
+                // The type checker permits only a binding or its resource field.
                 let name = root(place).unwrap();
                 let s = self.slots.iter_mut().find(|s| s.name == name).unwrap();
                 s.available(&e.pos)?;
@@ -219,7 +219,7 @@ impl Flow<'_> {
                     self.expr(value)?;
                 }
             }
-            E::Int(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) | E::Byte(_) => {}
+            E::Int(_) | E::Constant(..) | E::Bool(_) | E::Str(_) | E::Bytes(_) | E::Byte(_) => {}
         }
         Ok(())
     }
@@ -252,7 +252,7 @@ impl Flow<'_> {
                 S::Call(e) => {
                     self.expr(e)?;
                     if matches!(&e.kind, E::Call(name, _) if name == "panic") {
-                        // Rust unwinding drops all still-owned files.
+                        // Rust unwinding drops all still-owned resources.
                         return Ok(false);
                     }
                 }

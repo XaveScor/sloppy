@@ -88,15 +88,15 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
         ),
         "E0703" => (
             "Linear values cannot be copied and ordinary values cannot be moved.",
-            &["Use move on a linear binding or its File field, or borrow a File for one call."],
+            &["Use move on a linear binding or its resource field, or borrow a resource for one call."],
         ),
         "E0704" => (
-            "A File loan must be exclusive and end with the call.",
-            &["Pass borrow file to a borrow File parameter. Do not move or store a loan."],
+            "A resource loan must be exclusive and end with the call.",
+            &["Pass an explicit borrow to a borrowing parameter. Do not move or store a loan."],
         ),
         "E0705" => (
             "This storage location cannot own a linear value.",
-            &["Use let or a single File field in the success branch of a result."],
+            &["Use let or a single resource field in the success branch of a result."],
         ),
         "E0706" => (
             "Continuing branches disagree about resource ownership.",
@@ -105,6 +105,10 @@ pub fn explain(code: &str) -> Option<(&'static str, &'static [&'static str])> {
         "E0707" => (
             "A loop edge changes ownership of an outer resource.",
             &["Borrow the outer resource or acquire a separate resource inside the loop."],
+        ),
+        "E0801" => (
+            "External functions require a trusted system module and a supported C ABI.",
+            &["Declare a private external function with explicit effects in the configured standard library."],
         ),
         _ => return None,
     })

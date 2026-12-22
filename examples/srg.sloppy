@@ -1,6 +1,7 @@
 // srg PATTERN [PATH ...] — recursive, line-oriented byte search.
 module srg;
 import regex;
+import std.fs;
 
 struct Options {
     pattern: bytes,
@@ -144,8 +145,8 @@ fn failure(path: bytes, message: bytes) -> Outcome effects(io, panic) {
     return outcome(matched: false, failed: true);
 }
 
-fn read_block(file: borrow File) -> ReadChunk effects(fs) {
-    return read_chunk(borrow file, 65536);
+fn read_block(file: borrow fs.File) -> fs.ReadChunk effects(fs) {
+    return fs.read_chunk(file: borrow file, limit: 65536);
 }
 
 // A batch ends on LF, except for the final unterminated line. Empty data
@@ -184,14 +185,14 @@ fn complete_prefix(data: bytes) -> int64 effects(panic) {
     return end;
 }
 
-fn read_batch(file: borrow File, tail: bytes, skip_binary: bool) -> Batch effects(fs, panic) {
+fn read_batch(file: borrow fs.File, tail: bytes, skip_binary: bool) -> Batch effects(fs, panic) {
     var parts: [bytes] = [];
     if len(tail) > 0 {
         push(parts, tail);
     }
     var rest: bytes = "";
     while true {
-        let chunk: ReadChunk = read_block(borrow file);
+        let chunk: fs.ReadChunk = read_block(borrow file);
         if !chunk.ok {
             return new Batch.failure { error: chunk.error };
         }
@@ -300,7 +301,7 @@ fn scan_buffer(job: Search, data: bytes) -> Outcome effects(io, panic) {
 }
 
 fn scan_stdin(opts: Options, re: regex.Regex, multiple: bool) -> Outcome effects(io, panic) {
-    let input: Read = stdin();
+    let input: Input = stdin();
     if !input.ok {
         return failure(path: "<stdin>", message: bytes(input.error));
     }
@@ -324,11 +325,11 @@ result Probe {
     }
 }
 
-fn probe(file: borrow File) -> Probe effects(fs) {
+fn probe(file: borrow fs.File) -> Probe effects(fs) {
     var first: bytes = "";
     var more: bool = false;
     while true {
-        let chunk: ReadChunk = read_block(borrow file);
+        let chunk: fs.ReadChunk = read_block(borrow file);
         if !chunk.ok {
             return new Probe.failure { error: chunk.error };
         }
@@ -347,7 +348,7 @@ fn probe(file: borrow File) -> Probe effects(fs) {
     return new Probe.success { first: first, more: more, binary: false };
 }
 
-fn scan_chunks(job: Search, file: borrow File) -> Outcome effects(fs, io, panic) {
+fn scan_chunks(job: Search, file: borrow fs.File) -> Outcome effects(fs, io, panic) {
     var tail: bytes = "";
     var progress: Progress = new Progress { count: 0, number: 1 };
     while true {
@@ -382,12 +383,12 @@ fn scan_chunks(job: Search, file: borrow File) -> Outcome effects(fs, io, panic)
 fn scan_file(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Outcome effects(fs, io, panic) {
     let job: Search = search(opts: opts, re: re, path: path, multiple: multiple);
     if !opts.text_mode && !opts.count && !opts.files {
-        let input: OpenFile = open_read(path);
+        let input: fs.OpenFile = fs.open_read(path);
         if !input.ok {
             return failure(path: path, message: bytes(input.error));
         }
         let checked: Probe = probe(borrow input.file);
-        close(move input.file);
+        fs.close(move input.file);
         if !checked.ok {
             return failure(path: path, message: bytes(checked.error));
         }
@@ -398,12 +399,12 @@ fn scan_file(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Out
             return scan_buffer(job: job, data: checked.first);
         }
     }
-    let opened: OpenFile = open_read(path);
+    let opened: fs.OpenFile = fs.open_read(path);
     if !opened.ok {
         return failure(path: path, message: bytes(opened.error));
     }
     let found: Outcome = scan_chunks(job: job, file: borrow opened.file);
-    close(move opened.file);
+    fs.close(move opened.file);
     return found;
 }
 
@@ -521,7 +522,7 @@ result LoadedRules {
     }
 }
 
-fn read_rules(file: borrow File, parent: [Rule], offset: int64) -> LoadedRules effects(fs, panic) {
+fn read_rules(file: borrow fs.File, parent: [Rule], offset: int64) -> LoadedRules effects(fs, panic) {
     var rules: [Rule] = parent;
     var tail: bytes = "";
     while true {
@@ -570,7 +571,7 @@ fn walk(
     if root == "" {
         root = ".";
     }
-    let meta: Info = info(root);
+    let meta: fs.Info = fs.info(root);
     if !meta.ok {
         return failure(path: root, message: bytes(meta.error));
     }
@@ -580,7 +581,7 @@ fn walk(
     if !meta.dir {
         return outcome(matched: false, failed: false);
     }
-    let dir: Directory = list_dir(root);
+    let dir: fs.Directory = fs.list_dir(root);
     if !dir.ok {
         return failure(path: root, message: bytes(dir.error));
     }
@@ -594,15 +595,15 @@ fn walk(
         let ignore_files: [bytes] = [".gitignore", ".ignore", ".rgignore"];
         for config in ignore_files {
             let file: bytes = prefix + config;
-            let stat: Info = info(file);
+            let stat: fs.Info = fs.info(file);
             if stat.ok && stat.file {
-                let input: OpenFile = open_read(file);
+                let input: fs.OpenFile = fs.open_read(file);
                 if !input.ok {
                     result = combine(a: result, b: failure(path: file, message: bytes(input.error)));
                     continue;
                 }
                 let loaded: LoadedRules = read_rules(file: borrow input.file, parent: rules, offset: int64(len(prefix)));
-                close(move input.file);
+                fs.close(move input.file);
                 if loaded.ok {
                     rules = loaded.rules;
                 } else {
@@ -618,7 +619,7 @@ fn walk(
             continue;
         }
         let child: bytes = prefix + name;
-        let entry: Info = info(child);
+        let entry: fs.Info = fs.info(child);
         if !entry.ok {
             result = combine(a: result, b: failure(path: child, message: bytes(entry.error)));
             continue;

@@ -1,7 +1,6 @@
 // Embedded into the translation unit. No separate runtime or Cargo build is needed.
 use std::io::{self, Read, Write};
 use std::rc::Rc;
-use std::{fs, path::Path};
 
 fn install_panic_reporter() {
     std::panic::set_hook(Box::new(|info| {
@@ -78,17 +77,6 @@ impl Str {
     fn len(&self) -> usize {
         self.end - self.start
     }
-
-    #[cfg(unix)]
-    fn path(&self) -> std::borrow::Cow<'_, Path> {
-        use std::os::unix::ffi::OsStrExt;
-        Path::new(std::ffi::OsStr::from_bytes(self.bytes())).into()
-    }
-
-    #[cfg(not(unix))]
-    fn path(&self) -> std::borrow::Cow<'_, Path> {
-        std::path::PathBuf::from(String::from_utf8_lossy(self.bytes()).as_ref()).into()
-    }
 }
 
 impl PartialEq for Str {
@@ -157,14 +145,14 @@ fn f_eprint(s: Str, site: &str) {
         .unwrap_or_else(|e| panic!("{site}: stderr: {e}"));
 }
 
-fn read_result(result: io::Result<Vec<u8>>) -> s_Read {
+fn read_result(result: io::Result<Vec<u8>>) -> s_Input {
     match result {
-        Ok(bytes) => s_Read {
+        Ok(bytes) => s_Input {
             m_ok: true,
             m_data: Some(Str::owned(bytes)),
             m_error: None,
         },
-        Err(e) => s_Read {
+        Err(e) => s_Input {
             m_ok: false,
             m_data: None,
             m_error: Some(Str::owned(e.to_string().into_bytes())),
@@ -172,57 +160,39 @@ fn read_result(result: io::Result<Vec<u8>>) -> s_Read {
     }
 }
 
-fn f_read(path: Str) -> s_Read {
-    read_result(fs::read(path.path()))
+struct Buffer(Vec<u8>);
+
+fn f_buffer(length: i64) -> Buffer {
+    Buffer(vec![0; usize::try_from(length).expect("buffer too large")])
 }
 
-fn f_open_read(path: Str) -> s_OpenFile {
-    match fs::File::open(path.path()) {
-        Ok(file) => s_OpenFile {
+fn f_buffer_len(buffer: &mut Buffer) -> i64 {
+    buffer.0.len() as i64
+}
+
+fn f_buffer_prefix(buffer: &mut Buffer, length: i64) -> s_BufferPart {
+    match usize::try_from(length).ok().and_then(|n| buffer.0.get(..n)) {
+        Some(data) => s_BufferPart {
             m_ok: true,
-            m_file: Some(file),
-            ..Default::default()
+            m_data: Some(Str::owned(data.to_vec())),
+            m_error: None,
         },
-        Err(e) => s_OpenFile {
-            m_error: Some(Str::owned(e.to_string().into_bytes())),
-            ..Default::default()
-        },
-    }
-}
-
-fn f_read_all(file: &mut fs::File) -> s_Read {
-    let mut data = Vec::new();
-    read_result(file.read_to_end(&mut data).map(|_| data))
-}
-
-fn f_read_chunk(file: &mut fs::File, limit: i64) -> s_ReadChunk {
-    if limit == 0 {
-        return s_ReadChunk {
-            m_error: Some(Str::literal(b"chunk size must be positive")),
-            ..Default::default()
-        };
-    }
-    // Grow with actual input, even when the caller passes the largest size.
-    let mut data = Vec::new();
-    match file.take(limit as u64).read_to_end(&mut data) {
-        Ok(n) => s_ReadChunk {
-            m_ok: true,
-            m_data: Some(Str::owned(data)),
-            m_eof: Some(n == 0),
-            ..Default::default()
-        },
-        Err(e) => s_ReadChunk {
-            m_error: Some(Str::owned(e.to_string().into_bytes())),
+        None => s_BufferPart {
+            m_error: Some(Str::literal(b"buffer length out of bounds")),
             ..Default::default()
         },
     }
 }
 
-fn f_close(file: fs::File) {
-    drop(file);
+fn f_buffer_append(buffer: &mut Buffer, data: Str) {
+    buffer.0.extend_from_slice(data.bytes());
 }
 
-fn f_stdin() -> s_Read {
+fn f_freeze(buffer: Buffer) -> Str {
+    Str::owned(buffer.0)
+}
+
+fn f_stdin() -> s_Input {
     let mut data = Vec::new();
     read_result(io::stdin().lock().read_to_end(&mut data).map(|_| data))
 }
@@ -230,56 +200,14 @@ fn f_stdin() -> s_Read {
 fn f_piped() -> bool {
     #[cfg(unix)]
     {
+        // A non-terminal such as /dev/null is not a redirected input stream.
         use std::os::unix::fs::FileTypeExt;
-        fs::metadata("/dev/stdin")
+        std::fs::metadata("/dev/stdin")
             .is_ok_and(|m| m.is_file() || m.file_type().is_fifo() || m.file_type().is_socket())
     }
     #[cfg(not(unix))]
     {
         use std::io::IsTerminal;
         !io::stdin().is_terminal()
-    }
-}
-
-fn f_info(path: Str) -> s_Info {
-    match fs::symlink_metadata(path.path()) {
-        Ok(m) => s_Info {
-            m_ok: true,
-            m_file: Some(m.is_file()),
-            m_dir: Some(m.is_dir()),
-            m_link: Some(m.is_symlink()),
-            m_missing: None,
-            m_error: None,
-        },
-        Err(e) => s_Info {
-            m_ok: false,
-            m_file: None,
-            m_dir: None,
-            m_link: None,
-            m_missing: Some(e.kind() == io::ErrorKind::NotFound),
-            m_error: Some(Str::owned(e.to_string().into_bytes())),
-        },
-    }
-}
-
-fn f_list_dir(path: Str) -> s_Directory {
-    let result = fs::read_dir(path.path()).and_then(|iter| {
-        iter.map(|e| e.map(|e| from_os(e.file_name())))
-            .collect::<io::Result<Vec<_>>>()
-    });
-    match result {
-        Ok(mut names) => {
-            names.sort_unstable_by(|a, b| a.bytes().cmp(b.bytes()));
-            s_Directory {
-                m_ok: true,
-                m_names: Some(Rc::new(names)),
-                m_error: None,
-            }
-        }
-        Err(e) => s_Directory {
-            m_ok: false,
-            m_names: None,
-            m_error: Some(Str::owned(e.to_string().into_bytes())),
-        },
     }
 }

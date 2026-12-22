@@ -19,13 +19,41 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
     while p.at("import") {
         let pos = p.pos();
         p.expect("import")?;
-        program.imports.push((pos, p.name()?));
+        let mut path = p.name()?;
+        while p.eat(".") {
+            path.push('.');
+            path.push_str(&p.name()?);
+        }
+        program.imports.push((pos, path));
         p.expect(";")?;
     }
     while p.peek().kind != Kind::End {
         let pos = p.pos();
         let public = p.eat("pub");
-        if p.eat("type") {
+        if p.eat("effect") {
+            let name = p.name()?;
+            p.expect(";")?;
+            program.effects.push((pos, name, public));
+        } else if p.eat("const") {
+            let name = p.name()?;
+            p.expect(":")?;
+            let Type::Number(kind, None) = p.ty()? else {
+                return Err(pos.error("constants require an integer base type"));
+            };
+            p.expect("=")?;
+            let value = p.endpoint()?;
+            if !kind.bounds().includes(Interval::point(value)) {
+                return Err(pos.issue("E0101", "constant out of range"));
+            }
+            p.expect(";")?;
+            program.constants.push(Constant {
+                pos,
+                public,
+                name,
+                kind,
+                value,
+            });
+        } else if p.eat("type") {
             let name = p.name()?;
             p.expect("=")?;
             let base = p.ty()?;
@@ -36,14 +64,20 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 public,
                 base,
             });
-        } else if p.at("struct") || p.at("result") {
+        } else if p.at("struct") || p.at("result") || p.at("resource") {
             let result = p.eat("result");
-            if !result {
+            let resource = p.eat("resource");
+            if !result && !resource {
                 p.expect("struct")?;
             }
             let name = p.name()?;
+            let cleanup = if resource && p.eat("cleanup") {
+                Some(p.name()?)
+            } else {
+                None
+            };
             p.expect("{")?;
-            let (fields, split) = if result {
+            let (mut fields, split) = if result {
                 p.expect("success")?;
                 p.expect("{")?;
                 let mut fields = p.comma_list("}", Parser::binding)?;
@@ -54,9 +88,16 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 p.expect("}")?;
                 (fields, Some(split))
             } else {
-                (p.comma_list("}", Parser::binding)?, None)
+                (p.comma_list("}", Parser::field)?, None)
             };
+            if resource {
+                for field in &mut fields {
+                    field.private = true;
+                }
+            }
             program.records.push(Record {
+                resource,
+                cleanup,
                 pos,
                 name,
                 public,
@@ -64,7 +105,17 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                 fields,
             });
         } else {
-            let test = p.eat("test");
+            let external = p.eat("extern");
+            if external {
+                if public || tests || !matches!(&p.peek().kind, Kind::Str(abi) if abi == b"C") {
+                    return Err(pos.issue(
+                        "E0801",
+                        "expected a private extern \"C\" declaration in a system module",
+                    ));
+                }
+                p.tokens.pop();
+            }
+            let test = !external && p.eat("test");
             if test && (!tests || public) {
                 return Err(pos.issue(
                     "E0001",
@@ -108,8 +159,14 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
                     ensures.push(e);
                 }
             }
-            let body = p.block()?;
+            let body = if external {
+                p.expect(";")?;
+                vec![]
+            } else {
+                p.block()?
+            };
             program.functions.push(Function {
+                external,
                 pos,
                 public,
                 name,
@@ -159,7 +216,7 @@ impl Parser {
             "fn", "struct", "new", "if", "else", "for", "in", "while", "break", "continue", "true",
             "false", "let", "var", "return", "test", "effects", "bool", "str", "void", "push",
             "bytes", "type", "module", "import", "pub", "requires", "ensures", "move", "borrow",
-            "File",
+            "Buffer", "resource", "private", "extern", "const", "effect",
         ];
         if let Kind::Word(w) = &self.peek().kind {
             let b = w.as_bytes()[0];
@@ -246,12 +303,12 @@ impl Parser {
             } else {
                 kind.ty()
             }
-        } else if self.eat("File") {
-            Type::File
+        } else if self.eat("Buffer") {
+            Type::Buffer
         } else if self.at("borrow") {
             return Err(self
                 .pos()
-                .issue("E0704", "borrow is only allowed on File parameters"));
+                .issue("E0704", "borrow is only allowed on resource parameters"));
         } else if self.eat("bytes") {
             Type::Bytes
         } else if self.eat("str") {
@@ -269,6 +326,13 @@ impl Parser {
         })
     }
 
+    fn field(&mut self) -> Result<Binding> {
+        let private = self.eat("private");
+        let mut field = self.binding()?;
+        field.private = private;
+        Ok(field)
+    }
+
     fn binding(&mut self) -> Result<Binding> {
         self.typed_name(false)
     }
@@ -284,6 +348,7 @@ impl Parser {
         let borrowed = parameter && self.eat("borrow");
         let ty = self.ty()?;
         Ok(Binding {
+            private: false,
             pos,
             name,
             ty: if borrowed {
@@ -400,8 +465,12 @@ impl Parser {
                 "&&" => 2,
                 "==" | "!=" => 3,
                 "<" | ">" | "<=" | ">=" => 4,
-                "+" | "-" => 5,
-                "*" | "/" | "%" => 6,
+                "|" => 5,
+                "^" => 6,
+                "&" => 7,
+                "<<" | ">>" => 8,
+                "+" | "-" => 9,
+                "*" | "/" | "%" => 10,
                 _ => break,
             };
             if prec < min {
@@ -432,7 +501,7 @@ impl Parser {
                 kind: E::Borrow(Box::new(self.prefix()?)),
             });
         }
-        if self.at("-") || self.at("!") {
+        if self.at("-") || self.at("!") || self.at("~") {
             let op = if self.eat("-") {
                 if let Kind::Int(n) = self.peek().kind {
                     let n = -i128::from(n);
@@ -443,6 +512,8 @@ impl Parser {
                     });
                 }
                 "-"
+            } else if self.eat("~") {
+                "~"
             } else {
                 self.expect("!")?;
                 "!"

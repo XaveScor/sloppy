@@ -20,7 +20,7 @@ fn contract(e: &Expr) -> String {
     use Expression::*;
     match &e.kind {
         Bool(b) => b.to_string(),
-        Int(i) => i.to_string(),
+        Int(i) | Constant(_, i) => i.to_string(),
         Byte(b) => literal(&[*b], '\''),
         Str(bytes) => literal(bytes, '"'),
         Bytes(bytes) => format!("b{}", literal(bytes, '"')),
@@ -56,7 +56,7 @@ pub fn json(program: &Program) -> Result<String> {
     let env = Types::collect(program)?;
     let mut functions = vec![];
     for f in &program.functions {
-        if f.test || (!f.public && f.name.contains('.')) {
+        if f.test || f.external || (!f.public && f.name.contains('.')) {
             continue;
         }
         let contracts = |items: &[Expr]| strings(&items.iter().map(contract).collect::<Vec<_>>());
@@ -92,7 +92,9 @@ pub fn json(program: &Program) -> Result<String> {
         if !r.public && r.name.contains('.') {
             continue;
         }
-        let properties = if let Some(split) = r.split {
+        let properties = if r.resource {
+            r#""resource":true,"linear":true,"opaque":true"#.into()
+        } else if let Some(split) = r.split {
             let linear = if env.is_linear(&Type::Record(r.name.clone())) {
                 r#""linear":true,"#
             } else {
@@ -104,7 +106,18 @@ pub fn json(program: &Program) -> Result<String> {
                 fields(&r.fields[split..], &env)
             )
         } else {
-            format!("\"fields\":{}", fields(&r.fields, &env))
+            let visible = r
+                .fields
+                .iter()
+                .filter(|f| !f.private)
+                .cloned()
+                .collect::<Vec<_>>();
+            let opaque = if visible.len() != r.fields.len() {
+                r#""opaque":true,"#
+            } else {
+                ""
+            };
+            format!("{opaque}\"fields\":{}", fields(&visible, &env))
         };
         types.push(format!(
             "{{\"name\":{},\"public\":{},{properties}}}",
@@ -112,8 +125,34 @@ pub fn json(program: &Program) -> Result<String> {
             r.public
         ));
     }
+    let mut extra = String::new();
+    if !program.constants.is_empty() {
+        let constants = program
+            .constants
+            .iter()
+            .filter(|c| c.public || !c.name.contains('.'))
+            .map(|c| {
+                format!(
+                    "{{\"name\":{},\"type\":{},\"value\":{}}}",
+                    quote(&c.name),
+                    quote(c.kind.name()),
+                    c.value
+                )
+            })
+            .collect::<Vec<_>>();
+        write!(extra, ",\"constants\":[{}]", constants.join(",")).unwrap();
+    }
+    if !program.effects.is_empty() {
+        let effects = program
+            .effects
+            .iter()
+            .filter(|(_, _, public)| *public)
+            .map(|(_, name, _)| name.clone())
+            .collect::<Vec<_>>();
+        write!(extra, ",\"effects\":{}", strings(&effects)).unwrap();
+    }
     Ok(format!(
-        "{{\"module\":{},\"imports\":{},\"types\":[{}],\"functions\":[{}]}}",
+        "{{\"module\":{},\"imports\":{},\"types\":[{}],\"functions\":[{}]{extra}}}",
         program
             .module
             .as_ref()

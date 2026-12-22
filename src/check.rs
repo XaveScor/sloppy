@@ -8,7 +8,7 @@ use std::fmt::Write;
 use Expression as E;
 use Statement as S;
 
-type EffectChains = BTreeMap<&'static str, Vec<String>>;
+type EffectChains = BTreeMap<String, Vec<String>>;
 
 struct Value {
     code: String,
@@ -84,18 +84,18 @@ struct Checker<'a> {
     types: &'a Types,
     f: &'a Function,
     summaries: &'a BTreeMap<String, EffectChains>,
-    effects: BTreeMap<&'static str, (Pos, Vec<String>)>,
+    effects: BTreeMap<String, (Pos, Vec<String>)>,
     facts: Facts,
     // Linear result bindings proved to be failures at initialization.
     empty_results: BTreeSet<Pos>,
 }
 
 impl Checker<'_> {
-    fn effect(&mut self, pos: &Pos, effect: &'static str) {
+    fn effect(&mut self, pos: &Pos, effect: &str) {
         self.trace(pos, effect, &[]);
     }
 
-    fn trace(&mut self, pos: &Pos, effect: &'static str, tail: &[String]) {
+    fn trace(&mut self, pos: &Pos, effect: &str, tail: &[String]) {
         if self
             .effects
             .get(effect)
@@ -104,7 +104,8 @@ impl Checker<'_> {
             let chain = std::iter::once(self.f.name.clone())
                 .chain(tail.iter().cloned())
                 .collect();
-            self.effects.insert(effect, (pos.clone(), chain));
+            self.effects
+                .insert(effect.to_string(), (pos.clone(), chain));
         }
     }
 
@@ -200,8 +201,27 @@ impl Checker<'_> {
         Ok(code)
     }
 
+    fn local_type(&self, name: &str) -> bool {
+        name.rsplit_once('.').map(|(m, _)| m) == self.f.name.rsplit_once('.').map(|(m, _)| m)
+    }
+
+    fn field(&self, pos: &Pos, ty: &Type, name: &str) -> Result<Type> {
+        if let Type::Record(n) = ty {
+            if !self.local_type(n)
+                && self
+                    .types
+                    .private
+                    .get(n)
+                    .is_some_and(|fields| fields.contains(name))
+            {
+                return Err(pos.issue("E0601", format!("private field '{n}.{name}'")));
+            }
+        }
+        self.types.field(pos, ty, name)
+    }
+
     fn checked_field(&self, base: &Expr, ty: &Type, pos: &Pos, name: &str) -> Result<Type> {
-        let field = self.types.field(pos, ty, name)?;
+        let field = self.field(pos, ty, name)?;
         if let Some(ok) = self.types.branch(ty, name) {
             let state = facts::path(base).map(|p| Key::Path(format!("{p}.ok")));
             if self.facts.compare(state, "==", Some(Key::Num(ok as i128))) != Some(true) {
@@ -219,9 +239,12 @@ impl Checker<'_> {
         let pos = &place.pos;
         let invalid = || {
             if borrow {
-                pos.issue("E0704", "borrow requires a File binding or File field")
+                pos.issue(
+                    "E0704",
+                    "borrow requires a resource binding or resource field",
+                )
             } else {
-                pos.issue("E0703", "move requires a linear binding or File field")
+                pos.issue("E0703", "move requires a linear binding or resource field")
             }
         };
         let (code, ty) = match &place.kind {
@@ -229,7 +252,7 @@ impl Checker<'_> {
                 let ty = &lookup(env, pos, name)?.ty;
                 if borrow {
                     match ty {
-                        Type::File => (format!("&mut v_{name}"), Type::File),
+                        ty if self.types.resource(ty) => (format!("&mut v_{name}"), ty.clone()),
                         Type::Borrow(inner) => (format!("&mut *v_{name}"), *inner.clone()),
                         _ => return Err(invalid()),
                     }
@@ -248,13 +271,14 @@ impl Checker<'_> {
                     return Err(invalid());
                 };
                 let ty = &lookup(env, &base.pos, name)?.ty;
-                if self.checked_field(base, ty, pos, field)? != Type::File {
+                let field_ty = self.checked_field(base, ty, pos, field)?;
+                if !self.types.resource(&field_ty) {
                     return Err(invalid());
                 }
                 let access = if borrow { ".as_mut()" } else { "" };
                 (
                     format!("v_{name}.m_{field}{access}.expect(\"invalid result branch\")"),
-                    Type::File,
+                    field_ty,
                 )
             }
             _ => return Err(invalid()),
@@ -283,6 +307,7 @@ impl Checker<'_> {
                 }
                 Value::new(format!("{n}{}", ty.rust()), ty)
             }
+            E::Constant(kind, n) => Value::new(format!("{n}{}", kind.rust()), kind.ty()),
             E::Byte(n) => Value::new(format!("{n}u8"), Type::BYTE),
             E::Bool(b) => Value::new(b.to_string(), Bool),
             E::Str(s) | E::Bytes(s) => Value::new(
@@ -327,6 +352,14 @@ impl Checker<'_> {
                 let Some(decl) = self.types.records.get(name) else {
                     return Err(pos.error("use an explicit conversion for nominal types"));
                 };
+                if !self.local_type(name)
+                    && (self.types.resource(&ty) || self.types.private.contains_key(name))
+                {
+                    return Err(pos.issue(
+                        "E0601",
+                        format!("cannot construct opaque type '{name}' outside its module"),
+                    ));
+                }
                 if branch.is_some() != self.types.is_result(&ty) {
                     return Err(pos.issue(
                         "E0301",
@@ -367,7 +400,9 @@ impl Checker<'_> {
             E::Field(base, name) => {
                 let v = if let E::Var(n) = &base.kind {
                     let ty = &lookup(env, &base.pos, n)?.ty;
-                    if self.types.is_linear(ty) {
+                    if let Borrow(inner) = ty {
+                        Value::new(format!("v_{n}"), *inner.clone())
+                    } else if self.types.is_linear(ty) {
                         Value::new(format!("v_{n}"), ty.clone())
                     } else {
                         self.expr(env, base, None)?
@@ -383,8 +418,10 @@ impl Checker<'_> {
                     v
                 };
                 let ty = self.checked_field(base, &v.ty, pos, name)?;
-                if ty == File {
-                    return Err(pos.issue("E0703", "cannot copy a File field, use move or borrow"));
+                if self.types.resource(&ty) {
+                    return Err(
+                        pos.issue("E0703", "cannot copy a resource field, use move or borrow")
+                    );
                 }
                 let mut code = format!("({}).m_{name}", v.code);
                 if self.types.branch(&v.ty, name).is_some() {
@@ -392,6 +429,9 @@ impl Checker<'_> {
                         code.push_str(".as_ref().cloned()");
                     }
                     code.push_str(".expect(\"invalid result branch\")");
+                }
+                if self.types.resource(&v.ty) {
+                    code.push_str(".clone()");
                 }
                 Value::new(code, ty)
             }
@@ -414,6 +454,13 @@ impl Checker<'_> {
             E::Unary(op, arg) if op == "!" => {
                 let v = self.typed(env, arg, &Bool)?;
                 Value::new(format!("(!({}))", v.code), Bool)
+            }
+            E::Unary(op, arg) if op == "~" => {
+                let v = self.expr(env, arg, expected)?;
+                if !v.ty.numeric() || v.ty.base() == Type::SIZE {
+                    return Err(pos.error("bitwise complement requires a fixed-width integer"));
+                }
+                Value::new(format!("(!({}))", v.code), v.ty.base())
             }
             E::Unary(_, arg) => {
                 let v = self.expr(env, arg, expected)?;
@@ -445,7 +492,8 @@ impl Checker<'_> {
                 }
             }
             E::Binary(op, lhs, rhs) => {
-                let arith = matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
+                let bitwise = matches!(op.as_str(), "&" | "|" | "^" | "<<" | ">>");
+                let arith = bitwise || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
                 let (a, b) = if matches!(lhs.kind, E::Int(_) | E::Str(_))
                     && !matches!(rhs.kind, E::Int(_) | E::Str(_))
                 {
@@ -477,6 +525,29 @@ impl Checker<'_> {
                 match op.as_str() {
                     "+" if a.ty.string() => {
                         Value::new(format!("concat({}, {})", a.code, b.code), a.ty)
+                    }
+                    _ if bitwise => {
+                        if !a.ty.numeric() || a.ty.base() == Type::SIZE {
+                            return Err(
+                                pos.error("bitwise operations require fixed-width integers")
+                            );
+                        }
+                        let mut b = b;
+                        if matches!(op.as_str(), "<<" | ">>") {
+                            let Type::Number(kind, _) = a.ty else {
+                                unreachable!()
+                            };
+                            let width = (kind.bounds().hi - kind.bounds().lo + 1).ilog2();
+                            self.restrict(
+                                &rhs.pos,
+                                &mut b,
+                                Interval {
+                                    lo: 0,
+                                    hi: i128::from(width) - 1,
+                                },
+                            )?;
+                        }
+                        Value::new(format!("(({}) {op} ({}))", a.code, b.code), a.ty.base())
                     }
                     _ if arith && a.ty.numeric() => self.arithmetic(pos, op, rhs, a, b)?,
                     "<" | "<=" | ">" | ">=" if a.ty.numeric() => {
@@ -567,6 +638,38 @@ impl Checker<'_> {
             Ok(())
         };
         let site = pos.to_string();
+        if name == "release" {
+            arity(1)?;
+            let v = self.expr(env, &args[0].value, None)?;
+            if !self.types.resource(&v.ty) {
+                return Err(pos.issue("E0703", "release requires an owned resource"));
+            }
+            if let Record(n) = &v.ty {
+                if !self.local_type(n) {
+                    return Err(
+                        pos.issue("E0601", "only the defining module may release a resource")
+                    );
+                }
+                if let Some(cleanup) = &self.types.resources[n] {
+                    for (effect, chain) in &self.summaries[cleanup] {
+                        self.trace(pos, effect, chain);
+                    }
+                }
+            }
+            return Ok(Value::new(format!("drop({})", v.code), Void));
+        }
+        if self
+            .types
+            .resources
+            .values()
+            .flatten()
+            .any(|cleanup| cleanup == name)
+        {
+            return Err(pos.issue(
+                "E0705",
+                "cleanup functions are invoked only by resource release",
+            ));
+        }
         if name == "text" {
             arity(1)?;
             let v = self.integer_value(env, &args[0].value)?;
@@ -683,7 +786,7 @@ impl Checker<'_> {
         let mut temporaries = vec![String::new(); args.len()];
         for (i, &j) in order.iter().enumerate() {
             let e = &args[j].value;
-            let mut v = if matches!(sig.params[i], Borrow(_)) {
+            let v = if matches!(sig.params[i], Borrow(_)) {
                 let E::Borrow(place) = &e.kind else {
                     return Err(e.pos.issue("E0704", "expected an explicit borrow argument"));
                 };
@@ -691,9 +794,7 @@ impl Checker<'_> {
             } else {
                 self.expr(env, e, Some(&sig.params[i]))?
             };
-            if !(matches!(name, "read" | "open_read" | "list_dir" | "info") && v.ty == Str) {
-                v = self.fit(&e.pos, v, &sig.params[i])?;
-            }
+            let v = self.fit(&e.pos, v, &sig.params[i])?;
             if args.len() > 1 {
                 temporaries[j] = format!("let arg_{j} = {};", v.code);
                 values.push(format!("arg_{j}"));
@@ -798,7 +899,7 @@ impl Checker<'_> {
         for (k, e) in projections.iter().rev().enumerate() {
             match &e.kind {
                 E::Field(_, field) => {
-                    ty = self.types.field(&e.pos, &ty, field)?;
+                    ty = self.field(&e.pos, &ty, field)?;
                     target = format!("&mut (*({target})).m_{field}");
                 }
                 E::Index(base, index) => {
@@ -1248,6 +1349,7 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
     let mut summaries: BTreeMap<_, _> = program
         .functions
         .iter()
+        .filter(|f| !f.external)
         .map(|f| (f.name.clone(), EffectChains::new()))
         .collect();
     loop {
@@ -1259,6 +1361,10 @@ pub fn compile(program: &Program, executable: bool) -> Result<String> {
         let mut valid = vec![];
         let mut effects = vec![];
         for f in &program.functions {
+            if f.external {
+                crate::ffi::emit(f, &mut code);
+                continue;
+            }
             let mut checker = Checker {
                 types: &types,
                 f,

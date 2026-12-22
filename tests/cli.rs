@@ -104,8 +104,8 @@ fn modules_visibility_cycles_and_named_evaluation_order() {
         r#"module lib;
 pub type Id = int64;
 pub result Data { success { id:Id } failure { error:str } }
-fn private()->Id{return Id(5);}
-pub fn fetch()->Data {return new Data.success {id:private()};}
+fn hidden_id()->Id{return Id(5);}
+pub fn fetch()->Data {return new Data.success {id:hidden_id()};}
 pub fn difference(a:int64,b:int64)->int64 effects(panic) {return a-b;}"#,
     );
     p.put(
@@ -123,8 +123,8 @@ fn main()->int64 effects(io,panic){
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert_eq!(out.stdout, b"BA");
     p.check_error(
-        "module app; import lib; fn x()->lib.Id{return lib.private();}",
-        "private",
+        "module app; import lib; fn x()->lib.Id{return lib.hidden_id();}",
+        "private or unknown declaration",
     );
     p.check_error("module app; import lib;", "unused import");
     p.check_error("module app; import lib; import lib;", "duplicate import");
@@ -204,7 +204,10 @@ return new R.failure{e:"x//\"y"};}"#;
 
 #[test]
 fn checked_in_examples_are_formatted() {
-    for file in fs::read_dir("examples").unwrap() {
+    for file in fs::read_dir("examples")
+        .unwrap()
+        .chain(fs::read_dir("std").unwrap())
+    {
         let path = file.unwrap().path();
         if path.extension().is_some_and(|s| s == "sloppy") {
             let out = Command::new(env!("CARGO_BIN_EXE_sloppy"))
@@ -243,9 +246,9 @@ fn show(n: uint8(1..9)) -> void effects(io, panic) {
             r#"["missing","show","levels.write"]"#,
         ),
         (
-            "test extra effects(io, fs, panic) { show(1); }",
+            "test extra effects(io, args, panic) { show(1); }",
             "E0202",
-            "unused effect 'fs' in 'extra'",
+            "unused effect 'args' in 'extra'",
             "[]",
         ),
         (
@@ -402,3 +405,6 @@ fn main() -> uint8 effects(args, io, panic) {
 mod resources;
 #[path = "cli/srg.rs"]
 mod srg;
+
+#[path = "cli/library.rs"]
+mod library;

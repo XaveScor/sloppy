@@ -4,8 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub fn rust_id(prefix: &str, name: &str) -> String {
-    match name.split_once('.') {
-        Some((module, member)) => format!("{prefix}M{}_{}_{}", module.len(), module, member),
+    match name.rsplit_once('.') {
+        Some((module, member)) => {
+            let mut out = prefix.to_string();
+            for segment in module.split('.') {
+                write!(out, "M{}_{}", segment.len(), segment).unwrap();
+            }
+            format!("{out}_{member}")
+        }
         None => format!("{prefix}_{name}"),
     }
 }
@@ -23,16 +29,14 @@ pub fn builtin(name: &str) -> bool {
                 | "args"
                 | "print"
                 | "eprint"
-                | "read"
-                | "open_read"
-                | "read_all"
-                | "read_chunk"
-                | "close"
-                | "File"
-                | "OpenFile"
-                | "ReadChunk"
-                | "info"
-                | "list_dir"
+                | "Buffer"
+                | "BufferPart"
+                | "buffer"
+                | "buffer_len"
+                | "buffer_prefix"
+                | "buffer_append"
+                | "freeze"
+                | "release"
                 | "stdin"
                 | "piped"
                 | "assert"
@@ -41,9 +45,7 @@ pub fn builtin(name: &str) -> bool {
                 | "str"
                 | "bytes"
                 | "bool"
-                | "Read"
-                | "Directory"
-                | "Info"
+                | "Input"
                 | "Decode"
         )
 }
@@ -79,7 +81,7 @@ impl Type {
             Self::Number(kind, _) => kind.rust().into(),
             Self::Bool => "bool".into(),
             Self::Void => "()".into(),
-            Self::File => "fs::File".into(),
+            Self::Buffer => "Buffer".into(),
             Self::Borrow(t) => format!("&mut {}", t.rust()),
             Self::Str | Self::Bytes => "Str".into(),
             Self::List(item) => format!("Rc<Vec<{}>>", item.rust()),
@@ -94,12 +96,14 @@ pub struct Signature {
     pub ensures: Vec<Expr>,
     pub params: Vec<Type>,
     pub result: Type,
-    pub effects: Vec<&'static str>,
+    pub effects: Vec<String>,
 }
 
 type Fields = Vec<(String, Type)>;
 
 pub struct Types {
+    pub resources: BTreeMap<String, Option<String>>,
+    pub private: BTreeMap<String, BTreeSet<String>>,
     pub nominal: BTreeMap<String, Type>,
     pub results: BTreeMap<String, usize>,
     pub records: BTreeMap<String, Fields>,
@@ -110,13 +114,12 @@ impl Types {
     fn prelude() -> Self {
         use Type::*;
         let mut types = Self {
+            resources: BTreeMap::new(),
+            private: BTreeMap::new(),
             nominal: BTreeMap::new(),
             results: BTreeMap::from([
-                ("Read".into(), 1),
-                ("OpenFile".into(), 1),
-                ("ReadChunk".into(), 2),
-                ("Directory".into(), 1),
-                ("Info".into(), 3),
+                ("Input".into(), 1),
+                ("BufferPart".into(), 1),
                 ("Decode".into(), 1),
             ]),
             records: BTreeMap::new(),
@@ -124,31 +127,12 @@ impl Types {
         };
         let strings = List(Box::new(Bytes));
         for (name, fields) in [
-            ("Read", vec![("ok", Bool), ("data", Bytes), ("error", Str)]),
+            ("Input", vec![("ok", Bool), ("data", Bytes), ("error", Str)]),
             (
-                "OpenFile",
-                vec![("ok", Bool), ("file", File), ("error", Str)],
-            ),
-            (
-                "ReadChunk",
-                vec![("ok", Bool), ("data", Bytes), ("eof", Bool), ("error", Str)],
+                "BufferPart",
+                vec![("ok", Bool), ("data", Bytes), ("error", Str)],
             ),
             ("Decode", vec![("ok", Bool), ("data", Str), ("error", Str)]),
-            (
-                "Directory",
-                vec![("ok", Bool), ("names", strings.clone()), ("error", Str)],
-            ),
-            (
-                "Info",
-                vec![
-                    ("ok", Bool),
-                    ("file", Bool),
-                    ("dir", Bool),
-                    ("link", Bool),
-                    ("missing", Bool),
-                    ("error", Str),
-                ],
-            ),
         ] {
             types.records.insert(
                 name.into(),
@@ -157,34 +141,27 @@ impl Types {
         }
         for (name, params, result, effects) in [
             ("args", vec![], strings, vec!["args"]),
-            ("read", vec![Bytes], Record("Read".into()), vec!["fs"]),
+            ("buffer", vec![Type::SIZE], Buffer, vec![]),
             (
-                "open_read",
-                vec![Bytes],
-                Record("OpenFile".into()),
-                vec!["fs"],
+                "buffer_len",
+                vec![Borrow(Box::new(Buffer))],
+                Type::SIZE,
+                vec![],
             ),
             (
-                "read_all",
-                vec![Borrow(Box::new(File))],
-                Record("Read".into()),
-                vec!["fs"],
+                "buffer_prefix",
+                vec![Borrow(Box::new(Buffer)), Type::SIZE],
+                Record("BufferPart".into()),
+                vec![],
             ),
             (
-                "read_chunk",
-                vec![Borrow(Box::new(File)), Type::SIZE],
-                Record("ReadChunk".into()),
-                vec!["fs"],
+                "buffer_append",
+                vec![Borrow(Box::new(Buffer)), Bytes],
+                Void,
+                vec![],
             ),
-            ("close", vec![File], Void, vec!["fs"]),
-            ("info", vec![Bytes], Record("Info".into()), vec!["fs"]),
-            (
-                "list_dir",
-                vec![Bytes],
-                Record("Directory".into()),
-                vec!["fs"],
-            ),
-            ("stdin", vec![], Record("Read".into()), vec!["io"]),
+            ("freeze", vec![Buffer], Bytes, vec![]),
+            ("stdin", vec![], Record("Input".into()), vec!["io"]),
             ("piped", vec![], Bool, vec!["io"]),
             ("assert", vec![Bool], Void, vec!["panic"]),
             ("utf8", vec![Bytes], Record("Decode".into()), vec![]),
@@ -197,7 +174,7 @@ impl Types {
                     ensures: vec![],
                     params,
                     result,
-                    effects,
+                    effects: effects.into_iter().map(String::from).collect(),
                 },
             );
         }
@@ -223,6 +200,18 @@ impl Types {
             if types.records.contains_key(&r.name) || types.nominal.contains_key(&r.name) {
                 return Err(r.pos.error(format!("duplicate struct '{}'", r.name)));
             }
+            if r.resource {
+                types.resources.insert(r.name.clone(), r.cleanup.clone());
+            }
+            let hidden: BTreeSet<_> = r
+                .fields
+                .iter()
+                .filter(|f| f.private)
+                .map(|f| f.name.clone())
+                .collect();
+            if !hidden.is_empty() {
+                types.private.insert(r.name.clone(), hidden);
+            }
             let mut fields = Vec::new();
             if let Some(split) = r.split {
                 types.results.insert(r.name.clone(), split);
@@ -237,17 +226,17 @@ impl Types {
             types.records.insert(r.name.clone(), fields);
         }
         for r in &program.records {
-            let mut has_file = false;
+            let mut has_resource = false;
             for (index, field) in r.fields.iter().enumerate() {
                 types.validate(&field.pos, &field.ty)?;
-                if field.ty == Type::File {
-                    if has_file || !r.split.is_some_and(|split| index < split) {
+                if types.resource(&field.ty) {
+                    if has_resource || !r.split.is_some_and(|split| index < split) {
                         return Err(field.pos.issue(
                             "E0705",
-                            "only one File field in the success branch of a result is allowed",
+                            "only one resource field in the success branch of a result is allowed",
                         ));
                     }
-                    has_file = true;
+                    has_resource = true;
                 }
                 if types.is_result(&field.ty) {
                     return Err(field
@@ -257,6 +246,13 @@ impl Types {
             }
         }
         types.validate_layouts(&program.records)?;
+        let mut effects = BTreeSet::from(["panic", "args", "io"]);
+        for (pos, effect, _) in &program.effects {
+            if !effects.insert(effect.as_str()) {
+                return Err(pos.issue("E0202", format!("duplicate effect '{effect}'")));
+            }
+        }
+        let mut symbols = BTreeSet::new();
         let mut names = BTreeSet::new();
         for f in &program.functions {
             if builtin(&f.name)
@@ -269,7 +265,7 @@ impl Types {
             }
             let mut declared = BTreeSet::new();
             for (pos, effect) in &f.effects {
-                if !matches!(effect.as_str(), "panic" | "fs" | "io" | "args") {
+                if !effects.contains(effect.as_str()) {
                     return Err(pos.issue("E0202", format!("unknown effect '{effect}'")));
                 }
                 if !declared.insert(effect) {
@@ -279,7 +275,17 @@ impl Types {
             if f.test {
                 continue;
             }
+            if f.external {
+                crate::ffi::validate(f)?;
+                if !symbols.insert(crate::ffi::symbol(f)) {
+                    return Err(f.pos.issue("E0801", "duplicate C symbol"));
+                }
+            }
+            let mut params = BTreeSet::new();
             for p in &f.params {
+                if !params.insert(&p.name) {
+                    return Err(p.pos.error(format!("duplicate binding '{}'", p.name)));
+                }
                 if !f.ensures.is_empty() && p.name == "result" {
                     return Err(p.pos.issue("E0501", "result is reserved in postconditions"));
                 }
@@ -299,9 +305,32 @@ impl Types {
                     ensures: f.ensures.clone(),
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
                     result: f.result.clone(),
-                    effects: vec![],
+                    effects: if f.external {
+                        f.effects.iter().map(|(_, e)| e.clone()).collect()
+                    } else {
+                        vec![]
+                    },
                 },
             );
+        }
+        for r in &program.records {
+            if let Some(cleanup) = &r.cleanup {
+                let borrowed = Type::Borrow(Box::new(Type::Record(r.name.clone())));
+                if !program.functions.iter().any(|f| {
+                    f.name == *cleanup
+                        && !f.test
+                        && !f.public
+                        && !f.external
+                        && f.params.len() == 1
+                        && f.params[0].ty == borrowed
+                        && f.result == Type::Void
+                        && f.requires.is_empty()
+                        && f.ensures.is_empty()
+                        && !f.effects.iter().any(|(_, e)| e == "panic")
+                }) {
+                    return Err(r.pos.issue("E0705","cleanup requires a private non-panicking function with one borrowed resource and void result"));
+                }
+            }
         }
         Ok(types)
     }
@@ -310,15 +339,15 @@ impl Types {
         matches!(ty, Type::Record(name) if self.results.contains_key(name))
     }
 
+    pub fn resource(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Buffer)
+            || matches!(ty, Type::Record(n) if self.resources.contains_key(n))
+    }
+
     pub fn is_linear(&self, ty: &Type) -> bool {
-        match ty {
-            Type::File => true,
-            Type::Record(name) => self
-                .records
-                .get(name)
-                .is_some_and(|fields| fields.iter().any(|(_, ty)| *ty == Type::File)),
-            _ => false,
-        }
+        self.resource(ty)
+            || matches!(ty, Type::Record(n) if self.results.contains_key(n)
+            && self.records[n].iter().any(|(_,t)|self.resource(t)))
     }
 
     pub fn branch(&self, ty: &Type, key: &str) -> Option<bool> {
@@ -332,8 +361,8 @@ impl Types {
 
     pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
         match ty {
-            Type::Borrow(inner) if **inner != Type::File => {
-                Err(pos.issue("E0704", "only File parameters can be borrowed"))
+            Type::Borrow(inner) if !self.resource(inner) => {
+                Err(pos.issue("E0704", "only resources can be borrowed"))
             }
             Type::List(inner) if self.is_linear(inner) => {
                 Err(pos.issue("E0705", "a list cannot contain linear values"))
@@ -411,19 +440,19 @@ impl Types {
         }
         for (name, fields) in &self.records {
             let result = self.results.contains_key(name);
-            let derives = if self.is_linear(&Type::Record(name.clone())) {
+            let derives = if self.resources.contains_key(name) {
+                ""
+            } else if self.is_linear(&Type::Record(name.clone())) {
                 "Default"
             } else if result {
                 "Clone, Default"
             } else {
                 "Clone"
             };
-            writeln!(
-                code,
-                "#[derive({derives})] struct {} {{",
-                rust_id("s", name)
-            )
-            .unwrap();
+            if !derives.is_empty() {
+                writeln!(code, "#[derive({derives})]").unwrap();
+            }
+            writeln!(code, "struct {} {{", rust_id("s", name)).unwrap();
             for (field, t) in fields {
                 // Only the active branch carries values.
                 let ty = if result && field != "ok" {
@@ -434,6 +463,15 @@ impl Types {
                 writeln!(code, "m_{field}: {ty},").unwrap();
             }
             code.push_str("}\n");
+            if let Some(Some(cleanup)) = self.resources.get(name) {
+                writeln!(
+                    code,
+                    "impl Drop for {} {{ fn drop(&mut self) {{ {}(self); }} }}",
+                    rust_id("s", name),
+                    rust_id("f", cleanup)
+                )
+                .unwrap();
+            }
         }
     }
 }

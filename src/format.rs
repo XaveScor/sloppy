@@ -102,7 +102,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                         | "move"
                         | "borrow"
                 ));
-        let unary = t == "!" || (t == "-" && !expr_end);
+        let unary = t == "!" || t == "~" || (t == "-" && !expr_end);
         let space = !prefix
             && !matches!(prev, "(" | "[" | "." | "..")
             && !matches!(t, ")" | "]" | "," | ";" | ":" | "." | "..");
@@ -204,6 +204,7 @@ pub fn format(file: &str, source: &str, tests: bool) -> Result<String> {
                     }
                 }
                 if t == "struct"
+                    || t == "resource"
                     || (result
                         && matches!(t, "success" | "failure")
                         && next == "{"

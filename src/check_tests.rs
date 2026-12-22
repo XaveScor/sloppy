@@ -4,6 +4,7 @@ use crate::parser;
 fn check(src: &str) -> Result<String> {
     let mut program = Program::default();
     parser::parse(&mut program, "case.sloppy", src, false)?;
+    let program = crate::modules::resolve(program, std::path::Path::new("case.sloppy"))?;
     compile(&program, false)
 }
 
@@ -143,8 +144,8 @@ fn result_fields_require_evidence_on_every_path() {
             let r: Fetch = fetch(true);
             return r.ok && r.body == "ok";
         }
-        fn read_body(path: str) -> bytes effects(fs) {
-            let r: Read = read(path);
+        fn read_body() -> bytes effects(io) {
+            let r: Input = stdin();
             if r.ok == false { return ""; }
             return r.data;
         }
@@ -153,42 +154,42 @@ fn result_fields_require_evidence_on_every_path() {
     .unwrap();
     for (src, message) in [
         (
-            r#"fn f() -> bytes { return read("a").data; }"#,
+            r#"fn f() -> bytes { return stdin().data; }"#,
             "unchecked result field",
         ),
         (
-            r#"fn f() -> bool { let r: Read = read("x"); return r.ok && r.error == ""; }"#,
+            r#"fn f() -> bool { let r: Input = stdin(); return r.ok && r.error == ""; }"#,
             "unchecked result field",
         ),
         (
-            r#"fn f() -> void { let r: Read = read("x"); }"#,
+            r#"fn f() -> void { let r: Input = stdin(); }"#,
             "unchecked result",
         ),
         (
-            r#"fn f(r: Read, early: bool) -> bool { if early { return false; } return r.ok; }"#,
+            r#"fn f(r: Input, early: bool) -> bool { if early { return false; } return r.ok; }"#,
             "unchecked result",
         ),
         (
-            r#"fn f(r: Read) -> bool { return false && r.ok; }"#,
+            r#"fn f(r: Input) -> bool { return false && r.ok; }"#,
             "unchecked result",
         ),
         (
-            r#"fn f() -> Read { return new Read {ok: true, data: "", error: "x"}; }"#,
+            r#"fn f() -> Input { return new Input {ok: true, data: "", error: "x"}; }"#,
             "result construction",
         ),
         (
-            r#"fn f() -> Read { return new Read.success {data:"",error:"x"}; }"#,
+            r#"fn f() -> Input { return new Input.success {data:"",error:"x"}; }"#,
             "result branch",
         ),
         (
-            r#"fn f() -> bool { var r: Read = stdin(); r.ok = true; return r.ok; }"#,
+            r#"fn f() -> bool { var r: Input = stdin(); r.ok = true; return r.ok; }"#,
             "immutable",
         ),
         (
-            r#"fn f(r: Read, b: bool) -> bytes { if b { assert(r.ok); } return r.data; }"#,
+            r#"fn f(r: Input, b: bool) -> bytes { if b { assert(r.ok); } return r.data; }"#,
             "unchecked result field",
         ),
-        (r#"struct S { lost: Read }"#, "check the result"),
+        (r#"struct S { lost: Input }"#, "check the result"),
     ] {
         rejects(src, message);
     }
@@ -584,3 +585,6 @@ fn ranges_prove_arithmetic_conversions_indices_and_calls() {
 
 #[path = "check_tests/resources.rs"]
 mod resources;
+
+#[path = "check_tests/library.rs"]
+mod library;

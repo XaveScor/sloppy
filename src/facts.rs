@@ -41,7 +41,7 @@ pub fn length(e: &Expr) -> Option<Key> {
 
 pub fn key(e: &Expr) -> Option<Key> {
     match &e.kind {
-        E::Int(n) => Some(Num(*n)),
+        E::Int(n) | E::Constant(_, n) => Some(Num(*n)),
         E::Bool(b) => Some(Num(*b as i128)),
         E::Byte(b) => Some(Num(*b as i128)),
         E::Call(n, args) if n == "len" && args.len() == 1 => length(&args[0].value),
@@ -346,7 +346,7 @@ pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
         E::Call(n, args) if n == "len" && args.len() == 1 => {
             args[0].value = substitute(&args[0].value, values)?;
         }
-        E::Int(_) | E::Byte(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) => {}
+        E::Int(_) | E::Constant(..) | E::Byte(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) => {}
         _ => {
             return Err(e.pos.issue(
                 "E0501",
