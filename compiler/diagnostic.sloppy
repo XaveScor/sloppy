@@ -2,9 +2,127 @@ module diagnostic;
 import std.byteops;
 import std.json;
 
+pub struct Error {
+    code: str,
+    site: Location,
+    function: str,
+    message: str,
+    chain: [str],
+    related: [Related],
+}
+
 struct Explanation {
     reason: str,
     suggestions: [str],
+}
+
+pub type Location = Unlocated | Site;
+
+pub struct Related {
+    label: str,
+    site: Site,
+}
+
+pub struct Site {
+    file: str,
+    line: uint64,
+    column: uint64,
+}
+
+pub struct Unlocated {
+}
+
+pub fn display(errors: [Error]) -> bytes {
+    var lines: [bytes] = [];
+    for e in errors {
+        var line: str = e.code + " " + e.message;
+        if let at: Site = e.site {
+            line = position(at) + ": " + line;
+        }
+        if len(e.chain) > 1 {
+            for i, name in e.chain {
+                if i == 0 {
+                    line += " via ";
+                } else {
+                    line += " -> ";
+                }
+                line += name;
+            }
+        }
+        for r in e.related {
+            line += " (" + r.label + " at " + position(r.site) + ")";
+        }
+        push(lines, bytes(line));
+    }
+    return byteops.join(parts: lines, separator: "\n");
+}
+
+pub fn encode(errors: [Error]) -> bytes {
+    var entries: [json.Value] = [];
+    for e in errors {
+        let info: Explanation = lookup(e.code);
+        assert(info.reason != "");
+        var site: json.Value = json.null();
+        if let at: Site = e.site {
+            site = location(at);
+        }
+        var name: json.Value = json.null();
+        if e.function != "" {
+            name = json.string(e.function);
+        }
+        var related: [json.Value] = [];
+        for r in e.related {
+            push(
+                related,
+                json.object(
+                    [
+                        json.member(key: "label", value: json.string(r.label)),
+                        json.member(key: "location", value: location(r.site))
+                    ]
+                )
+            );
+        }
+        push(
+            entries,
+            json.object(
+                [
+                    json.member(key: "code", value: json.string(e.code)),
+                    json.member(key: "severity", value: json.string("error")),
+                    json.member(key: "function", value: name),
+                    json.member(key: "message", value: json.string(e.message)),
+                    json.member(key: "location", value: site),
+                    json.member(key: "reason", value: json.string(info.reason)),
+                    json.member(key: "suggestions", value: json.strings(info.suggestions)),
+                    json.member(key: "chain", value: json.strings(e.chain)),
+                    json.member(key: "related", value: json.array(related))
+                ]
+            )
+        );
+    }
+    return json.encode(json.array(entries));
+}
+
+// An empty result denotes an unknown command-line code.
+pub fn explain(code: str) -> bytes {
+    let info: Explanation = lookup(code);
+    if info.reason == "" {
+        return "";
+    }
+    var lines: [bytes] = [bytes(code + " " + info.reason)];
+    for hint in info.suggestions {
+        push(lines, bytes("- " + hint));
+    }
+    return byteops.join(parts: lines, separator: "\n");
+}
+
+fn location(site: Site) -> json.Value {
+    return json.object(
+        [
+            json.member(key: "file", value: json.string(site.file)),
+            json.member(key: "line", value: json.unsigned(site.line)),
+            json.member(key: "column", value: json.unsigned(site.column))
+        ]
+    );
 }
 
 fn lookup(code: str) -> Explanation {
@@ -113,124 +231,6 @@ fn lookup(code: str) -> Explanation {
     };
 }
 
-// An empty result denotes an unknown command-line code.
-pub fn explain(code: str) -> bytes {
-    let info: Explanation = lookup(code);
-    if info.reason == "" {
-        return "";
-    }
-    var lines: [bytes] = [bytes(code + " " + info.reason)];
-    for hint in info.suggestions {
-        push(lines, bytes("- " + hint));
-    }
-    return byteops.join(parts: lines, separator: "\n");
-}
-
-pub struct Site {
-    file: str,
-    line: uint64,
-    column: uint64,
-}
-
-pub struct Related {
-    label: str,
-    site: Site,
-}
-
-pub struct Unlocated {
-}
-
-pub type Location = Unlocated | Site;
-
-pub struct Error {
-    code: str,
-    site: Location,
-    function: str,
-    message: str,
-    chain: [str],
-    related: [Related],
-}
-
 fn position(site: Site) -> str {
     return site.file + ":" + text(site.line) + ":" + text(site.column);
-}
-
-pub fn display(errors: [Error]) -> bytes {
-    var lines: [bytes] = [];
-    for e in errors {
-        var line: str = e.code + " " + e.message;
-        if let at: Site = e.site {
-            line = position(at) + ": " + line;
-        }
-        if len(e.chain) > 1 {
-            for i, name in e.chain {
-                if i == 0 {
-                    line += " via ";
-                } else {
-                    line += " -> ";
-                }
-                line += name;
-            }
-        }
-        for r in e.related {
-            line += " (" + r.label + " at " + position(r.site) + ")";
-        }
-        push(lines, bytes(line));
-    }
-    return byteops.join(parts: lines, separator: "\n");
-}
-
-fn location(site: Site) -> json.Value {
-    return json.object(
-        [
-            json.member(key: "file", value: json.string(site.file)),
-            json.member(key: "line", value: json.unsigned(site.line)),
-            json.member(key: "column", value: json.unsigned(site.column))
-        ]
-    );
-}
-
-pub fn encode(errors: [Error]) -> bytes {
-    var entries: [json.Value] = [];
-    for e in errors {
-        let info: Explanation = lookup(e.code);
-        assert(info.reason != "");
-        var site: json.Value = json.null();
-        if let at: Site = e.site {
-            site = location(at);
-        }
-        var name: json.Value = json.null();
-        if e.function != "" {
-            name = json.string(e.function);
-        }
-        var related: [json.Value] = [];
-        for r in e.related {
-            push(
-                related,
-                json.object(
-                    [
-                        json.member(key: "label", value: json.string(r.label)),
-                        json.member(key: "location", value: location(r.site))
-                    ]
-                )
-            );
-        }
-        push(
-            entries,
-            json.object(
-                [
-                    json.member(key: "code", value: json.string(e.code)),
-                    json.member(key: "severity", value: json.string("error")),
-                    json.member(key: "function", value: name),
-                    json.member(key: "message", value: json.string(e.message)),
-                    json.member(key: "location", value: site),
-                    json.member(key: "reason", value: json.string(info.reason)),
-                    json.member(key: "suggestions", value: json.strings(info.suggestions)),
-                    json.member(key: "chain", value: json.strings(e.chain)),
-                    json.member(key: "related", value: json.array(related))
-                ]
-            )
-        );
-    }
-    return json.encode(json.array(entries));
 }

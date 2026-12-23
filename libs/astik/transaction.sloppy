@@ -1,63 +1,12 @@
 module transaction;
-import std.path;
-import std.fs;
-import std.sqlite;
-import wire;
-import store;
-import objects;
 import checkout;
+import objects;
+import std.fs;
+import std.path;
+import std.sqlite;
+import store;
 import vault;
-
-fn index(files: [checkout.File]) -> wire.Table {
-    var out: wire.Table = wire.empty();
-    for f in files {
-        wire.set(t: borrow out, k: f.name, v: f.mode + f.data);
-    }
-    return out;
-}
-
-// A SQLite marker and a filesystem journal distinguish a committed checkout
-// from one interrupted between two renames. Backups never leave the project.
-fn finish(dir: bytes) -> Result<void, store.Failure> {
-    let retired: bytes = dir + "-" + try vault.unique();
-    try fs.rename_new(source: dir, target: retired);
-    try checkout.discard(retired);
-}
-
-fn undo(root: bytes, dir: bytes, plan: wire.Table) -> Result<void, store.Failure> {
-    for name in wire.keys(plan) {
-        try checkout.validate(name);
-        let dst: bytes = path.join(base: root, .name);
-        let old: bytes = dir + "/old/" + name;
-        let fresh: bytes = dir + "/new/" + name;
-        let op: bytes = wire.get(t: plan, k: name);
-        if op != "delete" && !try store.exists(fresh) && try store.exists(dst) {
-            try fs.rename_new(source: dst, target: fresh);
-        }
-        if op != "add" && try store.exists(old) {
-            try fs.rename_new(source: old, target: dst);
-        }
-    }
-    try finish(dir);
-}
-
-pub fn recover(db: borrow sqlite.Database, root: bytes) -> Result<void, store.Failure | sqlite.Error> {
-    let dir: bytes = path.join(base: root, name: ".astik/pending");
-    if !try store.exists(dir) {
-        return;
-    }
-    if !try fs.info(dir).dir {
-        return err(store.error("invalid journal"));
-    }
-    let token = try store.read(dir + "/id");
-    if try objects.lookup(borrow .db, key: "checkout") == token {
-        try finish(dir);
-    } else {
-        let data = try store.read(dir + "/plan");
-        let plan = try wire.decode(data);
-        try undo(.root, .dir, .plan);
-    }
-}
+import wire;
 
 // Do not follow an ignored symlink when a different branch introduces
 // a tracked path beneath it.
@@ -77,38 +26,20 @@ fn check_parent(root: bytes, name: bytes) -> Result<void, store.Failure> {
     }
 }
 
-fn publish(
-    db: borrow sqlite.Database,
-    root: bytes,
-    dir: bytes,
-    plan: wire.Table,
-    before: wire.Table
-) -> Result<void, store.Failure | sqlite.Error> {
-    for name in wire.keys(plan) {
-        if wire.get(t: plan, k: name) == "add" {
-            continue;
-        }
-        let dst: bytes = path.join(base: root, .name);
-        let old: bytes = dir + "/old/" + name;
-        try fs.mkdir_all(path.parent(old));
-        try fs.rename_new(source: dst, target: old);
-        var mode: bytes = "100644";
-        if try fs.executable(old) {
-            mode = "100755";
-        }
-        if mode + try store.read(old) != wire.get(t: before, k: name) {
-            return err(store.error(b"concurrent edit: " + name));
-        }
+// A SQLite marker and a filesystem journal distinguish a committed checkout
+// from one interrupted between two renames. Backups never leave the project.
+fn finish(dir: bytes) -> Result<void, store.Failure> {
+    let retired: bytes = dir + "-" + try vault.unique();
+    try fs.rename_new(source: dir, target: retired);
+    try checkout.discard(retired);
+}
+
+fn index(files: [checkout.File]) -> wire.Table {
+    var out: wire.Table = wire.empty();
+    for f in files {
+        wire.set(t: borrow out, k: f.name, v: f.mode + f.data);
     }
-    for name in wire.keys(plan) {
-        if wire.get(t: plan, k: name) == "delete" {
-            continue;
-        }
-        let dst: bytes = path.join(base: root, .name);
-        try fs.mkdir_all(path.parent(dst));
-        try fs.rename_new(source: dir + "/new/" + name, target: dst);
-    }
-    try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+    return out;
 }
 
 pub fn install(
@@ -169,5 +100,74 @@ pub fn install(
             return err(e);
         },
     };
+    try finish(dir);
+}
+
+fn publish(
+    db: borrow sqlite.Database,
+    root: bytes,
+    dir: bytes,
+    plan: wire.Table,
+    before: wire.Table
+) -> Result<void, store.Failure | sqlite.Error> {
+    for name in wire.keys(plan) {
+        if wire.get(t: plan, k: name) == "add" {
+            continue;
+        }
+        let dst: bytes = path.join(base: root, .name);
+        let old: bytes = dir + "/old/" + name;
+        try fs.mkdir_all(path.parent(old));
+        try fs.rename_new(source: dst, target: old);
+        var mode: bytes = "100644";
+        if try fs.executable(old) {
+            mode = "100755";
+        }
+        if mode + try store.read(old) != wire.get(t: before, k: name) {
+            return err(store.error(b"concurrent edit: " + name));
+        }
+    }
+    for name in wire.keys(plan) {
+        if wire.get(t: plan, k: name) == "delete" {
+            continue;
+        }
+        let dst: bytes = path.join(base: root, .name);
+        try fs.mkdir_all(path.parent(dst));
+        try fs.rename_new(source: dir + "/new/" + name, target: dst);
+    }
+    try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+}
+
+pub fn recover(db: borrow sqlite.Database, root: bytes) -> Result<void, store.Failure | sqlite.Error> {
+    let dir: bytes = path.join(base: root, name: ".astik/pending");
+    if !try store.exists(dir) {
+        return;
+    }
+    if !try fs.info(dir).dir {
+        return err(store.error("invalid journal"));
+    }
+    let token = try store.read(dir + "/id");
+    if try objects.lookup(borrow .db, key: "checkout") == token {
+        try finish(dir);
+    } else {
+        let data = try store.read(dir + "/plan");
+        let plan = try wire.decode(data);
+        try undo(.root, .dir, .plan);
+    }
+}
+
+fn undo(root: bytes, dir: bytes, plan: wire.Table) -> Result<void, store.Failure> {
+    for name in wire.keys(plan) {
+        try checkout.validate(name);
+        let dst: bytes = path.join(base: root, .name);
+        let old: bytes = dir + "/old/" + name;
+        let fresh: bytes = dir + "/new/" + name;
+        let op: bytes = wire.get(t: plan, k: name);
+        if op != "delete" && !try store.exists(fresh) && try store.exists(dst) {
+            try fs.rename_new(source: dst, target: fresh);
+        }
+        if op != "add" && try store.exists(old) {
+            try fs.rename_new(source: old, target: dst);
+        }
+    }
     try finish(dir);
 }

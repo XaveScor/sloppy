@@ -1,98 +1,6 @@
 import check;
 import cli;
 
-test borrow_updates_struct_fields_and_nested_lists {
-    var s: State = new State { count: 0, rows: [[1]] };
-    let original: State = s;
-    record(borrow .s, value: 2);
-    assert(s.count == 1 && len(s.rows) == 1 && len(s.rows[0]) == 2);
-    assert(first(i: 0, xs: borrow s.rows[0]) == 1);
-    assert(len(s.rows[0]) == 2 && s.rows[0][0] == 0 && s.rows[0][1] == 2);
-    assert(original.count == 0 && len(original.rows[0]) == 1 && original.rows[0][0] == 1);
-    let before: State = snapshot(borrow s);
-    assert(s.count == 0 && len(s.rows) == 1 && len(s.rows[0]) == 0);
-    assert(before.count == 1 && len(before.rows) == 1 && len(before.rows[0]) == 2 && before.rows[0][1] == 2);
-}
-
-test whole_list_replacement_and_dependent_indices {
-    var xs: [uint64] = [5];
-    let old: [uint64] = xs;
-    let end: uint64 = replace(borrow xs);
-    assert(end < len(xs));
-    assert(xs[end] == 20 && end == 1);
-    assert(first(i: end, borrow .xs) == 20);
-    assert(len(xs) == 2 && xs[1] == 0);
-    append(borrow .xs, value: 30);
-    var total: uint64 = 0;
-    for n in xs {
-        total = total + n;
-    }
-    assert(total == 40 && len(old) == 1 && old[0] == 5);
-}
-
-test projected_loan_evaluates_the_index_once {
-    var states: [State] = [new State { count: 4, rows: [[]] }, new State { count: 7, rows: [[]] }];
-    let original: [State] = states;
-    var index: State = new State { count: 0, rows: [] };
-    record(value: 9, s: borrow states[next(borrow index)]);
-    assert(index.count == 1 && states[1].count == 8);
-    assert(len(states[1].rows) == 1 && len(states[1].rows[0]) == 1);
-    assert(states[1].rows[0][0] == 9 && original[1].count == 7);
-}
-
-test arguments_evaluate_in_source_order_before_the_loan {
-    var s: State = new State { count: 0, rows: [[]] };
-    record(value: next(borrow s), borrow .s);
-    assert(s.count == 2 && len(s.rows) == 1 && len(s.rows[0]) == 1 && s.rows[0][0] == 1);
-    record(value: s.count, borrow .s);
-    assert(len(s.rows) == 1 && len(s.rows[0]) == 2 && s.rows[0][1] == 2);
-}
-
-async test changes_survive_failure_and_the_loan_ends_before_match {
-    var s: State = new State { count: 0, rows: [[]] };
-    while true {
-        try await stop(borrow s) match {
-            (_: Stopped) => {
-                assert(s.count == 1 && len(s.rows) == 1 && len(s.rows[0]) == 1 && s.rows[0][0] == 42);
-                reset(borrow s);
-                break;
-            },
-        };
-        panic("missing error");
-    }
-    assert(s.count == 0);
-}
-
-test borrows_require_mutable_aggregate_places {
-    let prefix: bytes = "struct S{xs:[uint64]} fn clear(s:borrow S)->void{s.xs=[];} ";
-    let invalid: [bytes] = [
-        "fn f()->void{let s:S=new S{xs:[]};clear(borrow s);}",
-        "fn f(s:S)->void{clear(borrow s);}",
-        "fn f()->void{clear(borrow new S{xs:[]});}",
-        "fn f(s:borrow S)->void{clear(s);}",
-        "fn f(s:borrow S)->S{return move s;}",
-        "fn f(s:borrow S)->S{return borrow s;}",
-        "fn f(s:borrow S)->borrow S{return s;}",
-        "fn f(s:borrow S)->void{let other:borrow S=borrow s;}",
-        "struct Holder{s:borrow S}",
-        "fn f(t:borrow [borrow S])->void{}",
-        "fn f(s:borrow uint64)->void{}",
-        "type Id=uint32; fn f(n:borrow Id)->void{}",
-        "fn f(s:borrow str)->void{}"
-    ];
-    for src in invalid {
-        check.rejects(src: prefix + src, message: "E0704");
-    }
-    check.rejects(src: prefix + "fn f(xs:borrow [Buffer])->void{}", message: "E0705");
-    check.rejects(src: prefix + "fn f(xs:borrow [Unknown])->void{}", message: "unknown type");
-    check.rejects(
-        src: prefix + "fn f(xs:borrow [uint64])->void{clear(borrow xs);}",
-        message: "expected borrow S"
-    );
-    check.rejects(src: prefix + "fn f(s:borrow S)->void{}", message: "unused parameter");
-    check.rejects(src: "resource R{n:uint64} fn f(r:borrow R)->void{r.n=1;}", message: "immutable");
-}
-
 test an_exclusive_loan_reserves_the_entire_root {
     let prefix: bytes = check.source(
         [
@@ -117,36 +25,25 @@ test an_exclusive_loan_reserves_the_entire_root {
     check.accepts(prefix + "fn f()->void{var a:[uint64]=[];var b:[uint64]=a;pair(a:borrow a,b:borrow b);}");
 }
 
-test public_borrow_signatures_and_private_fields {
-    check.put(
-        name: "state.sloppy",
-        src: check.source(
-            [
-                "module state;",
-                "pub struct S{private xs:[uint64]}",
-                "pub fn make()->S{return new S{xs:[]};}",
-                "pub fn fill(xs:borrow [uint64])->void {push(xs,42);}",
-                "pub fn update(s:borrow S)->uint64{fill(borrow s.xs);assert(len(s.xs)>0);return s.xs[0];}"
-            ]
-        )
-    );
-    check.put(
-        name: "app.sloppy",
-        src: "import state; fn main()->uint8{var s:state.S=state.make();return uint8(state.update(borrow s)-42);}"
-    );
-    cli.includes(data: cli.formatted("state.sloppy"), parts: ["xs: borrow [uint64]", "s: borrow S", "fill(borrow s.xs)"]);
-    cli.includes(
-        data: cli.success(["inspect", "app.sloppy"]),
-        parts: [
-            "\"type\":\"[uint64]\",\"mode\":\"borrow\"",
-            "\"type\":\"state.S\",\"mode\":\"borrow\""
-        ]
-    );
-    assert(cli.success(["run", "app.sloppy"]) == "");
-    check.rejects(
-        src: "import state; fn f(s:borrow state.S)->void{state.fill(borrow s.xs);}",
-        message: "private field"
-    );
+test arguments_evaluate_in_source_order_before_the_loan {
+    var s: State = new State { count: 0, rows: [[]] };
+    record(value: next(borrow s), borrow .s);
+    assert(s.count == 2 && len(s.rows) == 1 && len(s.rows[0]) == 1 && s.rows[0][0] == 1);
+    record(value: s.count, borrow .s);
+    assert(len(s.rows) == 1 && len(s.rows[0]) == 2 && s.rows[0][1] == 2);
+}
+
+test borrow_updates_struct_fields_and_nested_lists {
+    var s: State = new State { count: 0, rows: [[1]] };
+    let original: State = s;
+    record(borrow .s, value: 2);
+    assert(s.count == 1 && len(s.rows) == 1 && len(s.rows[0]) == 2);
+    assert(first(i: 0, xs: borrow s.rows[0]) == 1);
+    assert(len(s.rows[0]) == 2 && s.rows[0][0] == 0 && s.rows[0][1] == 2);
+    assert(original.count == 0 && len(original.rows[0]) == 1 && original.rows[0][0] == 1);
+    let before: State = snapshot(borrow s);
+    assert(s.count == 0 && len(s.rows) == 1 && len(s.rows[0]) == 0);
+    assert(before.count == 1 && len(before.rows) == 1 && len(before.rows[0]) == 2 && before.rows[0][1] == 2);
 }
 
 test borrowed_writes_invalidate_facts_on_all_paths {
@@ -189,6 +86,51 @@ test borrowed_writes_invalidate_facts_on_all_paths {
     check.rejects(src: "fn f(xs:borrow [uint64])->void{xs=[];xs=[1];}", message: "unread assignment");
 }
 
+test borrows_require_mutable_aggregate_places {
+    let prefix: bytes = "struct S{xs:[uint64]} fn clear(s:borrow S)->void{s.xs=[];} ";
+    let invalid: [bytes] = [
+        "fn f()->void{let s:S=new S{xs:[]};clear(borrow s);}",
+        "fn f(s:S)->void{clear(borrow s);}",
+        "fn f()->void{clear(borrow new S{xs:[]});}",
+        "fn f(s:borrow S)->void{clear(s);}",
+        "fn f(s:borrow S)->S{return move s;}",
+        "fn f(s:borrow S)->S{return borrow s;}",
+        "fn f(s:borrow S)->borrow S{return s;}",
+        "fn f(s:borrow S)->void{let other:borrow S=borrow s;}",
+        "struct Holder{s:borrow S}",
+        "fn f(t:borrow [borrow S])->void{}",
+        "fn f(s:borrow uint64)->void{}",
+        "type Id=uint32; fn f(n:borrow Id)->void{}",
+        "fn f(s:borrow str)->void{}"
+    ];
+    for src in invalid {
+        check.rejects(src: prefix + src, message: "E0704");
+    }
+    check.rejects(src: prefix + "fn f(xs:borrow [Buffer])->void{}", message: "E0705");
+    check.rejects(src: prefix + "fn f(xs:borrow [Unknown])->void{}", message: "unknown type");
+    check.rejects(
+        src: prefix + "fn f(xs:borrow [uint64])->void{clear(borrow xs);}",
+        message: "expected borrow S"
+    );
+    check.rejects(src: prefix + "fn f(s:borrow S)->void{}", message: "unused parameter");
+    check.rejects(src: "resource R{n:uint64} fn f(r:borrow R)->void{r.n=1;}", message: "immutable");
+}
+
+async test changes_survive_failure_and_the_loan_ends_before_match {
+    var s: State = new State { count: 0, rows: [[]] };
+    while true {
+        try await stop(borrow s) match {
+            (_: Stopped) => {
+                assert(s.count == 1 && len(s.rows) == 1 && len(s.rows[0]) == 1 && s.rows[0][0] == 42);
+                reset(borrow s);
+                break;
+            },
+        };
+        panic("missing error");
+    }
+    assert(s.count == 0);
+}
+
 test contracts_on_mutable_loans_are_ambiguous {
     let clear: bytes = "fn clear(xs:borrow [uint64])->void satisfies len(xs)>0 satisfies len(xs)==0 {xs=[];}";
     check.rejects(
@@ -209,6 +151,48 @@ test contracts_on_mutable_loans_are_ambiguous {
     );
 }
 
+test projected_loan_evaluates_the_index_once {
+    var states: [State] = [new State { count: 4, rows: [[]] }, new State { count: 7, rows: [[]] }];
+    let original: [State] = states;
+    var index: State = new State { count: 0, rows: [] };
+    record(value: 9, s: borrow states[next(borrow index)]);
+    assert(index.count == 1 && states[1].count == 8);
+    assert(len(states[1].rows) == 1 && len(states[1].rows[0]) == 1);
+    assert(states[1].rows[0][0] == 9 && original[1].count == 7);
+}
+
+test public_borrow_signatures_and_private_fields {
+    check.put(
+        name: "state.sloppy",
+        src: check.source(
+            [
+                "module state;",
+                "pub struct S{private xs:[uint64]}",
+                "pub fn make()->S{return new S{xs:[]};}",
+                "pub fn fill(xs:borrow [uint64])->void {push(xs,42);}",
+                "pub fn update(s:borrow S)->uint64{fill(borrow s.xs);assert(len(s.xs)>0);return s.xs[0];}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "import state; fn main()->uint8{var s:state.S=state.make();return uint8(state.update(borrow s)-42);}"
+    );
+    cli.includes(data: cli.formatted("state.sloppy"), parts: ["xs: borrow [uint64]", "s: borrow S", "fill(borrow s.xs)"]);
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy"]),
+        parts: [
+            "\"type\":\"[uint64]\",\"mode\":\"borrow\"",
+            "\"type\":\"state.S\",\"mode\":\"borrow\""
+        ]
+    );
+    assert(cli.success(["run", "app.sloppy"]) == "");
+    check.rejects(
+        src: "import state; fn f(s:borrow state.S)->void{state.fill(borrow s.xs);}",
+        message: "private field"
+    );
+}
+
 test stale_indices_are_rejected_after_a_loan {
     let prefix: bytes = check.source(
         [
@@ -225,4 +209,20 @@ test stale_indices_are_rejected_after_a_loan {
         src: prefix + "let j:uint64 satisfies j<len(data) =clear(borrow data);return j;}",
         message: "E0501"
     );
+}
+
+test whole_list_replacement_and_dependent_indices {
+    var xs: [uint64] = [5];
+    let old: [uint64] = xs;
+    let end: uint64 = replace(borrow xs);
+    assert(end < len(xs));
+    assert(xs[end] == 20 && end == 1);
+    assert(first(i: end, borrow .xs) == 20);
+    assert(len(xs) == 2 && xs[1] == 0);
+    append(borrow .xs, value: 30);
+    var total: uint64 = 0;
+    for n in xs {
+        total = total + n;
+    }
+    assert(total == 40 && len(old) == 1 && old[0] == 5);
 }

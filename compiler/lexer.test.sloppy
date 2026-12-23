@@ -1,13 +1,27 @@
-fn scan(source: bytes, cursor: borrow Cursor) -> Token {
+fn assert_decoded(source: bytes, kind: str, value: bytes) -> void {
+    var cursor: Cursor = start();
+    let item: Token = scan(.source, borrow .cursor);
+    assert(matches(.item, expected: kind, .value));
+    assert(cursor.offset == len(source));
+}
+
+fn invalid(source: bytes, message: str, line: uint64, column: uint64) -> void {
+    var cursor: Cursor = start();
     var scanner: dfa.Scanner = dfa.scanner(source);
-    return try next_token(s: borrow scanner, borrow .cursor) match {
-        (e: LexError) => {
-            panic(e.message);
-        },
+    let t: Token = try next_token(s: borrow scanner, borrow .cursor) match {
         (_: IntegerOverflow) => {
-            panic("unexpected integer overflow");
+            panic("expected syntax error");
+        },
+        (e: LexError) => {
+            assert(e.message == message && e.at.line == line && e.at.column == column);
+            return;
         },
     };
+    panic(text(t.start.offset));
+}
+
+fn is_kind(item: Token, expected: str) -> bool {
+    return matches(.item, .expected, value: "");
 }
 
 fn matches(item: Token, expected: str, value: bytes) -> bool {
@@ -22,8 +36,16 @@ fn matches(item: Token, expected: str, value: bytes) -> bool {
     };
 }
 
-fn is_kind(item: Token, expected: str) -> bool {
-    return matches(.item, .expected, value: "");
+fn scan(source: bytes, cursor: borrow Cursor) -> Token {
+    var scanner: dfa.Scanner = dfa.scanner(source);
+    return try next_token(s: borrow scanner, borrow .cursor) match {
+        (e: LexError) => {
+            panic(e.message);
+        },
+        (_: IntegerOverflow) => {
+            panic("unexpected integer overflow");
+        },
+    };
 }
 
 fn words(source: bytes, expected: [bytes]) -> void {
@@ -36,46 +58,6 @@ fn words(source: bytes, expected: [bytes]) -> void {
     }
     assert(is_kind(item: scan(.source, borrow .cursor), expected: "end"));
     assert(cursor.offset == len(source));
-}
-
-test two_byte_operators_are_exact {
-    for a in byte(0)..=255 {
-        for b in byte(0)..=255 {
-            let spelling: bytes = [a, b];
-            let expected: bool = match spelling {
-                "..", "->", "=>" => true,
-                "==", "!=", "<=", ">=" => true,
-                "&&", "||", "<<", ">>" => true,
-                "+=", "-=" => true,
-                else => false,
-            };
-            var state: dfa.Scanner = dfa.scanner(spelling);
-            let matched: bool = dfa.lex_token(borrow state);
-            assert((matched && state.kind == dfa.K_SYMBOL && state.pos == 2) == expected);
-        }
-    }
-}
-
-test identifiers_and_operators {
-    invalid(source: "$Index", message: "unexpected character", line: 1, column: 1);
-    words(
-        source: "  fn\t_a0 x Index\x0c_  b",
-        expected: ["fn", "_a0", "x", "Index", "_", "b"]
-    );
-    words(
-        source: "..->==!=<=>=&&||<<>>",
-        expected: ["..", "->", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>"]
-    );
-    words(
-        source: "a..=b=>c+=d-=e",
-        expected: ["a", "..=", "b", "=>", "c", "+=", "d", "-=", "e"]
-    );
-    words(source: "a>>=b>=c", expected: ["a", ">>", "=", "b", ">=", "c"]);
-    let symbols: bytes = "+-*/%&|^~=!<>{}()[];,:.";
-    for i in 0..len(symbols) {
-        let symbol: bytes = symbols[i..=i];
-        words(source: symbol, expected: [symbol]);
-    }
 }
 
 test comments_and_positions_count_bytes {
@@ -99,6 +81,62 @@ test comments_and_positions_count_bytes {
     assert(end.start.line == 2 && end.start.column == 10);
     words(source: "", expected: []);
     words(source: "\r\n\n\t", expected: []);
+}
+
+test dfa_longest_match_and_failed_literal {
+    var s: dfa.Scanner = dfa.scanner("..=..x \n b\"unfinished");
+    assert(dfa.lex_token(borrow s) && s.kind == dfa.K_SYMBOL && s.pos == 3);
+    assert(dfa.lex_token(borrow s) && s.kind == dfa.K_SYMBOL && s.pos == 5);
+    assert(dfa.lex_token(borrow s) && s.kind == dfa.K_IDENTIFIER && s.pos == 6);
+    assert(dfa.lex_token(borrow s) && s.kind == dfa.K_SPACE && s.pos == 9);
+    assert(!dfa.lex_token(borrow s) && s.pos == 9 && s.kind == dfa.K_SPACE);
+}
+
+test diagnostic_locations {
+    invalid(source: "\x0b", message: "unexpected character", line: 1, column: 1);
+    invalid(source: "\r\n é", message: "unexpected character", line: 2, column: 2);
+    invalid(source: " \"\\q\"", message: "invalid backslash sequence", line: 1, column: 5);
+    invalid(source: "\"\\", message: "invalid backslash sequence", line: 1, column: 3);
+    invalid(source: "\"\\\n", message: "invalid backslash sequence", line: 2, column: 1);
+    let hex_errors: [bytes] = ["\"\\x", "\"\\x8", "\"\\xgg\"", "b\"\\x0G\""];
+    for bad in hex_errors {
+        invalid(source: "\n  " + bad, message: "expected two hex digits", line: 2, column: 3);
+    }
+    let incomplete: [bytes] = ["\"", "'a", "b\"abc", "\"a\n\"", "'\r'"];
+    for bad in incomplete {
+        invalid(source: bad, message: "unterminated literal", line: 1, column: 1);
+    }
+    let wrong_size: [bytes] = ["''", "'ab'", "'é'"];
+    for bad in wrong_size {
+        invalid(
+            source: bad,
+            message: "expected exactly one byte in single quotes",
+            line: 1,
+            column: 1
+        );
+    }
+}
+
+test identifiers_and_operators {
+    invalid(source: "$Index", message: "unexpected character", line: 1, column: 1);
+    words(
+        source: "  fn\t_a0 x Index\x0c_  b",
+        expected: ["fn", "_a0", "x", "Index", "_", "b"]
+    );
+    words(
+        source: "..->==!=<=>=&&||<<>>",
+        expected: ["..", "->", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>"]
+    );
+    words(
+        source: "a..=b=>c+=d-=e",
+        expected: ["a", "..=", "b", "=>", "c", "+=", "d", "-=", "e"]
+    );
+    words(source: "a>>=b>=c", expected: ["a", ">>", "=", "b", ">=", "c"]);
+    let symbols: bytes = "+-*/%&|^~=!<>{}()[];,:.";
+    for i in 0..len(symbols) {
+        let symbol: bytes = symbols[i..=i];
+        words(source: symbol, expected: [symbol]);
+    }
 }
 
 test integer_bounds_and_separators {
@@ -131,13 +169,6 @@ test integer_bounds_and_separators {
     }
 }
 
-fn assert_decoded(source: bytes, kind: str, value: bytes) -> void {
-    var cursor: Cursor = start();
-    let item: Token = scan(.source, borrow .cursor);
-    assert(matches(.item, expected: kind, .value));
-    assert(cursor.offset == len(source));
-}
-
 test literals_and_escapes {
     assert_decoded(source: "\"\"", kind: "string", value: "");
     assert_decoded(
@@ -151,51 +182,20 @@ test literals_and_escapes {
     assert_decoded(source: "\"\\xff\"", kind: "string", value: b"\xff");
 }
 
-fn invalid(source: bytes, message: str, line: uint64, column: uint64) -> void {
-    var cursor: Cursor = start();
-    var scanner: dfa.Scanner = dfa.scanner(source);
-    let t: Token = try next_token(s: borrow scanner, borrow .cursor) match {
-        (_: IntegerOverflow) => {
-            panic("expected syntax error");
-        },
-        (e: LexError) => {
-            assert(e.message == message && e.at.line == line && e.at.column == column);
-            return;
-        },
-    };
-    panic(text(t.start.offset));
-}
-
-test diagnostic_locations {
-    invalid(source: "\x0b", message: "unexpected character", line: 1, column: 1);
-    invalid(source: "\r\n é", message: "unexpected character", line: 2, column: 2);
-    invalid(source: " \"\\q\"", message: "invalid backslash sequence", line: 1, column: 5);
-    invalid(source: "\"\\", message: "invalid backslash sequence", line: 1, column: 3);
-    invalid(source: "\"\\\n", message: "invalid backslash sequence", line: 2, column: 1);
-    let hex_errors: [bytes] = ["\"\\x", "\"\\x8", "\"\\xgg\"", "b\"\\x0G\""];
-    for bad in hex_errors {
-        invalid(source: "\n  " + bad, message: "expected two hex digits", line: 2, column: 3);
+test two_byte_operators_are_exact {
+    for a in byte(0)..=255 {
+        for b in byte(0)..=255 {
+            let spelling: bytes = [a, b];
+            let expected: bool = match spelling {
+                "..", "->", "=>" => true,
+                "==", "!=", "<=", ">=" => true,
+                "&&", "||", "<<", ">>" => true,
+                "+=", "-=" => true,
+                else => false,
+            };
+            var state: dfa.Scanner = dfa.scanner(spelling);
+            let matched: bool = dfa.lex_token(borrow state);
+            assert((matched && state.kind == dfa.K_SYMBOL && state.pos == 2) == expected);
+        }
     }
-    let incomplete: [bytes] = ["\"", "'a", "b\"abc", "\"a\n\"", "'\r'"];
-    for bad in incomplete {
-        invalid(source: bad, message: "unterminated literal", line: 1, column: 1);
-    }
-    let wrong_size: [bytes] = ["''", "'ab'", "'é'"];
-    for bad in wrong_size {
-        invalid(
-            source: bad,
-            message: "expected exactly one byte in single quotes",
-            line: 1,
-            column: 1
-        );
-    }
-}
-
-test dfa_longest_match_and_failed_literal {
-    var s: dfa.Scanner = dfa.scanner("..=..x \n b\"unfinished");
-    assert(dfa.lex_token(borrow s) && s.kind == dfa.K_SYMBOL && s.pos == 3);
-    assert(dfa.lex_token(borrow s) && s.kind == dfa.K_SYMBOL && s.pos == 5);
-    assert(dfa.lex_token(borrow s) && s.kind == dfa.K_IDENTIFIER && s.pos == 6);
-    assert(dfa.lex_token(borrow s) && s.kind == dfa.K_SPACE && s.pos == 9);
-    assert(!dfa.lex_token(borrow s) && s.pos == 9 && s.kind == dfa.K_SPACE);
 }

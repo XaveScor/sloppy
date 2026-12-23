@@ -1,39 +1,21 @@
 module resolve;
 import ast;
-import walk;
 import lexer;
 import parser;
 import std.map;
 import std.optional;
 import std.set;
-
-// Only qualified names cross module boundaries.
-pub struct Registry {
-    private exports: set.Set,
-    private constants: map.Map<ast.Constant>,
-}
-
-pub fn empty() -> Registry {
-    return new Registry {
-        exports: set.empty(),
-        constants: map.empty<ast.Constant>(),
-    };
-}
+import walk;
 
 // The loader registers direct imports before descending into dependencies.
 pub struct Imports {
     private paths: map.Map<bytes>,
 }
 
-pub fn imports() -> Imports {
-    return new Imports { paths: map.empty<bytes>() };
-}
-
-pub fn add_import(table: borrow Imports, alias: bytes, path: bytes) -> bool {
-    if map.contains<bytes>(m: table.paths, key: alias) {
-        return false;
-    }
-    return map.put<bytes>(m: borrow table.paths, key: alias, value: path);
+// Only qualified names cross module boundaries.
+pub struct Registry {
+    private exports: set.Set,
+    private constants: map.Map<ast.Constant>,
 }
 
 pub struct Scope {
@@ -46,6 +28,13 @@ pub struct Scope {
     private outputs: set.Set,
     private loans: set.Set,
     private postcondition: bool,
+}
+
+pub fn add_import(table: borrow Imports, alias: bytes, path: bytes) -> bool {
+    if map.contains<bytes>(m: table.paths, key: alias) {
+        return false;
+    }
+    return map.put<bytes>(m: borrow table.paths, key: alias, value: path);
 }
 
 pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
@@ -62,12 +51,42 @@ pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
     };
 }
 
-pub fn finish(s: Scope) -> Registry {
-    return s.registry;
+fn binding(s: Scope, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError> {
+    if set.contains(s: s.params, key: name) {
+        return err(
+            generic_error(.at, message: b"binding shadows generic parameter '" + name + "'")
+        );
+    }
+    if map.contains<ast.Constant>(m: s.registry.constants, key: s.prefix + name) || map.contains<bytes>(m: s.imports, key: name) {
+        return err(issue(.at, message: b"binding shadows an import or constant '" + name + "'"));
+    }
+    if set.contains(s: s.locals, key: name) {
+        return err(
+            new parser.ParseError {
+                .at,
+                code: "E0106",
+                message: b"binding shadows declaration '" + name + "'",
+            }
+        );
+    }
+    try identifier(.at, .name, style: "snake_case");
 }
 
-fn used(s: Scope, alias: bytes) -> bool {
-    return set.contains(s: s.used, key: alias);
+fn bindings(s: borrow Scope, items: [ast.Binding], public: bool, parameters: bool) -> Result<[ast.Binding], parser.ParseError> {
+    var out: [ast.Binding] = [];
+    for original in items {
+        var v: ast.Binding = original;
+        if len(v.name) > 0 {
+            if parameters {
+                try binding(.s, at: v.at, name: v.name);
+            } else {
+                try identifier(at: v.at, name: v.name, style: "snake_case");
+            }
+        }
+        v.ty = try ty(borrow .s, at: v.at, item: v.ty, public: public && !v.hidden);
+        push(out, v);
+    }
+    return out;
 }
 
 pub fn builtin(name: bytes) -> bool {
@@ -79,104 +98,6 @@ pub fn builtin(name: bytes) -> bool {
         "assert", "panic", "utf8", "str", "bytes", "bool", "Utf8Error" => true,
         else => false,
     };
-}
-
-fn spelling(name: bytes, style: bytes) -> bool {
-    var boundary: bool = true;
-    var previous_capital: bool = false;
-    for b in name {
-        let capital: bool = b >= 'A' && b <= 'Z';
-        let small: bool = b >= 'a' && b <= 'z';
-        if b == '_' {
-            if boundary || style == "PascalCase" {
-                return false;
-            }
-            boundary = true;
-        } else {
-            if style == "snake_case" && capital || style == "SCREAMING_SNAKE_CASE" && small {
-                return false;
-            }
-            if style == "PascalCase" && (boundary && !capital || previous_capital && capital) {
-                return false;
-            }
-            boundary = false;
-            previous_capital = capital;
-        }
-    }
-    return !boundary;
-}
-
-fn identifier(at: lexer.Cursor, name: bytes, style: bytes) -> Result<void, parser.ParseError> {
-    if builtin(name) || name == "err" || name == "main" || name == "cleanup" || name == "std" || name == "_" {
-        return err(
-            new parser.ParseError {
-                .at,
-                code: "E0105",
-                message: b"reserved identifier '" + name + "'",
-            }
-        );
-    }
-    if !spelling(.name, .style) {
-        return err(
-            new parser.ParseError {
-                .at,
-                code: "E0107",
-                message: b"invalid identifier '" + name + "', expected " + style,
-            }
-        );
-    }
-}
-
-// Validate paths before the loader attempts any filesystem lookup.
-pub fn headers(file: ast.File) -> Result<void, parser.ParseError> {
-    if let h: ast.Header = file.header {
-        try identifier(at: h.at, name: h.name, style: "snake_case");
-    }
-    for h in file.imports {
-        var part: bytes = "";
-        var first: bool = true;
-        for b in h.name {
-            if b == '.' {
-                if !first || part != "std" {
-                    try identifier(at: h.at, name: part, style: "snake_case");
-                }
-                first = false;
-                part = "";
-            } else {
-                push(part, b);
-            }
-        }
-        try identifier(at: h.at, name: part, style: "snake_case");
-    }
-}
-
-fn issue(at: lexer.Cursor, message: bytes) -> parser.ParseError {
-    return new parser.ParseError { .at, code: "E0601", .message };
-}
-
-fn generic_error(at: lexer.Cursor, message: bytes) -> parser.ParseError {
-    return new parser.ParseError { .at, code: "E0901", .message };
-}
-
-// Empty aliases are forbidden by the grammar. Report the first unused
-// alias in byte order, irrespective of dependency traversal order.
-pub fn unused(s: Scope) -> bytes {
-    for alias in map.keys<bytes>(s.imports) {
-        if !used(.s, .alias) {
-            return alias;
-        }
-    }
-    return "";
-}
-
-fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<void, parser.ParseError> {
-    if map.contains<bytes>(m: s.imports, key: name) || !set.insert(s: borrow s.locals, key: name) {
-        return err(issue(.at, message: b"duplicate or reserved declaration '" + name + "'"));
-    }
-    if public {
-        let key: bytes = s.prefix + name;
-        assert(set.insert(s: borrow s.registry.exports, .key));
-    }
 }
 
 // Register all declarations before visiting any body, including adjacent tests.
@@ -205,99 +126,68 @@ pub fn collect(s: borrow Scope, file: ast.File) -> Result<void, parser.ParseErro
     }
 }
 
-fn binding(s: Scope, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError> {
-    if set.contains(s: s.params, key: name) {
-        return err(
-            generic_error(.at, message: b"binding shadows generic parameter '" + name + "'")
-        );
+fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<void, parser.ParseError> {
+    if map.contains<bytes>(m: s.imports, key: name) || !set.insert(s: borrow s.locals, key: name) {
+        return err(issue(.at, message: b"duplicate or reserved declaration '" + name + "'"));
     }
-    if map.contains<ast.Constant>(m: s.registry.constants, key: s.prefix + name) || map.contains<bytes>(m: s.imports, key: name) {
-        return err(issue(.at, message: b"binding shadows an import or constant '" + name + "'"));
+    if public {
+        let key: bytes = s.prefix + name;
+        assert(set.insert(s: borrow s.registry.exports, .key));
     }
-    if set.contains(s: s.locals, key: name) {
-        return err(
-            new parser.ParseError {
-                .at,
-                code: "E0106",
-                message: b"binding shadows declaration '" + name + "'",
-            }
-        );
-    }
-    try identifier(.at, .name, style: "snake_case");
 }
 
-fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<bytes, parser.ParseError> {
-    let split: int64 = find_byte(data: name, needle: '.', start: 0);
-    if split >= 0 {
-        let dot: uint64 = uint64(split);
-        assert(dot < len(name));
-        let alias: bytes = name[..dot];
-        let path: optional.Some<bytes> = map.get<bytes>(m: s.imports, key: alias) else {
-            return err(issue(.at, message: b"unknown module '" + alias + "'"));
-        }
-        let full: bytes = path.value + name[dot..];
-        if !set.contains(s: s.registry.exports, key: full) {
-            return err(issue(.at, message: b"private or unknown declaration '" + name + "'"));
-        }
-        if !used(.s, .alias) {
-            assert(set.insert(s: borrow s.used, key: alias));
-        }
-        return full;
-    }
-    if builtin(name) {
-        return name;
-    }
-    // Unknown names in dependencies must never bind to the entry file.
-    let full: bytes = s.prefix + name;
-    if public && set.contains(s: s.locals, key: name) && !set.contains(s: s.registry.exports, key: full) {
-        return err(issue(.at, message: b"private type '" + name + "' exposed in public interface"));
-    }
-    return full;
+pub fn empty() -> Registry {
+    return new Registry {
+        exports: set.empty(),
+        constants: map.empty<ast.Constant>(),
+    };
 }
 
-fn types(s: borrow Scope, at: lexer.Cursor, items: [ast.Type], public: bool) -> Result<[ast.Type], parser.ParseError> {
-    var out: [ast.Type] = [];
-    for item in items {
-        let resolved: ast.Type = try ty(borrow .s, .at, .item, .public);
-        push(out, resolved);
+fn failures(s: borrow Scope, items: [ast.ErrorType], public: bool) -> Result<[ast.ErrorType], parser.ParseError> {
+    var out: [ast.ErrorType] = [];
+    for original in items {
+        var v: ast.ErrorType = original;
+        v.ty = try ty(borrow .s, at: v.at, item: v.ty, .public);
+        push(out, v);
     }
     return out;
 }
 
-fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> Result<ast.Named, parser.ParseError> {
-    if len(item.arguments_list) == 0 && set.contains(s: s.params, key: item.name) {
-        return new ast.Named { parameter: true, name: item.name, arguments_list: [] };
-    }
-    let name: bytes = try qualify(borrow .s, .at, name: item.name, .public);
-    let args_list: [ast.Type] = try types(borrow .s, .at, items: item.arguments_list, .public);
-    return new ast.Named { parameter: false, .name, arguments_list: args_list };
+pub fn finish(s: Scope) -> Registry {
+    return s.registry;
 }
 
-fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> Result<ast.Type, parser.ParseError> {
-    if let n: ast.Named = item {
-        return ast.Type(try named(borrow .s, .at, item: n, .public));
-    }
-    if let l: ast.List = item {
-        var list: ast.List = l;
-        if len(l.binder) > 0 {
-            try binding(.s, .at, name: l.binder);
+fn generic_error(at: lexer.Cursor, message: bytes) -> parser.ParseError {
+    return new parser.ParseError { .at, code: "E0901", .message };
+}
+
+fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> Result<[ast.Generic], parser.ParseError> {
+    s.params = set.empty();
+    for g in items {
+        if let _: ast.Prototype = g.callback {
+            try identifier(at: g.at, name: g.name, style: "snake_case");
+        } else {
+            try identifier(at: g.at, name: g.name, style: "PascalCase");
         }
-        list.item = try ty(borrow .s, .at, item: l.item, .public);
-        list.conditions = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: l.conditions);
-        return ast.Type(list);
+        if set.contains(s: s.locals, key: g.name) || map.contains<bytes>(m: s.imports, key: g.name) || !set.insert(s: borrow s.params, key: g.name) {
+            return err(
+                generic_error(at: g.at, message: b"duplicate or reserved generic parameter '" + g.name + "'")
+            );
+        }
     }
-    if let loan: ast.Loan = item {
-        return ast.Type(
-            new ast.Loan {
-                target: try ty(borrow .s, .at, item: loan.target, .public),
-            }
-        );
+    var out: [ast.Generic] = [];
+    for original in items {
+        var g: ast.Generic = original;
+        if let proto: ast.Prototype = g.callback {
+            var p: ast.Prototype = proto;
+            p.params = try bindings(borrow .s, items: p.params, .public, parameters: true);
+            p.output = try ty(borrow .s, at: g.at, item: p.output, .public);
+            p.failures = try failures(borrow .s, items: p.failures, .public);
+            g.callback = ast.Callback(p);
+        }
+        push(out, g);
     }
-    return item;
-}
-
-fn local_type(s: borrow Scope, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
-    return try ty(borrow .s, .at, .item, public: false);
+    return out;
 }
 
 fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
@@ -359,60 +249,98 @@ fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
     return kind;
 }
 
-fn failures(s: borrow Scope, items: [ast.ErrorType], public: bool) -> Result<[ast.ErrorType], parser.ParseError> {
-    var out: [ast.ErrorType] = [];
-    for original in items {
-        var v: ast.ErrorType = original;
-        v.ty = try ty(borrow .s, at: v.at, item: v.ty, .public);
-        push(out, v);
+// Validate paths before the loader attempts any filesystem lookup.
+pub fn headers(file: ast.File) -> Result<void, parser.ParseError> {
+    if let h: ast.Header = file.header {
+        try identifier(at: h.at, name: h.name, style: "snake_case");
     }
-    return out;
-}
-
-fn bindings(s: borrow Scope, items: [ast.Binding], public: bool, parameters: bool) -> Result<[ast.Binding], parser.ParseError> {
-    var out: [ast.Binding] = [];
-    for original in items {
-        var v: ast.Binding = original;
-        if len(v.name) > 0 {
-            if parameters {
-                try binding(.s, at: v.at, name: v.name);
+    for h in file.imports {
+        var part: bytes = "";
+        var first: bool = true;
+        for b in h.name {
+            if b == '.' {
+                if !first || part != "std" {
+                    try identifier(at: h.at, name: part, style: "snake_case");
+                }
+                first = false;
+                part = "";
             } else {
-                try identifier(at: v.at, name: v.name, style: "snake_case");
+                push(part, b);
             }
         }
-        v.ty = try ty(borrow .s, at: v.at, item: v.ty, public: public && !v.hidden);
-        push(out, v);
+        try identifier(at: h.at, name: part, style: "snake_case");
     }
-    return out;
 }
 
-fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> Result<[ast.Generic], parser.ParseError> {
-    s.params = set.empty();
-    for g in items {
-        if let _: ast.Prototype = g.callback {
-            try identifier(at: g.at, name: g.name, style: "snake_case");
-        } else {
-            try identifier(at: g.at, name: g.name, style: "PascalCase");
-        }
-        if set.contains(s: s.locals, key: g.name) || map.contains<bytes>(m: s.imports, key: g.name) || !set.insert(s: borrow s.params, key: g.name) {
-            return err(
-                generic_error(at: g.at, message: b"duplicate or reserved generic parameter '" + g.name + "'")
-            );
-        }
+fn identifier(at: lexer.Cursor, name: bytes, style: bytes) -> Result<void, parser.ParseError> {
+    if builtin(name) || name == "err" || name == "main" || name == "cleanup" || name == "std" || name == "_" {
+        return err(
+            new parser.ParseError {
+                .at,
+                code: "E0105",
+                message: b"reserved identifier '" + name + "'",
+            }
+        );
     }
-    var out: [ast.Generic] = [];
-    for original in items {
-        var g: ast.Generic = original;
-        if let proto: ast.Prototype = g.callback {
-            var p: ast.Prototype = proto;
-            p.params = try bindings(borrow .s, items: p.params, .public, parameters: true);
-            p.output = try ty(borrow .s, at: g.at, item: p.output, .public);
-            p.failures = try failures(borrow .s, items: p.failures, .public);
-            g.callback = ast.Callback(p);
-        }
-        push(out, g);
+    if !spelling(.name, .style) {
+        return err(
+            new parser.ParseError {
+                .at,
+                code: "E0107",
+                message: b"invalid identifier '" + name + "', expected " + style,
+            }
+        );
     }
-    return out;
+}
+
+pub fn imports() -> Imports {
+    return new Imports { paths: map.empty<bytes>() };
+}
+
+fn issue(at: lexer.Cursor, message: bytes) -> parser.ParseError {
+    return new parser.ParseError { .at, code: "E0601", .message };
+}
+
+fn local_type(s: borrow Scope, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
+    return try ty(borrow .s, .at, .item, public: false);
+}
+
+fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> Result<ast.Named, parser.ParseError> {
+    if len(item.arguments_list) == 0 && set.contains(s: s.params, key: item.name) {
+        return new ast.Named { parameter: true, name: item.name, arguments_list: [] };
+    }
+    let name: bytes = try qualify(borrow .s, .at, name: item.name, .public);
+    let args_list: [ast.Type] = try types(borrow .s, .at, items: item.arguments_list, .public);
+    return new ast.Named { parameter: false, .name, arguments_list: args_list };
+}
+
+fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<bytes, parser.ParseError> {
+    let split: int64 = find_byte(data: name, needle: '.', start: 0);
+    if split >= 0 {
+        let dot: uint64 = uint64(split);
+        assert(dot < len(name));
+        let alias: bytes = name[..dot];
+        let path: optional.Some<bytes> = map.get<bytes>(m: s.imports, key: alias) else {
+            return err(issue(.at, message: b"unknown module '" + alias + "'"));
+        }
+        let full: bytes = path.value + name[dot..];
+        if !set.contains(s: s.registry.exports, key: full) {
+            return err(issue(.at, message: b"private or unknown declaration '" + name + "'"));
+        }
+        if !used(.s, .alias) {
+            assert(set.insert(s: borrow s.used, key: alias));
+        }
+        return full;
+    }
+    if builtin(name) {
+        return name;
+    }
+    // Unknown names in dependencies must never bind to the entry file.
+    let full: bytes = s.prefix + name;
+    if public && set.contains(s: s.locals, key: name) && !set.contains(s: s.registry.exports, key: full) {
+        return err(issue(.at, message: b"private type '" + name + "' exposed in public interface"));
+    }
+    return full;
 }
 
 pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.ParseError> {
@@ -496,4 +424,76 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
         push(out.functions, f);
     }
     return out;
+}
+
+fn spelling(name: bytes, style: bytes) -> bool {
+    var boundary: bool = true;
+    var previous_capital: bool = false;
+    for b in name {
+        let capital: bool = b >= 'A' && b <= 'Z';
+        let small: bool = b >= 'a' && b <= 'z';
+        if b == '_' {
+            if boundary || style == "PascalCase" {
+                return false;
+            }
+            boundary = true;
+        } else {
+            if style == "snake_case" && capital || style == "SCREAMING_SNAKE_CASE" && small {
+                return false;
+            }
+            if style == "PascalCase" && (boundary && !capital || previous_capital && capital) {
+                return false;
+            }
+            boundary = false;
+            previous_capital = capital;
+        }
+    }
+    return !boundary;
+}
+
+fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> Result<ast.Type, parser.ParseError> {
+    if let n: ast.Named = item {
+        return ast.Type(try named(borrow .s, .at, item: n, .public));
+    }
+    if let l: ast.List = item {
+        var list: ast.List = l;
+        if len(l.binder) > 0 {
+            try binding(.s, .at, name: l.binder);
+        }
+        list.item = try ty(borrow .s, .at, item: l.item, .public);
+        list.conditions = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: l.conditions);
+        return ast.Type(list);
+    }
+    if let loan: ast.Loan = item {
+        return ast.Type(
+            new ast.Loan {
+                target: try ty(borrow .s, .at, item: loan.target, .public),
+            }
+        );
+    }
+    return item;
+}
+
+fn types(s: borrow Scope, at: lexer.Cursor, items: [ast.Type], public: bool) -> Result<[ast.Type], parser.ParseError> {
+    var out: [ast.Type] = [];
+    for item in items {
+        let resolved: ast.Type = try ty(borrow .s, .at, .item, .public);
+        push(out, resolved);
+    }
+    return out;
+}
+
+// Empty aliases are forbidden by the grammar. Report the first unused
+// alias in byte order, irrespective of dependency traversal order.
+pub fn unused(s: Scope) -> bytes {
+    for alias in map.keys<bytes>(s.imports) {
+        if !used(.s, .alias) {
+            return alias;
+        }
+    }
+    return "";
+}
+
+fn used(s: Scope, alias: bytes) -> bool {
+    return set.contains(s: s.used, key: alias);
 }

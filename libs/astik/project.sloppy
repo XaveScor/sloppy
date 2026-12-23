@@ -1,18 +1,18 @@
 module project;
+import checkout;
 import git;
-import workspace;
+import objects;
+import reconcile;
+import snapshots;
+import std.fs;
+import std.io;
+import std.set;
 import std.sqlite;
 import std.zlib;
-import vault;
-import std.io;
-import std.fs;
-import std.set;
-import wire;
 import store;
-import objects;
-import snapshots;
-import checkout;
-import reconcile;
+import vault;
+import wire;
+import workspace;
 
 type Failure = objects.Failure | io.WriteError;
 
@@ -27,8 +27,68 @@ struct Options {
     excluded: set.Set,
 }
 
-fn usage() -> vault.Error {
-    return store.error("usage: astik init | convert PATH | commit MESSAGE | status | diff [A B] | restore [PATH] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | pack | verify\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
+fn command(argv: [bytes]) -> Result<void, Failure> {
+    if len(argv) == 0 {
+        return err(usage());
+    }
+    let op: bytes = argv[0];
+    let plumbing: bool = op == "project";
+    if !plumbing && op != "export" && op != "log" && op != "pack" && op != "verify" && op != "git-export" {
+        try workspace.run(argv);
+        return;
+    }
+    var tail: [bytes] = [];
+    for i, arg in argv {
+        if i > 0 || !plumbing {
+            push(tail, arg);
+        }
+    }
+    var a: Options = try options(tail);
+    let db = try objects.open(root: a.root, create: a.op == "import" || a.op == "git-import");
+    let active = try objects.lookup(borrow .db, key: "HEAD");
+    if !plumbing {
+        a.branch = active;
+    }
+    if len(active) > 0 && (a.op == "import" || a.op == "git-import" || a.op == "merge" || a.op == "branch") {
+        return err(store.error("use working tree commands in an active repository"));
+    }
+    try run(borrow .db, .a);
+    if a.op != "status" {
+        try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+    }
+    if a.op == "pack" {
+        try sqlite.execute(borrow .db, sql: "VACUUM", params: []);
+    }
+    sqlite.close(move db);
+}
+
+pub fn dispatch(argv: [bytes]) -> uint8 {
+    if len(argv) == 0 || len(argv) == 1 && (argv[0] == "--help" || argv[0] == "-h") || len(argv) == 2 && argv[0] == "project" && argv[1] == "--help" {
+        try io.println(usage().message) match {
+            (_: io.WriteError) => {
+                return 1;
+            },
+        };
+        return 0;
+    }
+    try command(argv) match {
+        (e: fs.FileError) => {
+            return report(bytes(e.message));
+        },
+        (e: io.WriteError) => {
+            return report(bytes(e.message));
+        },
+        (e: vault.Error) => {
+            return report(e.message);
+        },
+        (e: sqlite.Error) => {
+            return report(e.message);
+        },
+        (e: zlib.Error) => {
+            return report(e.message);
+        },
+    };
+    return 0;
 }
 
 fn options(argv: [bytes]) -> Result<Options, vault.Error> {
@@ -98,6 +158,15 @@ fn options(argv: [bytes]) -> Result<Options, vault.Error> {
         return a;
     }
     return err(usage());
+}
+
+fn report(message: bytes) -> uint8 {
+    try io.eprintln(b"astik: " + message) match {
+        (_: io.WriteError) => {
+            return 1;
+        },
+    };
+    return 1;
 }
 
 fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
@@ -200,75 +269,6 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
     try io.println(rev);
 }
 
-fn command(argv: [bytes]) -> Result<void, Failure> {
-    if len(argv) == 0 {
-        return err(usage());
-    }
-    let op: bytes = argv[0];
-    let plumbing: bool = op == "project";
-    if !plumbing && op != "export" && op != "log" && op != "pack" && op != "verify" && op != "git-export" {
-        try workspace.run(argv);
-        return;
-    }
-    var tail: [bytes] = [];
-    for i, arg in argv {
-        if i > 0 || !plumbing {
-            push(tail, arg);
-        }
-    }
-    var a: Options = try options(tail);
-    let db = try objects.open(root: a.root, create: a.op == "import" || a.op == "git-import");
-    let active = try objects.lookup(borrow .db, key: "HEAD");
-    if !plumbing {
-        a.branch = active;
-    }
-    if len(active) > 0 && (a.op == "import" || a.op == "git-import" || a.op == "merge" || a.op == "branch") {
-        return err(store.error("use working tree commands in an active repository"));
-    }
-    try run(borrow .db, .a);
-    if a.op != "status" {
-        try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
-    }
-    if a.op == "pack" {
-        try sqlite.execute(borrow .db, sql: "VACUUM", params: []);
-    }
-    sqlite.close(move db);
-}
-
-fn report(message: bytes) -> uint8 {
-    try io.eprintln(b"astik: " + message) match {
-        (_: io.WriteError) => {
-            return 1;
-        },
-    };
-    return 1;
-}
-
-pub fn dispatch(argv: [bytes]) -> uint8 {
-    if len(argv) == 0 || len(argv) == 1 && (argv[0] == "--help" || argv[0] == "-h") || len(argv) == 2 && argv[0] == "project" && argv[1] == "--help" {
-        try io.println(usage().message) match {
-            (_: io.WriteError) => {
-                return 1;
-            },
-        };
-        return 0;
-    }
-    try command(argv) match {
-        (e: fs.FileError) => {
-            return report(bytes(e.message));
-        },
-        (e: io.WriteError) => {
-            return report(bytes(e.message));
-        },
-        (e: vault.Error) => {
-            return report(e.message);
-        },
-        (e: sqlite.Error) => {
-            return report(e.message);
-        },
-        (e: zlib.Error) => {
-            return report(e.message);
-        },
-    };
-    return 0;
+fn usage() -> vault.Error {
+    return store.error("usage: astik init | convert PATH | commit MESSAGE | status [-s | --short | --porcelain] [-b | --branch] | diff [A B] | restore [PATH] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | pack | verify\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
 }

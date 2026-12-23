@@ -1,17 +1,22 @@
 module projection;
 import ast;
-import parser;
 import fmt;
 import pack;
-import tree;
+import parser;
 import reader;
-import store;
-import wire;
-import std.map;
-import std.list;
 import std.ascii;
-import vault;
 import std.byteops;
+import std.list;
+import std.map;
+import store;
+import tree;
+import vault;
+import wire;
+
+pub struct Rendered {
+    source: bytes,
+    syntax: bytes,
+}
 
 struct Start {
     at: uint64,
@@ -19,67 +24,173 @@ struct Start {
     block: bool,
 }
 
-fn earlier(a: Start, b: Start) -> bool {
-    return a.at < b.at;
-}
-
-fn starts(file: ast.File) -> [Start] {
-    var items: [Start] = [];
-    if let h: ast.Header = file.header {
-        push(items, new Start { at: h.at.offset, key: "0", block: false });
-    }
-    for i in file.imports {
-        push(items, new Start { at: i.at.offset, key: b"1" + i.name, block: false });
-    }
-    for c in file.constants {
-        push(items, new Start { at: c.at.offset, key: b"2" + c.name, block: false });
-    }
-    for n in file.nominal {
-        push(items, new Start { at: n.at.offset, key: b"2" + n.name, block: false });
-    }
-    for r in file.records {
-        push(items, new Start { at: r.at.offset, key: b"2" + r.name, block: false });
-    }
-    for f in file.functions {
-        var prefix: bytes = "2";
-        if f.testing {
-            prefix = "3";
-        }
-        push(
-            items,
-            new Start {
-                at: f.at.offset,
-                key: prefix + f.name,
-                block: !f.external,
-            }
-        );
-    }
-    list.sort<Start, earlier>(xs: borrow items);
-    return items;
-}
-
-pub fn tree_bytes(file: ast.File) -> bytes {
-    var s: pack.State = new pack.State { calls: false, scope: "", sites: map.empty<bytes>() };
-    return tree.node_file(borrow .s, item: file);
-}
-
-fn trim(data: bytes) -> bytes {
-    var end: uint64 = len(data);
-    while end > 0 {
-        assert(end <= len(data));
-        if !ascii.is_space(data[end - 1]) {
-            break;
-        }
-        end -= 1;
-    }
-    assert(end <= len(data));
-    return data[..end];
-}
-
 pub struct Unit {
     name: bytes,
     items: wire.Table,
     syntax: bytes,
+}
+
+pub fn annotations(source: bytes, tests: bool) -> Result<bytes, vault.Error> {
+    let notes = try fmt.comments(.source, .tests) match {
+        (e: parser.ParseError) => {
+            return err(store.error(e.message));
+        },
+    };
+    var parts: [bytes] = [];
+    for note in notes {
+        push(
+            parts,
+            bytes(text(note.gap)) + ":" + pack.boolean(note.detached) + note.raw
+        );
+    }
+    return byteops.join(.parts, separator: "\n");
+}
+
+pub fn combine(items: borrow wire.Table, fragment: wire.Table) -> Result<void, vault.Error> {
+    for key in wire.keys(fragment) {
+        let old: bytes = wire.get(t: items, k: key);
+        let fresh: bytes = wire.get(t: fragment, k: key);
+        if len(old) == 0 {
+            wire.set(t: borrow items, k: key, v: fresh);
+        } else if key == "4" {
+            wire.set(t: borrow items, k: key, v: old + "\n" + fresh);
+        } else if key == "0" {
+            let left = try wire.decode(old);
+            let right = try wire.decode(fresh);
+            if wire.get(t: left, k: "head") != wire.get(t: right, k: "head") {
+                return err(store.error("conflicting headers"));
+            }
+            if len(wire.get(t: left, k: "docs")) == 0 {
+                wire.set(t: borrow items, k: key, v: fresh);
+            } else if len(wire.get(t: right, k: "docs")) > 0 && old != fresh {
+                return err(store.error("conflicting module comments"));
+            }
+        } else if len(key) == 0 || key[0] != '1' || old != fresh {
+            return err(store.error(b"duplicate declaration or conflicting import " + key));
+        }
+    }
+}
+
+fn earlier(a: Start, b: Start) -> bool {
+    return a.at < b.at;
+}
+
+pub fn parse(source: bytes, tests: bool) -> Result<Unit, parser.ParseError | vault.Error> {
+    let before = try parser.parse(.source, .tests, has_module: false, formatting: true);
+    let formatted = try fmt.format(.source, .tests) match {
+        (_: parser.ParseError) => {
+            return err(store.error("formatter parse failed"));
+        },
+        (_: fmt.ChangedTokens) => {
+            return err(store.error("formatter changed tokens"));
+        },
+    };
+    if formatted == source {
+        return try split(parsed: before, .source);
+    }
+    let after = try parser.parse(source: formatted, .tests, has_module: false, formatting: true) match {
+        (_: parser.ParseError) => {
+            return err(store.error("invalid formatted output"));
+        },
+    };
+    if tree_bytes(before.file) != tree_bytes(after.file) {
+        return err(store.error("formatter changed AST"));
+    }
+    return try split(parsed: after, source: formatted);
+}
+
+pub fn render(items: wire.Table, tests: bool) -> Result<Rendered, vault.Error> {
+    var ordered: wire.Table = wire.empty();
+    for id in wire.keys(items) {
+        let value: bytes = wire.get(t: items, k: id);
+        if id == "4" {
+            wire.set(t: borrow ordered, k: id, v: value);
+            continue;
+        }
+        let fields = try wire.decode(value);
+        let key: bytes = wire.get(t: fields, k: "key");
+        if len(wire.get(t: ordered, k: key)) > 0 {
+            return err(store.error("merge conflict: duplicate declaration"));
+        }
+        wire.set(t: borrow ordered, k: key, v: value);
+    }
+    var parts: [bytes] = [];
+    for key in wire.keys(ordered) {
+        let value: bytes = wire.get(t: ordered, k: key);
+        if key == "4" {
+            push(parts, value);
+            continue;
+        }
+        let fields = try wire.decode(value);
+        push(
+            parts,
+            wire.get(t: fields, k: "docs") + wire.get(t: fields, k: "head") + " " + wire.get(t: fields, k: "body")
+        );
+    }
+    let source: bytes = byteops.join(.parts, separator: "\n");
+    let formatted = try fmt.format(.source, .tests) match {
+        (_: parser.ParseError) => {
+            return err(store.error("cannot export module: parse error"));
+        },
+        (_: fmt.ChangedTokens) => {
+            return err(store.error("cannot export module: changed tokens"));
+        },
+    };
+    let before = try parser.parse(.source, .tests, has_module: false, formatting: true) match {
+        (_: parser.ParseError) => {
+            return err(store.error("cannot export module: invalid input"));
+        },
+    };
+    let after = try parser.parse(source: formatted, .tests, has_module: false, formatting: true) match {
+        (_: parser.ParseError) => {
+            return err(store.error("cannot export module: invalid syntax"));
+        },
+    };
+    let checked = try split(parsed: after, source: formatted);
+    if tree_bytes(before.file) != checked.syntax || wire.encode(checked.items) != wire.encode(ordered) {
+        return err(store.error("cannot export module: projection changed"));
+    }
+    return new Rendered { source: formatted, syntax: checked.syntax };
+}
+
+pub fn restore(raw: bytes, comments: bytes, tests: bool) -> Result<bytes, vault.Error> {
+    let n = try reader.node(raw);
+    let file = try tree.read_file(n);
+    var notes: [fmt.Comment] = [];
+    for line in store.split(data: comments, sep: '\n') {
+        if len(line) == 0 {
+            continue;
+        }
+        let at: uint64 satisfies at < len(line) = find_byte(data: line, needle: ':', start: 0) else {
+            return err(store.error("invalid comment anchor"));
+        }
+        if at + 1 >= len(line) {
+            return err(store.error("missing comment"));
+        }
+        let gap = try wire.number(line[..at]);
+        assert(at + 2 <= len(line));
+        push(
+            notes,
+            new fmt.Comment { .gap, detached: line[at + 1] == '1', raw: line[at + 2..] }
+        );
+    }
+    let source = try fmt.print_tree(.file, .notes, .tests) match {
+        (e: parser.ParseError) => {
+            return err(store.error(e.message));
+        },
+        (_: fmt.ChangedTokens) => {
+            return err(store.error("invalid AST projection"));
+        },
+    };
+    let parsed = try parser.parse(.source, .tests, has_module: false, formatting: true) match {
+        (e: parser.ParseError) => {
+            return err(store.error(e.message));
+        },
+    };
+    if tree_bytes(parsed.file) != wire.frame(raw) {
+        return err(store.error("printed AST did not round trip"));
+    }
+    return source;
 }
 
 // Slice only at lexer boundaries. Leading comments belong to the next item.
@@ -164,166 +275,55 @@ fn split(parsed: parser.Parsed, source: bytes) -> Result<Unit, vault.Error> {
     return new Unit { .name, .items, syntax: tree_bytes(parsed.file) };
 }
 
-pub fn parse(source: bytes, tests: bool) -> Result<Unit, parser.ParseError | vault.Error> {
-    let before = try parser.parse(.source, .tests, has_module: false, formatting: true);
-    let formatted = try fmt.format(.source, .tests) match {
-        (_: parser.ParseError) => {
-            return err(store.error("formatter parse failed"));
-        },
-        (_: fmt.ChangedTokens) => {
-            return err(store.error("formatter changed tokens"));
-        },
-    };
-    if formatted == source {
-        return try split(parsed: before, .source);
+fn starts(file: ast.File) -> [Start] {
+    var items: [Start] = [];
+    if let h: ast.Header = file.header {
+        push(items, new Start { at: h.at.offset, key: "0", block: false });
     }
-    let after = try parser.parse(source: formatted, .tests, has_module: false, formatting: true) match {
-        (_: parser.ParseError) => {
-            return err(store.error("invalid formatted output"));
-        },
-    };
-    if tree_bytes(before.file) != tree_bytes(after.file) {
-        return err(store.error("formatter changed AST"));
+    for i in file.imports {
+        push(items, new Start { at: i.at.offset, key: b"1" + i.name, block: false });
     }
-    return try split(parsed: after, source: formatted);
-}
-
-pub fn combine(items: borrow wire.Table, fragment: wire.Table) -> Result<void, vault.Error> {
-    for key in wire.keys(fragment) {
-        let old: bytes = wire.get(t: items, k: key);
-        let fresh: bytes = wire.get(t: fragment, k: key);
-        if len(old) == 0 {
-            wire.set(t: borrow items, k: key, v: fresh);
-        } else if key == "4" {
-            wire.set(t: borrow items, k: key, v: old + "\n" + fresh);
-        } else if key == "0" {
-            let left = try wire.decode(old);
-            let right = try wire.decode(fresh);
-            if wire.get(t: left, k: "head") != wire.get(t: right, k: "head") {
-                return err(store.error("conflicting headers"));
+    for c in file.constants {
+        push(items, new Start { at: c.at.offset, key: b"2" + c.name, block: false });
+    }
+    for n in file.nominal {
+        push(items, new Start { at: n.at.offset, key: b"2" + n.name, block: false });
+    }
+    for r in file.records {
+        push(items, new Start { at: r.at.offset, key: b"2" + r.name, block: false });
+    }
+    for f in file.functions {
+        var prefix: bytes = "2";
+        if f.testing {
+            prefix = "3";
+        }
+        push(
+            items,
+            new Start {
+                at: f.at.offset,
+                key: prefix + f.name,
+                block: !f.external,
             }
-            if len(wire.get(t: left, k: "docs")) == 0 {
-                wire.set(t: borrow items, k: key, v: fresh);
-            } else if len(wire.get(t: right, k: "docs")) > 0 && old != fresh {
-                return err(store.error("conflicting module comments"));
-            }
-        } else if len(key) == 0 || key[0] != '1' || old != fresh {
-            return err(store.error(b"duplicate declaration or conflicting import " + key));
-        }
-    }
-}
-
-pub struct Rendered {
-    source: bytes,
-    syntax: bytes,
-}
-
-pub fn render(items: wire.Table, tests: bool) -> Result<Rendered, vault.Error> {
-    var ordered: wire.Table = wire.empty();
-    for id in wire.keys(items) {
-        let value: bytes = wire.get(t: items, k: id);
-        if id == "4" {
-            wire.set(t: borrow ordered, k: id, v: value);
-            continue;
-        }
-        let fields = try wire.decode(value);
-        let key: bytes = wire.get(t: fields, k: "key");
-        if len(wire.get(t: ordered, k: key)) > 0 {
-            return err(store.error("merge conflict: duplicate declaration"));
-        }
-        wire.set(t: borrow ordered, k: key, v: value);
-    }
-    var parts: [bytes] = [];
-    for key in wire.keys(ordered) {
-        let value: bytes = wire.get(t: ordered, k: key);
-        if key == "4" {
-            push(parts, value);
-            continue;
-        }
-        let fields = try wire.decode(value);
-        push(
-            parts,
-            wire.get(t: fields, k: "docs") + wire.get(t: fields, k: "head") + " " + wire.get(t: fields, k: "body")
         );
     }
-    let source: bytes = byteops.join(.parts, separator: "\n");
-    let formatted = try fmt.format(.source, .tests) match {
-        (_: parser.ParseError) => {
-            return err(store.error("cannot export module: parse error"));
-        },
-        (_: fmt.ChangedTokens) => {
-            return err(store.error("cannot export module: changed tokens"));
-        },
-    };
-    let before = try parser.parse(.source, .tests, has_module: false, formatting: true) match {
-        (_: parser.ParseError) => {
-            return err(store.error("cannot export module: invalid input"));
-        },
-    };
-    let after = try parser.parse(source: formatted, .tests, has_module: false, formatting: true) match {
-        (_: parser.ParseError) => {
-            return err(store.error("cannot export module: invalid syntax"));
-        },
-    };
-    let checked = try split(parsed: after, source: formatted);
-    if tree_bytes(before.file) != checked.syntax || wire.encode(checked.items) != wire.encode(ordered) {
-        return err(store.error("cannot export module: projection changed"));
-    }
-    return new Rendered { source: formatted, syntax: checked.syntax };
+    list.sort<Start, earlier>(xs: borrow items);
+    return items;
 }
 
-pub fn annotations(source: bytes, tests: bool) -> Result<bytes, vault.Error> {
-    let notes = try fmt.comments(.source, .tests) match {
-        (e: parser.ParseError) => {
-            return err(store.error(e.message));
-        },
-    };
-    var parts: [bytes] = [];
-    for note in notes {
-        push(
-            parts,
-            bytes(text(note.gap)) + ":" + pack.boolean(note.detached) + note.raw
-        );
-    }
-    return byteops.join(.parts, separator: "\n");
+pub fn tree_bytes(file: ast.File) -> bytes {
+    var s: pack.State = new pack.State { calls: false, scope: "", sites: map.empty<bytes>() };
+    return tree.node_file(borrow .s, item: file);
 }
 
-pub fn restore(raw: bytes, comments: bytes, tests: bool) -> Result<bytes, vault.Error> {
-    let n = try reader.node(raw);
-    let file = try tree.read_file(n);
-    var notes: [fmt.Comment] = [];
-    for line in store.split(data: comments, sep: '\n') {
-        if len(line) == 0 {
-            continue;
+fn trim(data: bytes) -> bytes {
+    var end: uint64 = len(data);
+    while end > 0 {
+        assert(end <= len(data));
+        if !ascii.is_space(data[end - 1]) {
+            break;
         }
-        let at: uint64 satisfies at < len(line) = find_byte(data: line, needle: ':', start: 0) else {
-            return err(store.error("invalid comment anchor"));
-        }
-        if at + 1 >= len(line) {
-            return err(store.error("missing comment"));
-        }
-        let gap = try wire.number(line[..at]);
-        assert(at + 2 <= len(line));
-        push(
-            notes,
-            new fmt.Comment { .gap, detached: line[at + 1] == '1', raw: line[at + 2..] }
-        );
+        end -= 1;
     }
-    let source = try fmt.print_tree(.file, .notes, .tests) match {
-        (e: parser.ParseError) => {
-            return err(store.error(e.message));
-        },
-        (_: fmt.ChangedTokens) => {
-            return err(store.error("invalid AST projection"));
-        },
-    };
-    let parsed = try parser.parse(.source, .tests, has_module: false, formatting: true) match {
-        (e: parser.ParseError) => {
-            return err(store.error(e.message));
-        },
-    };
-    if tree_bytes(parsed.file) != wire.frame(raw) {
-        return err(store.error("printed AST did not round trip"));
-    }
-    return source;
+    assert(end <= len(data));
+    return data[..end];
 }

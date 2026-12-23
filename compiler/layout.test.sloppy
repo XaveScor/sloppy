@@ -1,6 +1,11 @@
 import parser;
 import resolve;
 
+fn analyze(program: generics.Output) -> Result<Checked, generics.Failure> {
+    let registry = try types.collect(program);
+    return try check(.program, .registry);
+}
+
 fn expand(source: bytes) -> Result<generics.Output, parser.ParseError | generics.Failure> {
     let file: ast.File = try parser.parse(.source, tests: false, has_module: false, formatting: false).file;
     var scope: resolve.Scope = resolve.begin(registry: resolve.empty(), prefix: "", table: resolve.imports());
@@ -9,9 +14,33 @@ fn expand(source: bytes) -> Result<generics.Output, parser.ParseError | generics
     return try generics.expand([resolved]);
 }
 
-fn analyze(program: generics.Output) -> Result<Checked, generics.Failure> {
-    let registry = try types.collect(program);
-    return try check(.program, .registry);
+test failures_keep_the_declaration_file_and_line -> Result<void, parser.ParseError | generics.Failure> {
+    var program: generics.Output = try expand("struct Root{}");
+    let other: generics.Output = try expand("\nstruct Bad{\n x:bool,\n x:str\n}");
+    for r in other.records {
+        push(
+            program.records,
+            new generics.Located<ast.Record> { file: 1, item: r.item }
+        );
+    }
+    while true {
+        let computed: Checked = try analyze(program) match {
+            (e: generics.Failure) => {
+                assert(e.file == 1 && e.error.at.line == 4);
+                assert(e.error.code == "E0100" && e.error.message == "duplicate field 'x'");
+                break;
+            },
+        };
+        panic(text(len(computed.indirect)));
+    }
+}
+
+test generic_recursion_checks_template_and_instance -> Result<void, parser.ParseError | generics.Failure> {
+    let result_program = try expand("type Chain<T>=T|Link<T>; struct Link<T>{next:Chain<T>} struct Root{x:Chain<byte>}");
+    let computed: Checked = try analyze(result_program);
+    assert(len(computed.program.nominal) == 2 && len(computed.indirect) == 2);
+    assert(computed.indirect[0].nominal != computed.indirect[1].nominal);
+    assert(computed.indirect[0].variant == 1 && computed.indirect[1].variant == 1);
 }
 
 test mutual_recursion_breaks_only_the_first_sum_by_name -> Result<void, parser.ParseError | generics.Failure> {
@@ -34,33 +63,4 @@ test only_unresolved_payloads_are_indirect -> Result<void, parser.ParseError | g
     let chain_program = try expand("type A=Z|bool; type Z=End|str; struct End{items:[A]}");
     let chain: Checked = try analyze(chain_program);
     assert(len(chain.indirect) == 0);
-}
-
-test generic_recursion_checks_template_and_instance -> Result<void, parser.ParseError | generics.Failure> {
-    let result_program = try expand("type Chain<T>=T|Link<T>; struct Link<T>{next:Chain<T>} struct Root{x:Chain<byte>}");
-    let computed: Checked = try analyze(result_program);
-    assert(len(computed.program.nominal) == 2 && len(computed.indirect) == 2);
-    assert(computed.indirect[0].nominal != computed.indirect[1].nominal);
-    assert(computed.indirect[0].variant == 1 && computed.indirect[1].variant == 1);
-}
-
-test failures_keep_the_declaration_file_and_line -> Result<void, parser.ParseError | generics.Failure> {
-    var program: generics.Output = try expand("struct Root{}");
-    let other: generics.Output = try expand("\nstruct Bad{\n x:bool,\n x:str\n}");
-    for r in other.records {
-        push(
-            program.records,
-            new generics.Located<ast.Record> { file: 1, item: r.item }
-        );
-    }
-    while true {
-        let computed: Checked = try analyze(program) match {
-            (e: generics.Failure) => {
-                assert(e.file == 1 && e.error.at.line == 4);
-                assert(e.error.code == "E0100" && e.error.message == "duplicate field 'x'");
-                break;
-            },
-        };
-        panic(text(len(computed.indirect)));
-    }
 }

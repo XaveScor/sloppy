@@ -3,32 +3,6 @@ import std.errno;
 
 const BLOCK: uint64 = 65536;
 
-extern "C" fn sl_net_listen(host: bytes, port: uint16) -> int32;
-
-extern "C" fn sl_net_port(fd: int32) -> int32;
-
-extern "C" fn sl_net_close(fd: int32) -> void;
-
-extern "C" async fn sl_net_accept(fd: int32) -> int32;
-
-extern "C" async fn sl_net_connect(host: bytes, port: uint16) -> int32;
-
-extern "C" async fn sl_net_readable(fd: int32) -> int32;
-
-extern "C" fn sl_net_read(fd: int32, data: borrow Buffer) -> int32;
-
-extern "C" fn sl_net_again() -> int32;
-
-extern "C" async fn sl_net_write(fd: int32, data: bytes) -> int32;
-
-pub resource TcpListener cleanup dispose_listener {
-    private fd: int32,
-}
-
-pub resource TcpStream cleanup dispose_stream {
-    private fd: int32,
-}
-
 pub struct Error {
     message: str,
 }
@@ -38,20 +12,18 @@ pub struct ReadChunk {
     eof: bool,
 }
 
-fn dispose_listener(listener: borrow TcpListener) -> void {
-    sl_net_close(listener.fd);
+pub resource TcpListener cleanup dispose_listener {
+    private fd: int32,
 }
 
-fn dispose_stream(stream: borrow TcpStream) -> void {
-    sl_net_close(stream.fd);
+pub resource TcpStream cleanup dispose_stream {
+    private fd: int32,
 }
 
-pub fn close_listener(listener: TcpListener) -> void {
-    release(move listener);
-}
-
-pub fn close(stream: TcpStream) -> void {
-    release(move stream);
+pub async fn accept(listener: borrow TcpListener) -> Result<TcpStream, Error> {
+    let fd: int32 = await sl_net_accept(listener.fd);
+    try check(fd);
+    return new TcpStream { .fd };
 }
 
 fn address(host: str) -> Result<bytes, Error> {
@@ -65,6 +37,30 @@ fn check(code: int32) -> Result<void, Error> {
     if code < 0 {
         return err(new Error { message: errno.message(int64(code)) });
     }
+}
+
+pub fn close(stream: TcpStream) -> void {
+    release(move stream);
+}
+
+pub fn close_listener(listener: TcpListener) -> void {
+    release(move listener);
+}
+
+pub async fn connect(host: str, port: uint16) -> Result<TcpStream, Error>
+    satisfies port > 0
+{
+    let fd: int32 = await sl_net_connect(host: try address(host), .port);
+    try check(fd);
+    return new TcpStream { .fd };
+}
+
+fn dispose_listener(listener: borrow TcpListener) -> void {
+    sl_net_close(listener.fd);
+}
+
+fn dispose_stream(stream: borrow TcpStream) -> void {
+    sl_net_close(stream.fd);
 }
 
 // Bind a numeric IPv4 or IPv6 address. Port zero lets the OS choose a port.
@@ -83,24 +79,6 @@ pub fn local_port(listener: borrow TcpListener) -> Result<port: uint16, Error>
         return err(new Error { message: "invalid TCP port" });
     }
     return uint16(number);
-}
-
-pub async fn accept(listener: borrow TcpListener) -> Result<TcpStream, Error> {
-    let fd: int32 = await sl_net_accept(listener.fd);
-    try check(fd);
-    return new TcpStream { .fd };
-}
-
-pub async fn connect(host: str, port: uint16) -> Result<TcpStream, Error>
-    satisfies port > 0
-{
-    let fd: int32 = await sl_net_connect(host: try address(host), .port);
-    try check(fd);
-    return new TcpStream { .fd };
-}
-
-pub async fn write(stream: borrow TcpStream, data: bytes) -> Result<void, Error> {
-    try check(await sl_net_write(fd: stream.fd, .data));
 }
 
 // Wait for readiness without passing a borrowed buffer to the event loop.
@@ -130,4 +108,26 @@ pub async fn read_chunk(stream: borrow TcpStream, limit: uint64) -> Result<ReadC
     };
     release(move buf);
     return new ReadChunk { .data, eof: n == 0 };
+}
+
+extern "C" async fn sl_net_accept(fd: int32) -> int32;
+
+extern "C" fn sl_net_again() -> int32;
+
+extern "C" fn sl_net_close(fd: int32) -> void;
+
+extern "C" async fn sl_net_connect(host: bytes, port: uint16) -> int32;
+
+extern "C" fn sl_net_listen(host: bytes, port: uint16) -> int32;
+
+extern "C" fn sl_net_port(fd: int32) -> int32;
+
+extern "C" fn sl_net_read(fd: int32, data: borrow Buffer) -> int32;
+
+extern "C" async fn sl_net_readable(fd: int32) -> int32;
+
+extern "C" async fn sl_net_write(fd: int32, data: bytes) -> int32;
+
+pub async fn write(stream: borrow TcpStream, data: bytes) -> Result<void, Error> {
+    try check(await sl_net_write(fd: stream.fd, .data));
 }

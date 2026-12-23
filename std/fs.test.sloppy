@@ -1,68 +1,28 @@
 import std.process;
 
-test write_creates_truncates_and_preserves_bytes -> Result<void, FileError | process.ProcessError> {
-    let dir: bytes = try process.env("SLOPPY_TEST_DIR");
-    let path: bytes = dir + "/data";
-    try write(.path, data: b"\xff\x00abc");
-    while true {
-        try write(path: path + "\x00suffix", data: "") match {
-            (e: FileError) => {
-                assert(!e.missing);
-                break;
-            },
-        };
-        panic("truncated path");
-    }
-    assert(try read(path) == b"\xff\x00abc");
-    try write(.path, data: "");
-    assert(len(try read(path)) == 0);
-    try write(path: dir, data: "x") match {
-        (e: FileError) => {
-            assert(len(e.message) > 0);
+test atomic_replace_and_failure_cleanup -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let folder: bytes = dir + "/atomic";
+    try mkdir(folder);
+    let dest: bytes = folder + "/file";
+    try write_atomic(path: dest, data: "first");
+    let old = try open_read(dest);
+    try write_atomic(path: dest, data: b"next\x00");
+    assert(try read_all(borrow old) == "first");
+    close(move old);
+    assert(try read(dest) == b"next\x00");
+    assert(len(try random_bytes(0)) == 0 && len(try random_bytes(64)) == 64);
+    try remove(dest);
+    try mkdir(dest);
+    try write_atomic(path: dest, data: "bad") match {
+        (_: FileError) => {
+            assert(try info(dest).dir && len(try list_dir(folder)) == 1);
+            try remove(dest);
+            try remove(folder);
             return;
         },
     };
-    panic("wrote to a directory");
-}
-
-test sort_byte_names {
-    let input: [bytes] = [b"\xff", "z", "a0", b"\x00", "a", b"\x80", "a"];
-    var output: [bytes] = input;
-    list.sort<bytes, before>(borrow output);
-    assert(len(output) == 7);
-    assert(output[0] == b"\x00" && output[1] == "a" && output[2] == "a");
-    assert(output[3] == "a0" && output[4] == "z" && output[5] == b"\x80" && output[6] == b"\xff");
-    assert(input[0] == b"\xff");
-    var empty: [bytes] = [];
-    list.sort<bytes, before>(borrow empty);
-    assert(len(empty) == 0);
-}
-
-test nul_never_truncates_a_path {
-    let path: bytes = b".\x00suffix";
-    while true {
-        assert(try info(path) match {
-            (e: FileError) => {
-                assert(!e.missing && len(e.message) > 0);
-                break;
-            },
-        }.dir);
-        panic("truncated path");
-    }
-    while true {
-        panic(text(len(try list_dir(path) match {
-            (e: FileError) => {
-                assert(len(e.message) > 0);
-                break;
-            },
-        })));
-    }
-    panic(try read(path) match {
-        (e: FileError) => {
-            assert(len(e.message) > 0);
-            return;
-        },
-    });
+    panic("replaced directory");
 }
 
 test current_directory_and_missing_path -> Result<void, FileError> {
@@ -121,17 +81,6 @@ test exclusive_files_seek_sync_and_publish -> Result<void, FileError | process.P
     panic("overwrote destination");
 }
 
-test recursive_directories -> Result<void, FileError | process.ProcessError> {
-    let dir = try process.env("SLOPPY_TEST_DIR");
-    let parent: bytes = dir + "/tree";
-    let child: bytes = parent + "/branch";
-    try mkdir_all(child);
-    try mkdir_all(child);
-    assert(try info(child).dir);
-    try remove(child);
-    try remove(parent);
-}
-
 test lock_contention_and_release -> Result<void, FileError | process.ProcessError> {
     let dir = try process.env("SLOPPY_TEST_DIR");
     let first = try lock(dir);
@@ -147,31 +96,6 @@ test lock_contention_and_release -> Result<void, FileError | process.ProcessErro
     unlock(move first);
     let again = try lock(dir);
     unlock(move again);
-}
-
-test atomic_replace_and_failure_cleanup -> Result<void, FileError | process.ProcessError> {
-    let dir = try process.env("SLOPPY_TEST_DIR");
-    let folder: bytes = dir + "/atomic";
-    try mkdir(folder);
-    let dest: bytes = folder + "/file";
-    try write_atomic(path: dest, data: "first");
-    let old = try open_read(dest);
-    try write_atomic(path: dest, data: b"next\x00");
-    assert(try read_all(borrow old) == "first");
-    close(move old);
-    assert(try read(dest) == b"next\x00");
-    assert(len(try random_bytes(0)) == 0 && len(try random_bytes(64)) == 64);
-    try remove(dest);
-    try mkdir(dest);
-    try write_atomic(path: dest, data: "bad") match {
-        (_: FileError) => {
-            assert(try info(dest).dir && len(try list_dir(folder)) == 1);
-            try remove(dest);
-            try remove(folder);
-            return;
-        },
-    };
-    panic("replaced directory");
 }
 
 test lock_rejects_symlink_and_nondirectory -> Result<void, FileError | process.ProcessError> {
@@ -193,4 +117,80 @@ test lock_rejects_symlink_and_nondirectory -> Result<void, FileError | process.P
     }
     try remove(link);
     try remove(file);
+}
+
+test nul_never_truncates_a_path {
+    let path: bytes = b".\x00suffix";
+    while true {
+        assert(try info(path) match {
+            (e: FileError) => {
+                assert(!e.missing && len(e.message) > 0);
+                break;
+            },
+        }.dir);
+        panic("truncated path");
+    }
+    while true {
+        panic(text(len(try list_dir(path) match {
+            (e: FileError) => {
+                assert(len(e.message) > 0);
+                break;
+            },
+        })));
+    }
+    panic(try read(path) match {
+        (e: FileError) => {
+            assert(len(e.message) > 0);
+            return;
+        },
+    });
+}
+
+test recursive_directories -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let parent: bytes = dir + "/tree";
+    let child: bytes = parent + "/branch";
+    try mkdir_all(child);
+    try mkdir_all(child);
+    assert(try info(child).dir);
+    try remove(child);
+    try remove(parent);
+}
+
+test sort_byte_names {
+    let input: [bytes] = [b"\xff", "z", "a0", b"\x00", "a", b"\x80", "a"];
+    var output: [bytes] = input;
+    list.sort<bytes, before>(borrow output);
+    assert(len(output) == 7);
+    assert(output[0] == b"\x00" && output[1] == "a" && output[2] == "a");
+    assert(output[3] == "a0" && output[4] == "z" && output[5] == b"\x80" && output[6] == b"\xff");
+    assert(input[0] == b"\xff");
+    var empty: [bytes] = [];
+    list.sort<bytes, before>(borrow empty);
+    assert(len(empty) == 0);
+}
+
+test write_creates_truncates_and_preserves_bytes -> Result<void, FileError | process.ProcessError> {
+    let dir: bytes = try process.env("SLOPPY_TEST_DIR");
+    let path: bytes = dir + "/data";
+    try write(.path, data: b"\xff\x00abc");
+    while true {
+        try write(path: path + "\x00suffix", data: "") match {
+            (e: FileError) => {
+                assert(!e.missing);
+                break;
+            },
+        };
+        panic("truncated path");
+    }
+    assert(try read(path) == b"\xff\x00abc");
+    try write(.path, data: "");
+    assert(len(try read(path)) == 0);
+    try write(path: dir, data: "x") match {
+        (e: FileError) => {
+            assert(len(e.message) > 0);
+            return;
+        },
+    };
+    panic("wrote to a directory");
 }

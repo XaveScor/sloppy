@@ -284,6 +284,7 @@ fail next/astik project -C rejected git-import repo readable
 fail project -C rejected log
 # A schema-only upgrade must create a snapshot even when the AST is identical.
 unset ASTIK_TEST_PRINTER
+next/astik project -C records status updated | grep -x clean
 next/astik project -C records import notes -m upgrade
 test "$(notes_project log)" != "$tip"
 next/astik project -C records import notes -m unchanged | grep -x clean

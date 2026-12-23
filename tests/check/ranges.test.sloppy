@@ -1,70 +1,8 @@
-test integer_widths_control_storage_literals_and_overflow {
-    for t in integers() {
-        let lo: bytes = bytes(text(t.lo));
-        let hi: bytes = bytes(text(t.hi));
-        check.accepts(
-            check.source(
-                [
-                    "type Field=x:" + t.name + " satisfies x>=" + lo + " && x<=" + hi + ";struct Pair { field:Field }",
-                    "fn limits() -> [" + t.name + "] { return [" + lo + ", " + hi + "]; }",
-                    "fn identity(n: " + t.name + ") -> " + t.name + " { return n; }"
-                ]
-            )
-        );
-        let invalid: [bytes] = [below(t), above(t)];
-        for bad in invalid {
-            check.rejects(src: "fn f() -> " + t.name + " { return " + bad + "; }", message: "out of range");
-            check.rejects(
-                src: "type Bad = x:" + t.name + " satisfies x==" + bad + ";",
-                message: "out of range"
-            );
-        }
-        var overflow: [bytes] = [lo + " - 1", hi + " + 1", hi + " * " + hi];
-        if t.lo < 0 {
-            push(overflow, lo + " / -1");
-            push(overflow, lo + " % -1");
-        }
-        for expr in overflow {
-            check.rejects(
-                src: "fn f() -> " + t.name + " { return " + expr + "; }",
-                message: "integer overflow"
-            );
-        }
-    }
-}
-
 fn canonical(name: bytes) -> bytes {
     if name == "byte" {
         return "uint8";
     }
     return name;
-}
-
-test integer_conversions_depend_on_both_domains {
-    for from in integers() {
-        for to in integers() {
-            let header: bytes = "fn f(x: " + from.name + ") -> " + to.name;
-            let implicit: bytes = header + " { return x; }";
-            if canonical(from.name) == canonical(to.name) {
-                check.accepts(implicit);
-            } else {
-                check.diagnostics(
-                    src: implicit,
-                    expected: ["E0100 expected " + canonical(to.name) + ", got " + canonical(from.name)]
-                );
-            }
-            let cast: bytes = " { return " + to.name + "(x); }";
-            check.accepts(header + cast);
-            let input: bytes = overlap(a: from, b: to);
-            check.accepts(header + input + cast);
-            if from.lo < to.lo {
-                impossible(.from, .to, outside: below(to));
-            }
-            if from.hi > to.hi {
-                impossible(.from, .to, outside: above(to));
-            }
-        }
-    }
 }
 
 test aliases_preserve_integer_identity_for_arithmetic_and_comparison {
@@ -85,36 +23,6 @@ test aliases_preserve_integer_identity_for_arithmetic_and_comparison {
             }
         }
     }
-}
-
-test inclusive_bounds_apply_at_every_destination {
-    destination(computed: "Level", body: "return x;");
-    destination(computed: "int8", body: "return accept(x);");
-    destination(computed: "int8", body: "let n: int8 satisfies n>=1 && n<=3  = x; return n;");
-    destination(
-        computed: "int8",
-        body: "var n: int8 satisfies n>=1 && n<=3  = 2; if x != n { n = x; } return n;"
-    );
-    destination(computed: "Level", body: "let value:Level=x;return value;");
-    destination(computed: "Item", body: "return new Item { level: x };");
-    destination(
-        computed: "Item",
-        body: "var v: Item = new Item { level: 2 }; if x != v.level { v.level = x; } return v;"
-    );
-    destination(computed: "Result<void, Invalid>", body: "return err(new Invalid { code: x });");
-    destination(computed: "[Level]", body: "return [1, x, 3];");
-    destination(computed: "[Level]", body: "var xs: [Level] = [1]; xs[0] = x; return xs;");
-    destination(computed: "[Level]", body: "var xs: [Level] = []; push(xs, x); return xs;");
-}
-
-test range_checks_do_not_convert_list_or_nominal_types {
-    check.diagnostics(
-        src: "fn f(xs: [int8]) -> [elem:int8 satisfies elem>=1 && elem<=3] { return xs; }",
-        expected: ["E0100 expected [<element>], got [int8]"]
-    );
-    check.accepts("type A = value:int8 satisfies value>=1 && value<=3; type B = value:int8 satisfies value>=1 && value<=3; fn f(x:A)->B{return x;}");
-    check.accepts("type A = value:int8 satisfies value>=1 && value<=3;fn f(x:A)->int16{return int16(x);}");
-    check.accepts("type A = value:int8 satisfies value>=1 && value<=3; fn f(x: A) -> answer:int16 satisfies answer>=1 && answer<=3  { return int16(int8(x)); }");
 }
 
 test division_and_remainder_distinguish_impossible_and_guarded_paths {
@@ -146,37 +54,14 @@ test division_and_remainder_distinguish_impossible_and_guarded_paths {
     }
 }
 
-test indices_exclude_the_end_but_slices_and_search_allow_it {
-    check.accepts(
-        check.source(
-            [
-                "fn last(i:uint8) -> byte satisfies i>=0 && i<=2  { return \"abc\"[i]; }",
-                "fn empty() -> bytes { return slice(data: \"abc\", start: 3, end: 3); }",
-                "fn part(a:uint64, b:uint64) -> bytes satisfies a>=0 && a<=2 satisfies b>=2 && b<=3  { return slice(data: \"abc\", start: a, end: b); }",
-                "fn search(i:int16) -> int64 satisfies i>=0 && i<=3  { return find_byte(data: \"abc\", needle: 'a', start: i); }",
-                "fn consecutive(s: bytes) -> bool {",
-                "    for i in 1..len(s) { if s[i - 1] == s[i] { return true; } }",
-                "    return false;",
-                "}"
-            ]
-        )
+test exit_code_checks_use_the_returned_range {
+    check.accepts(exit_code("n>=0 && n<=255"));
+    check.accepts(exit_code("n>=-1 && n<=255"));
+    check.accepts(exit_code("n>=0 && n<=256"));
+    check.diagnostics(
+        src: "fn main() -> answer:uint16 satisfies answer>=256 && answer<=300  { return 256; }",
+        expected: ["E0101 exit code must be in 0..=255"]
     );
-    let cases: [bytes] = [
-        "fn f(i:int8) -> byte satisfies i>=-1 && i<=0  { return \"abc\"[i]; }",
-        "fn f(i:int8) -> byte satisfies i>=2 && i<=3  { return \"abc\"[i]; }",
-        "fn f(i:int8) -> bytes satisfies i>=2 && i<=3  { return slice(data: \"abc\", start: i, end: 2); }",
-        "fn f(i:uint64) -> bytes satisfies i>=3 && i<=4  { return slice(data: \"abc\", start: 0, end: i); }",
-        "fn f(i:uint64) -> int64 satisfies i>=3 && i<=4  { return find_byte(data: \"abc\", needle: 'a', start: i); }"
-    ];
-    for src in cases {
-        check.rejects(.src, message: "E0103");
-    }
-    invalid_index(ty: "byte", expr: "\"abc\"[3]");
-    invalid_index(ty: "byte", expr: "\"abc\"[-1]");
-    invalid_index(ty: "byte", expr: "\"abc\"[uint64(18446744073709551615)]");
-    invalid_index(ty: "bytes", expr: "slice(data: \"abc\", start: 2, end: 1)");
-    invalid_index(ty: "bytes", expr: "slice(data: \"abc\", start: 0, end: 4)");
-    invalid_index(ty: "int64", expr: "find_byte(data: \"abc\", needle: 'a', start: 4)");
 }
 
 test guards_narrow_only_while_their_evidence_holds {
@@ -247,13 +132,155 @@ test guards_narrow_only_while_their_evidence_holds {
     }
 }
 
-test exit_code_checks_use_the_returned_range {
-    check.accepts(exit_code("n>=0 && n<=255"));
-    check.accepts(exit_code("n>=-1 && n<=255"));
-    check.accepts(exit_code("n>=0 && n<=256"));
+test inclusive_bounds_apply_at_every_destination {
+    destination(computed: "Level", body: "return x;");
+    destination(computed: "int8", body: "return accept(x);");
+    destination(computed: "int8", body: "let n: int8 satisfies n>=1 && n<=3  = x; return n;");
+    destination(
+        computed: "int8",
+        body: "var n: int8 satisfies n>=1 && n<=3  = 2; if x != n { n = x; } return n;"
+    );
+    destination(computed: "Level", body: "let value:Level=x;return value;");
+    destination(computed: "Item", body: "return new Item { level: x };");
+    destination(
+        computed: "Item",
+        body: "var v: Item = new Item { level: 2 }; if x != v.level { v.level = x; } return v;"
+    );
+    destination(computed: "Result<void, Invalid>", body: "return err(new Invalid { code: x });");
+    destination(computed: "[Level]", body: "return [1, x, 3];");
+    destination(computed: "[Level]", body: "var xs: [Level] = [1]; xs[0] = x; return xs;");
+    destination(computed: "[Level]", body: "var xs: [Level] = []; push(xs, x); return xs;");
+}
+
+test indices_exclude_the_end_but_slices_and_search_allow_it {
+    check.accepts(
+        check.source(
+            [
+                "fn last(i:uint8) -> byte satisfies i>=0 && i<=2  { return \"abc\"[i]; }",
+                "fn empty() -> bytes { return slice(data: \"abc\", start: 3, end: 3); }",
+                "fn part(a:uint64, b:uint64) -> bytes satisfies a>=0 && a<=2 satisfies b>=2 && b<=3  { return slice(data: \"abc\", start: a, end: b); }",
+                "fn search(i:int16) -> int64 satisfies i>=0 && i<=3  { return find_byte(data: \"abc\", needle: 'a', start: i); }",
+                "fn consecutive(s: bytes) -> bool {",
+                "    for i in 1..len(s) { if s[i - 1] == s[i] { return true; } }",
+                "    return false;",
+                "}"
+            ]
+        )
+    );
+    let cases: [bytes] = [
+        "fn f(i:int8) -> byte satisfies i>=-1 && i<=0  { return \"abc\"[i]; }",
+        "fn f(i:int8) -> byte satisfies i>=2 && i<=3  { return \"abc\"[i]; }",
+        "fn f(i:int8) -> bytes satisfies i>=2 && i<=3  { return slice(data: \"abc\", start: i, end: 2); }",
+        "fn f(i:uint64) -> bytes satisfies i>=3 && i<=4  { return slice(data: \"abc\", start: 0, end: i); }",
+        "fn f(i:uint64) -> int64 satisfies i>=3 && i<=4  { return find_byte(data: \"abc\", needle: 'a', start: i); }"
+    ];
+    for src in cases {
+        check.rejects(.src, message: "E0103");
+    }
+    invalid_index(ty: "byte", expr: "\"abc\"[3]");
+    invalid_index(ty: "byte", expr: "\"abc\"[-1]");
+    invalid_index(ty: "byte", expr: "\"abc\"[uint64(18446744073709551615)]");
+    invalid_index(ty: "bytes", expr: "slice(data: \"abc\", start: 2, end: 1)");
+    invalid_index(ty: "bytes", expr: "slice(data: \"abc\", start: 0, end: 4)");
+    invalid_index(ty: "int64", expr: "find_byte(data: \"abc\", needle: 'a', start: 4)");
+}
+
+test integer_conversions_depend_on_both_domains {
+    for from in integers() {
+        for to in integers() {
+            let header: bytes = "fn f(x: " + from.name + ") -> " + to.name;
+            let implicit: bytes = header + " { return x; }";
+            if canonical(from.name) == canonical(to.name) {
+                check.accepts(implicit);
+            } else {
+                check.diagnostics(
+                    src: implicit,
+                    expected: ["E0100 expected " + canonical(to.name) + ", got " + canonical(from.name)]
+                );
+            }
+            let cast: bytes = " { return " + to.name + "(x); }";
+            check.accepts(header + cast);
+            let input: bytes = overlap(a: from, b: to);
+            check.accepts(header + input + cast);
+            if from.lo < to.lo {
+                impossible(.from, .to, outside: below(to));
+            }
+            if from.hi > to.hi {
+                impossible(.from, .to, outside: above(to));
+            }
+        }
+    }
+}
+
+test integer_widths_control_storage_literals_and_overflow {
+    for t in integers() {
+        let lo: bytes = bytes(text(t.lo));
+        let hi: bytes = bytes(text(t.hi));
+        check.accepts(
+            check.source(
+                [
+                    "type Field=x:" + t.name + " satisfies x>=" + lo + " && x<=" + hi + ";struct Pair { field:Field }",
+                    "fn limits() -> [" + t.name + "] { return [" + lo + ", " + hi + "]; }",
+                    "fn identity(n: " + t.name + ") -> " + t.name + " { return n; }"
+                ]
+            )
+        );
+        let invalid: [bytes] = [below(t), above(t)];
+        for bad in invalid {
+            check.rejects(src: "fn f() -> " + t.name + " { return " + bad + "; }", message: "out of range");
+            check.rejects(
+                src: "type Bad = x:" + t.name + " satisfies x==" + bad + ";",
+                message: "out of range"
+            );
+        }
+        var overflow: [bytes] = [lo + " - 1", hi + " + 1", hi + " * " + hi];
+        if t.lo < 0 {
+            push(overflow, lo + " / -1");
+            push(overflow, lo + " % -1");
+        }
+        for expr in overflow {
+            check.rejects(
+                src: "fn f() -> " + t.name + " { return " + expr + "; }",
+                message: "integer overflow"
+            );
+        }
+    }
+}
+
+test range_checks_do_not_convert_list_or_nominal_types {
     check.diagnostics(
-        src: "fn main() -> answer:uint16 satisfies answer>=256 && answer<=300  { return 256; }",
-        expected: ["E0101 exit code must be in 0..=255"]
+        src: "fn f(xs: [int8]) -> [elem:int8 satisfies elem>=1 && elem<=3] { return xs; }",
+        expected: ["E0100 expected [<element>], got [int8]"]
+    );
+    check.accepts("type A = value:int8 satisfies value>=1 && value<=3; type B = value:int8 satisfies value>=1 && value<=3; fn f(x:A)->B{return x;}");
+    check.accepts("type A = value:int8 satisfies value>=1 && value<=3;fn f(x:A)->int16{return int16(x);}");
+    check.accepts("type A = value:int8 satisfies value>=1 && value<=3; fn f(x: A) -> answer:int16 satisfies answer>=1 && answer<=3  { return int16(int8(x)); }");
+}
+
+test uint128_literal_and_operation_limits {
+    let max: bytes = "340282366920938463463374607431768211455";
+    let end: bytes = "340282366920938463463374607431768211456";
+    check.accepts("type All = n:uint128 satisfies n<=" + max + ";");
+    check.accepts("fn f() -> n:uint128 satisfies n==" + max + " { return 000" + max + "; }");
+    check.rejects(src: "const VALUE: uint128 = " + end + ";", message: "out of range");
+    check.rejects(src: "fn f() -> uint128 { return 1 << 128; }", message: "out of range");
+    check.rejects(src: "fn f(n:uint128) -> uint128 { return -n; }", message: "signed integer");
+    check.rejects(
+        src: "fn f() -> uint128 { return number_overflow(" + end + " + 1); }",
+        message: "out of range"
+    );
+    check.rejects(src: "fn f() -> uint128 { return uint128(-1); }", message: "out of range");
+    check.rejects(
+        src: "fn f() -> uint128 { return 1 / number_overflow(uint128(" + max + ") + 1); }",
+        message: "division by zero"
+    );
+    check.rejects(
+        src: "fn f() -> uint128 { return number_overflow(" + max + " % 0); }",
+        message: "division by zero"
+    );
+    check.rejects(
+        src: "fn f() -> answer:uint128 satisfies answer>=0 && answer<=1  { return number_overflow(0 - 1); }",
+        message: "E0501"
     );
 }
 
@@ -313,32 +340,5 @@ test wrapping_is_local_and_preserves_checks {
     check.rejects(
         src: "fn f()->uint8{return number_overflow(-uint8(1));}",
         message: "signed integer"
-    );
-}
-
-test uint128_literal_and_operation_limits {
-    let max: bytes = "340282366920938463463374607431768211455";
-    let end: bytes = "340282366920938463463374607431768211456";
-    check.accepts("type All = n:uint128 satisfies n<=" + max + ";");
-    check.accepts("fn f() -> n:uint128 satisfies n==" + max + " { return 000" + max + "; }");
-    check.rejects(src: "const VALUE: uint128 = " + end + ";", message: "out of range");
-    check.rejects(src: "fn f() -> uint128 { return 1 << 128; }", message: "out of range");
-    check.rejects(src: "fn f(n:uint128) -> uint128 { return -n; }", message: "signed integer");
-    check.rejects(
-        src: "fn f() -> uint128 { return number_overflow(" + end + " + 1); }",
-        message: "out of range"
-    );
-    check.rejects(src: "fn f() -> uint128 { return uint128(-1); }", message: "out of range");
-    check.rejects(
-        src: "fn f() -> uint128 { return 1 / number_overflow(uint128(" + max + ") + 1); }",
-        message: "division by zero"
-    );
-    check.rejects(
-        src: "fn f() -> uint128 { return number_overflow(" + max + " % 0); }",
-        message: "division by zero"
-    );
-    check.rejects(
-        src: "fn f() -> answer:uint128 satisfies answer>=0 && answer<=1  { return number_overflow(0 - 1); }",
-        message: "E0501"
     );
 }

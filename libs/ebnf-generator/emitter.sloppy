@@ -3,31 +3,10 @@ import grammar;
 import std.ascii;
 import std.byteops;
 
-fn vocabulary(g: grammar.Grammar, t: grammar.Term, values: borrow [bytes]) -> Result<bool, grammar.Error> {
-    if t.op == '=' {
-        push(values, grammar.quote(t.value));
-        return true;
-    }
-    if t.op == '@' {
-        // A binary rule has its operand's FIRST set but consumes an entire chain.
-        for b in g.options.binaries {
-            if b.name == t.value {
-                return false;
-            }
-        }
-        let id: uint64 = try grammar.lookup(.g, name: t.value);
-        assert(id < len(g.rules));
-        return try vocabulary(.g, t: g.rules[id], borrow .values);
-    }
-    if t.op != '|' {
-        return false;
-    }
-    for c in t.children {
-        if !try vocabulary(.g, t: c, borrow .values) {
-            return false;
-        }
-    }
-    return true;
+struct Emitter {
+    context: bytes,
+    output: bytes,
+    serial: uint64,
 }
 
 // FIRST is a conservative set of possible first terminals. A predicate
@@ -36,107 +15,6 @@ struct First {
     literals: [bytes],
     classes: [bytes],
     empty: bool,
-}
-
-fn union_into(dst: borrow [bytes], src: [bytes]) -> void {
-    for value in src {
-        if grammar.slot(names: dst, name: value) == len(dst) {
-            push(dst, value);
-        }
-    }
-}
-
-fn first(g: grammar.Grammar, t: grammar.Term) -> Result<First, grammar.Error> {
-    if t.op == ':' {
-        assert(len(t.children) == 1);
-        return try first(.g, t: t.children[0]);
-    }
-    if t.op == '@' {
-        let id: uint64 = try grammar.lookup(.g, name: t.value);
-        assert(id < len(g.rules));
-        return try first(.g, t: g.rules[id]);
-    }
-    if t.op == '=' {
-        return new First { literals: [t.value], classes: [], empty: false };
-    }
-    if t.op == '?' {
-        for terminal in g.options.terminals {
-            if terminal.name == t.value {
-                return try first(.g, t: terminal.starts);
-            }
-        }
-        return new First { literals: [], classes: [t.value], empty: false };
-    }
-    var computed: First = new First { literals: [], classes: [], empty: t.op != '|' };
-    if t.op == '!' {
-        return computed;
-    }
-    for c in t.children {
-        let f: First = try first(.g, t: c);
-        union_into(dst: borrow computed.literals, src: f.literals);
-        union_into(dst: borrow computed.classes, src: f.classes);
-        if t.op == '&' && !f.empty {
-            computed.empty = false;
-            break;
-        }
-        if t.op == '|' && f.empty {
-            computed.empty = true;
-        }
-    }
-    return computed;
-}
-
-fn key(v: bytes, category: bool) -> bytes {
-    if category {
-        return b"$dfa.K_" + grammar.uppercase(v);
-    }
-    return grammar.quote(v);
-}
-
-fn render_keys(values: [bytes], category: bool) -> bytes {
-    var computed: [bytes] = [];
-    for v in values {
-        push(computed, key(.v, .category));
-    }
-    return byteops.join(parts: computed, separator: ", ");
-}
-
-pub fn member(value: bytes, values: [bytes], category: bool) -> bytes {
-    if len(values) == 1 {
-        return value + " == " + key(v: values[0], .category);
-    }
-    return b"match " + value + " {\n        " + render_keys(.values, .category) + " => true,\n        else => false,\n    }";
-}
-
-// Named shorthand such as .at is an identifier, but math.apply is not.
-fn references(code: bytes, name: bytes) -> bool {
-    var i: uint64 satisfies i <= len(code) = 0;
-    while i < len(code) {
-        let start: uint64 = i;
-        let c: byte = code[i];
-        i += 1;
-        if c == '"' || c == '\'' {
-            while i < len(code) {
-                let b: byte = code[i];
-                i += 1;
-                if b == c {
-                    break;
-                }
-                if b == '\\' && i < len(code) {
-                    i += 1;
-                }
-            }
-        } else if ascii.is_alpha(c) || c == '_' {
-            while i < len(code) && (ascii.is_alpha(code[i]) || ascii.is_digit(code[i]) || code[i] == '_') {
-                i += 1;
-            }
-            assert(start <= i && i <= len(code));
-            if code[start..i] == name {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 pub fn binary_code(b: grammar.Binary, public: bool, cursor: bytes) -> bytes {
@@ -174,50 +52,29 @@ pub fn binary_code(b: grammar.Binary, public: bool, cursor: bytes) -> bytes {
     return code + "fn recognize_" + b.name + "(s:borrow $peg.State)->" + result_type + "{return " + chain + "(borrow .s,minimum:1); }\n";
 }
 
-struct Emitter {
-    context: bytes,
-    output: bytes,
-    serial: uint64,
-}
-
-fn unique(e: borrow Emitter) -> bytes {
-    e.serial += 1;
-    return b"checkpoint_" + grammar.number(e.serial);
-}
-
-pub fn output_type(g: grammar.Grammar, name: bytes) -> Result<bytes, grammar.Error> {
-    let i: uint64 = try grammar.lookup(.g, .name);
-    assert(i < len(g.results));
-    if g.results[i] == "" {
-        return "bytes";
-    }
-    return g.results[i];
-}
-
-fn guard(g: grammar.Grammar, t: grammar.Term) -> Result<bytes, grammar.Error> {
-    return predict(
-        f: try first(.g, .t),
-        word: "$peg.word(borrow s)",
-        kind: "$peg.kind(borrow s)"
-    );
-}
-
-fn predict(f: First, word: bytes, kind: bytes) -> bytes {
-    if f.empty {
-        return "true";
-    }
-    var parts: [bytes] = ["s.diagnose"];
-    if len(f.literals) > 0 {
-        push(parts, member(value: word, values: f.literals, category: false));
-    }
-    if len(f.classes) > 0 {
-        push(parts, member(value: kind, values: f.classes, category: true));
-    }
-    return byteops.join(.parts, separator: " || ");
-}
-
 fn capture(g: grammar.Grammar, name: bytes, label: bytes, abort: bytes) -> Result<bytes, grammar.Error> {
     return b"let " + label + ": " + try output_type(.g, .name) + " = recognize_" + name + "(borrow s) else {" + abort + "}\n";
+}
+
+// Each successful typed alternative must return, even if it has no
+// consuming suffix. Otherwise it could fall through and run a second time.
+fn check_action(t: grammar.Term, required: bool, name: bytes) -> Result<void, grammar.Error> {
+    if t.op == '&' {
+        for i, c in t.children {
+            try check_action(t: c, required: required && i + 1 == len(t.children), .name);
+        }
+        return;
+    }
+    let yields: bool = t.op == '~' && len(t.value) > 2 && t.value[..2] == "= ";
+    if required && !yields {
+        return err(new grammar.Error { message: b"missing result in " + name });
+    }
+    if !required && yields {
+        return err(new grammar.Error { message: b"unexpected result in " + name });
+    }
+    for c in t.children {
+        try check_action(t: c, required: false, .name);
+    }
 }
 
 fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) -> Result<bytes, grammar.Error> {
@@ -293,25 +150,89 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
     return b"while " + try guard(.g, t: c) + " {let " + id + ":$peg.Mark=$peg.mark(borrow s);\n" + body + once + "}\n";
 }
 
-// Each successful typed alternative must return, even if it has no
-// consuming suffix. Otherwise it could fall through and run a second time.
-fn check_action(t: grammar.Term, required: bool, name: bytes) -> Result<void, grammar.Error> {
-    if t.op == '&' {
-        for i, c in t.children {
-            try check_action(t: c, required: required && i + 1 == len(t.children), .name);
+fn first(g: grammar.Grammar, t: grammar.Term) -> Result<First, grammar.Error> {
+    if t.op == ':' {
+        assert(len(t.children) == 1);
+        return try first(.g, t: t.children[0]);
+    }
+    if t.op == '@' {
+        let id: uint64 = try grammar.lookup(.g, name: t.value);
+        assert(id < len(g.rules));
+        return try first(.g, t: g.rules[id]);
+    }
+    if t.op == '=' {
+        return new First { literals: [t.value], classes: [], empty: false };
+    }
+    if t.op == '?' {
+        for terminal in g.options.terminals {
+            if terminal.name == t.value {
+                return try first(.g, t: terminal.starts);
+            }
         }
-        return;
+        return new First { literals: [], classes: [t.value], empty: false };
     }
-    let yields: bool = t.op == '~' && len(t.value) > 2 && t.value[..2] == "= ";
-    if required && !yields {
-        return err(new grammar.Error { message: b"missing result in " + name });
-    }
-    if !required && yields {
-        return err(new grammar.Error { message: b"unexpected result in " + name });
+    var computed: First = new First { literals: [], classes: [], empty: t.op != '|' };
+    if t.op == '!' {
+        return computed;
     }
     for c in t.children {
-        try check_action(t: c, required: false, .name);
+        let f: First = try first(.g, t: c);
+        union_into(dst: borrow computed.literals, src: f.literals);
+        union_into(dst: borrow computed.classes, src: f.classes);
+        if t.op == '&' && !f.empty {
+            computed.empty = false;
+            break;
+        }
+        if t.op == '|' && f.empty {
+            computed.empty = true;
+        }
     }
+    return computed;
+}
+
+fn guard(g: grammar.Grammar, t: grammar.Term) -> Result<bytes, grammar.Error> {
+    return predict(
+        f: try first(.g, .t),
+        word: "$peg.word(borrow s)",
+        kind: "$peg.kind(borrow s)"
+    );
+}
+
+fn key(v: bytes, category: bool) -> bytes {
+    if category {
+        return b"$dfa.K_" + grammar.uppercase(v);
+    }
+    return grammar.quote(v);
+}
+
+pub fn member(value: bytes, values: [bytes], category: bool) -> bytes {
+    if len(values) == 1 {
+        return value + " == " + key(v: values[0], .category);
+    }
+    return b"match " + value + " {\n        " + render_keys(.values, .category) + " => true,\n        else => false,\n    }";
+}
+
+pub fn output_type(g: grammar.Grammar, name: bytes) -> Result<bytes, grammar.Error> {
+    let i: uint64 = try grammar.lookup(.g, .name);
+    assert(i < len(g.results));
+    if g.results[i] == "" {
+        return "bytes";
+    }
+    return g.results[i];
+}
+
+fn predict(f: First, word: bytes, kind: bytes) -> bytes {
+    if f.empty {
+        return "true";
+    }
+    var parts: [bytes] = ["s.diagnose"];
+    if len(f.literals) > 0 {
+        push(parts, member(value: word, values: f.literals, category: false));
+    }
+    if len(f.classes) > 0 {
+        push(parts, member(value: kind, values: f.classes, category: true));
+    }
+    return byteops.join(.parts, separator: " || ");
 }
 
 pub fn production(g: grammar.Grammar, name: bytes, t: grammar.Term, public: bool) -> Result<bytes, grammar.Error> {
@@ -370,4 +291,83 @@ pub fn production(g: grammar.Grammar, name: bytes, t: grammar.Term, public: bool
     }
     code += "$peg.restore(borrow .s,.m);\nreturn $peg.Parsed<" + ty + ">(new $peg.Miss {});\n";
     return code + "}\n";
+}
+
+// Named shorthand such as .at is an identifier, but math.apply is not.
+fn references(code: bytes, name: bytes) -> bool {
+    var i: uint64 satisfies i <= len(code) = 0;
+    while i < len(code) {
+        let start: uint64 = i;
+        let c: byte = code[i];
+        i += 1;
+        if c == '"' || c == '\'' {
+            while i < len(code) {
+                let b: byte = code[i];
+                i += 1;
+                if b == c {
+                    break;
+                }
+                if b == '\\' && i < len(code) {
+                    i += 1;
+                }
+            }
+        } else if ascii.is_alpha(c) || c == '_' {
+            while i < len(code) && (ascii.is_alpha(code[i]) || ascii.is_digit(code[i]) || code[i] == '_') {
+                i += 1;
+            }
+            assert(start <= i && i <= len(code));
+            if code[start..i] == name {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn render_keys(values: [bytes], category: bool) -> bytes {
+    var computed: [bytes] = [];
+    for v in values {
+        push(computed, key(.v, .category));
+    }
+    return byteops.join(parts: computed, separator: ", ");
+}
+
+fn union_into(dst: borrow [bytes], src: [bytes]) -> void {
+    for value in src {
+        if grammar.slot(names: dst, name: value) == len(dst) {
+            push(dst, value);
+        }
+    }
+}
+
+fn unique(e: borrow Emitter) -> bytes {
+    e.serial += 1;
+    return b"checkpoint_" + grammar.number(e.serial);
+}
+
+fn vocabulary(g: grammar.Grammar, t: grammar.Term, values: borrow [bytes]) -> Result<bool, grammar.Error> {
+    if t.op == '=' {
+        push(values, grammar.quote(t.value));
+        return true;
+    }
+    if t.op == '@' {
+        // A binary rule has its operand's FIRST set but consumes an entire chain.
+        for b in g.options.binaries {
+            if b.name == t.value {
+                return false;
+            }
+        }
+        let id: uint64 = try grammar.lookup(.g, name: t.value);
+        assert(id < len(g.rules));
+        return try vocabulary(.g, t: g.rules[id], borrow .values);
+    }
+    if t.op != '|' {
+        return false;
+    }
+    for c in t.children {
+        if !try vocabulary(.g, t: c, borrow .values) {
+            return false;
+        }
+    }
+    return true;
 }

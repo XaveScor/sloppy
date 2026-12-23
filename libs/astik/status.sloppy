@@ -1,0 +1,215 @@
+module status;
+import objects;
+import snapshots;
+import std.io;
+import std.set;
+import std.sqlite;
+import store;
+import vault;
+import wire;
+
+pub type Failure = objects.Failure | io.WriteError;
+
+struct Options {
+    short: bool,
+    branch: bool,
+}
+
+fn commits(n: uint64) -> bytes {
+    if n == 1 {
+        return "1 commit";
+    }
+    return bytes(text(n)) + " commits";
+}
+
+fn heading(db: borrow sqlite.Database, branch: bytes, tip: bytes, short: bool) -> Result<void, Failure> {
+    let upstream: bytes = b"origin/" + branch;
+    let other = try objects.lookup(borrow .db, key: b"r" + upstream);
+    var ahead: uint64 = 0;
+    var behind: uint64 = 0;
+    if len(other) > 0 && other != tip {
+        let local = try snapshots.history(borrow .db, rev: tip);
+        let remote = try snapshots.history(borrow .db, rev: other);
+        ahead = unique_count(left: local, right: remote);
+        behind = unique_count(left: remote, right: local);
+    }
+    if short {
+        var line: bytes = b"## " + branch;
+        if len(other) > 0 {
+            line += "..." + upstream;
+        }
+        if ahead > 0 {
+            line += " [ahead " + bytes(text(ahead));
+        }
+        if behind > 0 {
+            if ahead > 0 {
+                line += ", ";
+            } else {
+                line += " [";
+            }
+            line += "behind " + bytes(text(behind));
+        }
+        if ahead > 0 || behind > 0 {
+            line += "]";
+        }
+        try io.println(line);
+        return;
+    }
+    try io.println(b"On branch " + branch);
+    if len(other) == 0 {
+        return;
+    }
+    if ahead > 0 && behind > 0 {
+        try io.println(b"Your branch and '" + upstream + "' have diverged,");
+        try io.println(b"and have " + bytes(text(ahead)) + " and " + bytes(text(behind)) + " different commits each, respectively.");
+    } else if ahead > 0 {
+        try io.println(b"Your branch is ahead of '" + upstream + "' by " + commits(ahead) + ".");
+    } else if behind > 0 {
+        try io.println(b"Your branch is behind '" + upstream + "' by " + commits(behind) + ".");
+    } else {
+        try io.println(b"Your branch is up to date with '" + upstream + "'.");
+    }
+    try io.println("");
+}
+
+fn options(argv: [bytes]) -> Result<Options, vault.Error> {
+    var flags: Options = new Options { short: false, branch: false };
+    for i, arg in argv {
+        if i == 0 {
+            continue;
+        }
+        if arg == "-s" || arg == "--short" || arg == "--porcelain" {
+            flags.short = true;
+        } else if arg == "-b" || arg == "--branch" {
+            flags.branch = true;
+        } else if arg == "-sb" || arg == "-bs" {
+            flags.short = true;
+            flags.branch = true;
+        } else {
+            return err(store.error("usage: astik status [-s | --short | --porcelain] [-b | --branch]"));
+        }
+    }
+    return flags;
+}
+
+// Keep each path on a single line even when it contains control characters.
+fn quoted(name: bytes) -> bytes {
+    var out: bytes = "";
+    let octal: bytes = "01234567";
+    for c in name {
+        if c == '"' || c == '\\' {
+            push(out, '\\');
+            push(out, c);
+        } else if c == '\n' {
+            out += "\\n";
+        } else if c == '\r' {
+            out += "\\r";
+        } else if c == '\t' {
+            out += "\\t";
+        } else if c < 32 || c == 127 {
+            let n: uint64 = uint64(c);
+            assert(n / 64 < len(octal) && n / 8 % 8 < len(octal) && n % 8 < len(octal));
+            push(out, '\\');
+            push(out, octal[n / 64]);
+            push(out, octal[n / 8 % 8]);
+            push(out, octal[n % 8]);
+        } else {
+            push(out, c);
+        }
+    }
+    if out == name {
+        return name;
+    }
+    return b"\"" + out + "\"";
+}
+
+pub fn show(
+    db: borrow sqlite.Database,
+    argv: [bytes],
+    branch: bytes,
+    tip: bytes,
+    entries: wire.Table,
+    working: bytes
+) -> Result<void, Failure> {
+    let flags = try options(argv);
+    let fresh = try snapshots.snapshot(borrow .db, rev: working);
+    var tracked: wire.Table = wire.empty();
+    var added: set.Set = set.empty();
+    for id in wire.keys(entries) {
+        let old: bytes = wire.get(t: entries, k: id);
+        let current: bytes = wire.get(t: fresh, k: id);
+        if old == current {
+            continue;
+        }
+        let item = try wire.decode(old);
+        var code: bytes = " M";
+        if len(current) == 0 {
+            code = " D";
+        }
+        wire.set(t: borrow tracked, k: wire.get(t: item, k: "key"), v: code);
+    }
+    for id in wire.keys(fresh) {
+        if len(wire.get(t: entries, k: id)) > 0 {
+            continue;
+        }
+        let item = try wire.decode(wire.get(t: fresh, k: id));
+        assert(set.insert(s: borrow added, key: wire.get(t: item, k: "key")));
+    }
+    if !flags.short || flags.branch {
+        try heading(borrow .db, .branch, .tip, short: flags.short);
+    }
+    let paths: [bytes] = wire.keys(tracked);
+    if !flags.short && len(paths) > 0 {
+        try io.println("Changes to be committed:");
+        try io.println("  (use \"astik restore <file>\" to discard changes in working directory)");
+    }
+    for name in paths {
+        let code: bytes = wire.get(t: tracked, k: name);
+        if flags.short {
+            try io.println(code + " " + quoted(name));
+        } else if code == " D" {
+            try io.println(b"\tdeleted:    " + quoted(name));
+        } else {
+            try io.println(b"\tmodified:   " + quoted(name));
+        }
+    }
+    if !flags.short && len(paths) > 0 {
+        try io.println("");
+    }
+    if !flags.short && set.count(added) > 0 {
+        try io.println("Untracked files:");
+        try io.println("  (these files will be included in the next commit unless ignored)");
+    }
+    for name in set.values(added) {
+        if flags.short {
+            try io.println(b"?? " + quoted(name));
+        } else {
+            try io.println(b"\t" + quoted(name));
+        }
+    }
+    if flags.short {
+        return;
+    }
+    if set.count(added) > 0 {
+        try io.println("");
+    }
+    if len(paths) == 0 && set.count(added) == 0 {
+        try io.println("nothing to commit, working tree clean");
+    } else {
+        try io.println("  (use \"astik commit -m <message>\" to commit all changes)");
+    }
+}
+
+fn unique_count(left: [bytes], right: [bytes]) -> uint64 {
+    var seen: set.Set = set.empty();
+    for id in right {
+        assert(set.insert(s: borrow seen, key: id));
+    }
+    var n: uint64 = 0;
+    for id in left {
+        if !set.contains(s: seen, key: id) {
+            n += 1;
+        }
+    }
+    return n;
+}

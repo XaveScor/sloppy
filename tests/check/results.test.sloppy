@@ -1,3 +1,35 @@
+test calls_require_exact_handling {
+    rejects(src: "fn f()->void{fail();}", message: "requires try");
+    rejects(src: "fn f()->Result<void,A>{fail();}", message: "requires try");
+    rejects(src: "fn f()->void{try fail();}", message: "unhandled error 'A'");
+    rejects(
+        src: "fn f()->void{try fail() match {(_:A)=>return,(_:A)=>return};}",
+        message: "unreachable"
+    );
+    rejects(
+        src: "fn f()->void{try fail() match {(e:A)=>return err(e)};}",
+        message: "unhandled error"
+    );
+    rejects(src: "fn f()->A{try fail() match {(e:A)=>return e};return e;}", message: "unknown");
+    rejects(src: "fn f()->void{try fail() match {(e:A)=>{e=new A{};}};}", message: "immutable");
+    rejects(src: "fn f()->int64{try fail() match {(_:A)=>return 2};}", message: "return");
+}
+
+test error_graphs_reject_cycles_and_overlapping_paths {
+    rejects(
+        src: "type Loop=A|Loop; fn f()->Result<void,Loop>{}",
+        message: "duplicate error 'Loop' in 'Loop'"
+    );
+    rejects(
+        src: "type L=A|B; type R=A; type Both=L|R; fn f()->Result<void,Both>{}",
+        message: "duplicate error 'A' in 'Both'"
+    );
+    rejects(
+        src: "type Bad=str|bool; fn f()->Result<void,Bad>{}",
+        message: "error must be a struct, got 'str'"
+    );
+}
+
 test error_types_are_nominal_structs {
     rejects(src: "fn f()->void{return err(new A{});}", message: "unhandled error 'A'");
     rejects(
@@ -35,74 +67,20 @@ test error_types_are_nominal_structs {
     );
 }
 
-test calls_require_exact_handling {
-    rejects(src: "fn f()->void{fail();}", message: "requires try");
-    rejects(src: "fn f()->Result<void,A>{fail();}", message: "requires try");
-    rejects(src: "fn f()->void{try fail();}", message: "unhandled error 'A'");
-    rejects(
-        src: "fn f()->void{try fail() match {(_:A)=>return,(_:A)=>return};}",
-        message: "unreachable"
+test every_escaping_type_requires_a_declaration_and_explicit_try {
+    let src: bytes = "struct A{} struct B{} fn both(b:bool)->Result<void,A | B>{if b{return err(new A{});}return err(new B{});} ";
+    check.rejects(src: src + "fn f()->Result<void,B> {both(true);}", message: "requires try");
+    check.rejects(
+        src: src + "fn f()->void {try both(true) match {(_:A)=>return};}",
+        message: "unhandled error 'B'"
     );
-    rejects(
-        src: "fn f()->void{try fail() match {(e:A)=>return err(e)};}",
-        message: "unhandled error"
-    );
-    rejects(src: "fn f()->A{try fail() match {(e:A)=>return e};return e;}", message: "unknown");
-    rejects(src: "fn f()->void{try fail() match {(e:A)=>{e=new A{};}};}", message: "immutable");
-    rejects(src: "fn f()->int64{try fail() match {(_:A)=>return 2};}", message: "return");
+    check.accepts(src + "fn f()->Result<void,B> {try both(true) match {(_:A)=>return};}");
 }
 
-test recursion_requires_a_real_source {
-    let first: bytes = "struct A{} fn first(n:int64)->Result<void,A> {try second(n);}";
-    check.accepts(first + "fn second(n:int64)->Result<void,A> {if n==0{return err(new A{});}try first(n-1);}");
-    check.diagnostics(
-        src: first + "fn second(n:int64)->Result<void,A> {try first(n);}",
-        expected: ["E0202 unused error 'A' in 'first'", "E0202 unused error 'A' in 'second'"]
-    );
-}
-
-test partial_propagation_and_forward_error -> Result<void, Invalid> {
-    assert(try fallback(8) == 8);
-    assert(try fallback(0) == 42);
-    panic(text(try forward_error(-7) match {
-        (e: Invalid) => {
-            assert(e.code == -7);
-            return;
-        },
-    }));
-}
-
-test handlers_and_loop_control {
-    var total: int32 = 0;
-    let values: [int32] = [1, 0, 2, -1, 4];
-    for n in values {
-        total = total + try lookup(n) match {
-            (_: Missing) => {
-                continue;
-            },
-            (e: Invalid) => {
-                assert(e.code == -1);
-                break;
-            },
-        };
-    }
-    assert(total == 3);
-}
-
-test handler_reads_precede_later_assignments {
-    var value: int32 = 7;
-    while true {
-        value = try lookup(0) match {
-            (e: Invalid) => panic(text(e.code)),
-            (e: Missing) => {
-                assert(e.key == "id" && value == 7);
-                value = 8;
-                break;
-            },
-        };
-        panic(text(value));
-    }
-    assert(value == 8);
+test explicit_propagation_in_expressions -> Result<void, Missing | Invalid> {
+    let first = try lookup(2);
+    assert(try lookup(first) + try lookup(3) == 5);
+    assert(true || try lookup(0) == 1);
 }
 
 test failure_in_argument_ends_loans {
@@ -123,12 +101,6 @@ test failure_in_argument_ends_loans {
     assert(freeze(move out) == "ok");
 }
 
-test explicit_propagation_in_expressions -> Result<void, Missing | Invalid> {
-    let first = try lookup(2);
-    assert(try lookup(first) + try lookup(3) == 5);
-    assert(true || try lookup(0) == 1);
-}
-
 test handler_facts_are_local {
     rejects(
         src: "fn f(n:int64)->answer:int64 satisfies answer>=1 && answer<=3 {if n>5{try fail() match {(_:A)=>return n};}return 1;}",
@@ -137,14 +109,48 @@ test handler_facts_are_local {
     check.accepts("struct A{}fn fail()->Result<void,A>{return err(new A{});} fn f(n:int64)->answer:int64 satisfies answer>=1 && answer<=3 {if n==2{try fail() match {(_:A)=>return n};}return 1;}");
 }
 
-test every_escaping_type_requires_a_declaration_and_explicit_try {
-    let src: bytes = "struct A{} struct B{} fn both(b:bool)->Result<void,A | B>{if b{return err(new A{});}return err(new B{});} ";
-    check.rejects(src: src + "fn f()->Result<void,B> {both(true);}", message: "requires try");
-    check.rejects(
-        src: src + "fn f()->void {try both(true) match {(_:A)=>return};}",
-        message: "unhandled error 'B'"
-    );
-    check.accepts(src + "fn f()->Result<void,B> {try both(true) match {(_:A)=>return};}");
+test handler_reads_precede_later_assignments {
+    var value: int32 = 7;
+    while true {
+        value = try lookup(0) match {
+            (e: Invalid) => panic(text(e.code)),
+            (e: Missing) => {
+                assert(e.key == "id" && value == 7);
+                value = 8;
+                break;
+            },
+        };
+        panic(text(value));
+    }
+    assert(value == 8);
+}
+
+test handlers_and_loop_control {
+    var total: int32 = 0;
+    let values: [int32] = [1, 0, 2, -1, 4];
+    for n in values {
+        total = total + try lookup(n) match {
+            (_: Missing) => {
+                continue;
+            },
+            (e: Invalid) => {
+                assert(e.code == -1);
+                break;
+            },
+        };
+    }
+    assert(total == 3);
+}
+
+test partial_propagation_and_forward_error -> Result<void, Invalid> {
+    assert(try fallback(8) == 8);
+    assert(try fallback(0) == 42);
+    panic(text(try forward_error(-7) match {
+        (e: Invalid) => {
+            assert(e.code == -7);
+            return;
+        },
+    }));
 }
 
 test recursion_must_have_a_source_for_each_leaf {
@@ -156,17 +162,11 @@ test recursion_must_have_a_source_for_each_leaf {
     check.accepts(prefix + "fn second(n:bool)->Result<void,B|A>{if n{return err(new B{});}try first(n);}");
 }
 
-test error_graphs_reject_cycles_and_overlapping_paths {
-    rejects(
-        src: "type Loop=A|Loop; fn f()->Result<void,Loop>{}",
-        message: "duplicate error 'Loop' in 'Loop'"
-    );
-    rejects(
-        src: "type L=A|B; type R=A; type Both=L|R; fn f()->Result<void,Both>{}",
-        message: "duplicate error 'A' in 'Both'"
-    );
-    rejects(
-        src: "type Bad=str|bool; fn f()->Result<void,Bad>{}",
-        message: "error must be a struct, got 'str'"
+test recursion_requires_a_real_source {
+    let first: bytes = "struct A{} fn first(n:int64)->Result<void,A> {try second(n);}";
+    check.accepts(first + "fn second(n:int64)->Result<void,A> {if n==0{return err(new A{});}try first(n-1);}");
+    check.diagnostics(
+        src: first + "fn second(n:int64)->Result<void,A> {try first(n);}",
+        expected: ["E0202 unused error 'A' in 'first'", "E0202 unused error 'A' in 'second'"]
     );
 }

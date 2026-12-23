@@ -3,31 +3,10 @@ import actions;
 import ast;
 import generics;
 import resolve;
-import types;
 import std.map;
 import std.optional;
 import std.set;
-
-fn primitive(item: ast.Type, name: bytes) -> bool {
-    if let p: ast.Primitive = item {
-        return p.name == name;
-    }
-    return false;
-}
-
-fn integer(item: ast.Type) -> bool {
-    if let p: ast.Primitive = item {
-        return actions.maximum(p.name) != "";
-    }
-    return false;
-}
-
-fn list_type(item: ast.Type) -> bool {
-    if let _: ast.List = item {
-        return true;
-    }
-    return primitive(.item, name: "bytes");
-}
+import types;
 
 pub fn borrowable(
     registry: types.Registry,
@@ -56,27 +35,13 @@ pub fn borrowable(
     return list_type(ty) || primitive(item: ty, name: "Buffer");
 }
 
-fn parameter(
-    registry: types.Registry,
-    nominal: [generics.Located<ast.Nominal>],
-    file: uint64,
-    p: ast.Binding
-) -> Result<void, generics.Failure> {
-    if let loan: ast.Loan = p.ty {
-        try types.validate(.registry, .file, at: p.at, item: loan.target);
-        if !borrowable(.registry, .nominal, item: loan.target) {
-            return err(
-                types.issue(
-                    .file,
-                    at: p.at,
-                    code: "E0704",
-                    message: "borrow requires a resource, struct, list or aggregate nominal type"
-                )
-            );
-        }
-    } else {
-        try types.validate(.registry, .file, at: p.at, item: p.ty);
+fn byte_list(item: ast.Type) -> bool {
+    if let l: ast.List = item {
+        return len(l.conditions) == 0 && (
+            primitive(item: l.item, name: "byte") || primitive(item: l.item, name: "uint8")
+        );
     }
+    return primitive(.item, name: "bytes");
 }
 
 fn c_symbol(name: bytes) -> bytes {
@@ -88,90 +53,6 @@ fn c_symbol(name: bytes) -> bytes {
     }
     assert(start <= len(name));
     return name[start..];
-}
-
-fn byte_list(item: ast.Type) -> bool {
-    if let l: ast.List = item {
-        return len(l.conditions) == 0 && (
-            primitive(item: l.item, name: "byte") || primitive(item: l.item, name: "uint8")
-        );
-    }
-    return primitive(.item, name: "bytes");
-}
-
-fn native(file: uint64, f: ast.Function, symbols: borrow set.Set) -> Result<void, generics.Failure> {
-    let symbol: bytes = c_symbol(f.name);
-    if f.public || len(f.failures) > 0 || len(f.pre) > 0 || len(f.post) > 0 || symbol == "main" {
-        return err(
-            types.issue(
-                .file,
-                at: f.at,
-                code: "E0801",
-                message: "extern functions must be private and cannot return Result or contracts"
-            )
-        );
-    }
-    if !integer(f.output) && !primitive(item: f.output, name: "void") {
-        return err(
-            types.issue(
-                .file,
-                at: f.at,
-                code: "E0801",
-                message: "C result must be a fixed-width integer or void"
-            )
-        );
-    }
-    for p in f.params {
-        if let loan: ast.Loan = p.ty {
-            if f.asynchronous {
-                return err(
-                    types.issue(
-                        .file,
-                        at: p.at,
-                        code: "E0801",
-                        message: "async C waits cannot take borrowed memory"
-                    )
-                );
-            }
-            if primitive(item: loan.target, name: "Buffer") {
-                continue;
-            }
-        }
-        if !integer(p.ty) && !byte_list(p.ty) {
-            return err(
-                types.issue(
-                    .file,
-                    at: p.at,
-                    code: "E0801",
-                    message: "C parameters require fixed-width integers, bytes or borrow Buffer"
-                )
-            );
-        }
-    }
-    if !set.insert(s: borrow symbols, key: symbol) {
-        return err(
-            types.issue(.file, at: f.at, code: "E0801", message: "duplicate C symbol")
-        );
-    }
-}
-
-fn valid_cleanup(f: ast.Function, name: bytes) -> bool {
-    if f.asynchronous || f.testing || f.public || f.external {
-        return false;
-    }
-    if len(f.pre) > 0 || len(f.post) > 0 || len(f.failures) > 0 {
-        return false;
-    }
-    if len(f.params) != 1 || !primitive(item: f.output, name: "void") {
-        return false;
-    }
-    let loan: ast.Loan = f.params[0].ty else {
-        return false;
-    }
-    let n: ast.Named = loan.target else {
-        return false;
-    }
-    return !n.parameter && n.name == name;
 }
 
 pub fn check(program: generics.Output, registry: types.Registry) -> Result<void, generics.Failure> {
@@ -300,4 +181,123 @@ pub fn check(program: generics.Output, registry: types.Registry) -> Result<void,
             )
         );
     }
+}
+
+fn integer(item: ast.Type) -> bool {
+    if let p: ast.Primitive = item {
+        return actions.maximum(p.name) != "";
+    }
+    return false;
+}
+
+fn list_type(item: ast.Type) -> bool {
+    if let _: ast.List = item {
+        return true;
+    }
+    return primitive(.item, name: "bytes");
+}
+
+fn native(file: uint64, f: ast.Function, symbols: borrow set.Set) -> Result<void, generics.Failure> {
+    let symbol: bytes = c_symbol(f.name);
+    if f.public || len(f.failures) > 0 || len(f.pre) > 0 || len(f.post) > 0 || symbol == "main" {
+        return err(
+            types.issue(
+                .file,
+                at: f.at,
+                code: "E0801",
+                message: "extern functions must be private and cannot return Result or contracts"
+            )
+        );
+    }
+    if !integer(f.output) && !primitive(item: f.output, name: "void") {
+        return err(
+            types.issue(
+                .file,
+                at: f.at,
+                code: "E0801",
+                message: "C result must be a fixed-width integer or void"
+            )
+        );
+    }
+    for p in f.params {
+        if let loan: ast.Loan = p.ty {
+            if f.asynchronous {
+                return err(
+                    types.issue(
+                        .file,
+                        at: p.at,
+                        code: "E0801",
+                        message: "async C waits cannot take borrowed memory"
+                    )
+                );
+            }
+            if primitive(item: loan.target, name: "Buffer") {
+                continue;
+            }
+        }
+        if !integer(p.ty) && !byte_list(p.ty) {
+            return err(
+                types.issue(
+                    .file,
+                    at: p.at,
+                    code: "E0801",
+                    message: "C parameters require fixed-width integers, bytes or borrow Buffer"
+                )
+            );
+        }
+    }
+    if !set.insert(s: borrow symbols, key: symbol) {
+        return err(
+            types.issue(.file, at: f.at, code: "E0801", message: "duplicate C symbol")
+        );
+    }
+}
+
+fn parameter(
+    registry: types.Registry,
+    nominal: [generics.Located<ast.Nominal>],
+    file: uint64,
+    p: ast.Binding
+) -> Result<void, generics.Failure> {
+    if let loan: ast.Loan = p.ty {
+        try types.validate(.registry, .file, at: p.at, item: loan.target);
+        if !borrowable(.registry, .nominal, item: loan.target) {
+            return err(
+                types.issue(
+                    .file,
+                    at: p.at,
+                    code: "E0704",
+                    message: "borrow requires a resource, struct, list or aggregate nominal type"
+                )
+            );
+        }
+    } else {
+        try types.validate(.registry, .file, at: p.at, item: p.ty);
+    }
+}
+
+fn primitive(item: ast.Type, name: bytes) -> bool {
+    if let p: ast.Primitive = item {
+        return p.name == name;
+    }
+    return false;
+}
+
+fn valid_cleanup(f: ast.Function, name: bytes) -> bool {
+    if f.asynchronous || f.testing || f.public || f.external {
+        return false;
+    }
+    if len(f.pre) > 0 || len(f.post) > 0 || len(f.failures) > 0 {
+        return false;
+    }
+    if len(f.params) != 1 || !primitive(item: f.output, name: "void") {
+        return false;
+    }
+    let loan: ast.Loan = f.params[0].ty else {
+        return false;
+    }
+    let n: ast.Named = loan.target else {
+        return false;
+    }
+    return !n.parameter && n.name == name;
 }

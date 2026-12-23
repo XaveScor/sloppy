@@ -1,84 +1,25 @@
 module snapshots;
-import vault;
-import std.sqlite;
-import std.set;
-import std.path;
-import std.byteops;
+import checkout;
 import objects;
-import wire;
-import store;
+import parser;
 import projection;
 import reader;
-import parser;
-import checkout;
 import reconcile;
-import version;
 import rules;
+import std.byteops;
+import std.path;
+import std.set;
+import std.sqlite;
+import store;
+import vault;
+import version;
+import wire;
 
-pub fn load(db: borrow sqlite.Database, kind: bytes, id: bytes) -> Result<wire.Table, objects.Failure> {
-    if len(id) == 0 {
-        return wire.empty();
-    }
-    let data = try objects.get(borrow .db, .kind, .id);
-    return try wire.decode(data);
-}
-
-pub fn snapshot(db: borrow sqlite.Database, rev: bytes) -> Result<wire.Table, objects.Failure> {
-    let c = try load(borrow .db, kind: "commit", id: rev);
-    return try load(borrow .db, kind: "snapshot", id: wire.get(t: c, k: "snapshot"));
-}
-
-pub fn parents(c: wire.Table) -> [bytes] {
-    let data: bytes = wire.get(t: c, k: "parents");
-    if len(data) == 0 {
-        return [];
-    }
-    return store.split(.data, sep: ' ');
-}
-
-pub fn history(db: borrow sqlite.Database, rev: bytes) -> Result<[bytes], objects.Failure> {
-    var pending: [bytes] = [rev];
-    var seen: set.Set = set.empty();
-    var out: [bytes] = [];
-    var i: uint64 = 0;
-    while i < len(pending) {
-        let key: bytes = pending[i];
-        i += 1;
-        if !set.insert(s: borrow seen, .key) {
-            continue;
-        }
-        push(out, key);
-        let c = try load(borrow .db, kind: "commit", id: key);
-        for p in parents(c) {
-            push(pending, p);
-        }
-    }
-    return out;
-}
-
-fn validate(entries: wire.Table) -> Result<void, vault.Error> {
-    var paths: set.Set = set.empty();
-    for id in wire.keys(entries) {
-        let e = try wire.decode(wire.get(t: entries, k: id));
-        let name: bytes = wire.get(t: e, k: "key");
-        try checkout.validate(name);
-        if !set.insert(s: borrow paths, key: name) || wire.get(t: e, k: "mode") != "100644" && wire.get(t: e, k: "mode") != "100755" {
-            return err(store.error(b"duplicate or invalid entry " + name));
-        }
-    }
-    for name in set.values(paths) {
-        var folder: bytes = path.parent(name);
-        while len(folder) > 0 {
-            if set.contains(s: paths, key: folder) {
-                return err(store.error("file shadows directory"));
-            }
-            folder = path.parent(folder);
-        }
-    }
-}
-
-fn is_module(kind: bytes) -> bool {
-    return kind == "module" || kind == "tests";
+struct Fragment {
+    target: bytes,
+    mode: bytes,
+    kind: bytes,
+    items: wire.Table,
 }
 
 fn commit(db: borrow sqlite.Database, entries: wire.Table, meta: wire.Table) -> Result<bytes, objects.Failure> {
@@ -114,64 +55,6 @@ fn commit(db: borrow sqlite.Database, entries: wire.Table, meta: wire.Table) -> 
     return try objects.put(borrow .db, kind: "commit", data: wire.encode(c), base: "");
 }
 
-fn materialize_entry(db: borrow sqlite.Database, e: wire.Table, revision: wire.Table) -> Result<bytes, objects.Failure> {
-    let kind: bytes = wire.get(t: e, k: "kind");
-    if is_module(kind) && wire.get(t: revision, k: "schema") == version.schema() {
-        let raw = try reader.expand(borrow .db, id: wire.get(t: e, k: "tree"));
-        let comments = try objects.get(borrow .db, kind: "comments", id: wire.get(t: e, k: "comments"));
-        let data = try projection.restore(.raw, .comments, tests: kind == "tests");
-        if vault.digest(b"source\x00" + data) != wire.get(t: e, k: "source") {
-            return err(store.error(b"inconsistent AST projection: " + wire.get(t: e, k: "key")));
-        }
-        return data;
-    } else if is_module(kind) {
-        return try objects.get(borrow .db, kind: "source", id: wire.get(t: e, k: "source"));
-    } else {
-        return try objects.get(borrow .db, .kind, id: wire.get(t: e, k: "content"));
-    }
-}
-
-pub fn materialize(db: borrow sqlite.Database, rev: bytes) -> Result<[checkout.File], objects.Failure> {
-    let revision = try load(borrow .db, kind: "commit", id: rev);
-    let entries = try snapshot(borrow .db, .rev);
-    try validate(entries);
-    var files: [checkout.File] = [];
-    for id in wire.keys(entries) {
-        let e = try wire.decode(wire.get(t: entries, k: id));
-        let data = try materialize_entry(borrow .db, .e, .revision);
-        push(
-            files,
-            new checkout.File {
-                name: wire.get(t: e, k: "key"),
-                mode: wire.get(t: e, k: "mode"),
-                .data,
-            }
-        );
-    }
-    return files;
-}
-
-fn suffix(name: bytes, tail: bytes) -> bool {
-    if len(name) < len(tail) {
-        return false;
-    }
-    let pos: uint64 = len(name) - len(tail);
-    assert(pos <= len(name));
-    return name[pos..] == tail;
-}
-
-fn test_path(name: bytes) -> bytes {
-    assert(len(name) >= 7);
-    return name[..len(name) - 7] + ".test.sloppy";
-}
-
-struct Fragment {
-    target: bytes,
-    mode: bytes,
-    kind: bytes,
-    items: wire.Table,
-}
-
 fn entry(name: bytes, mode: bytes, kind: bytes, content: bytes) -> bytes {
     var e: wire.Table = wire.empty();
     wire.set(t: borrow e, k: "key", v: name);
@@ -179,6 +62,26 @@ fn entry(name: bytes, mode: bytes, kind: bytes, content: bytes) -> bytes {
     wire.set(t: borrow e, k: "kind", v: kind);
     wire.set(t: borrow e, k: "content", v: content);
     return wire.encode(e);
+}
+
+pub fn history(db: borrow sqlite.Database, rev: bytes) -> Result<[bytes], objects.Failure> {
+    var pending: [bytes] = [rev];
+    var seen: set.Set = set.empty();
+    var out: [bytes] = [];
+    var i: uint64 = 0;
+    while i < len(pending) {
+        let key: bytes = pending[i];
+        i += 1;
+        if !set.insert(s: borrow seen, .key) {
+            continue;
+        }
+        push(out, key);
+        let c = try load(borrow .db, kind: "commit", id: key);
+        for p in parents(c) {
+            push(pending, p);
+        }
+    }
+    return out;
 }
 
 pub fn ingest(
@@ -195,15 +98,16 @@ pub fn ingest(
     let old = try snapshot(borrow .db, rev: parent);
     let previous = try load(borrow .db, kind: "commit", id: parent);
     var prior: wire.Table = wire.empty();
-    if wire.get(t: previous, k: "schema") == version.schema() {
-        for id in wire.keys(old) {
-            let e = try wire.decode(wire.get(t: old, k: id));
-            wire.set(
-                t: borrow prior,
-                k: wire.get(t: e, k: "key"),
-                v: wire.get(t: old, k: id)
-            );
-        }
+    // Declaration identities survive a schema change. Only the cached
+    // syntax and projection require the same reader and printer.
+    let compatible: bool = wire.get(t: previous, k: "schema") == version.schema();
+    for id in wire.keys(old) {
+        let e = try wire.decode(wire.get(t: old, k: id));
+        wire.set(
+            t: borrow prior,
+            k: wire.get(t: e, k: "key"),
+            v: wire.get(t: old, k: id)
+        );
     }
     var aliases: wire.Table = wire.empty();
     var fresh: wire.Table = wire.empty();
@@ -224,7 +128,7 @@ pub fn ingest(
                 kind = "tests";
             }
             let prior_file = try wire.decode(wire.get(t: prior, k: file.name));
-            if wire.get(t: prior_file, k: "kind") == kind && wire.get(t: prior_file, k: "source") == vault.digest(b"source\x00" + file.data) {
+            if compatible && wire.get(t: prior_file, k: "kind") == kind && wire.get(t: prior_file, k: "source") == vault.digest(b"source\x00" + file.data) {
                 let saved = try load(borrow .db, kind: "unit", id: wire.get(t: prior_file, k: "content"));
                 var items: wire.Table = wire.empty();
                 for id in wire.keys(saved) {
@@ -328,7 +232,7 @@ pub fn ingest(
             .from,
             .to
         );
-        if len(base) > 0 && wire.encode(stable) == wire.encode(prior_items) && wire.get(t: before, k: "mode") == wire.get(t: modes, k: name) {
+        if compatible && len(base) > 0 && wire.encode(stable) == wire.encode(prior_items) && wire.get(t: before, k: "mode") == wire.get(t: modes, k: name) {
             wire.set(t: borrow fresh, k: name, v: wire.get(t: prior, k: name));
             continue;
         }
@@ -350,47 +254,53 @@ pub fn ingest(
     return try commit(borrow .db, .entries, .meta);
 }
 
-fn merge_entry(db: borrow sqlite.Database, a: bytes, b: bytes, c: bytes) -> Result<bytes, objects.Failure> {
-    if len(a) == 0 || len(b) == 0 || len(c) == 0 || b == c || a == b || a == c {
-        return try reconcile.choose(base: a, left: b, right: c);
+fn is_module(kind: bytes) -> bool {
+    return kind == "module" || kind == "tests";
+}
+
+pub fn load(db: borrow sqlite.Database, kind: bytes, id: bytes) -> Result<wire.Table, objects.Failure> {
+    if len(id) == 0 {
+        return wire.empty();
     }
-    let base = try wire.decode(a);
-    let left = try wire.decode(b);
-    let right = try wire.decode(c);
-    let name = try reconcile.choose(
-        base: wire.get(t: base, k: "key"),
-        left: wire.get(t: left, k: "key"),
-        right: wire.get(t: right, k: "key")
-    );
-    let mode = try reconcile.choose(
-        base: wire.get(t: base, k: "mode"),
-        left: wire.get(t: left, k: "mode"),
-        right: wire.get(t: right, k: "mode")
-    );
-    let kind = try reconcile.choose(
-        base: wire.get(t: base, k: "kind"),
-        left: wire.get(t: left, k: "kind"),
-        right: wire.get(t: right, k: "kind")
-    );
-    if is_module(kind) && wire.get(t: base, k: "kind") == kind && wire.get(t: left, k: "kind") == kind && wire.get(t: right, k: "kind") == kind {
-        let old = try load(borrow .db, kind: "unit", id: wire.get(t: base, k: "content"));
-        let one = try load(borrow .db, kind: "unit", id: wire.get(t: left, k: "content"));
-        let two = try load(borrow .db, kind: "unit", id: wire.get(t: right, k: "content"));
-        let merged = try reconcile.merge(base: old, left: one, right: two);
-        let content = try objects.put(
-            borrow .db,
-            kind: "unit",
-            data: wire.encode(merged),
-            base: wire.get(t: left, k: "content")
+    let data = try objects.get(borrow .db, .kind, .id);
+    return try wire.decode(data);
+}
+
+pub fn materialize(db: borrow sqlite.Database, rev: bytes) -> Result<[checkout.File], objects.Failure> {
+    let revision = try load(borrow .db, kind: "commit", id: rev);
+    let entries = try snapshot(borrow .db, .rev);
+    try validate(entries);
+    var files: [checkout.File] = [];
+    for id in wire.keys(entries) {
+        let e = try wire.decode(wire.get(t: entries, k: id));
+        let data = try materialize_entry(borrow .db, .e, .revision);
+        push(
+            files,
+            new checkout.File {
+                name: wire.get(t: e, k: "key"),
+                mode: wire.get(t: e, k: "mode"),
+                .data,
+            }
         );
-        return entry(.name, .mode, .kind, .content);
     }
-    let content = try reconcile.choose(
-        base: wire.get(t: base, k: "content"),
-        left: wire.get(t: left, k: "content"),
-        right: wire.get(t: right, k: "content")
-    );
-    return entry(.name, .mode, .kind, .content);
+    return files;
+}
+
+fn materialize_entry(db: borrow sqlite.Database, e: wire.Table, revision: wire.Table) -> Result<bytes, objects.Failure> {
+    let kind: bytes = wire.get(t: e, k: "kind");
+    if is_module(kind) && wire.get(t: revision, k: "schema") == version.schema() {
+        let raw = try reader.expand(borrow .db, id: wire.get(t: e, k: "tree"));
+        let comments = try objects.get(borrow .db, kind: "comments", id: wire.get(t: e, k: "comments"));
+        let data = try projection.restore(.raw, .comments, tests: kind == "tests");
+        if vault.digest(b"source\x00" + data) != wire.get(t: e, k: "source") {
+            return err(store.error(b"inconsistent AST projection: " + wire.get(t: e, k: "key")));
+        }
+        return data;
+    } else if is_module(kind) {
+        return try objects.get(borrow .db, kind: "source", id: wire.get(t: e, k: "source"));
+    } else {
+        return try objects.get(borrow .db, .kind, id: wire.get(t: e, k: "content"));
+    }
 }
 
 pub fn merge(db: borrow sqlite.Database, left: bytes, right: bytes) -> Result<bytes, objects.Failure> {
@@ -441,4 +351,95 @@ pub fn merge(db: borrow sqlite.Database, left: bytes, right: bytes) -> Result<by
     );
     wire.set(t: borrow meta, k: "message", v: b"merge " + right);
     return try commit(borrow .db, .entries, .meta);
+}
+
+fn merge_entry(db: borrow sqlite.Database, a: bytes, b: bytes, c: bytes) -> Result<bytes, objects.Failure> {
+    if len(a) == 0 || len(b) == 0 || len(c) == 0 || b == c || a == b || a == c {
+        return try reconcile.choose(base: a, left: b, right: c);
+    }
+    let base = try wire.decode(a);
+    let left = try wire.decode(b);
+    let right = try wire.decode(c);
+    let name = try reconcile.choose(
+        base: wire.get(t: base, k: "key"),
+        left: wire.get(t: left, k: "key"),
+        right: wire.get(t: right, k: "key")
+    );
+    let mode = try reconcile.choose(
+        base: wire.get(t: base, k: "mode"),
+        left: wire.get(t: left, k: "mode"),
+        right: wire.get(t: right, k: "mode")
+    );
+    let kind = try reconcile.choose(
+        base: wire.get(t: base, k: "kind"),
+        left: wire.get(t: left, k: "kind"),
+        right: wire.get(t: right, k: "kind")
+    );
+    if is_module(kind) && wire.get(t: base, k: "kind") == kind && wire.get(t: left, k: "kind") == kind && wire.get(t: right, k: "kind") == kind {
+        let old = try load(borrow .db, kind: "unit", id: wire.get(t: base, k: "content"));
+        let one = try load(borrow .db, kind: "unit", id: wire.get(t: left, k: "content"));
+        let two = try load(borrow .db, kind: "unit", id: wire.get(t: right, k: "content"));
+        let merged = try reconcile.merge(base: old, left: one, right: two);
+        let content = try objects.put(
+            borrow .db,
+            kind: "unit",
+            data: wire.encode(merged),
+            base: wire.get(t: left, k: "content")
+        );
+        return entry(.name, .mode, .kind, .content);
+    }
+    let content = try reconcile.choose(
+        base: wire.get(t: base, k: "content"),
+        left: wire.get(t: left, k: "content"),
+        right: wire.get(t: right, k: "content")
+    );
+    return entry(.name, .mode, .kind, .content);
+}
+
+pub fn parents(c: wire.Table) -> [bytes] {
+    let data: bytes = wire.get(t: c, k: "parents");
+    if len(data) == 0 {
+        return [];
+    }
+    return store.split(.data, sep: ' ');
+}
+
+pub fn snapshot(db: borrow sqlite.Database, rev: bytes) -> Result<wire.Table, objects.Failure> {
+    let c = try load(borrow .db, kind: "commit", id: rev);
+    return try load(borrow .db, kind: "snapshot", id: wire.get(t: c, k: "snapshot"));
+}
+
+fn suffix(name: bytes, tail: bytes) -> bool {
+    if len(name) < len(tail) {
+        return false;
+    }
+    let pos: uint64 = len(name) - len(tail);
+    assert(pos <= len(name));
+    return name[pos..] == tail;
+}
+
+fn test_path(name: bytes) -> bytes {
+    assert(len(name) >= 7);
+    return name[..len(name) - 7] + ".test.sloppy";
+}
+
+fn validate(entries: wire.Table) -> Result<void, vault.Error> {
+    var paths: set.Set = set.empty();
+    for id in wire.keys(entries) {
+        let e = try wire.decode(wire.get(t: entries, k: id));
+        let name: bytes = wire.get(t: e, k: "key");
+        try checkout.validate(name);
+        if !set.insert(s: borrow paths, key: name) || wire.get(t: e, k: "mode") != "100644" && wire.get(t: e, k: "mode") != "100755" {
+            return err(store.error(b"duplicate or invalid entry " + name));
+        }
+    }
+    for name in set.values(paths) {
+        var folder: bytes = path.parent(name);
+        while len(folder) > 0 {
+            if set.contains(s: paths, key: folder) {
+                return err(store.error("file shadows directory"));
+            }
+            folder = path.parent(folder);
+        }
+    }
 }

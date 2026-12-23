@@ -1,11 +1,11 @@
 module checkout;
-import store;
-import std.path;
-import std.fs;
-import std.set;
-import std.ascii;
-import vault;
 import rules;
+import std.ascii;
+import std.fs;
+import std.path;
+import std.set;
+import store;
+import vault;
 
 pub struct File {
     name: bytes,
@@ -13,16 +13,35 @@ pub struct File {
     data: bytes,
 }
 
-pub fn validate(name: bytes) -> Result<void, vault.Error> {
-    for part in store.split(data: name, sep: '/') {
-        var folded: bytes = "";
-        for c in part {
-            push(folded, ascii.to_lower(c));
-        }
-        if folded == "" || folded == "." || folded == ".." || folded == ".git" || folded == ".astik" || contains_byte(data: part, needle: 0) {
-            return err(store.error(b"invalid project path " + name));
+pub fn discard(folder: bytes) -> Result<void, fs.FileError> {
+    for name in try fs.list_dir(folder) {
+        let full: bytes = path.join(base: folder, .name);
+        if try fs.info(full).dir {
+            try discard(full);
+        } else {
+            try fs.remove(full);
         }
     }
+    try fs.remove(folder);
+}
+
+pub fn export_files(destination: bytes, files: [File]) -> Result<void, store.Failure> {
+    if try store.exists(destination) {
+        return err(store.error("destination exists"));
+    }
+    let token = try vault.unique();
+    let root: bytes = path.join(base: path.parent(destination), name: b".astik_" + token);
+    try fs.mkdir(root);
+    try write_files(.root, .files, .destination) match {
+        (e: fs.FileError) => {
+            try discard(root);
+            return err(e);
+        },
+        (e: vault.Error) => {
+            try discard(root);
+            return err(e);
+        },
+    };
 }
 
 pub fn scan(root: bytes, prefix: bytes, excluded: set.Set, files: borrow [File]) -> Result<void, store.Failure> {
@@ -36,26 +55,16 @@ pub fn scan(root: bytes, prefix: bytes, excluded: set.Set, files: borrow [File])
     );
 }
 
-pub fn working(root: bytes, tracked: set.Set) -> Result<[File], store.Failure> {
-    var files: [File] = [];
-    var ignore: [rules.Rule] = [];
-    let names: [bytes] = [".astikignore", ".gitignore"];
-    for name in names {
-        let file: bytes = path.join(base: root, .name);
-        if try store.exists(file) {
-            ignore = rules.parse(data: try store.read(file), attributes: false);
-            break;
+pub fn validate(name: bytes) -> Result<void, vault.Error> {
+    for part in store.split(data: name, sep: '/') {
+        var folded: bytes = "";
+        for c in part {
+            push(folded, ascii.to_lower(c));
+        }
+        if folded == "" || folded == "." || folded == ".." || folded == ".git" || folded == ".astik" || contains_byte(data: part, needle: 0) {
+            return err(store.error(b"invalid project path " + name));
         }
     }
-    try walk(
-        .root,
-        prefix: "",
-        excluded: set.empty(),
-        .ignore,
-        .tracked,
-        borrow .files
-    );
-    return files;
 }
 
 fn walk(
@@ -95,6 +104,28 @@ fn walk(
     }
 }
 
+pub fn working(root: bytes, tracked: set.Set) -> Result<[File], store.Failure> {
+    var files: [File] = [];
+    var ignore: [rules.Rule] = [];
+    let names: [bytes] = [".astikignore", ".gitignore"];
+    for name in names {
+        let file: bytes = path.join(base: root, .name);
+        if try store.exists(file) {
+            ignore = rules.parse(data: try store.read(file), attributes: false);
+            break;
+        }
+    }
+    try walk(
+        .root,
+        prefix: "",
+        excluded: set.empty(),
+        .ignore,
+        .tracked,
+        borrow .files
+    );
+    return files;
+}
+
 fn write_files(root: bytes, files: [File], destination: bytes) -> Result<void, store.Failure> {
     for item in files {
         try validate(item.name);
@@ -110,35 +141,4 @@ fn write_files(root: bytes, files: [File], destination: bytes) -> Result<void, s
         fs.close(move file);
     }
     try fs.rename_new(source: root, target: destination);
-}
-
-pub fn discard(folder: bytes) -> Result<void, fs.FileError> {
-    for name in try fs.list_dir(folder) {
-        let full: bytes = path.join(base: folder, .name);
-        if try fs.info(full).dir {
-            try discard(full);
-        } else {
-            try fs.remove(full);
-        }
-    }
-    try fs.remove(folder);
-}
-
-pub fn export_files(destination: bytes, files: [File]) -> Result<void, store.Failure> {
-    if try store.exists(destination) {
-        return err(store.error("destination exists"));
-    }
-    let token = try vault.unique();
-    let root: bytes = path.join(base: path.parent(destination), name: b".astik_" + token);
-    try fs.mkdir(root);
-    try write_files(.root, .files, .destination) match {
-        (e: fs.FileError) => {
-            try discard(root);
-            return err(e);
-        },
-        (e: vault.Error) => {
-            try discard(root);
-            return err(e);
-        },
-    };
 }

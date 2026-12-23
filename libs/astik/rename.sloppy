@@ -1,70 +1,14 @@
 module rename;
+import checkout;
+import pack;
+import parser;
+import std.byteops;
 import std.map;
 import std.path;
-import std.byteops;
-import pack;
-import tree;
-import checkout;
-import parser;
 import store;
+import tree;
 import vault;
 import wire;
-
-fn rewrite(
-    file: checkout.File,
-    tests: bool,
-    local: bool,
-    declaration: bool,
-    key: bytes,
-    scope: bytes,
-    from: bytes,
-    to: bytes
-) -> Result<checkout.File, vault.Error> {
-    let parsed = try parser.parse(source: file.data, .tests, has_module: false, formatting: true) match {
-        (e: parser.ParseError) => {
-            return err(store.error(e.message));
-        },
-    };
-    var s: pack.State = new pack.State { calls: true, .scope, sites: map.empty<bytes>() };
-    let syntax: bytes = tree.node_file(borrow .s, item: parsed.file);
-    assert(len(syntax) == 0);
-    var out: checkout.File = file;
-    var parts: [bytes] = [];
-    var previous: bytes = "";
-    var start: uint64 = 0;
-    var pending: bool = false;
-    var found: bool = false;
-    for span in parsed.spelling {
-        let at: uint64 = span.start.offset;
-        assert(at <= span.end && span.end <= len(file.data));
-        let word: bytes = file.data[at..span.end];
-        if len(word) >= 2 && word[..2] == "//" {
-            continue;
-        }
-        let call: bytes = store.lookup(table: s.sites, key: bytes(text(at)));
-        if call == key && (local || word == "." || word == "try" || word == "await" || word == "(") {
-            pending = true;
-        }
-        if word == from && (pending || declaration && previous == "fn") {
-            if previous == "fn" {
-                found = true;
-            }
-            assert(start <= at);
-            push(parts, file.data[start..at]);
-            push(parts, to);
-            start = span.end;
-            pending = false;
-        }
-        previous = word;
-    }
-    if declaration && !found {
-        return err(store.error("function not found"));
-    }
-    assert(start <= len(file.data));
-    push(parts, file.data[start..]);
-    out.data = byteops.join(.parts, separator: "");
-    return out;
-}
 
 pub fn apply(files: [checkout.File], entries: wire.Table, key: bytes, to: bytes, meta: borrow wire.Table) -> Result<[checkout.File], vault.Error> {
     let pieces: [bytes] = store.split(data: key, sep: '.');
@@ -119,5 +63,61 @@ pub fn apply(files: [checkout.File], entries: wire.Table, key: bytes, to: bytes,
         );
         push(out, changed);
     }
+    return out;
+}
+
+fn rewrite(
+    file: checkout.File,
+    tests: bool,
+    local: bool,
+    declaration: bool,
+    key: bytes,
+    scope: bytes,
+    from: bytes,
+    to: bytes
+) -> Result<checkout.File, vault.Error> {
+    let parsed = try parser.parse(source: file.data, .tests, has_module: false, formatting: true) match {
+        (e: parser.ParseError) => {
+            return err(store.error(e.message));
+        },
+    };
+    var s: pack.State = new pack.State { calls: true, .scope, sites: map.empty<bytes>() };
+    let syntax: bytes = tree.node_file(borrow .s, item: parsed.file);
+    assert(len(syntax) == 0);
+    var out: checkout.File = file;
+    var parts: [bytes] = [];
+    var previous: bytes = "";
+    var start: uint64 = 0;
+    var pending: bool = false;
+    var found: bool = false;
+    for span in parsed.spelling {
+        let at: uint64 = span.start.offset;
+        assert(at <= span.end && span.end <= len(file.data));
+        let word: bytes = file.data[at..span.end];
+        if len(word) >= 2 && word[..2] == "//" {
+            continue;
+        }
+        let call: bytes = store.lookup(table: s.sites, key: bytes(text(at)));
+        if call == key && (local || word == "." || word == "try" || word == "await" || word == "(") {
+            pending = true;
+        }
+        if word == from && (pending || declaration && previous == "fn") {
+            if previous == "fn" {
+                found = true;
+            }
+            assert(start <= at);
+            push(parts, file.data[start..at]);
+            push(parts, to);
+            start = span.end;
+            pending = false;
+        }
+        previous = word;
+    }
+    if declaration && !found {
+        return err(store.error("function not found"));
+    }
+    assert(start <= len(file.data));
+    push(parts, file.data[start..]);
+    out.data = byteops.join(.parts, separator: "");
     return out;
 }

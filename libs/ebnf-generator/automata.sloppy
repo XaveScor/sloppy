@@ -16,188 +16,6 @@ struct Machine {
     edges: [Edge],
 }
 
-fn fresh(n: borrow Machine) -> uint64 {
-    n.count += 1;
-    return n.count - 1;
-}
-
-fn edge(n: borrow Machine, from: uint64, to: uint64, label: bytes) -> void {
-    push(n.edges, new Edge { .from, .to, .label });
-}
-
-fn matches_byte(t: grammar.Term, b: byte) -> Result<bool, grammar.Error> {
-    if t.op == '|' {
-        for c in t.children {
-            if try matches_byte(t: c, .b) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if t.op == '=' && len(t.value) == 1 {
-        return b == t.value[0];
-    }
-    if t.op != '?' {
-        return err(new grammar.Error { message: "expected a single byte class" });
-    }
-    return match t.value {
-        "byte" => true,
-        "alpha" => ascii.is_alpha(b),
-        "digit" => ascii.is_digit(b),
-        "space" => ascii.is_space(b) && b != 11,
-        "lf" => b == '\n',
-        "cr" => b == '\r',
-        "hex" => ascii.is_digit(b) || ascii.to_lower(b) >= 'a' && ascii.to_lower(b) <= 'f',
-        else => false,
-    };
-}
-
-fn connect(
-    g: grammar.Grammar,
-    n: borrow Machine,
-    t: grammar.Term,
-    from: uint64,
-    to: uint64,
-    path: [bytes]
-) -> Result<void, grammar.Error> {
-    if t.op == '@' {
-        if grammar.slot(names: path, name: t.value) < len(path) {
-            return err(new grammar.Error { message: b"recursive lexical rule " + t.value });
-        }
-        let i: uint64 = try grammar.lookup(.g, name: t.value);
-        assert(i < len(g.rules));
-        var nested: [bytes] = path;
-        push(nested, t.value);
-        try connect(.g, borrow .n, t: g.rules[i], .from, .to, path: nested);
-    } else if t.op == '=' {
-        var a: uint64 = from;
-        for i, b in t.value {
-            var z: uint64 = to;
-            if i + 1 < len(t.value) {
-                z = fresh(borrow n);
-            }
-            edge(borrow .n, from: a, to: z, label: [b]);
-            a = z;
-        }
-    } else if t.op == '?' || t.op == '&' && len(t.children) == 2 && t.children[0].op == '!' {
-        var label: bytes = [];
-        for b in byte(0)..=255 {
-            if t.op == '?' {
-                if try matches_byte(.t, .b) {
-                    push(label, b);
-                }
-            } else {
-                assert(len(t.children) == 2);
-                let predicate: grammar.Term = t.children[0];
-                assert(len(predicate.children) == 1);
-                if try matches_byte(t: t.children[1], .b) && !try matches_byte(t: predicate.children[0], .b) {
-                    push(label, b);
-                }
-            }
-        }
-        if len(label) == 0 {
-            return err(new grammar.Error { message: "empty byte class" });
-        }
-        edge(borrow .n, .from, .to, .label);
-    } else if t.op == '&' {
-        var a: uint64 = from;
-        for i, c in t.children {
-            var z: uint64 = to;
-            if i + 1 < len(t.children) {
-                z = fresh(borrow n);
-            }
-            try connect(.g, borrow .n, t: c, from: a, to: z, .path);
-            a = z;
-        }
-    } else if t.op == '|' {
-        for c in t.children {
-            try connect(.g, borrow .n, t: c, .from, .to, .path);
-        }
-    } else if t.op == '[' || t.op == '{' {
-        assert(len(t.children) == 1);
-        edge(borrow .n, .from, .to, label: "");
-        let a: uint64 = fresh(borrow n);
-        let z: uint64 = fresh(borrow n);
-        edge(borrow .n, .from, to: a, label: "");
-        try connect(.g, borrow .n, t: t.children[0], from: a, to: z, .path);
-        edge(borrow .n, from: z, .to, label: "");
-        if t.op == '{' {
-            edge(borrow .n, from: z, to: a, label: "");
-        }
-    } else {
-        return err(new grammar.Error { message: "lexical exclusion requires ! class byte" });
-    }
-}
-
-// Intern each epsilon-closed subset once. State zero is the dead state.
-fn intern(n: Machine, states: borrow [bytes], seed: bytes) -> uint64 {
-    var set: bytes = seed;
-    var changed: bool = true;
-    while changed {
-        changed = false;
-        for e in n.edges {
-            assert(e.from < len(set) && e.to < len(set));
-            if len(e.label) == 0 && set[e.from] == 1 && set[e.to] == 0 {
-                set[e.to] = 1;
-                changed = true;
-            }
-        }
-    }
-    let id: uint64 = grammar.slot(names: states, name: set);
-    if id == len(states) {
-        push(states, set);
-    }
-    return id;
-}
-
-fn transition(n: Machine, states: borrow [bytes], set: bytes, blank: bytes) -> bytes {
-    var labels: [[bytes]] = [];
-    var targets: [bytes] = [];
-    var outgoing: [Edge] = [];
-    for e in n.edges {
-        assert(e.from < len(set));
-        if set[e.from] == 1 && len(e.label) > 0 {
-            push(outgoing, e);
-        }
-    }
-    if len(outgoing) == 0 {
-        return "";
-    }
-    for b in byte(0)..=255 {
-        var seed: bytes = blank;
-        for e in outgoing {
-            if contains_byte(data: e.label, needle: b) {
-                assert(e.to < len(seed));
-                seed[e.to] = 1;
-            }
-        }
-        let target: bytes = grammar.number(intern(.n, borrow .states, .seed));
-        let index: uint64 = grammar.slot(names: targets, name: target);
-        if index == len(targets) {
-            push(targets, target);
-            push(labels, []);
-        }
-        assert(index < len(labels));
-        push(labels[index], grammar.number(uint64(b)));
-    }
-    var largest: uint64 = 0;
-    for i, group_labels in labels {
-        assert(largest < len(labels));
-        if len(group_labels) > len(labels[largest]) {
-            largest = i;
-        }
-    }
-    var code: bytes = "match b {\n";
-    for i, group_labels in labels {
-        if i != largest {
-            assert(i < len(targets));
-            code += "            " + byteops.join(parts: group_labels, separator: ", ") + " => " + targets[i] + ",\n";
-        }
-    }
-    assert(largest < len(targets));
-    return code + "            else => " + targets[largest] + ",\n        }";
-}
-
 pub fn alternatives(g: grammar.Grammar) -> Result<[grammar.Term], grammar.Error> {
     assert(len(g.options.roots) == 1);
     let index: uint64 = try grammar.lookup(.g, name: g.options.roots[0]);
@@ -288,4 +106,186 @@ pub fn automaton(g: grammar.Grammar, module_name: bytes) -> Result<bytes, gramma
     let header: bytes = b"module " + module_name + ";\n\n" + constants + "pub struct Scanner {\n    data: bytes,\n    pos: uint64,\n    kind: byte,\n}\n\npub fn scanner(data: bytes) -> Scanner {\n    return new Scanner { .data, pos: 0, kind: 0 };\n}\n\n";
     let scan: bytes = "pub fn lex_token(s: borrow Scanner) -> bool {\n    var state: uint64 = 1;\n    var pos: uint64 = s.pos;\n    var end: uint64 = pos;\n    var accepted: uint64 = 0;\n    while pos < len(s.data) {\n        state = step(.state, b: s.data[pos]);\n        pos += 1;\n";
     return header + steps + scan + accepts + "    }\n    if end == s.pos {\n        return false;\n    }\n" + kinds + "        else => 0,\n    };\n    s.pos = end;\n    return true;\n}\n";
+}
+
+fn connect(
+    g: grammar.Grammar,
+    n: borrow Machine,
+    t: grammar.Term,
+    from: uint64,
+    to: uint64,
+    path: [bytes]
+) -> Result<void, grammar.Error> {
+    if t.op == '@' {
+        if grammar.slot(names: path, name: t.value) < len(path) {
+            return err(new grammar.Error { message: b"recursive lexical rule " + t.value });
+        }
+        let i: uint64 = try grammar.lookup(.g, name: t.value);
+        assert(i < len(g.rules));
+        var nested: [bytes] = path;
+        push(nested, t.value);
+        try connect(.g, borrow .n, t: g.rules[i], .from, .to, path: nested);
+    } else if t.op == '=' {
+        var a: uint64 = from;
+        for i, b in t.value {
+            var z: uint64 = to;
+            if i + 1 < len(t.value) {
+                z = fresh(borrow n);
+            }
+            edge(borrow .n, from: a, to: z, label: [b]);
+            a = z;
+        }
+    } else if t.op == '?' || t.op == '&' && len(t.children) == 2 && t.children[0].op == '!' {
+        var label: bytes = [];
+        for b in byte(0)..=255 {
+            if t.op == '?' {
+                if try matches_byte(.t, .b) {
+                    push(label, b);
+                }
+            } else {
+                assert(len(t.children) == 2);
+                let predicate: grammar.Term = t.children[0];
+                assert(len(predicate.children) == 1);
+                if try matches_byte(t: t.children[1], .b) && !try matches_byte(t: predicate.children[0], .b) {
+                    push(label, b);
+                }
+            }
+        }
+        if len(label) == 0 {
+            return err(new grammar.Error { message: "empty byte class" });
+        }
+        edge(borrow .n, .from, .to, .label);
+    } else if t.op == '&' {
+        var a: uint64 = from;
+        for i, c in t.children {
+            var z: uint64 = to;
+            if i + 1 < len(t.children) {
+                z = fresh(borrow n);
+            }
+            try connect(.g, borrow .n, t: c, from: a, to: z, .path);
+            a = z;
+        }
+    } else if t.op == '|' {
+        for c in t.children {
+            try connect(.g, borrow .n, t: c, .from, .to, .path);
+        }
+    } else if t.op == '[' || t.op == '{' {
+        assert(len(t.children) == 1);
+        edge(borrow .n, .from, .to, label: "");
+        let a: uint64 = fresh(borrow n);
+        let z: uint64 = fresh(borrow n);
+        edge(borrow .n, .from, to: a, label: "");
+        try connect(.g, borrow .n, t: t.children[0], from: a, to: z, .path);
+        edge(borrow .n, from: z, .to, label: "");
+        if t.op == '{' {
+            edge(borrow .n, from: z, to: a, label: "");
+        }
+    } else {
+        return err(new grammar.Error { message: "lexical exclusion requires ! class byte" });
+    }
+}
+
+fn edge(n: borrow Machine, from: uint64, to: uint64, label: bytes) -> void {
+    push(n.edges, new Edge { .from, .to, .label });
+}
+
+fn fresh(n: borrow Machine) -> uint64 {
+    n.count += 1;
+    return n.count - 1;
+}
+
+// Intern each epsilon-closed subset once. State zero is the dead state.
+fn intern(n: Machine, states: borrow [bytes], seed: bytes) -> uint64 {
+    var set: bytes = seed;
+    var changed: bool = true;
+    while changed {
+        changed = false;
+        for e in n.edges {
+            assert(e.from < len(set) && e.to < len(set));
+            if len(e.label) == 0 && set[e.from] == 1 && set[e.to] == 0 {
+                set[e.to] = 1;
+                changed = true;
+            }
+        }
+    }
+    let id: uint64 = grammar.slot(names: states, name: set);
+    if id == len(states) {
+        push(states, set);
+    }
+    return id;
+}
+
+fn matches_byte(t: grammar.Term, b: byte) -> Result<bool, grammar.Error> {
+    if t.op == '|' {
+        for c in t.children {
+            if try matches_byte(t: c, .b) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if t.op == '=' && len(t.value) == 1 {
+        return b == t.value[0];
+    }
+    if t.op != '?' {
+        return err(new grammar.Error { message: "expected a single byte class" });
+    }
+    return match t.value {
+        "byte" => true,
+        "alpha" => ascii.is_alpha(b),
+        "digit" => ascii.is_digit(b),
+        "space" => ascii.is_space(b) && b != 11,
+        "lf" => b == '\n',
+        "cr" => b == '\r',
+        "hex" => ascii.is_digit(b) || ascii.to_lower(b) >= 'a' && ascii.to_lower(b) <= 'f',
+        else => false,
+    };
+}
+
+fn transition(n: Machine, states: borrow [bytes], set: bytes, blank: bytes) -> bytes {
+    var labels: [[bytes]] = [];
+    var targets: [bytes] = [];
+    var outgoing: [Edge] = [];
+    for e in n.edges {
+        assert(e.from < len(set));
+        if set[e.from] == 1 && len(e.label) > 0 {
+            push(outgoing, e);
+        }
+    }
+    if len(outgoing) == 0 {
+        return "";
+    }
+    for b in byte(0)..=255 {
+        var seed: bytes = blank;
+        for e in outgoing {
+            if contains_byte(data: e.label, needle: b) {
+                assert(e.to < len(seed));
+                seed[e.to] = 1;
+            }
+        }
+        let target: bytes = grammar.number(intern(.n, borrow .states, .seed));
+        let index: uint64 = grammar.slot(names: targets, name: target);
+        if index == len(targets) {
+            push(targets, target);
+            push(labels, []);
+        }
+        assert(index < len(labels));
+        push(labels[index], grammar.number(uint64(b)));
+    }
+    var largest: uint64 = 0;
+    for i, group_labels in labels {
+        assert(largest < len(labels));
+        if len(group_labels) > len(labels[largest]) {
+            largest = i;
+        }
+    }
+    var code: bytes = "match b {\n";
+    for i, group_labels in labels {
+        if i != largest {
+            assert(i < len(targets));
+            code += "            " + byteops.join(parts: group_labels, separator: ", ") + " => " + targets[i] + ",\n";
+        }
+    }
+    assert(largest < len(targets));
+    return code + "            else => " + targets[largest] + ",\n        }";
 }

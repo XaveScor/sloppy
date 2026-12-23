@@ -7,6 +7,10 @@ import std.io;
 import std.lines;
 import std.regex;
 
+struct ArgumentError {
+    message: bytes,
+}
+
 const BLOCK: uint64 = 65536;
 
 type FilenameMode = n: int8 satisfies n >= -1 && n <= 1;
@@ -27,8 +31,156 @@ struct Options {
     help: bool,
 }
 
-struct ArgumentError {
-    message: bytes,
+struct Outcome {
+    matched: bool,
+    failed: bool,
+}
+
+// When printing lines, even a NUL in the final block must suppress all
+// output. Keep the first block so small files don't need a second open.
+struct Probe {
+    first: bytes,
+    more: bool,
+    binary: bool,
+}
+
+struct Progress {
+    count: int64,
+    number: int64,
+}
+
+struct Rule {
+    pattern: bytes,
+    offset: uint64,
+    directories: bool,
+    negate: bool,
+    relative: bool,
+}
+
+struct Search {
+    opts: Options,
+    re: regex.Regex,
+    path: bytes,
+    prefix: bytes,
+}
+
+fn add_rules(parent: [Rule], data: bytes, offset: uint64) -> [Rule] {
+    var rules: [Rule] = parent;
+    var start: uint64 = 0;
+    while start < len(data) {
+        let line: lines.Line = lines.next(.data, .start);
+        start = line.next;
+        let rule: bytes = line.data;
+        if len(rule) == 0 || rule[0] == '#' {
+            continue;
+        }
+        var i: uint64 = 0;
+        var end: uint64 satisfies end <= len(rule) = len(rule);
+        let negate: bool = rule[0] == '!';
+        if negate {
+            i = 1;
+        }
+        if i >= end {
+            continue;
+        }
+        let anchored: bool = rule[i] == '/';
+        if anchored {
+            i = i + 1;
+        }
+        let directories: bool = rule[end - 1] == '/';
+        if directories {
+            end = end - 1;
+        }
+        if i >= end {
+            continue;
+        }
+        let pattern: bytes = byteops.copy(rule[i..end]);
+        push(
+            rules,
+            new Rule {
+                .pattern,
+                .offset,
+                .directories,
+                .negate,
+                relative: anchored || contains_byte(data: pattern, needle: '/'),
+            }
+        );
+    }
+    return rules;
+}
+
+fn combine(a: Outcome, b: Outcome) -> Outcome {
+    return outcome(matched: a.matched || b.matched, failed: a.failed || b.failed);
+}
+
+fn config_rules(file: bytes, parent: [Rule], offset: uint64) -> Result<[Rule], fs.FileError> {
+    let stat: fs.Info = try fs.info(file);
+    if !stat.file {
+        return parent;
+    }
+    let input: fs.File = try fs.open_read(file);
+    let rules: [Rule] = try read_rules(file: borrow input, .parent, .offset);
+    fs.close(move input);
+    return rules;
+}
+
+fn execute() -> Result<uint8, io.WriteError> {
+    let opts: Options = try parse_args(args()) match {
+        (e: ArgumentError) => {
+            try io.eprintln("srg: " + e.message);
+            return 2;
+        },
+    };
+    return try run(opts) match {
+        (e: regex.RegexError) => {
+            try io.eprintln("srg: " + bytes(e.message));
+            return 2;
+        },
+    };
+}
+
+fn failure(path: bytes, message: bytes) -> Result<Outcome, io.WriteError> {
+    try io.eprintln("srg: " + path + ": " + message);
+    return outcome(matched: false, failed: true);
+}
+
+fn finish(job: Search, progress: Progress) -> Result<Outcome, io.WriteError> {
+    if progress.count > 0 {
+        if job.opts.files {
+            try io.println(job.path);
+        } else if job.opts.count {
+            try io.println(job.prefix + bytes(text(progress.count)));
+        }
+    }
+    return outcome(matched: progress.count > 0, failed: false);
+}
+
+fn ignored(rules: [Rule], path: bytes, name: bytes, directory: bool) -> bool {
+    var skip: bool = false;
+    for rule in rules {
+        if rule.directories && !directory {
+            continue;
+        }
+        var target: bytes = name;
+        if rule.relative {
+            assert(rule.offset <= len(path));
+            target = path[rule.offset..];
+        }
+        if glob.matches(pattern: rule.pattern, path: target) {
+            skip = !rule.negate;
+        }
+    }
+    return skip;
+}
+
+fn main() -> uint8 {
+    return try execute() match {
+        (_: io.WriteError) => 2,
+    };
+}
+
+fn outcome(matched: bool, failed: bool) -> Outcome {
+    return new Outcome { .matched, .failed };
 }
 
 fn parse_args(argv: [bytes]) -> Result<Options, ArgumentError> {
@@ -116,113 +268,6 @@ fn parse_args(argv: [bytes]) -> Result<Options, ArgumentError> {
     return opts;
 }
 
-struct Outcome {
-    matched: bool,
-    failed: bool,
-}
-
-fn outcome(matched: bool, failed: bool) -> Outcome {
-    return new Outcome { .matched, .failed };
-}
-
-fn failure(path: bytes, message: bytes) -> Result<Outcome, io.WriteError> {
-    try io.eprintln("srg: " + path + ": " + message);
-    return outcome(matched: false, failed: true);
-}
-
-struct Search {
-    opts: Options,
-    re: regex.Regex,
-    path: bytes,
-    prefix: bytes,
-}
-
-fn search(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Search {
-    var prefix: bytes = "";
-    if opts.filename == 1 || multiple && opts.filename == 0 {
-        prefix = path + ":";
-    }
-    return new Search { .opts, .re, .path, .prefix };
-}
-
-struct Progress {
-    count: int64,
-    number: int64,
-}
-
-fn scan_lines(scratch: borrow regex.Scratch, job: Search, previous: Progress, data: bytes) -> Result<Progress, io.WriteError> {
-    let opts: Options = job.opts;
-    let re: regex.Regex = job.re;
-    let prefix: bytes = job.prefix;
-    var count: int64 = previous.count;
-    var number: int64 = previous.number;
-    var start: uint64 = 0;
-    while start < len(data) {
-        let line: lines.Line = lines.next(.data, .start);
-        if regex.matches(borrow .scratch, .re, line: line.data) != opts.invert {
-            count += 1;
-            if opts.files {
-                break;
-            }
-            if !opts.count {
-                if len(prefix) > 0 {
-                    try io.print(prefix);
-                }
-                if opts.numbers {
-                    try io.print(bytes(text(number)) + ":");
-                }
-                try io.println(line.data);
-            }
-        }
-        number += 1;
-        start = line.next;
-    }
-    return new Progress { .count, .number };
-}
-
-fn finish(job: Search, progress: Progress) -> Result<Outcome, io.WriteError> {
-    if progress.count > 0 {
-        if job.opts.files {
-            try io.println(job.path);
-        } else if job.opts.count {
-            try io.println(job.prefix + bytes(text(progress.count)));
-        }
-    }
-    return outcome(matched: progress.count > 0, failed: false);
-}
-
-fn scan_buffer(scratch: borrow regex.Scratch, job: Search, data: bytes) -> Result<Outcome, io.WriteError> {
-    let initial: Progress = new Progress { count: 0, number: 1 };
-    let progress: Progress = try scan_lines(borrow .scratch, .job, previous: initial, .data);
-    return try finish(.job, .progress);
-}
-
-fn scan_stdin(
-    scratch: borrow regex.Scratch,
-    opts: Options,
-    re: regex.Regex,
-    multiple: bool
-) -> Result<Outcome, io.WriteError> {
-    let input: bytes = try io.stdin() match {
-        (e: io.ReadError) => {
-            return try failure(path: "<stdin>", message: bytes(e.message));
-        },
-    };
-    if !opts.text_mode && contains_byte(data: input, needle: 0) {
-        return outcome(matched: false, failed: false);
-    }
-    let job: Search = search(.opts, .re, path: "<stdin>", .multiple);
-    return try scan_buffer(borrow .scratch, .job, data: input);
-}
-
-// When printing lines, even a NUL in the final block must suppress all
-// output. Keep the first block so small files don't need a second open.
-struct Probe {
-    first: bytes,
-    more: bool,
-    binary: bool,
-}
-
 fn probe(file: borrow fs.File) -> Result<Probe, fs.FileError> {
     var first: bytes = "";
     var more: bool = false;
@@ -241,6 +286,71 @@ fn probe(file: borrow fs.File) -> Result<Probe, fs.FileError> {
         }
     }
     return new Probe { .first, .more, binary: false };
+}
+
+fn read_rules(file: borrow fs.File, parent: [Rule], offset: uint64) -> Result<[Rule], fs.FileError> {
+    var rules: [Rule] = parent;
+    var tail: bytes = "";
+    while true {
+        let block: lines.Batch = try lines.read_batch(borrow .file, .tail, limit: BLOCK);
+        if block.eof {
+            break;
+        }
+        tail = block.tail;
+        rules = add_rules(parent: rules, data: block.data, .offset);
+    }
+    return rules;
+}
+
+fn run(opts: Options) -> Result<uint8, io.WriteError | regex.RegexError> {
+    if opts.help {
+        try io.println("Usage: srg [OPTIONS] PATTERN [PATH ...]");
+        try io.println("Search directories recursively. Use - as a path to read stdin.");
+        try io.println("  -n line numbers    -i ASCII ignore case    -F fixed strings");
+        try io.println("  -v invert          -c count matching lines -l list matching files");
+        try io.println("  -H show filenames  -I hide filenames       -a search binary data");
+        try io.println("  --hidden           --no-ignore             -- end of options");
+        return 0;
+    }
+    let re: regex.Regex = try regex.compile(pattern: opts.pattern, fixed: opts.fixed, insensitive: opts.insensitive);
+    var outcome_value: Outcome = outcome(matched: false, failed: false);
+    var scratch: regex.Scratch = regex.new_scratch();
+    let multiple: bool = len(opts.paths) > 1;
+    if len(opts.paths) == 0 {
+        if io.piped() {
+            outcome_value = try scan_stdin(borrow .scratch, .opts, .re, multiple: false);
+        } else {
+            outcome_value = try walk(borrow .scratch, .opts, .re, path: "", inherited: [], multiple: true);
+        }
+    }
+    for path in opts.paths {
+        if path == "-" {
+            outcome_value = combine(
+                a: outcome_value,
+                b: try scan_stdin(borrow .scratch, .opts, .re, .multiple)
+            );
+        } else if path == "" {
+            outcome_value = combine(a: outcome_value, b: try failure(.path, message: "empty path"));
+        } else {
+            outcome_value = combine(
+                a: outcome_value,
+                b: try walk(borrow .scratch, .opts, .re, .path, inherited: [], .multiple)
+            );
+        }
+    }
+    if outcome_value.failed {
+        return 2;
+    }
+    if outcome_value.matched {
+        return 0;
+    }
+    return 1;
+}
+
+fn scan_buffer(scratch: borrow regex.Scratch, job: Search, data: bytes) -> Result<Outcome, io.WriteError> {
+    let initial: Progress = new Progress { count: 0, number: 1 };
+    let progress: Progress = try scan_lines(borrow .scratch, .job, previous: initial, .data);
+    return try finish(.job, .progress);
 }
 
 fn scan_chunks(scratch: borrow regex.Scratch, job: Search, file: borrow fs.File) -> Result<Outcome, io.WriteError | fs.FileError> {
@@ -290,6 +400,36 @@ fn scan_file(
     };
 }
 
+fn scan_lines(scratch: borrow regex.Scratch, job: Search, previous: Progress, data: bytes) -> Result<Progress, io.WriteError> {
+    let opts: Options = job.opts;
+    let re: regex.Regex = job.re;
+    let prefix: bytes = job.prefix;
+    var count: int64 = previous.count;
+    var number: int64 = previous.number;
+    var start: uint64 = 0;
+    while start < len(data) {
+        let line: lines.Line = lines.next(.data, .start);
+        if regex.matches(borrow .scratch, .re, line: line.data) != opts.invert {
+            count += 1;
+            if opts.files {
+                break;
+            }
+            if !opts.count {
+                if len(prefix) > 0 {
+                    try io.print(prefix);
+                }
+                if opts.numbers {
+                    try io.print(bytes(text(number)) + ":");
+                }
+                try io.println(line.data);
+            }
+        }
+        number += 1;
+        start = line.next;
+    }
+    return new Progress { .count, .number };
+}
+
 fn scan_path(
     scratch: borrow regex.Scratch,
     opts: Options,
@@ -315,104 +455,30 @@ fn scan_path(
     return found;
 }
 
-struct Rule {
-    pattern: bytes,
-    offset: uint64,
-    directories: bool,
-    negate: bool,
-    relative: bool,
-}
-
-fn add_rules(parent: [Rule], data: bytes, offset: uint64) -> [Rule] {
-    var rules: [Rule] = parent;
-    var start: uint64 = 0;
-    while start < len(data) {
-        let line: lines.Line = lines.next(.data, .start);
-        start = line.next;
-        let rule: bytes = line.data;
-        if len(rule) == 0 || rule[0] == '#' {
-            continue;
-        }
-        var i: uint64 = 0;
-        var end: uint64 satisfies end <= len(rule) = len(rule);
-        let negate: bool = rule[0] == '!';
-        if negate {
-            i = 1;
-        }
-        if i >= end {
-            continue;
-        }
-        let anchored: bool = rule[i] == '/';
-        if anchored {
-            i = i + 1;
-        }
-        let directories: bool = rule[end - 1] == '/';
-        if directories {
-            end = end - 1;
-        }
-        if i >= end {
-            continue;
-        }
-        let pattern: bytes = byteops.copy(rule[i..end]);
-        push(
-            rules,
-            new Rule {
-                .pattern,
-                .offset,
-                .directories,
-                .negate,
-                relative: anchored || contains_byte(data: pattern, needle: '/'),
-            }
-        );
+fn scan_stdin(
+    scratch: borrow regex.Scratch,
+    opts: Options,
+    re: regex.Regex,
+    multiple: bool
+) -> Result<Outcome, io.WriteError> {
+    let input: bytes = try io.stdin() match {
+        (e: io.ReadError) => {
+            return try failure(path: "<stdin>", message: bytes(e.message));
+        },
+    };
+    if !opts.text_mode && contains_byte(data: input, needle: 0) {
+        return outcome(matched: false, failed: false);
     }
-    return rules;
+    let job: Search = search(.opts, .re, path: "<stdin>", .multiple);
+    return try scan_buffer(borrow .scratch, .job, data: input);
 }
 
-fn read_rules(file: borrow fs.File, parent: [Rule], offset: uint64) -> Result<[Rule], fs.FileError> {
-    var rules: [Rule] = parent;
-    var tail: bytes = "";
-    while true {
-        let block: lines.Batch = try lines.read_batch(borrow .file, .tail, limit: BLOCK);
-        if block.eof {
-            break;
-        }
-        tail = block.tail;
-        rules = add_rules(parent: rules, data: block.data, .offset);
+fn search(opts: Options, re: regex.Regex, path: bytes, multiple: bool) -> Search {
+    var prefix: bytes = "";
+    if opts.filename == 1 || multiple && opts.filename == 0 {
+        prefix = path + ":";
     }
-    return rules;
-}
-
-fn ignored(rules: [Rule], path: bytes, name: bytes, directory: bool) -> bool {
-    var skip: bool = false;
-    for rule in rules {
-        if rule.directories && !directory {
-            continue;
-        }
-        var target: bytes = name;
-        if rule.relative {
-            assert(rule.offset <= len(path));
-            target = path[rule.offset..];
-        }
-        if glob.matches(pattern: rule.pattern, path: target) {
-            skip = !rule.negate;
-        }
-    }
-    return skip;
-}
-
-fn combine(a: Outcome, b: Outcome) -> Outcome {
-    return outcome(matched: a.matched || b.matched, failed: a.failed || b.failed);
-}
-
-fn config_rules(file: bytes, parent: [Rule], offset: uint64) -> Result<[Rule], fs.FileError> {
-    let stat: fs.Info = try fs.info(file);
-    if !stat.file {
-        return parent;
-    }
-    let input: fs.File = try fs.open_read(file);
-    let rules: [Rule] = try read_rules(file: borrow input, .parent, .offset);
-    fs.close(move input);
-    return rules;
+    return new Search { .opts, .re, .path, .prefix };
 }
 
 fn walk(
@@ -494,70 +560,4 @@ fn walk(
         }
     }
     return outcome_value;
-}
-
-fn run(opts: Options) -> Result<uint8, io.WriteError | regex.RegexError> {
-    if opts.help {
-        try io.println("Usage: srg [OPTIONS] PATTERN [PATH ...]");
-        try io.println("Search directories recursively. Use - as a path to read stdin.");
-        try io.println("  -n line numbers    -i ASCII ignore case    -F fixed strings");
-        try io.println("  -v invert          -c count matching lines -l list matching files");
-        try io.println("  -H show filenames  -I hide filenames       -a search binary data");
-        try io.println("  --hidden           --no-ignore             -- end of options");
-        return 0;
-    }
-    let re: regex.Regex = try regex.compile(pattern: opts.pattern, fixed: opts.fixed, insensitive: opts.insensitive);
-    var outcome_value: Outcome = outcome(matched: false, failed: false);
-    var scratch: regex.Scratch = regex.new_scratch();
-    let multiple: bool = len(opts.paths) > 1;
-    if len(opts.paths) == 0 {
-        if io.piped() {
-            outcome_value = try scan_stdin(borrow .scratch, .opts, .re, multiple: false);
-        } else {
-            outcome_value = try walk(borrow .scratch, .opts, .re, path: "", inherited: [], multiple: true);
-        }
-    }
-    for path in opts.paths {
-        if path == "-" {
-            outcome_value = combine(
-                a: outcome_value,
-                b: try scan_stdin(borrow .scratch, .opts, .re, .multiple)
-            );
-        } else if path == "" {
-            outcome_value = combine(a: outcome_value, b: try failure(.path, message: "empty path"));
-        } else {
-            outcome_value = combine(
-                a: outcome_value,
-                b: try walk(borrow .scratch, .opts, .re, .path, inherited: [], .multiple)
-            );
-        }
-    }
-    if outcome_value.failed {
-        return 2;
-    }
-    if outcome_value.matched {
-        return 0;
-    }
-    return 1;
-}
-
-fn execute() -> Result<uint8, io.WriteError> {
-    let opts: Options = try parse_args(args()) match {
-        (e: ArgumentError) => {
-            try io.eprintln("srg: " + e.message);
-            return 2;
-        },
-    };
-    return try run(opts) match {
-        (e: regex.RegexError) => {
-            try io.eprintln("srg: " + bytes(e.message));
-            return 2;
-        },
-    };
-}
-
-fn main() -> uint8 {
-    return try execute() match {
-        (_: io.WriteError) => 2,
-    };
 }

@@ -1,11 +1,11 @@
 module reader;
+import objects;
+import std.byteops;
 import std.sqlite;
 import std.zlib;
-import std.byteops;
-import objects;
-import wire;
 import store;
 import vault;
+import wire;
 
 // Length-prefixed frames also hold arbitrary binary strings and comments.
 pub struct Node {
@@ -13,11 +13,38 @@ pub struct Node {
     data: bytes,
 }
 
-pub fn node(raw: bytes) -> Result<Node, vault.Error> {
-    let at: uint64 satisfies at < len(raw) = find_byte(data: raw, needle: ':', start: 0) else {
-        return err(store.error("invalid AST node"));
+pub fn character(n: Node) -> Result<byte, vault.Error> {
+    let code = try wire.number(n.data);
+    if code > 255 {
+        return err(store.error("invalid AST byte"));
     }
-    return new Node { tag: raw[..at], data: raw[at + 1..] };
+    return byte(code);
+}
+
+pub fn children(n: Node) -> Result<[Node], vault.Error> {
+    var out: [Node] = [];
+    for raw in try frames(n.data) {
+        push(out, try node(raw));
+    }
+    return out;
+}
+
+pub fn expand(db: borrow sqlite.Database, id: bytes) -> Result<bytes, objects.Failure> {
+    let raw = try objects.get(borrow .db, kind: "node", .id);
+    let n = try node(raw);
+    if scalar(n.tag) {
+        return raw;
+    }
+    var parts: [bytes] = [];
+    for child in try frames(n.data) {
+        if len(child) >= 2 && child[..2] == "@:" {
+            let data = try expand(borrow .db, id: child[2..]);
+            push(parts, wire.frame(data));
+        } else {
+            push(parts, wire.frame(child));
+        }
+    }
+    return n.tag + ":" + byteops.join(.parts, separator: "");
 }
 
 fn frames(data: bytes) -> Result<[bytes], vault.Error> {
@@ -41,36 +68,6 @@ fn frames(data: bytes) -> Result<[bytes], vault.Error> {
         pos = stop;
     }
     return out;
-}
-
-pub fn children(n: Node) -> Result<[Node], vault.Error> {
-    var out: [Node] = [];
-    for raw in try frames(n.data) {
-        push(out, try node(raw));
-    }
-    return out;
-}
-
-pub fn string(n: Node) -> Result<str, vault.Error> {
-    return try utf8(n.data) match {
-        (_: Utf8Error) => {
-            return err(store.error("invalid AST string"));
-        },
-    };
-}
-
-pub fn character(n: Node) -> Result<byte, vault.Error> {
-    let code = try wire.number(n.data);
-    if code > 255 {
-        return err(store.error("invalid AST byte"));
-    }
-    return byte(code);
-}
-
-// Keep small subtrees inline. Every declaration and large subtree has
-// its own content address, independent of its position in the module.
-fn scalar(tag: bytes) -> bool {
-    return tag == "bytes" || tag == "bool" || tag == "byte" || tag == "str";
 }
 
 fn intern(db: borrow sqlite.Database, raw: bytes, force: bool) -> Result<bytes, sqlite.Error | zlib.Error | vault.Error> {
@@ -101,6 +98,13 @@ fn intern(db: borrow sqlite.Database, raw: bytes, force: bool) -> Result<bytes, 
     return b"@:" + id;
 }
 
+pub fn node(raw: bytes) -> Result<Node, vault.Error> {
+    let at: uint64 satisfies at < len(raw) = find_byte(data: raw, needle: ':', start: 0) else {
+        return err(store.error("invalid AST node"));
+    }
+    return new Node { tag: raw[..at], data: raw[at + 1..] };
+}
+
 pub fn save(db: borrow sqlite.Database, syntax: bytes) -> Result<bytes, sqlite.Error | zlib.Error | vault.Error> {
     let roots = try frames(syntax);
     if len(roots) != 1 {
@@ -111,20 +115,16 @@ pub fn save(db: borrow sqlite.Database, syntax: bytes) -> Result<bytes, sqlite.E
     return ref[2..];
 }
 
-pub fn expand(db: borrow sqlite.Database, id: bytes) -> Result<bytes, objects.Failure> {
-    let raw = try objects.get(borrow .db, kind: "node", .id);
-    let n = try node(raw);
-    if scalar(n.tag) {
-        return raw;
-    }
-    var parts: [bytes] = [];
-    for child in try frames(n.data) {
-        if len(child) >= 2 && child[..2] == "@:" {
-            let data = try expand(borrow .db, id: child[2..]);
-            push(parts, wire.frame(data));
-        } else {
-            push(parts, wire.frame(child));
-        }
-    }
-    return n.tag + ":" + byteops.join(.parts, separator: "");
+// Keep small subtrees inline. Every declaration and large subtree has
+// its own content address, independent of its position in the module.
+fn scalar(tag: bytes) -> bool {
+    return tag == "bytes" || tag == "bool" || tag == "byte" || tag == "str";
+}
+
+pub fn string(n: Node) -> Result<str, vault.Error> {
+    return try utf8(n.data) match {
+        (_: Utf8Error) => {
+            return err(store.error("invalid AST string"));
+        },
+    };
 }

@@ -36,6 +36,7 @@ git add .
 git commit -qm original
 git branch old
 git update-ref refs/remotes/origin/archive HEAD
+git update-ref refs/remotes/origin/trunk HEAD
 printf 'binary\000\377' >bin
 git add bin
 git commit -qm binary
@@ -54,12 +55,21 @@ grep 'return 2;' math.sloppy
 grep 'test smoke' math.test.sloppy
 printf 'bad syntax\r\n' | cmp - fixtures/bad.sloppy
 test "$(cat ignored/skip.sloppy)" = "not valid"
-"$a" status | grep -x math.sloppy
-"$a" status | grep -x note
+"$a" status >"$tmp/long"
+grep -Fx 'On branch trunk' "$tmp/long"
+grep -Fx "Your branch is ahead of 'origin/trunk' by 1 commit." "$tmp/long"
+grep -Fx 'Changes to be committed:' "$tmp/long"
+grep -Fx "$(printf '\tmodified:   math.sloppy')" "$tmp/long"
+grep -Fx 'Untracked files:' "$tmp/long"
+grep -Fx "$(printf '\tnote')" "$tmp/long"
+printf '## trunk...origin/trunk [ahead 1]\n M math.sloppy\n?? note\n' >"$tmp/short"
+"$a" status -sb | cmp - "$tmp/short"
+fail status --unknown
 "$a" diff | grep -F '~ f'
 fail switch old
 "$a" commit -m first
-"$a" status | grep -x clean
+"$a" status | grep -Fx "nothing to commit, working tree clean"
+test -z "$("$a" status --porcelain)"
 "$a" switch old
 test ! -f bin && test ! -f note
 grep 'return 1;' math.sloppy
@@ -69,13 +79,14 @@ test "$(cat note)" = untracked
 before=$("$a" log)
 printf 'module math;fn z()->byte{return f();}fn f()->byte{return (002);}' >math.sloppy
 cp math.sloppy "$tmp/dirty"
-"$a" status | grep -x clean
+"$a" status | grep -Fx "nothing to commit, working tree clean"
 cmp math.sloppy "$tmp/dirty"
 "$a" commit cosmetic | grep -x clean
 test "$before" = "$("$a" log)"
 grep 'return 2;' math.sloppy
 echo 'fn broken(' >main.sloppy
 printf 'module math;fn f()->byte{return 9;}' >math.sloppy
+"$a" status -s | grep -Fx ' M main.sloppy'
 fail commit broken
 test "$before" = "$("$a" log)"
 test "$(cat math.sloppy)" = 'module math;fn f()->byte{return 9;}'
@@ -98,12 +109,12 @@ grep 'fn renamed(' math.sloppy
 grep 'return 3;' math.sloppy
 printf 'fn impossible()->byte{return true;}' >invalid.sloppy
 "$a" commit syntax
-"$a" status | grep -x clean
+"$a" status | grep -Fx "nothing to commit, working tree clean"
 echo 'local*' >.astikignore
 echo 'broken' >local.sloppy
 echo 'ignored/' >>.astikignore
 "$a" commit ignore
-"$a" status | grep -x clean
+"$a" status | grep -Fx "nothing to commit, working tree clean"
 "$a" pack
 "$a" verify
 fail convert .
@@ -112,6 +123,20 @@ mkdir plain
 cd plain
 "$a" init
 fail init
+test "$("$a" status)" = "$(printf 'On branch main\nnothing to commit, working tree clean')"
+printf before >tracked
+printf before >gone
+"$a" commit files
+mv gone z
+printf after >tracked
+printf 'fn broken(' >a.sloppy
+printf ' D gone\n M tracked\n?? a.sloppy\n?? z\n' >"$tmp/short"
+"$a" status --short | cmp - "$tmp/short"
+"$a" status --porcelain | cmp - "$tmp/short"
+test "$(cat a.sloppy)" = 'fn broken('
+mv a.sloppy "$tmp/broken"
+mv z gone
+"$a" restore tracked
 echo 'module x;fn x()->void{}' >part.sloppy
 "$a" commit original
 test -f x.sloppy && test ! -e part.sloppy

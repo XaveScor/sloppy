@@ -1,9 +1,42 @@
 module generator;
-import grammar;
 import automata;
 import emitter;
-import std.byteops;
+import grammar;
 import std.ascii;
+import std.byteops;
+
+pub struct Source {
+    name: bytes,
+    code: bytes,
+}
+
+fn api(g: grammar.Grammar, name: bytes) -> Result<bytes, grammar.Error> {
+    let ty: bytes = try emitter.output_type(.g, .name);
+    var suffix: bytes = "";
+    if len(g.options.roots) > 1 {
+        suffix = b"_" + name;
+    }
+    let full: bytes = b"full_" + name;
+    var code: bytes = b"fn " + full + "(source:bytes)->Result<$peg.Parsed<" + ty + ">, ParseError> {\n";
+    code += "var s:$peg.State=try tokenize(source); let start:$peg.Mark=$peg.mark(borrow s);\n";
+    code += b"if let value:" + ty + "=recognize_" + name + "(borrow s) {if s.pos+1==len(s.tokens) && s.offset==0 {if s.problem.code!=\"\" {return err(rejected(borrow s));} return $peg.Parsed<" + ty + ">(value);}}\n";
+    code += "$peg.restore(borrow .s,m:start); s.diagnose=true;\n";
+    code += b"if let _:" + ty + "=recognize_" + name + "(borrow s) {$peg.failure(borrow .s,key:\"end of input\",context:\"\");}\nreturn err(rejected(borrow s));}\n";
+    code += b"pub fn parse" + suffix + "(source:bytes)->Result<" + ty + ", ParseError> {let value:" + ty + "=try " + full + "(source) else {panic(\"missing result\");} return value;}\n";
+    return code + "pub fn validate" + suffix + "(source:bytes)->Result<void, ParseError> {let _:" + ty + "=try " + full + "(source) else {panic(\"missing result\");}}\n";
+}
+
+fn check_first(t: grammar.Term, categories: [bytes]) -> Result<void, grammar.Error> {
+    if t.op == '|' {
+        for child in t.children {
+            try check_first(t: child, .categories);
+        }
+    } else if t.op != '=' && (
+        t.op != '?' || grammar.slot(names: categories, name: t.value) == len(categories)
+    ) {
+        return err(new grammar.Error { message: "expected literal or lexical class in FIRST" });
+    }
+}
 
 // Expand only the template itself. Substituted actions are opaque Sloppy code.
 fn expand(source: bytes, bindings: [grammar.Binding]) -> bytes {
@@ -48,79 +81,6 @@ fn expand(source: bytes, bindings: [grammar.Binding]) -> bytes {
     assert(start <= len(source));
     buffer_append(borrow .output, data: source[start..]);
     return freeze(move output);
-}
-
-fn imports(names: [bytes]) -> bytes {
-    var code: bytes = "";
-    for name in names {
-        code += b"import " + name + ";\n";
-    }
-    return code;
-}
-
-fn check_first(t: grammar.Term, categories: [bytes]) -> Result<void, grammar.Error> {
-    if t.op == '|' {
-        for child in t.children {
-            try check_first(t: child, .categories);
-        }
-    } else if t.op != '=' && (
-        t.op != '?' || grammar.slot(names: categories, name: t.value) == len(categories)
-    ) {
-        return err(new grammar.Error { message: "expected literal or lexical class in FIRST" });
-    }
-}
-
-fn token_categories(g: grammar.Grammar) -> Result<[bytes], grammar.Error> {
-    var names: [bytes] = [];
-    for item in try automata.alternatives(g) {
-        if item.op != '@' {
-            return err(new grammar.Error { message: "token alternatives must name lexical rules" });
-        }
-        try grammar.add(items: borrow names, value: item.value);
-    }
-    for name in g.options.skip {
-        if grammar.slot(.names, .name) == len(names) {
-            return err(new grammar.Error { message: b"unknown token " + name });
-        }
-    }
-    for name in g.options.reject {
-        if grammar.slot(.names, .name) == len(names) {
-            return err(new grammar.Error { message: b"unknown token " + name });
-        }
-    }
-    var visible: [bytes] = [];
-    for name in names {
-        let skip: bool = grammar.slot(names: g.options.skip, .name) < len(g.options.skip);
-        let reject: bool = grammar.slot(names: g.options.reject, .name) < len(g.options.reject);
-        if skip && reject {
-            return err(new grammar.Error { message: b"skipped reject token " + name });
-        }
-        if !skip && !reject {
-            push(visible, name);
-        }
-    }
-    return visible;
-}
-
-fn api(g: grammar.Grammar, name: bytes) -> Result<bytes, grammar.Error> {
-    let ty: bytes = try emitter.output_type(.g, .name);
-    var suffix: bytes = "";
-    if len(g.options.roots) > 1 {
-        suffix = b"_" + name;
-    }
-    let full: bytes = b"full_" + name;
-    var code: bytes = b"fn " + full + "(source:bytes)->Result<$peg.Parsed<" + ty + ">, ParseError> {\n";
-    code += "var s:$peg.State=try tokenize(source); let start:$peg.Mark=$peg.mark(borrow s);\n";
-    code += b"if let value:" + ty + "=recognize_" + name + "(borrow s) {if s.pos+1==len(s.tokens) && s.offset==0 {if s.problem.code!=\"\" {return err(rejected(borrow s));} return $peg.Parsed<" + ty + ">(value);}}\n";
-    code += "$peg.restore(borrow .s,m:start); s.diagnose=true;\n";
-    code += b"if let _:" + ty + "=recognize_" + name + "(borrow s) {$peg.failure(borrow .s,key:\"end of input\",context:\"\");}\nreturn err(rejected(borrow s));}\n";
-    code += b"pub fn parse" + suffix + "(source:bytes)->Result<" + ty + ", ParseError> {let value:" + ty + "=try " + full + "(source) else {panic(\"missing result\");} return value;}\n";
-    return code + "pub fn validate" + suffix + "(source:bytes)->Result<void, ParseError> {let _:" + ty + "=try " + full + "(source) else {panic(\"missing result\");}}\n";
-}
-
-pub struct Source {
-    name: bytes,
-    code: bytes,
 }
 
 pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_template: bytes) -> Result<[Source], grammar.Error> {
@@ -269,4 +229,44 @@ pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_templa
         new Source { name: peg_name, code: peg_code },
         new Source { .name, code: header + body }
     ];
+}
+
+fn imports(names: [bytes]) -> bytes {
+    var code: bytes = "";
+    for name in names {
+        code += b"import " + name + ";\n";
+    }
+    return code;
+}
+
+fn token_categories(g: grammar.Grammar) -> Result<[bytes], grammar.Error> {
+    var names: [bytes] = [];
+    for item in try automata.alternatives(g) {
+        if item.op != '@' {
+            return err(new grammar.Error { message: "token alternatives must name lexical rules" });
+        }
+        try grammar.add(items: borrow names, value: item.value);
+    }
+    for name in g.options.skip {
+        if grammar.slot(.names, .name) == len(names) {
+            return err(new grammar.Error { message: b"unknown token " + name });
+        }
+    }
+    for name in g.options.reject {
+        if grammar.slot(.names, .name) == len(names) {
+            return err(new grammar.Error { message: b"unknown token " + name });
+        }
+    }
+    var visible: [bytes] = [];
+    for name in names {
+        let skip: bool = grammar.slot(names: g.options.skip, .name) < len(g.options.skip);
+        let reject: bool = grammar.slot(names: g.options.reject, .name) < len(g.options.reject);
+        if skip && reject {
+            return err(new grammar.Error { message: b"skipped reject token " + name });
+        }
+        if !skip && !reject {
+            push(visible, name);
+        }
+    }
+    return visible;
 }

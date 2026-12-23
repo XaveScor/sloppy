@@ -1,72 +1,23 @@
 module workspace;
-import std.sqlite;
-import std.io;
-import std.fs;
-import std.set;
-import std.path;
-import git;
-import wire;
-import store;
-import objects;
-import snapshots;
 import checkout;
+import git;
+import objects;
 import reconcile;
-import transaction;
 import rename;
+import snapshots;
+import status;
+import std.fs;
+import std.io;
+import std.path;
+import std.set;
+import std.sqlite;
+import store;
+import transaction;
+import wire;
 
 pub type Failure = objects.Failure | io.WriteError;
 
-fn convert(db: borrow sqlite.Database, root: bytes) -> Result<bytes, objects.Failure> {
-    let current = try git.command(repo: root, argv: ["branch", "--show-current"]);
-    if len(current) == 0 {
-        return err(store.error("convert requires a checked-out Git branch"));
-    }
-    let refs = try git.command(
-        repo: root,
-        argv: [
-            "for-each-ref",
-            "--format=%(refname:strip=2) %(objectname) %(symref)",
-            "refs/heads",
-            "refs/remotes"
-        ]
-    );
-    for line in store.split(data: refs, sep: '\n') {
-        let fields: [bytes] = store.split(data: line, sep: ' ');
-        if len(fields) != 3 {
-            return err(store.error("invalid or empty Git history"));
-        }
-        if len(fields[2]) > 0 {
-            continue;
-        }
-        if len(try objects.lookup(borrow .db, key: b"r" + fields[0])) > 0 {
-            return err(store.error(b"ambiguous Git ref " + fields[0]));
-        }
-        let rev = try git.read(borrow .db, repo: root, ref: fields[1], archive: true, previous: "");
-        try objects.update(borrow .db, key: b"r" + fields[0], value: rev);
-    }
-    return current;
-}
-
-fn track(names: borrow set.Set, name: bytes) -> void {
-    var p: bytes = name;
-    while len(p) > 0 && set.insert(s: borrow names, key: p) {
-        p = path.parent(p);
-    }
-}
-
-fn revision(db: borrow sqlite.Database, name: bytes) -> Result<bytes, objects.Failure> {
-    let rev = try objects.lookup(borrow .db, key: b"r" + name);
-    if len(rev) > 0 {
-        return rev;
-    }
-    if store.hash(name) {
-        try objects.check(borrow .db, kind: "commit", id: name);
-        return name;
-    }
-    return err(store.error("unknown revision"));
-}
-
-fn changes(db: borrow sqlite.Database, a: bytes, b: bytes, detail: bool) -> Result<void, Failure> {
+fn changes(db: borrow sqlite.Database, a: bytes, b: bytes) -> Result<void, Failure> {
     let left = try snapshots.snapshot(borrow .db, rev: a);
     let right = try snapshots.snapshot(borrow .db, rev: b);
     if wire.encode(left) == wire.encode(right) {
@@ -86,9 +37,6 @@ fn changes(db: borrow sqlite.Database, a: bytes, b: bytes, detail: bool) -> Resu
             name = wire.get(t: before, k: "key");
         }
         try io.println(name);
-        if !detail {
-            continue;
-        }
         var l: wire.Table = wire.empty();
         var r: wire.Table = wire.empty();
         if len(wire.get(t: before, k: "tree")) > 0 {
@@ -126,6 +74,37 @@ fn changes(db: borrow sqlite.Database, a: bytes, b: bytes, detail: bool) -> Resu
     }
 }
 
+fn convert(db: borrow sqlite.Database, root: bytes) -> Result<bytes, objects.Failure> {
+    let current = try git.command(repo: root, argv: ["branch", "--show-current"]);
+    if len(current) == 0 {
+        return err(store.error("convert requires a checked-out Git branch"));
+    }
+    let refs = try git.command(
+        repo: root,
+        argv: [
+            "for-each-ref",
+            "--format=%(refname:strip=2) %(objectname) %(symref)",
+            "refs/heads",
+            "refs/remotes"
+        ]
+    );
+    for line in store.split(data: refs, sep: '\n') {
+        let fields: [bytes] = store.split(data: line, sep: ' ');
+        if len(fields) != 3 {
+            return err(store.error("invalid or empty Git history"));
+        }
+        if len(fields[2]) > 0 {
+            continue;
+        }
+        if len(try objects.lookup(borrow .db, key: b"r" + fields[0])) > 0 {
+            return err(store.error(b"ambiguous Git ref " + fields[0]));
+        }
+        let rev = try git.read(borrow .db, repo: root, ref: fields[1], archive: true, previous: "");
+        try objects.update(borrow .db, key: b"r" + fields[0], value: rev);
+    }
+    return current;
+}
+
 fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<void, Failure> {
     assert(len(argv) > 0);
     let op: bytes = argv[0];
@@ -159,7 +138,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         assert(len(argv) == 3);
         let a = try revision(borrow .db, name: argv[1]);
         let b = try revision(borrow .db, name: argv[2]);
-        try changes(borrow .db, .a, .b, detail: true);
+        try changes(borrow .db, .a, .b);
         return;
     }
     if op == "branch" && count == 1 {
@@ -229,12 +208,18 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         return;
     }
     try sqlite.execute(borrow .db, sql: "SAVEPOINT working", params: []);
-    let working = try snapshots.ingest(borrow .db, files: disk, .meta, archive: false);
+    // Status must also report unfinished files. The temporary snapshot is
+    // rolled back when the read command closes its database.
+    let working = try snapshots.ingest(borrow .db, files: disk, .meta, archive: op == "status");
+    if op == "status" {
+        try status.show(borrow .db, .argv, .branch, .tip, .entries, .working);
+        return;
+    }
     let before = try snapshots.load(borrow .db, kind: "commit", id: tip);
     let after = try snapshots.load(borrow .db, kind: "commit", id: working);
     let dirty: bool = wire.get(t: before, k: "snapshot") != wire.get(t: after, k: "snapshot");
-    if (op == "status" || op == "diff") && count == 1 {
-        try changes(borrow .db, a: tip, b: working, detail: op == "diff");
+    if op == "diff" && count == 1 {
+        try changes(borrow .db, a: tip, b: working);
         return;
     }
     var rev: bytes = working;
@@ -294,6 +279,18 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     try io.println(result);
 }
 
+fn revision(db: borrow sqlite.Database, name: bytes) -> Result<bytes, objects.Failure> {
+    let rev = try objects.lookup(borrow .db, key: b"r" + name);
+    if len(rev) > 0 {
+        return rev;
+    }
+    if store.hash(name) {
+        try objects.check(borrow .db, kind: "commit", id: name);
+        return name;
+    }
+    return err(store.error("unknown revision"));
+}
+
 pub fn run(argv: [bytes]) -> Result<void, Failure> {
     assert(len(argv) > 0);
     var root: bytes = ".";
@@ -324,4 +321,11 @@ pub fn run(argv: [bytes]) -> Result<void, Failure> {
     try execute(borrow .db, .root, .argv);
     sqlite.close(move db);
     fs.unlock(move guard);
+}
+
+fn track(names: borrow set.Set, name: bytes) -> void {
+    var p: bytes = name;
+    while len(p) > 0 && set.insert(s: borrow names, key: p) {
+        p = path.parent(p);
+    }
 }

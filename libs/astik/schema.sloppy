@@ -2,23 +2,12 @@
 // using the very same parser as the repository importer.
 import ast;
 import parser;
+import sha256;
 import std.ascii;
+import std.byteops;
 import std.fs;
 import std.io;
-import std.byteops;
 import std.set;
-import sha256;
-
-fn snake(name: bytes) -> bytes {
-    var out: bytes = "";
-    for i, b in name {
-        if i > 0 && ascii.to_lower(b) != b {
-            push(out, '_');
-        }
-        push(out, ascii.to_lower(b));
-    }
-    return out;
-}
 
 fn base(ty: ast.Type) -> bytes {
     if let p: ast.Primitive = ty {
@@ -28,65 +17,6 @@ fn base(ty: ast.Type) -> bytes {
         return n.name;
     }
     panic("unsupported AST schema field");
-}
-
-fn native(name: bytes) -> bytes {
-    if name == "bool" || name == "bytes" || name == "str" || name == "byte" {
-        return name;
-    }
-    return b"ast." + name;
-}
-
-fn encode(name: bytes, value: bytes) -> bytes {
-    if native(name) != name {
-        return b"node_" + snake(name) + "(borrow .s, item: " + value + ")";
-    }
-    var data: bytes = value;
-    if name == "bool" {
-        data = b"pack.boolean(" + value + ")";
-    }
-    if name == "str" {
-        data = b"bytes(" + value + ")";
-    }
-    if name == "byte" {
-        data = b"bytes(text(" + value + "))";
-    }
-    return b"pack.scalar(borrow .s, tag: \"" + name + "\", data: " + data + ")";
-}
-
-fn signature(name: bytes, ty: bytes) -> bytes {
-    return b"pub fn node_" + name + "(s: borrow pack.State, item: " + ty + ") -> bytes {\n";
-}
-
-fn finish(tag: bytes) -> bytes {
-    return b"return pack.node(borrow .s, tag: \"" + tag + "\", .parts);\n}\n";
-}
-
-fn emit_field(lists: borrow set.Set, ty: ast.Type, expr: bytes) -> bytes {
-    if let l: ast.List = ty {
-        let name: bytes = base(l.item);
-        if !set.contains(s: lists, key: name) {
-            assert(set.insert(s: borrow lists, key: name));
-        }
-        return b"node_many_" + snake(name) + "(borrow .s, item: " + expr + ")";
-    }
-    return encode(name: base(ty), value: expr);
-}
-
-fn read_value(name: bytes, value: bytes) -> bytes {
-    if name == "bytes" {
-        return value + ".data";
-    }
-    if name == "bool" {
-        return value + ".data == \"1\"";
-    }
-    if name == "str" {
-        return b"try reader.string(" + value + ")";
-    }
-    if name == "byte" {
-        return b"try reader.character(" + value + ")";
-    }
-    return b"try read_" + snake(name) + "(" + value + ")";
 }
 
 fn decode_field(ty: ast.Type, value: bytes) -> bytes {
@@ -144,6 +74,38 @@ fn decoder(file: ast.File, lists: set.Set) -> bytes {
     return code;
 }
 
+fn emit_field(lists: borrow set.Set, ty: ast.Type, expr: bytes) -> bytes {
+    if let l: ast.List = ty {
+        let name: bytes = base(l.item);
+        if !set.contains(s: lists, key: name) {
+            assert(set.insert(s: borrow lists, key: name));
+        }
+        return b"node_many_" + snake(name) + "(borrow .s, item: " + expr + ")";
+    }
+    return encode(name: base(ty), value: expr);
+}
+
+fn encode(name: bytes, value: bytes) -> bytes {
+    if native(name) != name {
+        return b"node_" + snake(name) + "(borrow .s, item: " + value + ")";
+    }
+    var data: bytes = value;
+    if name == "bool" {
+        data = b"pack.boolean(" + value + ")";
+    }
+    if name == "str" {
+        data = b"bytes(" + value + ")";
+    }
+    if name == "byte" {
+        data = b"bytes(text(" + value + "))";
+    }
+    return b"pack.scalar(borrow .s, tag: \"" + name + "\", data: " + data + ")";
+}
+
+fn finish(tag: bytes) -> bytes {
+    return b"return pack.node(borrow .s, tag: \"" + tag + "\", .parts);\n}\n";
+}
+
 fn generate(file: ast.File) -> bytes {
     var code: bytes = "module tree;\nimport ast;\nimport pack;\nimport lexer;\nimport vault;\nimport store;\nimport reader;\n";
     var lists: set.Set = set.empty();
@@ -194,18 +156,6 @@ fn generate(file: ast.File) -> bytes {
     return code + decoder(.file, .lists);
 }
 
-fn run() -> Result<void, fs.FileError | parser.ParseError | io.WriteError> {
-    let source = try fs.read("compiler/ast.sloppy");
-    let p = try parser.parse(.source, tests: false, has_module: false, formatting: false);
-    let code: bytes = generate(p.file);
-    if len(args()) > 0 {
-        let id: bytes = sha256.hex(b"astik-project-v4" + code);
-        try io.println(b"module version; pub fn schema() -> bytes { return \"" + id + "\"; }");
-        return;
-    }
-    try io.stdout(code);
-}
-
 fn main() -> uint8 {
     try run() match {
         (_: fs.FileError) => {
@@ -219,4 +169,54 @@ fn main() -> uint8 {
         },
     };
     return 0;
+}
+
+fn native(name: bytes) -> bytes {
+    if name == "bool" || name == "bytes" || name == "str" || name == "byte" {
+        return name;
+    }
+    return b"ast." + name;
+}
+
+fn read_value(name: bytes, value: bytes) -> bytes {
+    if name == "bytes" {
+        return value + ".data";
+    }
+    if name == "bool" {
+        return value + ".data == \"1\"";
+    }
+    if name == "str" {
+        return b"try reader.string(" + value + ")";
+    }
+    if name == "byte" {
+        return b"try reader.character(" + value + ")";
+    }
+    return b"try read_" + snake(name) + "(" + value + ")";
+}
+
+fn run() -> Result<void, fs.FileError | parser.ParseError | io.WriteError> {
+    let source = try fs.read("compiler/ast.sloppy");
+    let p = try parser.parse(.source, tests: false, has_module: false, formatting: false);
+    let code: bytes = generate(p.file);
+    if len(args()) > 0 {
+        let id: bytes = sha256.hex(b"astik-project-v4" + code);
+        try io.println(b"module version; pub fn schema() -> bytes { return \"" + id + "\"; }");
+        return;
+    }
+    try io.stdout(code);
+}
+
+fn signature(name: bytes, ty: bytes) -> bytes {
+    return b"pub fn node_" + name + "(s: borrow pack.State, item: " + ty + ") -> bytes {\n";
+}
+
+fn snake(name: bytes) -> bytes {
+    var out: bytes = "";
+    for i, b in name {
+        if i > 0 && ascii.to_lower(b) != b {
+            push(out, '_');
+        }
+        push(out, ascii.to_lower(b));
+    }
+    return out;
 }

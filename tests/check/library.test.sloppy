@@ -1,86 +1,3 @@
-test resource_types_are_nominal_linear_and_not_specific_to_files {
-    check.accepts(
-        check.source(
-            [
-                "resource Ticket {number:uint16}",
-                "fn number(t:borrow Ticket)->uint16{return t.number;}",
-                "fn issue()->Ticket{return new Ticket{number:12};}",
-                "fn redeem(t:Ticket)->uint16{",
-                "    let id:uint16=number(borrow t);",
-                "    release(move t);",
-                "    return id;",
-                "}"
-            ]
-        )
-    );
-    invalid_resource(src: "fn f(x:A)->B{return move x;}", message: "expected B");
-    invalid_resource(src: "fn f(x:int64)->int64{return move x;}", message: "E0703");
-    invalid_resource(src: "fn f(x:bytes)->bytes{return move x;}", message: "E0703");
-    check.accepts("fn f(x:borrow bytes)->void{push(x, 0);}");
-    invalid_resource(src: "fn f(x:borrow A)->void{release(move x);}", message: "E0704");
-    invalid_resource(src: "fn f(x:A)->void{release(move x);release(move x);}", message: "E0701");
-    invalid_resource(src: "fn f(x:A)->void{}", message: "E0702");
-    invalid_resource(src: "fn f(x:A)->A{return x;}", message: "E0703");
-    invalid_resource(src: "fn f()->void{release(5);}", message: "E0703");
-    invalid_resource(src: "struct Bad{a:A}", message: "E0705");
-    invalid_resource(src: "resource Bad{a:A}", message: "E0705");
-    invalid_resource(src: "fn f(x:borrow A)->void{release(borrow x);}", message: "E0704");
-}
-
-test cleanup_is_private_and_cannot_return_errors {
-    let src: bytes = "resource R cleanup finish {id:uint8} fn finish(r:borrow R)->void{if len(args())==uint64(r.id){return;}}";
-    check.accepts(src + " fn consume(r:R)->void{release(move r);}");
-    check.rejects(
-        src: src + " fn consume(r:borrow R)->void{finish(borrow r);}",
-        message: "only by resource release"
-    );
-    let cases: [bytes] = [
-        "",
-        "fn finish(r:R)->void{release(move r);}",
-        "fn finish()->void{}",
-        "fn finish(r:borrow R,x:byte)->void{}",
-        "resource S{} fn finish(r:borrow S)->void{}",
-        "fn finish(r:borrow R)->void satisfies true {}",
-        "fn finish<T>(r:borrow R)->void{}",
-        "fn finish(r:borrow R)->bool{return r.id==0;}",
-        "fn finish(r:borrow R)->Result<void,Utf8Error> {panic(try utf8(bytes(text(r.id))));}",
-        "pub fn finish(r:borrow R)->void{if r.id==1{return;}}"
-    ];
-    for definition in cases {
-        check.rejects(src: "pub resource R cleanup finish {id:uint8} " + definition, message: "E0705");
-    }
-}
-
-test constants_and_bitwise_operators_are_width_checked {
-    check.accepts(
-        check.source(
-            [
-                "const FLAG:uint8=8;",
-                "const LOW:int16=-32768;",
-                "fn flag()->answer:uint8 satisfies answer>=8 && answer<=8 {return FLAG;}",
-                "fn low()->answer:int16 satisfies answer>=-32768 && answer<=-32768 {return LOW;}",
-                "fn bit(n:uint8)->uint8 satisfies n>=0 && n<=7 {return 1 << n;}",
-                "fn checked(n:uint8)->uint8{return FLAG >> n;}",
-                "fn invert(x:int32)->int32{return ~x;}",
-                "fn require(x:uint8)->uint8 satisfies x==FLAG {return x;}",
-                "fn test_flag()->uint8{return require(FLAG);}"
-            ]
-        )
-    );
-    check.rejects(src: "const X: uint8 = 256;", message: "out of range");
-    check.rejects(src: "const X: uint8 = -1;", message: "out of range");
-    check.rejects(src: "const X: str = 1;", message: "integer base type");
-    check.rejects(src: "const X: int8=1; const X: int8=2;", message: "duplicate");
-    check.rejects(src: "const X: byte = 1; fn f(X:byte)->byte{return X;}", message: "shadows");
-    check.rejects(src: "const X: int32 = 0; fn f()->uint8{return X;}", message: "expected uint8");
-    check.rejects(src: "fn f(x:uint8)->uint8{return x << 8;}", message: "E0101");
-    check.rejects(src: "fn f(x:int8)->int8{return x >> -1;}", message: "E0101");
-    check.accepts("fn f(x:uint8)->uint8{return 1 << x;}");
-    check.rejects(src: "fn f(x:uint8,y:uint16)->uint8{return x & y;}", message: "expected uint8");
-    check.accepts("fn f(x:uint64)->uint64{return ~x;}");
-    check.rejects(src: "fn f(x:bool)->bool{return x | true;}", message: "fixed-width");
-}
-
 test buffers_require_exclusive_access_and_one_consumer {
     check.rejects(src: "fn f(b:Buffer)->bytes{return freeze(b);}", message: "E0703");
     check.rejects(src: "fn f(b:Buffer)->void{release(move b);release(move b);}", message: "E0701");
@@ -94,14 +11,6 @@ test buffers_require_exclusive_access_and_one_consumer {
         message: "E0201"
     );
     check.rejects(src: "fn f(b:[Buffer])->void{}", message: "E0705");
-}
-
-test standard_streams_check_visibility_arguments_and_errors {
-    invalid_api(name: "io", src: "fn f()->void{io.sl_piped();}", message: "private or unknown");
-    invalid_api(name: "io", src: "fn f(s:str)->void{io.print(s);}", message: "expected [uint8]");
-    invalid_api(name: "io", src: "fn f()->bool{return io.read_chunk(1).eof;}", message: "E0201");
-    invalid_api(name: "io", src: "fn f()->void{io.stdout(\"x\");}", message: "E0201");
-    invalid_api(name: "io", src: "fn f()->str{return io.stderr(\"x\").error;}", message: "E0201");
 }
 
 test child_processes_are_opaque_and_have_one_owner_until_wait {
@@ -162,6 +71,116 @@ test child_processes_are_opaque_and_have_one_owner_until_wait {
         src: "fn f()->bytes{return process.output(program:\"true\",arguments:[]).stdout;}",
         message: "E0201"
     );
+}
+
+test cleanup_is_private_and_cannot_return_errors {
+    let src: bytes = "resource R cleanup finish {id:uint8} fn finish(r:borrow R)->void{if len(args())==uint64(r.id){return;}}";
+    check.accepts(src + " fn consume(r:R)->void{release(move r);}");
+    check.rejects(
+        src: src + " fn consume(r:borrow R)->void{finish(borrow r);}",
+        message: "only by resource release"
+    );
+    let cases: [bytes] = [
+        "",
+        "fn finish(r:R)->void{release(move r);}",
+        "fn finish()->void{}",
+        "fn finish(r:borrow R,x:byte)->void{}",
+        "resource S{} fn finish(r:borrow S)->void{}",
+        "fn finish(r:borrow R)->void satisfies true {}",
+        "fn finish<T>(r:borrow R)->void{}",
+        "fn finish(r:borrow R)->bool{return r.id==0;}",
+        "fn finish(r:borrow R)->Result<void,Utf8Error> {panic(try utf8(bytes(text(r.id))));}",
+        "pub fn finish(r:borrow R)->void{if r.id==1{return;}}"
+    ];
+    for definition in cases {
+        check.rejects(src: "pub resource R cleanup finish {id:uint8} " + definition, message: "E0705");
+    }
+}
+
+test constants_and_bitwise_operators_are_width_checked {
+    check.accepts(
+        check.source(
+            [
+                "const FLAG:uint8=8;",
+                "const LOW:int16=-32768;",
+                "fn flag()->answer:uint8 satisfies answer>=8 && answer<=8 {return FLAG;}",
+                "fn low()->answer:int16 satisfies answer>=-32768 && answer<=-32768 {return LOW;}",
+                "fn bit(n:uint8)->uint8 satisfies n>=0 && n<=7 {return 1 << n;}",
+                "fn checked(n:uint8)->uint8{return FLAG >> n;}",
+                "fn invert(x:int32)->int32{return ~x;}",
+                "fn require(x:uint8)->uint8 satisfies x==FLAG {return x;}",
+                "fn test_flag()->uint8{return require(FLAG);}"
+            ]
+        )
+    );
+    check.rejects(src: "const X: uint8 = 256;", message: "out of range");
+    check.rejects(src: "const X: uint8 = -1;", message: "out of range");
+    check.rejects(src: "const X: str = 1;", message: "integer base type");
+    check.rejects(src: "const X: int8=1; const X: int8=2;", message: "duplicate");
+    check.rejects(src: "const X: byte = 1; fn f(X:byte)->byte{return X;}", message: "shadows");
+    check.rejects(src: "const X: int32 = 0; fn f()->uint8{return X;}", message: "expected uint8");
+    check.rejects(src: "fn f(x:uint8)->uint8{return x << 8;}", message: "E0101");
+    check.rejects(src: "fn f(x:int8)->int8{return x >> -1;}", message: "E0101");
+    check.accepts("fn f(x:uint8)->uint8{return 1 << x;}");
+    check.rejects(src: "fn f(x:uint8,y:uint16)->uint8{return x & y;}", message: "expected uint8");
+    check.accepts("fn f(x:uint64)->uint64{return ~x;}");
+    check.rejects(src: "fn f(x:bool)->bool{return x | true;}", message: "fixed-width");
+}
+
+test file_api_rejects_private_access_and_bad_arguments {
+    check.rejects(
+        src: "import std.fs; fn fake()->fs.File{return new fs.File{fd:0};}",
+        message: "opaque type"
+    );
+    check.rejects(
+        src: "import std.fs; fn fd(f:borrow fs.File)->int32{return f.fd;}",
+        message: "private field"
+    );
+    check.rejects(
+        src: "import std.fs; fn x()->int32{return fs.sl_open(\".\");}",
+        message: "private or unknown"
+    );
+    check.rejects(
+        src: "import std.fs; fn x(f:fs.File)->void{release(move f);}",
+        message: "only the defining module"
+    );
+    check.rejects(
+        src: "import std.fs; fn bad(path:str)->bytes{return fs.read(path);}",
+        message: "expected [uint8]"
+    );
+    check.rejects(
+        src: "import std.fs; fn bad(f:borrow fs.File)->fs.ReadChunk{return fs.read_chunk(borrow f,2);}",
+        message: "named arguments"
+    );
+}
+
+test resource_types_are_nominal_linear_and_not_specific_to_files {
+    check.accepts(
+        check.source(
+            [
+                "resource Ticket {number:uint16}",
+                "fn number(t:borrow Ticket)->uint16{return t.number;}",
+                "fn issue()->Ticket{return new Ticket{number:12};}",
+                "fn redeem(t:Ticket)->uint16{",
+                "    let id:uint16=number(borrow t);",
+                "    release(move t);",
+                "    return id;",
+                "}"
+            ]
+        )
+    );
+    invalid_resource(src: "fn f(x:A)->B{return move x;}", message: "expected B");
+    invalid_resource(src: "fn f(x:int64)->int64{return move x;}", message: "E0703");
+    invalid_resource(src: "fn f(x:bytes)->bytes{return move x;}", message: "E0703");
+    check.accepts("fn f(x:borrow bytes)->void{push(x, 0);}");
+    invalid_resource(src: "fn f(x:borrow A)->void{release(move x);}", message: "E0704");
+    invalid_resource(src: "fn f(x:A)->void{release(move x);release(move x);}", message: "E0701");
+    invalid_resource(src: "fn f(x:A)->void{}", message: "E0702");
+    invalid_resource(src: "fn f(x:A)->A{return x;}", message: "E0703");
+    invalid_resource(src: "fn f()->void{release(5);}", message: "E0703");
+    invalid_resource(src: "struct Bad{a:A}", message: "E0705");
+    invalid_resource(src: "resource Bad{a:A}", message: "E0705");
+    invalid_resource(src: "fn f(x:borrow A)->void{release(borrow x);}", message: "E0704");
 }
 
 test search_and_line_processing_signatures {
@@ -256,29 +275,10 @@ test search_library_enforces_public_contracts {
     );
 }
 
-test file_api_rejects_private_access_and_bad_arguments {
-    check.rejects(
-        src: "import std.fs; fn fake()->fs.File{return new fs.File{fd:0};}",
-        message: "opaque type"
-    );
-    check.rejects(
-        src: "import std.fs; fn fd(f:borrow fs.File)->int32{return f.fd;}",
-        message: "private field"
-    );
-    check.rejects(
-        src: "import std.fs; fn x()->int32{return fs.sl_open(\".\");}",
-        message: "private or unknown"
-    );
-    check.rejects(
-        src: "import std.fs; fn x(f:fs.File)->void{release(move f);}",
-        message: "only the defining module"
-    );
-    check.rejects(
-        src: "import std.fs; fn bad(path:str)->bytes{return fs.read(path);}",
-        message: "expected [uint8]"
-    );
-    check.rejects(
-        src: "import std.fs; fn bad(f:borrow fs.File)->fs.ReadChunk{return fs.read_chunk(borrow f,2);}",
-        message: "named arguments"
-    );
+test standard_streams_check_visibility_arguments_and_errors {
+    invalid_api(name: "io", src: "fn f()->void{io.sl_piped();}", message: "private or unknown");
+    invalid_api(name: "io", src: "fn f(s:str)->void{io.print(s);}", message: "expected [uint8]");
+    invalid_api(name: "io", src: "fn f()->bool{return io.read_chunk(1).eof;}", message: "E0201");
+    invalid_api(name: "io", src: "fn f()->void{io.stdout(\"x\");}", message: "E0201");
+    invalid_api(name: "io", src: "fn f()->str{return io.stderr(\"x\").error;}", message: "E0201");
 }

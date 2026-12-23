@@ -2,11 +2,11 @@ module effects;
 import ast;
 import generics;
 import resolve;
-import types;
 import std.byteops;
 import std.map;
 import std.optional;
 import std.set;
+import types;
 
 pub struct Context {
     private registry: types.Registry,
@@ -14,13 +14,14 @@ pub struct Context {
     private callbacks: set.Set,
 }
 
-pub struct Problem {
-    code: str,
-    message: bytes,
+struct Declaration {
+    items: [ast.ErrorType],
+    names: set.Set,
 }
 
-fn invalid(message: bytes) -> Problem {
-    return new Problem { code: "E0202", .message };
+pub struct Flow {
+    private ctx: Context,
+    summary: Summary,
 }
 
 pub struct Payload {
@@ -28,11 +29,49 @@ pub struct Payload {
     named: bool,
 }
 
-fn payload(item: ast.Type) -> Payload {
-    if let n: ast.Named = item {
-        return new Payload { name: n.name, named: !n.parameter };
+pub struct Problem {
+    code: str,
+    message: bytes,
+}
+
+struct Source {
+    name: bytes,
+    callee: bytes,
+}
+
+pub struct Summary {
+    owner: bytes,
+    declared: [bytes],
+    private sources: [Source],
+}
+
+pub struct Unused {
+    function: uint64,
+    index: uint64,
+    message: bytes,
+}
+
+pub fn begin(ctx: Context, owner: bytes, declared: [bytes]) -> Flow {
+    return new Flow {
+        .ctx,
+        summary: new Summary { .owner, .declared, sources: [] },
+    };
+}
+
+pub fn call(flow: borrow Flow, callee: bytes, explicit: bool, errors: [bytes]) -> Result<void, Problem> {
+    if len(errors) == 0 && explicit {
+        return err(invalid(message: b"'" + callee + "' does not return Result"));
     }
-    return new Payload { name: generics.spelling(.item, key: false), named: false };
+    if !explicit && len(errors) > 0 {
+        return err(
+            unhandled(
+                b"call to '" + callee + "' requires try for " + byteops.join(parts: errors, separator: ", ")
+            )
+        );
+    }
+    for name in errors {
+        try route(borrow .flow, .name, .callee);
+    }
 }
 
 // Visit in declaration order, including the first invalid alternative.
@@ -78,11 +117,6 @@ fn cases(ctx: Context, ty: Payload) -> Result<[bytes], Problem> {
     return leaves;
 }
 
-struct Declaration {
-    items: [ast.ErrorType],
-    names: set.Set,
-}
-
 fn flatten(ctx: Context, file: uint64, items: [ast.ErrorType]) -> Result<Declaration, generics.Failure> {
     var seen: set.Set = set.empty();
     var out: [ast.ErrorType] = [];
@@ -107,16 +141,20 @@ fn flatten(ctx: Context, file: uint64, items: [ast.ErrorType]) -> Result<Declara
     return new Declaration { items: out, names: seen };
 }
 
-fn same(expected: set.Set, actual: set.Set) -> bool {
-    if set.count(expected) != set.count(actual) {
-        return false;
+fn invalid(message: bytes) -> Problem {
+    return new Problem { code: "E0202", .message };
+}
+
+// Qualified identifiers and specialization names cannot contain a zero byte.
+fn key(owner: bytes, name: bytes) -> bytes {
+    return owner + "\x00" + name;
+}
+
+fn payload(item: ast.Type) -> Payload {
+    if let n: ast.Named = item {
+        return new Payload { name: n.name, named: !n.parameter };
     }
-    for name in set.values(expected) {
-        if !set.contains(s: actual, key: name) {
-            return false;
-        }
-    }
-    return true;
+    return new Payload { name: generics.spelling(.item, key: false), named: false };
 }
 
 // Preserve original templates for inspect. Only expanded signatures use leaf types.
@@ -157,31 +195,11 @@ pub fn prepare(program: borrow generics.Output, registry: types.Registry) -> Res
     return ctx;
 }
 
-struct Source {
-    name: bytes,
-    callee: bytes,
-}
-
-pub struct Summary {
-    owner: bytes,
-    declared: [bytes],
-    private sources: [Source],
-}
-
-pub struct Flow {
-    private ctx: Context,
-    summary: Summary,
-}
-
-pub fn begin(ctx: Context, owner: bytes, declared: [bytes]) -> Flow {
-    return new Flow {
-        .ctx,
-        summary: new Summary { .owner, .declared, sources: [] },
-    };
-}
-
-fn unhandled(message: bytes) -> Problem {
-    return new Problem { code: "E0201", .message };
+pub fn raise(flow: borrow Flow, ty: Payload) -> Result<void, Problem> {
+    let leaves: [bytes] = try cases(ctx: flow.ctx, .ty);
+    for leaf in leaves {
+        try route(borrow .flow, name: leaf, callee: "");
+    }
 }
 
 fn route(flow: borrow Flow, name: bytes, callee: bytes) -> Result<void, Problem> {
@@ -194,38 +212,20 @@ fn route(flow: borrow Flow, name: bytes, callee: bytes) -> Result<void, Problem>
     return err(unhandled(b"unhandled error '" + name + "' in '" + flow.summary.owner + "'"));
 }
 
-pub fn raise(flow: borrow Flow, ty: Payload) -> Result<void, Problem> {
-    let leaves: [bytes] = try cases(ctx: flow.ctx, .ty);
-    for leaf in leaves {
-        try route(borrow .flow, name: leaf, callee: "");
+fn same(expected: set.Set, actual: set.Set) -> bool {
+    if set.count(expected) != set.count(actual) {
+        return false;
     }
+    for name in set.values(expected) {
+        if !set.contains(s: actual, key: name) {
+            return false;
+        }
+    }
+    return true;
 }
 
-pub fn call(flow: borrow Flow, callee: bytes, explicit: bool, errors: [bytes]) -> Result<void, Problem> {
-    if len(errors) == 0 && explicit {
-        return err(invalid(message: b"'" + callee + "' does not return Result"));
-    }
-    if !explicit && len(errors) > 0 {
-        return err(
-            unhandled(
-                b"call to '" + callee + "' requires try for " + byteops.join(parts: errors, separator: ", ")
-            )
-        );
-    }
-    for name in errors {
-        try route(borrow .flow, .name, .callee);
-    }
-}
-
-pub struct Unused {
-    function: uint64,
-    index: uint64,
-    message: bytes,
-}
-
-// Qualified identifiers and specialization names cannot contain a zero byte.
-fn key(owner: bytes, name: bytes) -> bytes {
-    return owner + "\x00" + name;
+fn unhandled(message: bytes) -> Problem {
+    return new Problem { code: "E0201", .message };
 }
 
 // A cycle of forwarding calls cannot justify a declaration. Seed the fixed

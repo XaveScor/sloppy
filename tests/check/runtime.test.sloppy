@@ -1,26 +1,89 @@
 import std.fs;
 import std.lines;
 
-test native_panics_point_to_the_sloppy_source {
+test buffer_snapshots_bits_and_shift_guards {
     check.put(
-        name: "errors.sloppy",
+        name: "app.sloppy",
         src: check.source(
             [
-                "fn main() -> int64 {",
-                "    let a: [bytes] = args();",
-                "    if len(a) == 0 { panic(\"stop\"); }",
-                "    if a[0] == \"overflow\" { return int64(int8(120) + int8(len(a[0]))); }",
-                "    if a[0] == \"index\" { let word:bytes=a[0];let i:uint64 satisfies i<len(word) =9 else{panic(\"short word\");}return int64(word[i]); }",
-                "    return 1 / (int64(len(a)) - 1);",
+                "const HIGH: uint8 = 128;",
+                "fn shift(n:uint8)->uint8{return HIGH >> n;}",
+                "fn main()->uint8{",
+                "    if len(args())>0{return shift(8);}",
+                "    let b:Buffer=buffer(2);",
+                "    let old:bytes=try buffer_prefix(buffer:borrow b,length:2) match {(e:BufferError)=>panic(e.message)};",
+                "    buffer_append(output: borrow b, data: b\"\\xff\\0\");",
+                "    assert(buffer_len(borrow b)==4);",
+                "    while true {panic(try buffer_prefix(buffer:borrow b,length:5) match {(e:BufferError)=>{assert(len(e.message)>0);break;}});}",
+                "    let data:bytes=freeze(move b);",
+                "    assert(old==b\"\\0\\0\" && data==b\"\\0\\0\\xff\\0\");",
+                "    assert(shift(7)==1 && (HIGH << 1)==0 && ~HIGH==127);",
+                "    assert((HIGH | 1 ^ 6 & 3)==131);",
+                "    assert((int8(-2) >> 1)==-1);",
+                "    return 0;",
                 "}"
             ]
         )
     );
-    build("errors.sloppy");
-    trap(argv: [], location: "errors.sloppy:3:", reason: "stop");
-    trap(argv: ["overflow"], location: "errors.sloppy:4:", reason: "integer overflow");
-    trap(argv: ["index"], location: "errors.sloppy:5:", reason: "short word");
-    trap(argv: ["divide"], location: "errors.sloppy:6:", reason: "division by zero");
+    assert(len(cli.formatted("app.sloppy")) > 0);
+    build("app.sloppy");
+    assert(run(argv: [], code: 0) == "");
+    trap(argv: ["bad"], location: "app.sloppy:", reason: "integer out of range 0..=7");
+}
+
+test collection_indices_preserve_argument_order_and_check_dynamic_bounds {
+    check.put(
+        name: "indices.sloppy",
+        src: check.source(
+            [
+                "module indices;",
+                "pub fn at(data:bytes,i:uint64)->byte satisfies i<len(data)  {return data[i];}",
+                "pub fn last(i:uint64,data:bytes)->byte satisfies len(data)>0 && i<len(data) && i==len(data)-1  {return data[i];}",
+                "pub fn end(data:bytes)->answer:uint64 satisfies len(data)>0 && answer<len(data) && answer==len(data)-1 satisfies len(data)>0 {return len(data)-1;}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import indices;",
+                "import std.io;",
+                "fn value()->answer:uint64 satisfies answer>=1 && answer<=1 { try io.print(\"I\") match {(e:io.WriteError)=>panic(e.message)}; return 1; }",
+                "fn data()->answer:bytes satisfies len(answer)==2 { try io.print(\"D\") match {(e:io.WriteError)=>panic(e.message)}; return \"xy\"; }",
+                "fn main()->uint8{",
+                "    let xs:[bytes]=args();",
+                "    if len(xs)==0 {",
+                "        let i:uint64=value();let a:bytes=data();if indices.last(.i,data:a)!='y' {return 1;}",
+                "        let b:bytes=data();let j:uint64=value();if indices.at(data:b,i:j)!='y' {return 2;}",
+                "        let s:bytes=\"abc\";",
+                "        let n:uint64 satisfies len(s)>0 && n<len(s) && n==len(s)-1 =indices.end(s);",
+                "        if indices.at(i:n,data:s)!='c' {return 3;}",
+                "        return 0;",
+                "    }",
+                "    let s:bytes=xs[0];",
+                "    if len(xs)==1 {let i:uint64 satisfies len(s)>0 && i<len(s) && i==len(s)-1 =0 else{return 10;}return uint8(indices.last(data:s,.i));}",
+                "    if len(xs)==2 {let i:uint64 satisfies i<len(s) =1 else{return 11;}return uint8(indices.at(.i,data:s));}",
+                "    let n:uint64 satisfies len(s)>0 && n<len(s) && n==len(s)-1 =1 else{return 12;}",
+                "    return uint8(s[n]);",
+                "}"
+            ]
+        )
+    );
+    cli.includes(data: cli.formatted("indices.sloppy"), parts: ["i: uint64", "-> answer: uint64"]);
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy"]),
+        parts: ["\"type\":\"uint64\"", "\"return\":\"uint64\""]
+    );
+    build("app.sloppy");
+    assert(run(argv: [], code: 0) == "IDDI");
+    assert(run(argv: ["a"], code: 97) == "");
+    assert(run(argv: ["ab", "x"], code: 98) == "");
+    assert(run(argv: ["ab", "x", "y"], code: 98) == "");
+    assert(run(argv: [""], code: 10) == "");
+    assert(run(argv: ["ab"], code: 10) == "");
+    assert(run(argv: ["a", "x"], code: 11) == "");
+    assert(run(argv: ["abc", "x", "y"], code: 12) == "");
 }
 
 test contracts_and_exit_status_cannot_silently_fail {
@@ -44,6 +107,77 @@ test contracts_and_exit_status_cannot_silently_fail {
     trap(argv: ["pre"], location: "app.sloppy:1:", reason: "assertion failed");
     trap(argv: ["post"], location: "app.sloppy:2:", reason: "assertion failed");
     trap(argv: ["exit"], location: "app.sloppy:8:", reason: "integer out of range");
+}
+
+test dynamic_offsets_slices_and_compound_writes {
+    check.put(
+        name: "bounds.sloppy",
+        src: check.source(
+            [
+                "fn offset(data:bytes,n:uint64)->uint8 satisfies n<=len(data) {return uint8(n);}",
+                "fn narrow(n:uint64)->uint8 { let value:uint8=n else{return 0;} return value; }",
+                "fn checked(n:uint64)->uint8 { var value:uint8=2;value+=uint8(n);assert(value<=3);return value; }",
+                "fn main()->uint8{",
+                "    let xs:[bytes]=args(); if len(xs)==0{return 4;}let s:bytes=xs[0]; let n:uint64=len(xs);",
+                "    if s==\"slice\" {let i:uint64 satisfies i<len(s) =len(s)+n-1 else{return 5;}return uint8(len(s[..=i]));}",
+                "    if s==\"update\" {return checked(n);}",
+                "    if s==\"overflow\" {var x:uint8=254;x+=uint8(n);return x;}",
+                "    if s==\"max\" {return narrow(18446744073709551615);}",
+                "    if s==\"stale\" {var data:bytes=s;let pos:uint64 satisfies pos<=len(data) =len(data);if len(xs)<2{return 4;}data=xs[1];let i:uint64 satisfies i<=len(data) =pos else{return 6;}return uint8(len(data[i..]));}",
+                "    let i:uint64 satisfies i<=len(s) =n else{return 7;}return offset(n:i,data:s);",
+                "}"
+            ]
+        )
+    );
+    build("bounds.sloppy");
+    assert(run(argv: ["a"], code: 1) == "");
+    assert(run(argv: ["max"], code: 0) == "");
+    assert(run(argv: ["update"], code: 3) == "");
+    assert(run(argv: ["a", "b"], code: 7) == "");
+    assert(run(argv: ["slice"], code: 5) == "");
+    assert(run(argv: ["stale", ""], code: 6) == "");
+    assert(run(argv: ["stale", "longer"], code: 1) == "");
+    trap(
+        argv: ["update", "x"],
+        location: "bounds.sloppy:3:",
+        reason: "assertion failed"
+    );
+    trap(
+        argv: ["overflow", "x"],
+        location: "bounds.sloppy:8:",
+        reason: "integer overflow"
+    );
+}
+
+test environment_values_distinguish_empty_missing_and_binary {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import std.process;",
+                "fn main() -> uint8 {",
+                "    while true {panic(try process.env(\"SLOPPY_MISSING\") match {(e:process.ProcessError)=>{assert(len(e.message)>0);break;}});}",
+                "        assert(try process.env(\"SLOPPY_EMPTY\") match {(e:process.ProcessError)=>panic(e.message)} == \"\");",
+                "        assert(try process.env(\"SLOPPY_BINARY\") match {(e:process.ProcessError)=>panic(e.message)} == b\"a\\xff=b\");",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    build("app.sloppy");
+    let out: check.Output = check.run(
+        program: "env",
+        argv: [
+            "-u",
+            "SLOPPY_MISSING",
+            "SLOPPY_EMPTY=",
+            b"SLOPPY_BINARY=a\xff=b",
+            check.path("program")
+        ]
+    );
+    if out.code != 0 {
+        panic(out.stderr);
+    }
 }
 
 test fixed_width_values_and_runtime_range_guards {
@@ -139,89 +273,40 @@ test fixed_width_values_and_runtime_range_guards {
     trap(argv: ["find"], location: "limits.sloppy:", reason: "invalid start");
 }
 
-test collection_indices_preserve_argument_order_and_check_dynamic_bounds {
-    check.put(
-        name: "indices.sloppy",
-        src: check.source(
-            [
-                "module indices;",
-                "pub fn at(data:bytes,i:uint64)->byte satisfies i<len(data)  {return data[i];}",
-                "pub fn last(i:uint64,data:bytes)->byte satisfies len(data)>0 && i<len(data) && i==len(data)-1  {return data[i];}",
-                "pub fn end(data:bytes)->answer:uint64 satisfies len(data)>0 && answer<len(data) && answer==len(data)-1 satisfies len(data)>0 {return len(data)-1;}"
-            ]
-        )
-    );
+test handlers_do_not_intercept_panics_or_bypass_range_checks {
     check.put(
         name: "app.sloppy",
         src: check.source(
             [
-                "import indices;",
-                "import std.io;",
-                "fn value()->answer:uint64 satisfies answer>=1 && answer<=1 { try io.print(\"I\") match {(e:io.WriteError)=>panic(e.message)}; return 1; }",
-                "fn data()->answer:bytes satisfies len(answer)==2 { try io.print(\"D\") match {(e:io.WriteError)=>panic(e.message)}; return \"xy\"; }",
+                "struct Failed{}",
+                "fn maybe(n:uint8)->Result<answer:uint8,Failed> satisfies answer==1 {",
+                "    if n==0 {return err(new Failed{});}",
+                "    assert(n==1);return n;",
+                "}",
+                "fn narrow(n:uint8)->answer:uint8 satisfies answer>=1 && answer<=3 {",
+                "    var value:uint8=1;",
+                "        if n==0 {return value;}",
+                "        value=n;",
+                "        assert(value>=1 && value<=3);assert(try maybe(0) match {(_:Failed)=>return value}==1);",
+                "        return 1;",
+                "}",
                 "fn main()->uint8{",
-                "    let xs:[bytes]=args();",
-                "    if len(xs)==0 {",
-                "        let i:uint64=value();let a:bytes=data();if indices.last(.i,data:a)!='y' {return 1;}",
-                "        let b:bytes=data();let j:uint64=value();if indices.at(data:b,i:j)!='y' {return 2;}",
-                "        let s:bytes=\"abc\";",
-                "        let n:uint64 satisfies len(s)>0 && n<len(s) && n==len(s)-1 =indices.end(s);",
-                "        if indices.at(i:n,data:s)!='c' {return 3;}",
-                "        return 0;",
-                "    }",
-                "    let s:bytes=xs[0];",
-                "    if len(xs)==1 {let i:uint64 satisfies len(s)>0 && i<len(s) && i==len(s)-1 =0 else{return 10;}return uint8(indices.last(data:s,.i));}",
-                "    if len(xs)==2 {let i:uint64 satisfies i<len(s) =1 else{return 11;}return uint8(indices.at(.i,data:s));}",
-                "    let n:uint64 satisfies len(s)>0 && n<len(s) && n==len(s)-1 =1 else{return 12;}",
-                "    return uint8(s[n]);",
+                "    let argv:[bytes]=args();",
+                "        if len(argv)==0 {return try maybe(0) match {(_:Failed)=>42};}",
+                "        if argv[0]==\"post\" {return try maybe(2) match {(_:Failed)=>42};}",
+                "        if argv[0]==\"range\" {return narrow(4);}",
+                "        if argv[0]==\"panic\" {panic(\"stop\");}",
+                "        return try maybe(1) match {(_:Failed)=>42};",
                 "}"
             ]
         )
     );
-    cli.includes(data: cli.formatted("indices.sloppy"), parts: ["i: uint64", "-> answer: uint64"]);
-    cli.includes(
-        data: cli.success(["inspect", "app.sloppy"]),
-        parts: ["\"type\":\"uint64\"", "\"return\":\"uint64\""]
-    );
     build("app.sloppy");
-    assert(run(argv: [], code: 0) == "IDDI");
-    assert(run(argv: ["a"], code: 97) == "");
-    assert(run(argv: ["ab", "x"], code: 98) == "");
-    assert(run(argv: ["ab", "x", "y"], code: 98) == "");
-    assert(run(argv: [""], code: 10) == "");
-    assert(run(argv: ["ab"], code: 10) == "");
-    assert(run(argv: ["a", "x"], code: 11) == "");
-    assert(run(argv: ["abc", "x", "y"], code: 12) == "");
-}
-
-test buffer_snapshots_bits_and_shift_guards {
-    check.put(
-        name: "app.sloppy",
-        src: check.source(
-            [
-                "const HIGH: uint8 = 128;",
-                "fn shift(n:uint8)->uint8{return HIGH >> n;}",
-                "fn main()->uint8{",
-                "    if len(args())>0{return shift(8);}",
-                "    let b:Buffer=buffer(2);",
-                "    let old:bytes=try buffer_prefix(buffer:borrow b,length:2) match {(e:BufferError)=>panic(e.message)};",
-                "    buffer_append(output: borrow b, data: b\"\\xff\\0\");",
-                "    assert(buffer_len(borrow b)==4);",
-                "    while true {panic(try buffer_prefix(buffer:borrow b,length:5) match {(e:BufferError)=>{assert(len(e.message)>0);break;}});}",
-                "    let data:bytes=freeze(move b);",
-                "    assert(old==b\"\\0\\0\" && data==b\"\\0\\0\\xff\\0\");",
-                "    assert(shift(7)==1 && (HIGH << 1)==0 && ~HIGH==127);",
-                "    assert((HIGH | 1 ^ 6 & 3)==131);",
-                "    assert((int8(-2) >> 1)==-1);",
-                "    return 0;",
-                "}"
-            ]
-        )
-    );
-    assert(len(cli.formatted("app.sloppy")) > 0);
-    build("app.sloppy");
-    assert(run(argv: [], code: 0) == "");
-    trap(argv: ["bad"], location: "app.sloppy:", reason: "integer out of range 0..=7");
+    assert(run(argv: [], code: 42) == "");
+    assert(run(argv: ["ok"], code: 1) == "");
+    trap(argv: ["post"], location: "app.sloppy:4:", reason: "assertion failed");
+    trap(argv: ["range"], location: "app.sloppy:10:", reason: "assertion failed");
+    trap(argv: ["panic"], location: "app.sloppy:18:", reason: "stop");
 }
 
 test native_nested_argument_order_and_distinct_loans {
@@ -263,164 +348,47 @@ test native_nested_argument_order_and_distinct_loans {
     assert(cli.success(["run", "app.sloppy"]) == "");
 }
 
-test environment_values_distinguish_empty_missing_and_binary {
+test native_panics_point_to_the_sloppy_source {
     check.put(
-        name: "app.sloppy",
+        name: "errors.sloppy",
         src: check.source(
             [
-                "import std.process;",
-                "fn main() -> uint8 {",
-                "    while true {panic(try process.env(\"SLOPPY_MISSING\") match {(e:process.ProcessError)=>{assert(len(e.message)>0);break;}});}",
-                "        assert(try process.env(\"SLOPPY_EMPTY\") match {(e:process.ProcessError)=>panic(e.message)} == \"\");",
-                "        assert(try process.env(\"SLOPPY_BINARY\") match {(e:process.ProcessError)=>panic(e.message)} == b\"a\\xff=b\");",
-                "    return 0;",
-                "}"
-            ]
-        )
-    );
-    build("app.sloppy");
-    let out: check.Output = check.run(
-        program: "env",
-        argv: [
-            "-u",
-            "SLOPPY_MISSING",
-            "SLOPPY_EMPTY=",
-            b"SLOPPY_BINARY=a\xff=b",
-            check.path("program")
-        ]
-    );
-    if out.code != 0 {
-        panic(out.stderr);
-    }
-}
-
-test handlers_do_not_intercept_panics_or_bypass_range_checks {
-    check.put(
-        name: "app.sloppy",
-        src: check.source(
-            [
-                "struct Failed{}",
-                "fn maybe(n:uint8)->Result<answer:uint8,Failed> satisfies answer==1 {",
-                "    if n==0 {return err(new Failed{});}",
-                "    assert(n==1);return n;",
-                "}",
-                "fn narrow(n:uint8)->answer:uint8 satisfies answer>=1 && answer<=3 {",
-                "    var value:uint8=1;",
-                "        if n==0 {return value;}",
-                "        value=n;",
-                "        assert(value>=1 && value<=3);assert(try maybe(0) match {(_:Failed)=>return value}==1);",
-                "        return 1;",
-                "}",
-                "fn main()->uint8{",
-                "    let argv:[bytes]=args();",
-                "        if len(argv)==0 {return try maybe(0) match {(_:Failed)=>42};}",
-                "        if argv[0]==\"post\" {return try maybe(2) match {(_:Failed)=>42};}",
-                "        if argv[0]==\"range\" {return narrow(4);}",
-                "        if argv[0]==\"panic\" {panic(\"stop\");}",
-                "        return try maybe(1) match {(_:Failed)=>42};",
-                "}"
-            ]
-        )
-    );
-    build("app.sloppy");
-    assert(run(argv: [], code: 42) == "");
-    assert(run(argv: ["ok"], code: 1) == "");
-    trap(argv: ["post"], location: "app.sloppy:4:", reason: "assertion failed");
-    trap(argv: ["range"], location: "app.sloppy:10:", reason: "assertion failed");
-    trap(argv: ["panic"], location: "app.sloppy:18:", reason: "stop");
-}
-
-test dynamic_offsets_slices_and_compound_writes {
-    check.put(
-        name: "bounds.sloppy",
-        src: check.source(
-            [
-                "fn offset(data:bytes,n:uint64)->uint8 satisfies n<=len(data) {return uint8(n);}",
-                "fn narrow(n:uint64)->uint8 { let value:uint8=n else{return 0;} return value; }",
-                "fn checked(n:uint64)->uint8 { var value:uint8=2;value+=uint8(n);assert(value<=3);return value; }",
-                "fn main()->uint8{",
-                "    let xs:[bytes]=args(); if len(xs)==0{return 4;}let s:bytes=xs[0]; let n:uint64=len(xs);",
-                "    if s==\"slice\" {let i:uint64 satisfies i<len(s) =len(s)+n-1 else{return 5;}return uint8(len(s[..=i]));}",
-                "    if s==\"update\" {return checked(n);}",
-                "    if s==\"overflow\" {var x:uint8=254;x+=uint8(n);return x;}",
-                "    if s==\"max\" {return narrow(18446744073709551615);}",
-                "    if s==\"stale\" {var data:bytes=s;let pos:uint64 satisfies pos<=len(data) =len(data);if len(xs)<2{return 4;}data=xs[1];let i:uint64 satisfies i<=len(data) =pos else{return 6;}return uint8(len(data[i..]));}",
-                "    let i:uint64 satisfies i<=len(s) =n else{return 7;}return offset(n:i,data:s);",
-                "}"
-            ]
-        )
-    );
-    build("bounds.sloppy");
-    assert(run(argv: ["a"], code: 1) == "");
-    assert(run(argv: ["max"], code: 0) == "");
-    assert(run(argv: ["update"], code: 3) == "");
-    assert(run(argv: ["a", "b"], code: 7) == "");
-    assert(run(argv: ["slice"], code: 5) == "");
-    assert(run(argv: ["stale", ""], code: 6) == "");
-    assert(run(argv: ["stale", "longer"], code: 1) == "");
-    trap(
-        argv: ["update", "x"],
-        location: "bounds.sloppy:3:",
-        reason: "assertion failed"
-    );
-    trap(
-        argv: ["overflow", "x"],
-        location: "bounds.sloppy:8:",
-        reason: "integer overflow"
-    );
-}
-
-test wide_arithmetic_and_explicit_overflow {
-    check.put(
-        name: "wide.sloppy",
-        src: check.source(
-            [
-                "fn increment(x:uint8)->answer:uint8 satisfies answer>=1 && answer<=255 {let v:uint8=number_overflow(x+1);assert(v>0);return v;}",
-                "fn narrow(x:int128)->int64 {return int64(x);}",
-                "fn add(x:int128)->int64 {return narrow(HIGH + x);}",
-                "pub const LOW: int128 = -170141183460469231731687303715884105728;",
-                "pub const HIGH: int128 = 170141183460469231731687303715884105727;",
                 "fn main() -> int64 {",
-                "let a:[bytes] = args();",
-                "let d:int128 = int128(len(a)) - 1;",
-                "if len(a) > 0 {",
-                "if a[0] == \"div\" { return int64(number_overflow(HIGH / d)); }",
-                "if a[0] == \"rem\" { return int64(number_overflow(LOW % d)); }",
-                "if a[0] == \"cast\" { return narrow(HIGH); }",
-                "if a[0] == \"range\" { return int64(increment(255)); }",
-                "return add(int128(len(a)));",
-                "}",
-                "let x:int128 = number_overflow(HIGH + 1);",
-                "assert(x == LOW && number_overflow(LOW - 1) == HIGH);",
-                "assert(number_overflow(-LOW) == LOW);",
-                "assert(number_overflow(LOW / -1) == LOW);",
-                "assert(number_overflow(LOW % -1) == 0);",
-                "assert(number_overflow(operation: HIGH * 2) == -2);",
-                "assert(number_overflow(int8(127) + 1) == -128);",
-                "assert(number_overflow(uint8(0) - 1) == 255);",
-                "assert(number_overflow(number_overflow(int8(127) + 1) - 1) == 127);",
-                "assert(int128(1) << 127 == LOW && LOW >> 127 == -1);",
-                "assert(int128(uint64(18446744073709551615)) + 1 == 18446744073709551616);",
-                "assert(text(LOW) == \"-170141183460469231731687303715884105728\");",
-                "return 0;",
+                "    let a: [bytes] = args();",
+                "    if len(a) == 0 { panic(\"stop\"); }",
+                "    if a[0] == \"overflow\" { return int64(int8(120) + int8(len(a[0]))); }",
+                "    if a[0] == \"index\" { let word:bytes=a[0];let i:uint64 satisfies i<len(word) =9 else{panic(\"short word\");}return int64(word[i]); }",
+                "    return 1 / (int64(len(a)) - 1);",
                 "}"
             ]
         )
     );
-    cli.includes(
-        data: cli.success(["inspect", "wide.sloppy"]),
-        parts: [
-            "\"value\":-170141183460469231731687303715884105728",
-            "\"value\":170141183460469231731687303715884105727"
-        ]
+    build("errors.sloppy");
+    trap(argv: [], location: "errors.sloppy:3:", reason: "stop");
+    trap(argv: ["overflow"], location: "errors.sloppy:4:", reason: "integer overflow");
+    trap(argv: ["index"], location: "errors.sloppy:5:", reason: "short word");
+    trap(argv: ["divide"], location: "errors.sloppy:6:", reason: "division by zero");
+}
+
+test swap_checks_bounds_before_writing_through_the_loan -> Result<void, fs.FileError> {
+    check.put(
+        name: "swap.sloppy",
+        src: "import std.list;fn main()->int64{var xs:[str]=[];list.swap<str>(a:0,b:0,xs:borrow xs);return 0;}"
     );
-    build("wide.sloppy");
-    assert(run(argv: [], code: 0) == "");
-    trap(argv: ["div"], location: "wide.sloppy:", reason: "division by zero");
-    trap(argv: ["rem"], location: "wide.sloppy:", reason: "division by zero");
-    trap(argv: ["range"], location: "wide.sloppy:", reason: "assertion failed");
-    trap(argv: ["cast"], location: "wide.sloppy:", reason: "integer out of range");
-    trap(argv: ["add"], location: "wide.sloppy:", reason: "integer overflow");
+    build("swap.sloppy");
+    let data = try fs.read("std/list.sloppy");
+    var start: uint64 = 0;
+    var number: uint64 = 1;
+    while start < len(data) {
+        let line: lines.Line = lines.next(.data, .start);
+        if line.data == "    assert(a < len(xs) && b < len(xs));" {
+            trap(argv: [], location: "", reason: b"list.sloppy:" + bytes(text(number)) + ":5: assertion failed");
+            return;
+        }
+        start = line.next;
+        number += 1;
+    }
+    panic("missing swap bounds check");
 }
 
 test uint128_high_bit_arithmetic_and_conversions {
@@ -477,23 +445,55 @@ test uint128_high_bit_arithmetic_and_conversions {
     trap(argv: ["overflow"], location: "unsigned.sloppy:", reason: "integer overflow");
 }
 
-test swap_checks_bounds_before_writing_through_the_loan -> Result<void, fs.FileError> {
+test wide_arithmetic_and_explicit_overflow {
     check.put(
-        name: "swap.sloppy",
-        src: "import std.list;fn main()->int64{var xs:[str]=[];list.swap<str>(a:0,b:0,xs:borrow xs);return 0;}"
+        name: "wide.sloppy",
+        src: check.source(
+            [
+                "fn increment(x:uint8)->answer:uint8 satisfies answer>=1 && answer<=255 {let v:uint8=number_overflow(x+1);assert(v>0);return v;}",
+                "fn narrow(x:int128)->int64 {return int64(x);}",
+                "fn add(x:int128)->int64 {return narrow(HIGH + x);}",
+                "pub const LOW: int128 = -170141183460469231731687303715884105728;",
+                "pub const HIGH: int128 = 170141183460469231731687303715884105727;",
+                "fn main() -> int64 {",
+                "let a:[bytes] = args();",
+                "let d:int128 = int128(len(a)) - 1;",
+                "if len(a) > 0 {",
+                "if a[0] == \"div\" { return int64(number_overflow(HIGH / d)); }",
+                "if a[0] == \"rem\" { return int64(number_overflow(LOW % d)); }",
+                "if a[0] == \"cast\" { return narrow(HIGH); }",
+                "if a[0] == \"range\" { return int64(increment(255)); }",
+                "return add(int128(len(a)));",
+                "}",
+                "let x:int128 = number_overflow(HIGH + 1);",
+                "assert(x == LOW && number_overflow(LOW - 1) == HIGH);",
+                "assert(number_overflow(-LOW) == LOW);",
+                "assert(number_overflow(LOW / -1) == LOW);",
+                "assert(number_overflow(LOW % -1) == 0);",
+                "assert(number_overflow(operation: HIGH * 2) == -2);",
+                "assert(number_overflow(int8(127) + 1) == -128);",
+                "assert(number_overflow(uint8(0) - 1) == 255);",
+                "assert(number_overflow(number_overflow(int8(127) + 1) - 1) == 127);",
+                "assert(int128(1) << 127 == LOW && LOW >> 127 == -1);",
+                "assert(int128(uint64(18446744073709551615)) + 1 == 18446744073709551616);",
+                "assert(text(LOW) == \"-170141183460469231731687303715884105728\");",
+                "return 0;",
+                "}"
+            ]
+        )
     );
-    build("swap.sloppy");
-    let data = try fs.read("std/list.sloppy");
-    var start: uint64 = 0;
-    var number: uint64 = 1;
-    while start < len(data) {
-        let line: lines.Line = lines.next(.data, .start);
-        if line.data == "    assert(a < len(xs) && b < len(xs));" {
-            trap(argv: [], location: "", reason: b"list.sloppy:" + bytes(text(number)) + ":5: assertion failed");
-            return;
-        }
-        start = line.next;
-        number += 1;
-    }
-    panic("missing swap bounds check");
+    cli.includes(
+        data: cli.success(["inspect", "wide.sloppy"]),
+        parts: [
+            "\"value\":-170141183460469231731687303715884105728",
+            "\"value\":170141183460469231731687303715884105727"
+        ]
+    );
+    build("wide.sloppy");
+    assert(run(argv: [], code: 0) == "");
+    trap(argv: ["div"], location: "wide.sloppy:", reason: "division by zero");
+    trap(argv: ["rem"], location: "wide.sloppy:", reason: "division by zero");
+    trap(argv: ["range"], location: "wide.sloppy:", reason: "assertion failed");
+    trap(argv: ["cast"], location: "wide.sloppy:", reason: "integer out of range");
+    trap(argv: ["add"], location: "wide.sloppy:", reason: "integer overflow");
 }

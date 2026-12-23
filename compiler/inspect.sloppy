@@ -1,6 +1,12 @@
 module inspect;
-import std.json;
 import std.byteops;
+import std.json;
+
+pub struct Binary {
+    left: Expr,
+    op: str,
+    right: Expr,
+}
 
 // The checker supplies resolved type names and ownership information.
 pub struct Binding {
@@ -11,44 +17,6 @@ pub struct Binding {
     loan: bool,
 }
 
-pub struct Signature {
-    params: [Binding],
-    output: str,
-}
-
-pub struct TypeParameter {
-}
-
-pub type ParameterKind = TypeParameter | Signature;
-
-pub struct Parameter {
-    name: str,
-    kind: ParameterKind,
-}
-
-pub struct Header {
-    name: str,
-    exported: bool,
-    generics: [Parameter],
-}
-
-pub struct Nominal {
-    binder: str,
-    conditions: [Expr],
-    header: Header,
-    variants: [str],
-}
-
-pub struct Record {
-    header: Header,
-    linear: bool,
-    fields: [Binding],
-}
-
-pub struct Number {
-    decimal: bytes,
-}
-
 pub struct Constant {
     name: str,
     exported: bool,
@@ -56,33 +24,12 @@ pub struct Constant {
     value: Number,
 }
 
-pub struct Variable {
-    name: str,
-}
+pub type Expr = bool | Number | byte | str | bytes | Variable | Field | Unary | Binary | Invocation;
 
 pub struct Field {
     base: Expr,
     name: str,
 }
-
-pub struct Unary {
-    op: str,
-    operand: Expr,
-}
-
-pub struct Binary {
-    left: Expr,
-    op: str,
-    right: Expr,
-}
-
-pub struct Invocation {
-    name: str,
-    labels: [str],
-    arguments_list: [Expr],
-}
-
-pub type Expr = bool | Number | byte | str | bytes | Variable | Field | Unary | Binary | Invocation;
 
 pub struct Function {
     is_pure: bool,
@@ -97,6 +44,36 @@ pub struct Function {
     post: [Expr],
 }
 
+pub struct Header {
+    name: str,
+    exported: bool,
+    generics: [Parameter],
+}
+
+pub struct Invocation {
+    name: str,
+    labels: [str],
+    arguments_list: [Expr],
+}
+
+pub struct Nominal {
+    binder: str,
+    conditions: [Expr],
+    header: Header,
+    variants: [str],
+}
+
+pub struct Number {
+    decimal: bytes,
+}
+
+pub struct Parameter {
+    name: str,
+    kind: ParameterKind,
+}
+
+pub type ParameterKind = TypeParameter | Signature;
+
 pub struct Program {
     name: str,
     imports: [str],
@@ -106,24 +83,27 @@ pub struct Program {
     constants: [Constant],
 }
 
-fn literal(data: bytes, delim: byte) -> bytes {
-    let hex: bytes = "0123456789abcdef";
-    var computed: bytes = [delim];
-    for c in data {
-        if c >= 33 && c <= 126 && c != '\\' && c != delim {
-            push(computed, c);
-        } else {
-            push(computed, '\\');
-            push(computed, 'x');
-            let high: uint64 = uint64(c / 16);
-            let low: uint64 = uint64(c % 16);
-            assert(high < len(hex) && low < len(hex));
-            push(computed, hex[high]);
-            push(computed, hex[low]);
-        }
-    }
-    push(computed, delim);
-    return computed;
+pub struct Record {
+    header: Header,
+    linear: bool,
+    fields: [Binding],
+}
+
+pub struct Signature {
+    params: [Binding],
+    output: str,
+}
+
+pub struct TypeParameter {
+}
+
+pub struct Unary {
+    op: str,
+    operand: Expr,
+}
+
+pub struct Variable {
+    name: str,
 }
 
 fn contract(expr: Expr) -> bytes {
@@ -185,8 +165,36 @@ fn contracts(items: [Expr]) -> json.Value {
     return json.strings(values);
 }
 
-fn visible(name: str, exported: bool) -> bool {
-    return exported || !byteops.contains(data: bytes(name), pattern: ".");
+pub fn encode(program: Program) -> bytes {
+    var name: json.Value = json.null();
+    if program.name != "" {
+        name = json.string(program.name);
+    }
+    var members: [json.Member] = [
+        json.member(key: "module", value: name),
+        json.member(key: "imports", value: json.strings(program.imports)),
+        json.member(key: "types", value: types(program)),
+        json.member(key: "functions", value: functions(program.functions))
+    ];
+    if len(program.constants) > 0 {
+        var constants: [json.Value] = [];
+        for c in program.constants {
+            if visible(name: c.name, exported: c.exported) {
+                push(
+                    constants,
+                    json.object(
+                        [
+                            json.member(key: "name", value: json.string(c.name)),
+                            json.member(key: "type", value: json.string(c.ty)),
+                            json.member(key: "value", value: json.decimal_integer(c.value.decimal))
+                        ]
+                    )
+                );
+            }
+        }
+        push(members, json.member(key: "constants", value: json.array(constants)));
+    }
+    return json.encode(json.object(members));
 }
 
 fn fields(items: [Binding]) -> json.Value {
@@ -212,6 +220,37 @@ fn fields(items: [Binding]) -> json.Value {
     return json.array(entries);
 }
 
+fn functions(items: [Function]) -> json.Value {
+    var entries: [json.Value] = [];
+    for f in items {
+        if f.testing || f.external || !visible(name: f.header.name, exported: f.header.exported) {
+            continue;
+        }
+        var item: [json.Member] = header(h: f.header, asynchronous: f.asynchronous);
+        push(item, json.member(key: "params", value: fields(f.signature.params)));
+        push(
+            item,
+            json.member(key: "return", value: json.string(f.signature.output))
+        );
+        if f.linear {
+            push(item, json.member(key: "return_linear", value: json.boolean(true)));
+        }
+        if f.is_pure {
+            push(item, json.member(key: "pure", value: json.boolean(true)));
+        }
+        if len(f.outputs) > 0 {
+            push(item, json.member(key: "outputs", value: json.strings(f.outputs)));
+        }
+        var restrictions: [Expr] = f.pre;
+        for condition in f.post {
+            push(restrictions, condition);
+        }
+        push(item, json.member(key: "satisfies", value: contracts(restrictions)));
+        push(entries, json.object(item));
+    }
+    return json.array(entries);
+}
+
 fn header(h: Header, asynchronous: bool) -> [json.Member] {
     var members: [json.Member] = [
         json.member(key: "name", value: json.string(h.name)),
@@ -233,6 +272,26 @@ fn header(h: Header, asynchronous: bool) -> [json.Member] {
         push(members, json.member(key: "generics", value: json.array(params)));
     }
     return members;
+}
+
+fn literal(data: bytes, delim: byte) -> bytes {
+    let hex: bytes = "0123456789abcdef";
+    var computed: bytes = [delim];
+    for c in data {
+        if c >= 33 && c <= 126 && c != '\\' && c != delim {
+            push(computed, c);
+        } else {
+            push(computed, '\\');
+            push(computed, 'x');
+            let high: uint64 = uint64(c / 16);
+            let low: uint64 = uint64(c % 16);
+            assert(high < len(hex) && low < len(hex));
+            push(computed, hex[high]);
+            push(computed, hex[low]);
+        }
+    }
+    push(computed, delim);
+    return computed;
 }
 
 fn types(program: Program) -> json.Value {
@@ -276,65 +335,6 @@ fn types(program: Program) -> json.Value {
     return json.array(entries);
 }
 
-fn functions(items: [Function]) -> json.Value {
-    var entries: [json.Value] = [];
-    for f in items {
-        if f.testing || f.external || !visible(name: f.header.name, exported: f.header.exported) {
-            continue;
-        }
-        var item: [json.Member] = header(h: f.header, asynchronous: f.asynchronous);
-        push(item, json.member(key: "params", value: fields(f.signature.params)));
-        push(
-            item,
-            json.member(key: "return", value: json.string(f.signature.output))
-        );
-        if f.linear {
-            push(item, json.member(key: "return_linear", value: json.boolean(true)));
-        }
-        if f.is_pure {
-            push(item, json.member(key: "pure", value: json.boolean(true)));
-        }
-        if len(f.outputs) > 0 {
-            push(item, json.member(key: "outputs", value: json.strings(f.outputs)));
-        }
-        var restrictions: [Expr] = f.pre;
-        for condition in f.post {
-            push(restrictions, condition);
-        }
-        push(item, json.member(key: "satisfies", value: contracts(restrictions)));
-        push(entries, json.object(item));
-    }
-    return json.array(entries);
-}
-
-pub fn encode(program: Program) -> bytes {
-    var name: json.Value = json.null();
-    if program.name != "" {
-        name = json.string(program.name);
-    }
-    var members: [json.Member] = [
-        json.member(key: "module", value: name),
-        json.member(key: "imports", value: json.strings(program.imports)),
-        json.member(key: "types", value: types(program)),
-        json.member(key: "functions", value: functions(program.functions))
-    ];
-    if len(program.constants) > 0 {
-        var constants: [json.Value] = [];
-        for c in program.constants {
-            if visible(name: c.name, exported: c.exported) {
-                push(
-                    constants,
-                    json.object(
-                        [
-                            json.member(key: "name", value: json.string(c.name)),
-                            json.member(key: "type", value: json.string(c.ty)),
-                            json.member(key: "value", value: json.decimal_integer(c.value.decimal))
-                        ]
-                    )
-                );
-            }
-        }
-        push(members, json.member(key: "constants", value: json.array(constants)));
-    }
-    return json.encode(json.object(members));
+fn visible(name: str, exported: bool) -> bool {
+    return exported || !byteops.contains(data: bytes(name), pattern: ".");
 }

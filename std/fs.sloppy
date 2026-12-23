@@ -1,40 +1,18 @@
 module fs;
-import std.errno;
 import std.byteops;
+import std.errno;
 import std.list;
 
 const BLOCK: uint64 = 65536;
 
-const REGULAR: int32 = 1;
-
 const DIRECTORY: int32 = 2;
-
-const LINK: int32 = 4;
-
-extern "C" fn sl_open(path: bytes) -> int32;
-
-extern "C" fn sl_create(path: bytes) -> int32;
-
-extern "C" fn sl_read(fd: int32, data: borrow Buffer) -> int64;
-
-extern "C" fn sl_close(fd: int32) -> int32;
-
-extern "C" fn sl_lstat(path: bytes) -> int32;
-
-extern "C" fn sl_enoent() -> int32;
-
-extern "C" fn sl_opendir(path: bytes) -> int64;
-
-extern "C" fn sl_readdir(handle: int64, data: borrow Buffer) -> int64;
-
-extern "C" fn sl_closedir(handle: int64) -> void;
-
-pub resource File cleanup dispose_file {
-    private fd: int32,
-}
 
 resource Dir cleanup dispose_dir {
     private handle: int64,
+}
+
+pub resource File cleanup dispose_file {
+    private fd: int32,
 }
 
 pub struct FileError {
@@ -42,15 +20,196 @@ pub struct FileError {
     message: str,
 }
 
+pub struct Info {
+    file: bool,
+    dir: bool,
+    link: bool,
+}
+
+const LINK: int32 = 4;
+
+pub resource Lock cleanup dispose_lock {
+    private fd: int32,
+}
+
+const REGULAR: int32 = 1;
+
 pub struct ReadChunk {
     data: bytes,
     eof: bool,
 }
 
-pub struct Info {
-    file: bool,
-    dir: bool,
-    link: bool,
+fn before(a: bytes, b: bytes) -> bool {
+    for i, x in a {
+        if i >= len(b) {
+            return false;
+        }
+        if x != b[i] {
+            return x < b[i];
+        }
+    }
+    return len(a) < len(b);
+}
+
+fn check_code(code: int32) -> Result<void, FileError> {
+    if code < 0 {
+        return err(os_error(int64(code)));
+    }
+}
+
+pub fn chmod(file: borrow File, mode: int32) -> Result<void, FileError> {
+    try check_code(sl_fchmod(fd: file.fd, .mode));
+}
+
+pub fn close(file: File) -> void {
+    release(move file);
+}
+
+fn dispose_dir(dir: borrow Dir) -> void {
+    sl_closedir(dir.handle);
+}
+
+fn dispose_file(file: borrow File) -> void {
+    if file.fd >= 0 && sl_close(file.fd) < 0 {
+        return;
+    }
+}
+
+fn dispose_lock(guard: borrow Lock) -> void {
+    if sl_close(guard.fd) < 0 {
+        return;
+    }
+}
+
+pub fn executable(path: bytes) -> Result<bool, FileError> {
+    let code: int32 = sl_executable(path);
+    try check_code(code);
+    return code == 1;
+}
+
+pub fn file_size(file: borrow File) -> Result<int64, FileError> {
+    let n: int64 = sl_size(file.fd);
+    if n < 0 {
+        return err(os_error(n));
+    }
+    return n;
+}
+
+pub fn info(path: bytes) -> Result<Info, FileError> {
+    if contains_byte(data: path, needle: 0) {
+        return err(new FileError { missing: false, message: "zero byte in path" });
+    }
+    let flags: int32 = sl_lstat(path);
+    if flags < 0 {
+        return err(os_error(int64(flags)));
+    }
+    return new Info {
+        file: flags & REGULAR != 0,
+        dir: flags & DIRECTORY != 0,
+        link: flags & LINK != 0,
+    };
+}
+
+pub fn list_dir(path: bytes) -> Result<[bytes], FileError> {
+    if contains_byte(data: path, needle: 0) {
+        return err(new FileError { missing: false, message: "zero byte in path" });
+    }
+    let handle: int64 = sl_opendir(path);
+    if handle < 0 {
+        return err(os_error(handle));
+    }
+    let dir: Dir = new Dir { .handle };
+    let buf: Buffer = buffer(4096);
+    var names: [bytes] = [];
+    while true {
+        let n: int64 = sl_readdir(handle: dir.handle, data: borrow buf);
+        if n < 0 {
+            return err(os_error(n));
+        }
+        if n == 0 {
+            break;
+        }
+        let name: bytes = try prefix(borrow .buf, n: uint64(n));
+        if name != "." && name != ".." {
+            push(names, name);
+        }
+    }
+    release(move buf);
+    release(move dir);
+    list.sort<bytes, before>(borrow names);
+    return names;
+}
+
+// Exclusive nonblocking directory lock. Never follow a final symlink.
+pub fn lock(path: bytes) -> Result<Lock, FileError> {
+    let fd: int32 = sl_lock_dir(path);
+    try check_code(fd);
+    return new Lock { .fd };
+}
+
+pub fn mkdir(path: bytes) -> Result<void, FileError> {
+    try check_code(sl_mkdir(path));
+}
+
+// Create missing parents. An existing destination must be a directory.
+pub fn mkdir_all(path: bytes) -> Result<void, FileError> {
+    if len(path) == 0 || contains_byte(data: path, needle: 0) {
+        return err(new FileError { missing: false, message: "invalid directory path" });
+    }
+    var end: uint64 = len(path);
+    while end > 1 {
+        assert(end <= len(path));
+        if path[end - 1] != '/' {
+            break;
+        }
+        end -= 1;
+    }
+    assert(end <= len(path));
+    let folder: bytes = path[..end];
+    let item = try info(folder) match {
+        (e: FileError) => {
+            if !e.missing {
+                return err(e);
+            }
+            var parent: uint64 = 0;
+            for i, c in folder {
+                if c == '/' {
+                    parent = i;
+                }
+            }
+            if parent > 0 {
+                assert(parent < len(folder));
+                try mkdir_all(folder[..parent]);
+            }
+            try mkdir(folder);
+            return;
+        },
+    };
+    if !item.dir {
+        return err(new FileError { missing: false, message: "expected directory" });
+    }
+}
+
+pub fn open_read(path: bytes) -> Result<File, FileError> {
+    if contains_byte(data: path, needle: 0) {
+        return err(new FileError { missing: false, message: "zero byte in path" });
+    }
+    let fd: int32 = sl_open(path);
+    if fd < 0 {
+        return err(os_error(int64(fd)));
+    }
+    return new File { .fd };
+}
+
+// Open for reading and writing at offset zero without truncation.
+pub fn open_write(path: bytes, exclusive: bool) -> Result<File, FileError> {
+    var flag: int32 = 0;
+    if exclusive {
+        flag = 1;
+    }
+    let fd: int32 = sl_open_write(.path, exclusive: flag);
+    try check_code(fd);
+    return new File { .fd };
 }
 
 fn os_error(code: int64) -> FileError {
@@ -68,29 +227,33 @@ fn prefix(buf: borrow Buffer, n: uint64) -> Result<bytes, FileError> {
     };
 }
 
-fn dispose_file(file: borrow File) -> void {
-    if file.fd >= 0 && sl_close(file.fd) < 0 {
-        return;
-    }
+fn publish(fd: int32, name: bytes, path: bytes, data: bytes) -> Result<void, FileError> {
+    try write_and_close(.fd, .data, durable: true);
+    try rename_replace(source: name, target: path);
 }
 
-fn dispose_dir(dir: borrow Dir) -> void {
-    sl_closedir(dir.handle);
+pub fn random_bytes(count: uint64) -> Result<bytes, FileError> {
+    if count == 0 {
+        return "";
+    }
+    let file = try open_read("/dev/urandom");
+    let chunk = try read_chunk(borrow .file, limit: count);
+    close(move file);
+    if len(chunk.data) != count {
+        return err(new FileError { missing: false, message: "short random read" });
+    }
+    return chunk.data;
 }
 
-pub fn close(file: File) -> void {
-    release(move file);
+pub fn read(path: bytes) -> Result<bytes, FileError> {
+    let file: File = try open_read(path);
+    let data: bytes = try read_all(borrow file);
+    close(move file);
+    return data;
 }
 
-pub fn open_read(path: bytes) -> Result<File, FileError> {
-    if contains_byte(data: path, needle: 0) {
-        return err(new FileError { missing: false, message: "zero byte in path" });
-    }
-    let fd: int32 = sl_open(path);
-    if fd < 0 {
-        return err(os_error(int64(fd)));
-    }
-    return new File { .fd };
+pub fn read_all(file: borrow File) -> Result<bytes, FileError> {
+    return try read_chunk(borrow .file, limit: 18446744073709551615).data;
 }
 
 // A short successful system read does not imply EOF. Grow with actual
@@ -134,15 +297,76 @@ pub fn read_chunk(file: borrow File, limit: uint64) -> Result<ReadChunk, FileErr
     return new ReadChunk { .data, eof: len(data) == 0 };
 }
 
-pub fn read_all(file: borrow File) -> Result<bytes, FileError> {
-    return try read_chunk(borrow .file, limit: 18446744073709551615).data;
+pub fn remove(path: bytes) -> Result<void, FileError> {
+    try check_code(sl_remove(path));
 }
 
-pub fn read(path: bytes) -> Result<bytes, FileError> {
-    let file: File = try open_read(path);
-    let data: bytes = try read_all(borrow file);
-    close(move file);
-    return data;
+pub fn rename_new(source: bytes, target: bytes) -> Result<void, FileError> {
+    try check_code(sl_rename_new(.source, .target));
+}
+
+pub fn rename_replace(source: bytes, target: bytes) -> Result<void, FileError> {
+    try check_code(sl_rename_replace(.source, .target));
+}
+
+pub fn seek(file: borrow File, offset: int64) -> Result<void, FileError> {
+    try check_code(sl_seek(fd: file.fd, .offset));
+}
+
+extern "C" fn sl_close(fd: int32) -> int32;
+
+extern "C" fn sl_closedir(handle: int64) -> void;
+
+extern "C" fn sl_create(path: bytes) -> int32;
+
+extern "C" fn sl_enoent() -> int32;
+
+extern "C" fn sl_executable(path: bytes) -> int32;
+
+extern "C" fn sl_fchmod(fd: int32, mode: int32) -> int32;
+
+extern "C" fn sl_fs_write_once(fd: int32, data: bytes) -> int32;
+
+extern "C" fn sl_lock_dir(path: bytes) -> int32;
+
+extern "C" fn sl_lstat(path: bytes) -> int32;
+
+extern "C" fn sl_mkdir(path: bytes) -> int32;
+
+extern "C" fn sl_open(path: bytes) -> int32;
+
+extern "C" fn sl_open_write(path: bytes, exclusive: int32) -> int32;
+
+extern "C" fn sl_opendir(path: bytes) -> int64;
+
+extern "C" fn sl_read(fd: int32, data: borrow Buffer) -> int64;
+
+extern "C" fn sl_readdir(handle: int64, data: borrow Buffer) -> int64;
+
+extern "C" fn sl_remove(path: bytes) -> int32;
+
+extern "C" fn sl_rename_new(source: bytes, target: bytes) -> int32;
+
+extern "C" fn sl_rename_replace(source: bytes, target: bytes) -> int32;
+
+extern "C" fn sl_seek(fd: int32, offset: int64) -> int32;
+
+extern "C" fn sl_size(fd: int32) -> int64;
+
+extern "C" fn sl_sync(fd: int32) -> int32;
+
+extern "C" fn sl_truncate(fd: int32, size: int64) -> int32;
+
+pub fn sync(file: borrow File) -> Result<void, FileError> {
+    try check_code(sl_sync(file.fd));
+}
+
+pub fn truncate(file: borrow File, size: int64) -> Result<void, FileError> {
+    try check_code(sl_truncate(fd: file.fd, .size));
+}
+
+pub fn unlock(guard: Lock) -> void {
+    release(move guard);
 }
 
 // Create or truncate the file. A failure can leave a partial write.
@@ -155,214 +379,8 @@ pub fn write(path: bytes, data: bytes) -> Result<void, FileError> {
     try write_and_close(.fd, .data, durable: false);
 }
 
-pub fn info(path: bytes) -> Result<Info, FileError> {
-    if contains_byte(data: path, needle: 0) {
-        return err(new FileError { missing: false, message: "zero byte in path" });
-    }
-    let flags: int32 = sl_lstat(path);
-    if flags < 0 {
-        return err(os_error(int64(flags)));
-    }
-    return new Info {
-        file: flags & REGULAR != 0,
-        dir: flags & DIRECTORY != 0,
-        link: flags & LINK != 0,
-    };
-}
-
-fn before(a: bytes, b: bytes) -> bool {
-    for i, x in a {
-        if i >= len(b) {
-            return false;
-        }
-        if x != b[i] {
-            return x < b[i];
-        }
-    }
-    return len(a) < len(b);
-}
-
-pub fn list_dir(path: bytes) -> Result<[bytes], FileError> {
-    if contains_byte(data: path, needle: 0) {
-        return err(new FileError { missing: false, message: "zero byte in path" });
-    }
-    let handle: int64 = sl_opendir(path);
-    if handle < 0 {
-        return err(os_error(handle));
-    }
-    let dir: Dir = new Dir { .handle };
-    let buf: Buffer = buffer(4096);
-    var names: [bytes] = [];
-    while true {
-        let n: int64 = sl_readdir(handle: dir.handle, data: borrow buf);
-        if n < 0 {
-            return err(os_error(n));
-        }
-        if n == 0 {
-            break;
-        }
-        let name: bytes = try prefix(borrow .buf, n: uint64(n));
-        if name != "." && name != ".." {
-            push(names, name);
-        }
-    }
-    release(move buf);
-    release(move dir);
-    list.sort<bytes, before>(borrow names);
-    return names;
-}
-
-extern "C" fn sl_mkdir(path: bytes) -> int32;
-
-extern "C" fn sl_rename_new(source: bytes, target: bytes) -> int32;
-
-extern "C" fn sl_remove(path: bytes) -> int32;
-
-extern "C" fn sl_executable(path: bytes) -> int32;
-
-extern "C" fn sl_open_write(path: bytes, exclusive: int32) -> int32;
-
-extern "C" fn sl_fchmod(fd: int32, mode: int32) -> int32;
-
-extern "C" fn sl_fs_write_once(fd: int32, data: bytes) -> int32;
-
-extern "C" fn sl_sync(fd: int32) -> int32;
-
-extern "C" fn sl_size(fd: int32) -> int64;
-
-extern "C" fn sl_seek(fd: int32, offset: int64) -> int32;
-
-extern "C" fn sl_truncate(fd: int32, size: int64) -> int32;
-
-fn check_code(code: int32) -> Result<void, FileError> {
-    if code < 0 {
-        return err(os_error(int64(code)));
-    }
-}
-
-pub fn mkdir(path: bytes) -> Result<void, FileError> {
-    try check_code(sl_mkdir(path));
-}
-
-pub fn rename_new(source: bytes, target: bytes) -> Result<void, FileError> {
-    try check_code(sl_rename_new(.source, .target));
-}
-
-pub fn remove(path: bytes) -> Result<void, FileError> {
-    try check_code(sl_remove(path));
-}
-
-pub fn executable(path: bytes) -> Result<bool, FileError> {
-    let code: int32 = sl_executable(path);
-    try check_code(code);
-    return code == 1;
-}
-
-// Open for reading and writing at offset zero without truncation.
-pub fn open_write(path: bytes, exclusive: bool) -> Result<File, FileError> {
-    var flag: int32 = 0;
-    if exclusive {
-        flag = 1;
-    }
-    let fd: int32 = sl_open_write(.path, exclusive: flag);
-    try check_code(fd);
-    return new File { .fd };
-}
-
-pub fn chmod(file: borrow File, mode: int32) -> Result<void, FileError> {
-    try check_code(sl_fchmod(fd: file.fd, .mode));
-}
-
 pub fn write_all(file: borrow File, data: bytes) -> Result<void, FileError> {
     try check_code(byteops.write_all<sl_fs_write_once>(fd: file.fd, .data));
-}
-
-pub fn sync(file: borrow File) -> Result<void, FileError> {
-    try check_code(sl_sync(file.fd));
-}
-
-pub fn file_size(file: borrow File) -> Result<int64, FileError> {
-    let n: int64 = sl_size(file.fd);
-    if n < 0 {
-        return err(os_error(n));
-    }
-    return n;
-}
-
-pub fn seek(file: borrow File, offset: int64) -> Result<void, FileError> {
-    try check_code(sl_seek(fd: file.fd, .offset));
-}
-
-pub fn truncate(file: borrow File, size: int64) -> Result<void, FileError> {
-    try check_code(sl_truncate(fd: file.fd, .size));
-}
-
-// Create missing parents. An existing destination must be a directory.
-pub fn mkdir_all(path: bytes) -> Result<void, FileError> {
-    if len(path) == 0 || contains_byte(data: path, needle: 0) {
-        return err(new FileError { missing: false, message: "invalid directory path" });
-    }
-    var end: uint64 = len(path);
-    while end > 1 {
-        assert(end <= len(path));
-        if path[end - 1] != '/' {
-            break;
-        }
-        end -= 1;
-    }
-    assert(end <= len(path));
-    let folder: bytes = path[..end];
-    let item = try info(folder) match {
-        (e: FileError) => {
-            if !e.missing {
-                return err(e);
-            }
-            var parent: uint64 = 0;
-            for i, c in folder {
-                if c == '/' {
-                    parent = i;
-                }
-            }
-            if parent > 0 {
-                assert(parent < len(folder));
-                try mkdir_all(folder[..parent]);
-            }
-            try mkdir(folder);
-            return;
-        },
-    };
-    if !item.dir {
-        return err(new FileError { missing: false, message: "expected directory" });
-    }
-}
-
-extern "C" fn sl_lock_dir(path: bytes) -> int32;
-
-extern "C" fn sl_rename_replace(source: bytes, target: bytes) -> int32;
-
-pub resource Lock cleanup dispose_lock {
-    private fd: int32,
-}
-
-fn dispose_lock(guard: borrow Lock) -> void {
-    if sl_close(guard.fd) < 0 {
-        return;
-    }
-}
-
-// Exclusive nonblocking directory lock. Never follow a final symlink.
-pub fn lock(path: bytes) -> Result<Lock, FileError> {
-    let fd: int32 = sl_lock_dir(path);
-    try check_code(fd);
-    return new Lock { .fd };
-}
-
-pub fn unlock(guard: Lock) -> void {
-    release(move guard);
-}
-
-pub fn rename_replace(source: bytes, target: bytes) -> Result<void, FileError> {
-    try check_code(sl_rename_replace(.source, .target));
 }
 
 // File cleanup is infallible. For one-shot writes keep the descriptor
@@ -375,24 +393,6 @@ fn write_and_close(fd: int32, data: bytes, durable: bool) -> Result<void, FileEr
     let closed: int32 = sl_close(fd);
     try check_code(code);
     try check_code(closed);
-}
-
-pub fn random_bytes(count: uint64) -> Result<bytes, FileError> {
-    if count == 0 {
-        return "";
-    }
-    let file = try open_read("/dev/urandom");
-    let chunk = try read_chunk(borrow .file, limit: count);
-    close(move file);
-    if len(chunk.data) != count {
-        return err(new FileError { missing: false, message: "short random read" });
-    }
-    return chunk.data;
-}
-
-fn publish(fd: int32, name: bytes, path: bytes, data: bytes) -> Result<void, FileError> {
-    try write_and_close(.fd, .data, durable: true);
-    try rename_replace(source: name, target: path);
 }
 
 // Publish a private file in one rename. Sync file data before publication.

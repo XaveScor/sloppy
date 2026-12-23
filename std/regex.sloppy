@@ -2,16 +2,39 @@ module regex;
 import std.ascii;
 import std.byteops;
 
+struct Atom {
+    op: byte,
+    arg: byte,
+    next: uint64,
+}
+
+struct ByteSet {
+    bits: [bool],
+    end: uint64,
+}
+
+struct Group {
+    start: uint64,
+    branch: uint64,
+    tail: uint64,
+}
+
 struct Inst {
     op: byte,
     arg: uint64,
 }
+
+const MAX_GENERATION: uint64 = 18446744073709551615;
 
 pub struct Regex {
     private insensitive: bool,
     private literal: bytes,
     private code: [Inst],
     private sets: [[bool]],
+}
+
+pub struct RegexError {
+    message: str,
 }
 
 // One workspace per search worker. It can be reused with different patterns.
@@ -21,44 +44,21 @@ pub struct Scratch {
     private generation: uint64,
 }
 
-pub fn new_scratch() -> Scratch {
-    return new Scratch { seen: [], queue: [], generation: 0 };
-}
-
-const MAX_GENERATION: uint64 = 18446744073709551615;
-
-pub struct RegexError {
-    message: str,
-}
-
-struct Group {
-    start: uint64,
-    branch: uint64,
-    tail: uint64,
-}
-
-fn inst(op: byte, arg: uint64) -> Inst {
-    return new Inst { .op, .arg };
-}
-
-fn word(b: byte) -> bool {
-    return ascii.is_alnum(b) || b == '_';
-}
-
-fn category(op: byte, b: byte) -> bool {
-    if op == 'd' || op == 'D' {
-        return ascii.is_digit(b) == (op == 'd');
+fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
+    if ins.op == '=' {
+        return uint64(b) == ins.arg;
     }
-    if op == 'w' || op == 'W' {
-        return word(b) == (op == 'w');
+    if ins.op == '.' {
+        return true;
     }
-    return ascii.is_space(b) == (op == 's');
-}
-
-struct Atom {
-    op: byte,
-    arg: byte,
-    next: uint64,
+    if ins.op == '[' {
+        if ins.arg >= len(sets) {
+            return false;
+        }
+        let bits: [bool] = sets[ins.arg];
+        return uint64(b) < len(bits) && bits[b];
+    }
+    return category(op: ins.op, .b);
 }
 
 fn after_backslash(b: byte, next: uint64) -> Result<Atom, RegexError> {
@@ -80,85 +80,14 @@ fn after_backslash(b: byte, next: uint64) -> Result<Atom, RegexError> {
     return new Atom { op: '=', arg: b, .next };
 }
 
-struct ByteSet {
-    bits: [bool],
-    end: uint64,
-}
-
-fn set_atom(p: bytes, i: uint64) -> Result<Atom, RegexError>
-    satisfies i < len(p)
-{
-    let next: uint64 = i + 1;
-    if p[i] != '\\' {
-        return new Atom { op: '=', arg: p[i], .next };
+fn category(op: byte, b: byte) -> bool {
+    if op == 'd' || op == 'D' {
+        return ascii.is_digit(b) == (op == 'd');
     }
-    if next >= len(p) {
-        return err(new RegexError { message: "trailing backslash" });
+    if op == 'w' || op == 'W' {
+        return word(b) == (op == 'w');
     }
-    return try after_backslash(b: p[next], next: next + 1);
-}
-
-fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, RegexError>
-    satisfies start < len(p)
-{
-    var i: uint64 = start + 1;
-    var negated: bool = false;
-    if i < len(p) && p[i] == '^' {
-        negated = true;
-        i = i + 1;
-    }
-    if i >= len(p) || p[i] == ']' {
-        return err(new RegexError { message: "invalid character class" });
-    }
-    var bits: [bool] = [];
-    while len(bits) < 256 {
-        push(bits, negated);
-    }
-    while i < len(p) {
-        if p[i] == ']' {
-            return new ByteSet { .bits, end: i + 1 };
-        }
-        let a: Atom = try set_atom(.p, .i);
-        if a.op == 'b' || a.op == 'B' {
-            return err(new RegexError { message: "invalid character class" });
-        }
-        i = a.next;
-        if a.op == '=' {
-            var last: byte = a.arg;
-            if i < len(p) && p[i] == '-' && i + 1 < len(p) && p[i + 1] != ']' {
-                let b: Atom = try set_atom(.p, i: i + 1);
-                if b.op != '=' || b.arg < a.arg {
-                    return err(new RegexError { message: "invalid character class" });
-                }
-                last = b.arg;
-                i = b.next;
-            }
-            var j: uint64 = uint64(a.arg);
-            while j <= uint64(last) {
-                bits[j] = !negated;
-                if insensitive {
-                    bits[ascii.to_lower(byte(j))] = !negated;
-                }
-                j = j + 1;
-            }
-        } else {
-            for b in 0..256 {
-                if category(op: a.op, b: byte(b)) {
-                    bits[b] = !negated;
-                }
-            }
-        }
-    }
-    return err(new RegexError { message: "invalid character class" });
-}
-
-fn is_literal(p: bytes) -> bool {
-    for b in p {
-        if contains_byte(data: "^$.|?*+()[]{}\\", needle: b) {
-            return false;
-        }
-    }
-    return true;
+    return ascii.is_space(b) == (op == 's');
 }
 
 // '>' jumps, '|' forks to both the next instruction and arg, '#' accepts.
@@ -284,6 +213,19 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, 
     return new Regex { .insensitive, literal: "", .code, .sets };
 }
 
+fn inst(op: byte, arg: uint64) -> Inst {
+    return new Inst { .op, .arg };
+}
+
+fn is_literal(p: bytes) -> bool {
+    for b in p {
+        if contains_byte(data: "^$.|?*+()[]{}\\", needle: b) {
+            return false;
+        }
+    }
+    return true;
+}
+
 pub fn matches(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
     if re.insensitive {
         return search(.re, line: lower(line), borrow .scratch);
@@ -291,21 +233,62 @@ pub fn matches(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
     return search(.re, .line, borrow .scratch);
 }
 
-fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
-    if ins.op == '=' {
-        return uint64(b) == ins.arg;
+pub fn new_scratch() -> Scratch {
+    return new Scratch { seen: [], queue: [], generation: 0 };
+}
+
+fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, RegexError>
+    satisfies start < len(p)
+{
+    var i: uint64 = start + 1;
+    var negated: bool = false;
+    if i < len(p) && p[i] == '^' {
+        negated = true;
+        i = i + 1;
     }
-    if ins.op == '.' {
-        return true;
+    if i >= len(p) || p[i] == ']' {
+        return err(new RegexError { message: "invalid character class" });
     }
-    if ins.op == '[' {
-        if ins.arg >= len(sets) {
-            return false;
+    var bits: [bool] = [];
+    while len(bits) < 256 {
+        push(bits, negated);
+    }
+    while i < len(p) {
+        if p[i] == ']' {
+            return new ByteSet { .bits, end: i + 1 };
         }
-        let bits: [bool] = sets[ins.arg];
-        return uint64(b) < len(bits) && bits[b];
+        let a: Atom = try set_atom(.p, .i);
+        if a.op == 'b' || a.op == 'B' {
+            return err(new RegexError { message: "invalid character class" });
+        }
+        i = a.next;
+        if a.op == '=' {
+            var last: byte = a.arg;
+            if i < len(p) && p[i] == '-' && i + 1 < len(p) && p[i + 1] != ']' {
+                let b: Atom = try set_atom(.p, i: i + 1);
+                if b.op != '=' || b.arg < a.arg {
+                    return err(new RegexError { message: "invalid character class" });
+                }
+                last = b.arg;
+                i = b.next;
+            }
+            var j: uint64 = uint64(a.arg);
+            while j <= uint64(last) {
+                bits[j] = !negated;
+                if insensitive {
+                    bits[ascii.to_lower(byte(j))] = !negated;
+                }
+                j = j + 1;
+            }
+        } else {
+            for b in 0..256 {
+                if category(op: a.op, b: byte(b)) {
+                    bits[b] = !negated;
+                }
+            }
+        }
     }
-    return category(op: ins.op, .b);
+    return err(new RegexError { message: "invalid character class" });
 }
 
 // Each instruction is visited at most once per byte, even with nested empty loops.
@@ -401,4 +384,21 @@ fn search(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
         i = i + 1;
     }
     return false;
+}
+
+fn set_atom(p: bytes, i: uint64) -> Result<Atom, RegexError>
+    satisfies i < len(p)
+{
+    let next: uint64 = i + 1;
+    if p[i] != '\\' {
+        return new Atom { op: '=', arg: p[i], .next };
+    }
+    if next >= len(p) {
+        return err(new RegexError { message: "trailing backslash" });
+    }
+    return try after_backslash(b: p[next], next: next + 1);
+}
+
+fn word(b: byte) -> bool {
+    return ascii.is_alnum(b) || b == '_';
 }

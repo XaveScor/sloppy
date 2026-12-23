@@ -1,18 +1,5 @@
 import std.byteops;
 
-fn read(source: bytes) -> Result<Parsed, ParseError> {
-    return try parse(.source, tests: false, has_module: false, formatting: true);
-}
-
-fn rejected(source: bytes) -> ParseError {
-    let parsed: Parsed = try read(source) match {
-        (e: ParseError) => {
-            return e;
-        },
-    };
-    panic(text(len(parsed.file.functions)));
-}
-
 fn expression(source: bytes) -> Result<ast.Expr, ParseError> {
     let unit: ast.File = try read(b"fn f()->T{return " + source + ";}").file;
     assert(len(unit.functions) == 1);
@@ -34,96 +21,24 @@ fn pair(e: ast.Expr) -> ast.Binary {
     return b;
 }
 
-test precedence_and_left_associativity -> Result<void, ParseError> {
-    let tree: ast.Expr = try expression("a-b-c*d");
-    let root: ast.Binary = pair(tree);
-    assert(root.op == "-" && tree.at.column == 4 + len("fn f()->T{return "));
-    assert(pair(root.left).op == "-" && root.left.at.column == 2 + len("fn f()->T{return "));
-    assert(pair(root.right).op == "*" && root.right.at.column == 6 + len("fn f()->T{return "));
-    let ops: [bytes] = ["||", "&&", "==", "<", "|", "^", "&", ">>", "+", "%"];
-    for i in 1..len(ops) {
-        let low: bytes = ops[i - 1];
-        let high: bytes = ops[i];
-        let first: ast.Binary = pair(try expression(b"a " + low + " b " + high + " c"));
-        let second: ast.Binary = pair(try expression(b"a " + high + " b " + low + " c"));
-        assert(first.op == low && pair(first.right).op == high);
-        assert(second.op == low && pair(second.left).op == high);
+fn parsed_literal(source: bytes) -> Result<ast.Literal, ParseError> {
+    let value: ast.Literal = try expression(source).kind else {
+        panic("expected literal");
     }
-    let grouped: ast.Binary = pair(try expression("(a + b) * -c"));
-    assert(grouped.op == "*" && pair(grouped.left).op == "+");
+    return value;
 }
 
-test comparisons_inside_calls_do_not_start_type_arguments -> Result<void, ParseError> {
-    let less: ast.Binary = pair(try expression("a < score(b > (c))"));
-    assert(less.op == "<");
-    if let call: ast.Call = less.right.kind {
-        assert(call.name == "score" && len(call.types) == 0 && len(call.arguments_list) == 1);
-        assert(pair(call.arguments_list[0].value).op == ">");
-    } else {
-        panic("expected a call");
-    }
-    let parsed: Parsed = try read("fn f()->bool{return x<score(b>(c))&&x<id<byte>(1);}");
-    assert(len(parsed.angles) == 2);
-    let failure_reason: ParseError = rejected("fn f()->byte{return id<byte(0..0)>(1);}");
-    assert(failure_reason.code != "");
+fn read(source: bytes) -> Result<Parsed, ParseError> {
+    return try parse(.source, tests: false, has_module: false, formatting: true);
 }
 
-test type_closers_and_operators_have_distinct_spans -> Result<void, ParseError> {
-    let code: bytes = "// λ\r\nfn f()->bool{let x:A<B<C>>=id<A<B<C>>>(a);let y:A<B>=x;return y>>1>=0&&a<b;}";
-    let parsed: Parsed = try read(code);
-    assert(len(parsed.spelling) > 0);
-    let comment: Span = parsed.spelling[0];
-    assert(comment.start.offset <= comment.end && comment.end <= len(code));
-    assert(code[comment.start.offset..comment.end] == "// λ\r");
-    let expected: bytes = "<<>><<<>>><>";
-    assert(len(parsed.angles) == len(expected));
-    for i, pos in parsed.angles {
-        assert(pos.offset < len(code) && code[pos.offset] == expected[i] && pos.line == 2);
-        if i > 0 {
-            assert(parsed.angles[i - 1].offset < pos.offset);
-        }
-    }
-    let shift: ast.Binary = pair(try expression("x>>1>=0"));
-    assert(shift.op == ">=" && pair(shift.left).op == ">>");
-}
-
-test declarations_and_contracts -> Result<void, ParseError> {
-    let src: bytes = byteops.join(
-        separator: "\n",
-        parts: [
-            "module demo;import std.io;pub type Value<T>=T|Missing;struct Missing{}",
-            "resource F cleanup close {fd:int32}extern \"\\x43\" fn read_fd(n:int32)->void;",
-            "pub async fn use_it<T,op:fn(borrow [T])->Result<T,A|io.WriteError>>",
-            "(xs:borrow [T],i:uint64)->Result<item:T,A|io.WriteError> ",
-            "satisfies i<len(xs) satisfies item==xs[i] {return try await lib.get<T>(x:xs[i]);}"
-        ]
-    );
-    let unit: ast.File = try read(src).file;
-    assert(len(unit.imports) == 1 && len(unit.nominal) == 1);
-    assert(len(unit.records) == 2 && len(unit.functions) == 2);
-    assert(len(unit.records[1].fields) == 1);
-    assert(unit.imports[0].name == "std.io" && unit.nominal[0].public);
-    assert(len(unit.nominal[0].variants) == 2 && unit.records[1].linear);
-    assert(unit.records[1].cleanup_fn == "close" && unit.records[1].fields[0].hidden);
-    assert(unit.functions[0].external);
-    let f: ast.Function = unit.functions[1];
-    assert(f.name == "use_it" && f.public && f.asynchronous && !f.testing);
-    assert(len(f.generics) == 2 && len(f.params) == 2 && len(f.failures) == 2);
-    let error_type: ast.Named = f.failures[1].ty else {
-        panic("error type");
-    }
-    assert(error_type.name == "io.WriteError");
-    assert(len(f.pre) == 2 && len(f.post) == 0 && len(f.body) == 1);
-    if let proto: ast.Prototype = f.generics[1].callback {
-        assert(len(proto.params) == 1 && proto.params[0].name == "");
-        assert(len(proto.failures) == 2);
-        let callback_type: ast.Named = proto.failures[1].ty else {
-            panic("callback error type");
-        }
-        assert(callback_type.name == "io.WriteError");
-    } else {
-        panic("missing callback");
-    }
+fn rejected(source: bytes) -> ParseError {
+    let parsed: Parsed = try read(source) match {
+        (e: ParseError) => {
+            return e;
+        },
+    };
+    panic(text(len(parsed.file.functions)));
 }
 
 test adjacent_suites_share_the_source_module -> Result<void, ParseError> {
@@ -144,91 +59,6 @@ test adjacent_suites_share_the_source_module -> Result<void, ParseError> {
         },
     };
     panic(text(len(invalid.spelling)));
-}
-
-test signed_magnitudes_preserve_integer_extremes -> Result<void, ParseError> {
-    let src: bytes = byteops.join(
-        separator: "\n",
-        parts: [
-            "const LOW:int64=-9223372036854775808;const HIGH:uint64=18446744073709551615;",
-            "const ZERO:uint64=-0;type I=x:int64 satisfies x>=-9223372036854775808;"
-        ]
-    );
-    let unit: ast.File = try read(src).file;
-    assert(len(unit.constants) == 3);
-    let low: ast.Integer = unit.constants[0].value;
-    let high: ast.Integer = unit.constants[1].value;
-    assert(low.negative && low.magnitude == "9223372036854775808");
-    assert(!high.negative && high.magnitude == "18446744073709551615");
-    assert(!unit.constants[2].value.negative);
-    assert(rejected("const N:int64=-9223372036854775809;").message == "constant out of range");
-    assert(rejected("const N:uint64=-1;").code == "E0101");
-    assert(rejected("type N=int8(-1..=2);").code != "");
-    assert(len(try read("type N=n:uint64 satisfies n<=18446744073709551615;").file.nominal) == 1);
-}
-
-test decoded_strings_must_be_utf8_but_bytes_may_be_arbitrary -> Result<void, ParseError> {
-    let prefix: bytes = "fn f()->str{return \"";
-    let bad: [bytes] = [
-        "\\x80",
-        "\\xc0\\x80",
-        "\\xe0\\x9f\\xbf",
-        "\\xed\\xa0\\x80",
-        "\\xf0\\x80\\x80\\x80",
-        "\\xf4\\x90\\x80\\x80",
-        "\\xf5\\x80\\x80\\x80",
-        "\\xe1\\x80",
-        "\\xc2A"
-    ];
-    for data in bad {
-        let e: ParseError = rejected(prefix + data + "\";}");
-        assert(e.code == "E0001" && e.at.column == 20 && e.message == "invalid UTF-8 in str, use a byte string");
-    }
-    let valid: Parsed = try read(prefix + "éλ中🐈\\x00\\xf4\\x8f\\xbf\\xbf\";}fn b()->bytes{return b\"\\xff\";}");
-    assert(len(valid.file.functions) == 2);
-}
-
-test malformed_input_reports_the_first_relevant_byte {
-    let failure_reason: ParseError = rejected("// λ\r\nfn f(){");
-    assert(failure_reason.at.line == 2 && failure_reason.at.column == 7 && failure_reason.message == "expected '->'");
-    let remaining: ParseError = rejected("fn f(x:A<B>=v)->void{}");
-    assert(remaining.at.column == 12 && remaining.message == "expected ','");
-    let missing: ParseError = rejected("fn f()->void{\n  p(\"λ\" true);\n}");
-    assert(missing.message == "expected ','" && missing.at.line == 2 && missing.at.column == 10);
-    let eof: ParseError = rejected("fn f()->void{\n// unfinished\n");
-    assert(eof.at.line == 3 && eof.at.column == 1 && eof.message == "expected '}'");
-    let lexical: ParseError = rejected("fn (\n@");
-    assert(lexical.at.line == 2 && lexical.message == "unexpected character");
-    assert(rejected("fn b\"x\"()->void{}").message == "expected identifier");
-    assert(rejected("fn f()->void{match x{}}").message == "expected at least one match arm");
-    assert(rejected("fn f()->void{match x{(_:E){}}}").code == "E0001");
-    assert(rejected("fn f()->void{a.b.c();}").message == "expected a module name");
-    assert(rejected("fn f<T,op:fn(T,T)->T>()->void{}").code == "E0901");
-}
-
-fn parsed_literal(source: bytes) -> Result<ast.Literal, ParseError> {
-    let value: ast.Literal = try expression(source).kind else {
-        panic("expected literal");
-    }
-    return value;
-}
-
-test literal_variants_keep_text_bytes_and_single_bytes_distinct -> Result<void, ParseError> {
-    if let value: str = try parsed_literal("\"λ\\x00\"") {
-        assert(value == "λ\x00");
-    } else {
-        panic("expected str");
-    }
-    if let value: [uint8] = try parsed_literal("b\"\\xff\\x00\"") {
-        assert(value == b"\xff\x00");
-    } else {
-        panic("expected bytes");
-    }
-    if let value: uint8 = try parsed_literal("'\\xff'") {
-        assert(value == 255);
-    } else {
-        panic("expected byte");
-    }
 }
 
 test comma_lists_preserve_labels_visibility_and_nested_delimiters -> Result<void, ParseError> {
@@ -275,17 +105,79 @@ test comma_lists_propagate_separator_and_element_errors {
     assert(rejected("fn f()->void{g(new S{x:1,y:[2,,]});}").message == "expected identifier");
 }
 
-test match_arm_forms_are_independent_of_order -> Result<void, ParseError> {
-    let unit: ast.File = try read("fn f()->T{match x{(1),2=>{},else=>{}} return match x{(a:A)=>a};}").file;
-    assert(len(unit.functions) == 1 && len(unit.functions[0].body) == 2);
-    assert(len(try read("fn f()->T{match x{(a:A)=>{},1=>{}}}").file.functions) == 1);
-    assert(len(try read("fn f()->T{match x{1=>{},(a:A)=>{}}}").file.functions) == 1);
+test comparisons_inside_calls_do_not_start_type_arguments -> Result<void, ParseError> {
+    let less: ast.Binary = pair(try expression("a < score(b > (c))"));
+    assert(less.op == "<");
+    if let call: ast.Call = less.right.kind {
+        assert(call.name == "score" && len(call.types) == 0 && len(call.arguments_list) == 1);
+        assert(pair(call.arguments_list[0].value).op == ">");
+    } else {
+        panic("expected a call");
+    }
+    let parsed: Parsed = try read("fn f()->bool{return x<score(b>(c))&&x<id<byte>(1);}");
+    assert(len(parsed.angles) == 2);
+    let failure_reason: ParseError = rejected("fn f()->byte{return id<byte(0..0)>(1);}");
+    assert(failure_reason.code != "");
 }
 
-test type_errors_use_the_enclosing_declaration {
-    assert(rejected("const n:bool=true;").code == "E0100");
-    assert(rejected("struct S{n:borrow T}").code == "E0704");
-    assert(rejected("fn f()->T{let n:borrow T=x;}").code == "E0704");
+test declarations_and_contracts -> Result<void, ParseError> {
+    let src: bytes = byteops.join(
+        separator: "\n",
+        parts: [
+            "module demo;import std.io;pub type Value<T>=T|Missing;struct Missing{}",
+            "resource F cleanup close {fd:int32}extern \"\\x43\" fn read_fd(n:int32)->void;",
+            "pub async fn use_it<T,op:fn(borrow [T])->Result<T,A|io.WriteError>>",
+            "(xs:borrow [T],i:uint64)->Result<item:T,A|io.WriteError> ",
+            "satisfies i<len(xs) satisfies item==xs[i] {return try await lib.get<T>(x:xs[i]);}"
+        ]
+    );
+    let unit: ast.File = try read(src).file;
+    assert(len(unit.imports) == 1 && len(unit.nominal) == 1);
+    assert(len(unit.records) == 2 && len(unit.functions) == 2);
+    assert(len(unit.records[1].fields) == 1);
+    assert(unit.imports[0].name == "std.io" && unit.nominal[0].public);
+    assert(len(unit.nominal[0].variants) == 2 && unit.records[1].linear);
+    assert(unit.records[1].cleanup_fn == "close" && unit.records[1].fields[0].hidden);
+    assert(unit.functions[0].external);
+    let f: ast.Function = unit.functions[1];
+    assert(f.name == "use_it" && f.public && f.asynchronous && !f.testing);
+    assert(len(f.generics) == 2 && len(f.params) == 2 && len(f.failures) == 2);
+    let error_type: ast.Named = f.failures[1].ty else {
+        panic("error type");
+    }
+    assert(error_type.name == "io.WriteError");
+    assert(len(f.pre) == 2 && len(f.post) == 0 && len(f.body) == 1);
+    if let proto: ast.Prototype = f.generics[1].callback {
+        assert(len(proto.params) == 1 && proto.params[0].name == "");
+        assert(len(proto.failures) == 2);
+        let callback_type: ast.Named = proto.failures[1].ty else {
+            panic("callback error type");
+        }
+        assert(callback_type.name == "io.WriteError");
+    } else {
+        panic("missing callback");
+    }
+}
+
+test decoded_strings_must_be_utf8_but_bytes_may_be_arbitrary -> Result<void, ParseError> {
+    let prefix: bytes = "fn f()->str{return \"";
+    let bad: [bytes] = [
+        "\\x80",
+        "\\xc0\\x80",
+        "\\xe0\\x9f\\xbf",
+        "\\xed\\xa0\\x80",
+        "\\xf0\\x80\\x80\\x80",
+        "\\xf4\\x90\\x80\\x80",
+        "\\xf5\\x80\\x80\\x80",
+        "\\xe1\\x80",
+        "\\xc2A"
+    ];
+    for data in bad {
+        let e: ParseError = rejected(prefix + data + "\";}");
+        assert(e.code == "E0001" && e.at.column == 20 && e.message == "invalid UTF-8 in str, use a byte string");
+    }
+    let valid: Parsed = try read(prefix + "éλ中🐈\\x00\\xf4\\x8f\\xbf\\xbf\";}fn b()->bytes{return b\"\\xff\";}");
+    assert(len(valid.file.functions) == 2);
 }
 
 test documentation_ownership -> Result<void, ParseError> {
@@ -302,4 +194,112 @@ test documentation_ownership -> Result<void, ParseError> {
     assert(r.fields[0].documentation[0] == "X" && len(r.fields[1].documentation) == 0);
     assert(len(file.functions[0].documentation) == 0);
     assert(len(file.functions[1].documentation) == 1 && file.functions[1].documentation[0] == "G");
+}
+
+test literal_variants_keep_text_bytes_and_single_bytes_distinct -> Result<void, ParseError> {
+    if let value: str = try parsed_literal("\"λ\\x00\"") {
+        assert(value == "λ\x00");
+    } else {
+        panic("expected str");
+    }
+    if let value: [uint8] = try parsed_literal("b\"\\xff\\x00\"") {
+        assert(value == b"\xff\x00");
+    } else {
+        panic("expected bytes");
+    }
+    if let value: uint8 = try parsed_literal("'\\xff'") {
+        assert(value == 255);
+    } else {
+        panic("expected byte");
+    }
+}
+
+test malformed_input_reports_the_first_relevant_byte {
+    let failure_reason: ParseError = rejected("// λ\r\nfn f(){");
+    assert(failure_reason.at.line == 2 && failure_reason.at.column == 7 && failure_reason.message == "expected '->'");
+    let remaining: ParseError = rejected("fn f(x:A<B>=v)->void{}");
+    assert(remaining.at.column == 12 && remaining.message == "expected ','");
+    let missing: ParseError = rejected("fn f()->void{\n  p(\"λ\" true);\n}");
+    assert(missing.message == "expected ','" && missing.at.line == 2 && missing.at.column == 10);
+    let eof: ParseError = rejected("fn f()->void{\n// unfinished\n");
+    assert(eof.at.line == 3 && eof.at.column == 1 && eof.message == "expected '}'");
+    let lexical: ParseError = rejected("fn (\n@");
+    assert(lexical.at.line == 2 && lexical.message == "unexpected character");
+    assert(rejected("fn b\"x\"()->void{}").message == "expected identifier");
+    assert(rejected("fn f()->void{match x{}}").message == "expected at least one match arm");
+    assert(rejected("fn f()->void{match x{(_:E){}}}").code == "E0001");
+    assert(rejected("fn f()->void{a.b.c();}").message == "expected a module name");
+    assert(rejected("fn f<T,op:fn(T,T)->T>()->void{}").code == "E0901");
+}
+
+test match_arm_forms_are_independent_of_order -> Result<void, ParseError> {
+    let unit: ast.File = try read("fn f()->T{match x{(1),2=>{},else=>{}} return match x{(a:A)=>a};}").file;
+    assert(len(unit.functions) == 1 && len(unit.functions[0].body) == 2);
+    assert(len(try read("fn f()->T{match x{(a:A)=>{},1=>{}}}").file.functions) == 1);
+    assert(len(try read("fn f()->T{match x{1=>{},(a:A)=>{}}}").file.functions) == 1);
+}
+
+test precedence_and_left_associativity -> Result<void, ParseError> {
+    let tree: ast.Expr = try expression("a-b-c*d");
+    let root: ast.Binary = pair(tree);
+    assert(root.op == "-" && tree.at.column == 4 + len("fn f()->T{return "));
+    assert(pair(root.left).op == "-" && root.left.at.column == 2 + len("fn f()->T{return "));
+    assert(pair(root.right).op == "*" && root.right.at.column == 6 + len("fn f()->T{return "));
+    let ops: [bytes] = ["||", "&&", "==", "<", "|", "^", "&", ">>", "+", "%"];
+    for i in 1..len(ops) {
+        let low: bytes = ops[i - 1];
+        let high: bytes = ops[i];
+        let first: ast.Binary = pair(try expression(b"a " + low + " b " + high + " c"));
+        let second: ast.Binary = pair(try expression(b"a " + high + " b " + low + " c"));
+        assert(first.op == low && pair(first.right).op == high);
+        assert(second.op == low && pair(second.left).op == high);
+    }
+    let grouped: ast.Binary = pair(try expression("(a + b) * -c"));
+    assert(grouped.op == "*" && pair(grouped.left).op == "+");
+}
+
+test signed_magnitudes_preserve_integer_extremes -> Result<void, ParseError> {
+    let src: bytes = byteops.join(
+        separator: "\n",
+        parts: [
+            "const LOW:int64=-9223372036854775808;const HIGH:uint64=18446744073709551615;",
+            "const ZERO:uint64=-0;type I=x:int64 satisfies x>=-9223372036854775808;"
+        ]
+    );
+    let unit: ast.File = try read(src).file;
+    assert(len(unit.constants) == 3);
+    let low: ast.Integer = unit.constants[0].value;
+    let high: ast.Integer = unit.constants[1].value;
+    assert(low.negative && low.magnitude == "9223372036854775808");
+    assert(!high.negative && high.magnitude == "18446744073709551615");
+    assert(!unit.constants[2].value.negative);
+    assert(rejected("const N:int64=-9223372036854775809;").message == "constant out of range");
+    assert(rejected("const N:uint64=-1;").code == "E0101");
+    assert(rejected("type N=int8(-1..=2);").code != "");
+    assert(len(try read("type N=n:uint64 satisfies n<=18446744073709551615;").file.nominal) == 1);
+}
+
+test type_closers_and_operators_have_distinct_spans -> Result<void, ParseError> {
+    let code: bytes = "// λ\r\nfn f()->bool{let x:A<B<C>>=id<A<B<C>>>(a);let y:A<B>=x;return y>>1>=0&&a<b;}";
+    let parsed: Parsed = try read(code);
+    assert(len(parsed.spelling) > 0);
+    let comment: Span = parsed.spelling[0];
+    assert(comment.start.offset <= comment.end && comment.end <= len(code));
+    assert(code[comment.start.offset..comment.end] == "// λ\r");
+    let expected: bytes = "<<>><<<>>><>";
+    assert(len(parsed.angles) == len(expected));
+    for i, pos in parsed.angles {
+        assert(pos.offset < len(code) && code[pos.offset] == expected[i] && pos.line == 2);
+        if i > 0 {
+            assert(parsed.angles[i - 1].offset < pos.offset);
+        }
+    }
+    let shift: ast.Binary = pair(try expression("x>>1>=0"));
+    assert(shift.op == ">=" && pair(shift.left).op == ">>");
+}
+
+test type_errors_use_the_enclosing_declaration {
+    assert(rejected("const n:bool=true;").code == "E0100");
+    assert(rejected("struct S{n:borrow T}").code == "E0704");
+    assert(rejected("fn f()->T{let n:borrow T=x;}").code == "E0704");
 }

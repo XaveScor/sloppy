@@ -1,41 +1,17 @@
 module git;
-import std.process;
-import std.sqlite;
-import vault;
-import std.byteops;
-import std.set;
-import store;
+import checkout;
 import objects;
 import snapshots;
-import checkout;
+import std.byteops;
+import std.process;
+import std.set;
+import std.sqlite;
+import store;
+import vault;
 import wire;
-
-fn run(repo: bytes, argv: [bytes], input: bytes, env: [bytes]) -> Result<bytes, vault.Error> {
-    var arguments: [bytes] = ["-C", repo];
-    for arg in argv {
-        push(arguments, arg);
-    }
-    let out = try process.execute(program: "git", .arguments, .input, environment: env) match {
-        (e: process.ProcessError) => {
-            return err(store.error(bytes(e.message)));
-        },
-    };
-    if out.status.code != 0 {
-        return err(store.error(b"git failed: " + out.stderr));
-    }
-    if len(out.stdout) > 0 && out.stdout[len(out.stdout) - 1] == '\n' {
-        return out.stdout[..len(out.stdout) - 1];
-    }
-    return out.stdout;
-}
 
 pub fn command(repo: bytes, argv: [bytes]) -> Result<bytes, vault.Error> {
     return try run(.repo, .argv, input: "", env: []);
-}
-
-fn remember(db: borrow sqlite.Database, key: bytes, rev: bytes) -> Result<void, sqlite.Error> {
-    try objects.update(borrow .db, key: b"g" + key, value: rev);
-    try objects.update(borrow .db, key: b"h" + rev, value: key);
 }
 
 // ls-tree -z preserves tabs and newlines in paths. Batch output is length
@@ -104,6 +80,36 @@ fn files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<[checkout.
     return out;
 }
 
+pub fn publish(db: borrow sqlite.Database, repo: bytes, rev: bytes, branch: bytes) -> Result<bytes, objects.Failure> {
+    let ref: bytes = b"refs/heads/" + branch;
+    if len(try command(.repo, argv: ["check-ref-format", ref])) > 0 {
+        return err(store.error("bad ref"));
+    }
+    let worktrees = try command(.repo, argv: ["worktree", "list", "--porcelain"]);
+    for line in store.split(data: worktrees, sep: '\n') {
+        if line == b"branch " + ref {
+            return err(store.error("branch checked out"));
+        }
+    }
+    var previous: bytes = "";
+    let refs = try command(.repo, argv: ["for-each-ref", "--format=%(refname) %(objectname)", ref]);
+    for line in store.split(data: refs, sep: '\n') {
+        let parts: [bytes] = store.split(data: line, sep: ' ');
+        if len(parts) == 2 && parts[0] == ref {
+            previous = parts[1];
+        }
+    }
+    var written: wire.Table = wire.empty();
+    let key = try write(borrow .db, .repo, .rev, borrow .written);
+    if len(previous) > 0 && len(try command(.repo, argv: ["merge-base", "--is-ancestor", previous, key])) > 0 {
+        return err(store.error("not a fast-forward"));
+    }
+    if len(try command(.repo, argv: ["update-ref", ref, key, previous])) > 0 {
+        return err(store.error("cannot update ref"));
+    }
+    return key;
+}
+
 pub fn read(
     db: borrow sqlite.Database,
     repo: bytes,
@@ -167,6 +173,30 @@ pub fn read(
         return err(store.error("divergent history"));
     }
     return rev;
+}
+
+fn remember(db: borrow sqlite.Database, key: bytes, rev: bytes) -> Result<void, sqlite.Error> {
+    try objects.update(borrow .db, key: b"g" + key, value: rev);
+    try objects.update(borrow .db, key: b"h" + rev, value: key);
+}
+
+fn run(repo: bytes, argv: [bytes], input: bytes, env: [bytes]) -> Result<bytes, vault.Error> {
+    var arguments: [bytes] = ["-C", repo];
+    for arg in argv {
+        push(arguments, arg);
+    }
+    let out = try process.execute(program: "git", .arguments, .input, environment: env) match {
+        (e: process.ProcessError) => {
+            return err(store.error(bytes(e.message)));
+        },
+    };
+    if out.status.code != 0 {
+        return err(store.error(b"git failed: " + out.stderr));
+    }
+    if len(out.stdout) > 0 && out.stdout[len(out.stdout) - 1] == '\n' {
+        return out.stdout[..len(out.stdout) - 1];
+    }
+    return out.stdout;
 }
 
 fn tree(repo: bytes, entries: [checkout.File], written: borrow wire.Table) -> Result<bytes, vault.Error> {
@@ -252,35 +282,5 @@ fn write(
     }
     let key = try run(.repo, .argv, input: wire.get(t: c, k: "message"), .env);
     try remember(borrow .db, .key, .rev);
-    return key;
-}
-
-pub fn publish(db: borrow sqlite.Database, repo: bytes, rev: bytes, branch: bytes) -> Result<bytes, objects.Failure> {
-    let ref: bytes = b"refs/heads/" + branch;
-    if len(try command(.repo, argv: ["check-ref-format", ref])) > 0 {
-        return err(store.error("bad ref"));
-    }
-    let worktrees = try command(.repo, argv: ["worktree", "list", "--porcelain"]);
-    for line in store.split(data: worktrees, sep: '\n') {
-        if line == b"branch " + ref {
-            return err(store.error("branch checked out"));
-        }
-    }
-    var previous: bytes = "";
-    let refs = try command(.repo, argv: ["for-each-ref", "--format=%(refname) %(objectname)", ref]);
-    for line in store.split(data: refs, sep: '\n') {
-        let parts: [bytes] = store.split(data: line, sep: ' ');
-        if len(parts) == 2 && parts[0] == ref {
-            previous = parts[1];
-        }
-    }
-    var written: wire.Table = wire.empty();
-    let key = try write(borrow .db, .repo, .rev, borrow .written);
-    if len(previous) > 0 && len(try command(.repo, argv: ["merge-base", "--is-ancestor", previous, key])) > 0 {
-        return err(store.error("not a fast-forward"));
-    }
-    if len(try command(.repo, argv: ["update-ref", ref, key, previous])) > 0 {
-        return err(store.error("cannot update ref"));
-    }
     return key;
 }

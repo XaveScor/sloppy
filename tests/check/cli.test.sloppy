@@ -1,3 +1,270 @@
+test adjacent_tests_check_ranges_and_errors_across_modules {
+    check.put(
+        name: "levels.sloppy",
+        src: check.source(
+            [
+                "module levels; import std.io;",
+                "pub fn next(n:uint8) -> answer:uint8 satisfies n>=1 && n<=9 satisfies answer>=2 && answer<=10  { return n + 1; }",
+                "pub fn write(s: str) -> Result<void, io.WriteError> { try io.print(bytes(s)); }"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import levels; import std.io;",
+                "type Count=n:uint8 satisfies n>=1 && n<=10;struct Label { name: str, count: Count }",
+                "fn render(item: Label) -> str { return item.name + \" \" + text(item.count); }",
+                "fn show(n:uint8) -> Result<void, io.WriteError> satisfies n>=1 && n<=9  {",
+                "    try levels.write(render(new Label { name: \"level\", count: levels.next(n) }));",
+                "}"
+            ]
+        )
+    );
+    invalid_test(
+        src: "test badName {}",
+        code: "E0107",
+        message: "invalid identifier 'badName', expected snake_case",
+        chain: "[]"
+    );
+    invalid_test(
+        src: "test main {}",
+        code: "E0105",
+        message: "reserved identifier 'main'",
+        chain: "[]"
+    );
+    invalid_test(
+        src: "test conflict {let show:bool=true;assert(show);}",
+        code: "E0106",
+        message: "binding shadows declaration 'show'",
+        chain: "[]"
+    );
+    invalid_test(
+        src: "test collision { let levels:uint8=0; assert(levels==0); }",
+        code: "E0601",
+        message: "binding shadows an import or constant 'levels'",
+        chain: "[]"
+    );
+    invalid_test(
+        src: "import std.set; import std.map; test unused {}",
+        code: "E0601",
+        message: "unused import 'map'",
+        chain: "[]"
+    );
+    invalid_test(
+        src: "test missing { show(9); }",
+        code: "E0201",
+        message: "call to 'show' requires try for std.io.WriteError",
+        chain: "[\"missing\",\"show\"]"
+    );
+    invalid_test(
+        src: "test extra -> Result<void,io.WriteError | io.ReadError>{ try show(1); }",
+        code: "E0202",
+        message: "unused error 'std.io.ReadError' in 'extra'",
+        chain: "[]"
+    );
+    invalid_test(
+        src: "test outside { show(10); }",
+        code: "E0501",
+        message: "cannot prove precondition of 'show' (app.sloppy:4:64)",
+        chain: "[]"
+    );
+    check.put(
+        name: "app.test.sloppy",
+        src: check.source(
+            [
+                "test labels -> Result<void,io.WriteError>{",
+                "    let item: Label = new Label { name: \"level\", count: levels.next(9) };",
+                "    assert(render(item) == \"level 10\");",
+                "    try show(1);",
+                "}"
+            ]
+        )
+    );
+    includes(data: success(["test", "app.test.sloppy"]), parts: ["1 passed"]);
+}
+
+test checked_in_sources_are_formatted -> Result<void, fs.FileError> {
+    let directories: [bytes] = ["examples", "compiler", "libs/ebnf-generator", "std", "tests/check"];
+    for dir in directories {
+        for name in try fs.list_dir(dir) {
+            if len(name) >= 7 && name[len(name) - 7..] == ".sloppy" {
+                let file: bytes = dir + "/" + name;
+                let out: check.Output = check.run(program: check.compiler(), argv: ["fmt", "--check", file]);
+                if out.code != 0 {
+                    panic(file + "\n" + out.stderr);
+                }
+            }
+        }
+    }
+}
+
+test error_identity_and_visibility_across_modules {
+    let modules: [bytes] = ["left", "right"];
+    for name in modules {
+        check.put(
+            name: name + ".sloppy",
+            src: check.source(
+                [
+                    "module " + name + ";",
+                    "pub struct Fault { origin:bytes, private secret:int32 }",
+                    "pub fn fail()->Result<void,Fault> {",
+                    "    return err(new Fault{origin:\"" + name + "\",secret:7});",
+                    "}"
+                ]
+            )
+        );
+    }
+    check.rejects(
+        src: "import left; import right; fn f()->Result<void,left.Fault>{try right.fail();}",
+        message: "unhandled error 'right.Fault'"
+    );
+    check.rejects(
+        src: "import left; fn f()->int32{try left.fail() match {(e:left.Fault)=>return e.secret};return 0;}",
+        message: "private field"
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import left; import right;",
+                "fn choose(b:bool)->Result<void,left.Fault | right.Fault>{",
+                "    if b{try left.fail();}else{try right.fail();}",
+                "}",
+                "fn main()->uint8{",
+                "try choose(false) match {",
+                "(e:left.Fault)=>panic(e.origin),",
+                "(e:right.Fault)=>{assert(e.origin==\"right\");return 0;}};return 1;",
+                "}"
+            ]
+        )
+    );
+    includes(data: formatted("app.sloppy"), parts: [
+        "Result<void, left.Fault | right.Fault>",
+        "try choose(false) match {",
+        "(e: left.Fault) =>",
+        "try right.fail();"
+    ]);
+    includes(
+        data: success(["inspect", "app.sloppy"]),
+        parts: ["\"return\":\"Result<void, left.Fault | right.Fault>\""]
+    );
+    assert(success(["run", "app.sloppy"]) == "");
+}
+
+test formatting_is_stable_and_rejects_broken_source -> Result<void, fs.FileError> {
+    let unformatted: bytes = check.source(
+        [
+            "// adjacent comment",
+            "struct R{a:int64} struct Failure{e:str}",
+            "fn f(success:bool)->Result<R,Failure>{if success{return new R{a:-(1),};} // preserves // comment",
+            "return err(new Failure{e:\"x//\\\"y\"});}"
+        ]
+    );
+    let file: bytes = check.path("app.sloppy");
+    check.put(name: "app.sloppy", src: unformatted);
+    let verify: check.Output = check.run(program: check.compiler(), argv: ["fmt", "--check", file]);
+    assert(verify.code == 2 && contains(data: verify.stderr, part: "needs formatting"));
+    let before: bytes = try fs.read(file);
+    assert(before == unformatted);
+    includes(data: formatted("app.sloppy"), parts: ["// preserves // comment", "e: \"x//\\\"y\""]);
+    assert(success(["check", "app.sloppy"]) == "");
+    check.put(name: "app.sloppy", src: "fn broken (");
+    let broken: check.Output = check.run(program: check.compiler(), argv: ["fmt", file]);
+    assert(broken.code == 2 && contains(data: broken.stderr, part: "E0001"));
+    let after: bytes = try fs.read(file);
+    assert(after == "fn broken (");
+}
+
+test lexer_reports_byte_columns_and_distinguishes_overflow {
+    check.put(name: "app.sloppy", src: "// heading\r\n\"λ\" b\"\\xG0\"");
+    includes(
+        data: invoke(argv: ["check", "app.sloppy", "--json"], code: 2, custom_std: false),
+        parts: ["\"code\":\"E0001\"", "expected two hex digits", "\"line\":2,\"column\":6"]
+    );
+    check.put(name: "app.sloppy", src: "\n  340282366920938463463374607431768211457");
+    includes(
+        data: invoke(argv: ["check", "app.sloppy", "--json"], code: 2, custom_std: false),
+        parts: ["\"code\":\"E0101\"", "integer out of range", "\"line\":2,\"column\":3"]
+    );
+}
+
+test linear_interfaces_across_modules_and_adjacent_tests {
+    check.put(name: "input", src: "abcdefgh");
+    check.put(
+        name: "files.sloppy",
+        src: check.source(
+            [
+                "module files; import std.fs;",
+                "pub fn pass(f:fs.File)->fs.File{return move f;}",
+                "pub fn chunk(f:borrow fs.File,n:uint64)->Result<fs.ReadChunk,fs.FileError> {return try fs.read_chunk(file: borrow f, limit: n);}",
+                "pub fn remaining(f:fs.File)->Result<bytes,fs.FileError> {",
+                "    let data:bytes=try fs.read_all(borrow f);",
+                "    fs.close(move f);",
+                "    return data;",
+                "}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import files; import std.fs;",
+                "fn open(path:bytes)->Result<fs.File,fs.FileError> {",
+                "    let r:fs.File=try fs.open_read(path);",
+                "    return files.pass(move r);",
+                "}",
+                "fn next(f:borrow fs.File)->Result<fs.ReadChunk,fs.FileError> {",
+                "    return try files.chunk(n:2,f:borrow f);",
+                "}",
+                "fn finish(h:fs.File)->Result<bytes,fs.FileError> {",
+                "    let a:fs.ReadChunk=try next(borrow h);",
+                "    assert(a.data==\"ab\");",
+                "    let b:fs.ReadChunk=try next(borrow h);",
+                "    assert(b.data==\"cd\");",
+                "    return try files.remaining(files.pass(move h));",
+                "}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.test.sloppy",
+        src: check.source(
+            [
+                "test success -> Result<void,fs.FileError>{",
+                "    let file=try open(\"input\");assert(try finish(move file)==\"efgh\");",
+                "}",
+                "test failure{",
+                "    let file=try open(\"absent\") match {(e:fs.FileError)=>{assert(e.missing && len(e.message)>0);return;}};",
+                "    panic(try finish(move file) match {(e:fs.FileError)=>panic(e.message)});",
+                "}"
+            ]
+        )
+    );
+    assert(len(formatted("files.sloppy")) > 0);
+    assert(len(formatted("app.test.sloppy")) > 0);
+    includes(data: formatted("app.sloppy"), parts: ["f: borrow fs.File", "f: borrow f", "move h", "move r"]);
+    includes(
+        data: success(["inspect", "app.sloppy"]),
+        parts: [
+            "\"type\":\"std.fs.File\",\"linear\":true,\"mode\":\"borrow\"",
+            "\"type\":\"std.fs.File\",\"linear\":true,\"mode\":\"move\"",
+            "\"return\":\"Result<std.fs.ReadChunk, std.fs.FileError>\""
+        ]
+    );
+    includes(data: success(["test", "app.sloppy"]), parts: ["2 passed"]);
+    check.put(
+        name: "app.test.sloppy",
+        src: "test leak -> Result<void,fs.FileError>{let h:fs.File=try open(\"input\");}"
+    );
+    includes(
+        data: invoke(argv: ["check", "app.test.sloppy", "--json"], code: 2, custom_std: false),
+        parts: ["E0702", "app.test.sloppy"]
+    );
+}
+
 test machine_diagnostics_and_interface {
     check.put(
         name: "app.sloppy",
@@ -107,134 +374,6 @@ test modules_visibility_cycles_and_named_evaluation_order {
     check.rejects(src: "module app; import lib;", message: "expected module");
 }
 
-test adjacent_tests_check_ranges_and_errors_across_modules {
-    check.put(
-        name: "levels.sloppy",
-        src: check.source(
-            [
-                "module levels; import std.io;",
-                "pub fn next(n:uint8) -> answer:uint8 satisfies n>=1 && n<=9 satisfies answer>=2 && answer<=10  { return n + 1; }",
-                "pub fn write(s: str) -> Result<void, io.WriteError> { try io.print(bytes(s)); }"
-            ]
-        )
-    );
-    check.put(
-        name: "app.sloppy",
-        src: check.source(
-            [
-                "import levels; import std.io;",
-                "type Count=n:uint8 satisfies n>=1 && n<=10;struct Label { name: str, count: Count }",
-                "fn render(item: Label) -> str { return item.name + \" \" + text(item.count); }",
-                "fn show(n:uint8) -> Result<void, io.WriteError> satisfies n>=1 && n<=9  {",
-                "    try levels.write(render(new Label { name: \"level\", count: levels.next(n) }));",
-                "}"
-            ]
-        )
-    );
-    invalid_test(
-        src: "test badName {}",
-        code: "E0107",
-        message: "invalid identifier 'badName', expected snake_case",
-        chain: "[]"
-    );
-    invalid_test(
-        src: "test main {}",
-        code: "E0105",
-        message: "reserved identifier 'main'",
-        chain: "[]"
-    );
-    invalid_test(
-        src: "test conflict {let show:bool=true;assert(show);}",
-        code: "E0106",
-        message: "binding shadows declaration 'show'",
-        chain: "[]"
-    );
-    invalid_test(
-        src: "test collision { let levels:uint8=0; assert(levels==0); }",
-        code: "E0601",
-        message: "binding shadows an import or constant 'levels'",
-        chain: "[]"
-    );
-    invalid_test(
-        src: "import std.set; import std.map; test unused {}",
-        code: "E0601",
-        message: "unused import 'map'",
-        chain: "[]"
-    );
-    invalid_test(
-        src: "test missing { show(9); }",
-        code: "E0201",
-        message: "call to 'show' requires try for std.io.WriteError",
-        chain: "[\"missing\",\"show\"]"
-    );
-    invalid_test(
-        src: "test extra -> Result<void,io.WriteError | io.ReadError>{ try show(1); }",
-        code: "E0202",
-        message: "unused error 'std.io.ReadError' in 'extra'",
-        chain: "[]"
-    );
-    invalid_test(
-        src: "test outside { show(10); }",
-        code: "E0501",
-        message: "cannot prove precondition of 'show' (app.sloppy:4:64)",
-        chain: "[]"
-    );
-    check.put(
-        name: "app.test.sloppy",
-        src: check.source(
-            [
-                "test labels -> Result<void,io.WriteError>{",
-                "    let item: Label = new Label { name: \"level\", count: levels.next(9) };",
-                "    assert(render(item) == \"level 10\");",
-                "    try show(1);",
-                "}"
-            ]
-        )
-    );
-    includes(data: success(["test", "app.test.sloppy"]), parts: ["1 passed"]);
-}
-
-test ownership_diagnostics_include_original_locations {
-    check.put(
-        name: "app.sloppy",
-        src: check.source(
-            [
-                "import std.fs;fn bad(f:fs.File)->void{",
-                "    fs.close(move f);",
-                "    fs.close(move f);",
-                "}",
-                "fn leak(f:fs.File)->void {}",
-                "fn reader(f:borrow fs.File)->Result<bytes,fs.FileError> {return try fs.read_all(borrow f);}",
-                "fn top(f:borrow fs.File)->bytes{return reader(borrow f);}"
-            ]
-        )
-    );
-    includes(
-        data: invoke(argv: ["check", "--json", "app.sloppy"], code: 2, custom_std: false),
-        parts: [
-            "\"code\":\"E0701\"",
-            "\"code\":\"E0702\"",
-            "\"function\":\"bad\"",
-            "\"location\":{\"file\":\"app.sloppy\",\"line\":3,\"column\":14}",
-            "\"label\":\"binding\",\"location\":{\"file\":\"app.sloppy\",\"line\":1",
-            "\"label\":\"move\",\"location\":{\"file\":\"app.sloppy\",\"line\":2",
-            "\"chain\":[\"top\",\"reader\"]"
-        ]
-    );
-    for i in 1..8 {
-        assert(len(success(["explain", "E070" + bytes(text(i))])) > 0);
-    }
-    check.rejects(
-        src: "import std.fs; fn f(x:fs.File)->void{fs.close(move x);fs.close(move x);}",
-        message: "move at " + check.path("app.sloppy") + ":"
-    );
-    let names: [bytes] = ["open_read", "read_chunk", "read_all", "close"];
-    check.accepts("struct FileError{} struct ReadChunk{}");
-    for name in names {
-        check.accepts("fn " + name + "()->void{}");
-    }
-}
-
 test nested_modules_constants_and_opaque_records {
     assert(
         check.run(program: "mkdir", argv: ["-p", check.path("pkg/core")]).code == 0
@@ -321,156 +460,45 @@ test nested_modules_constants_and_opaque_records {
     check.rejects(src: "import pkg.core.tickets; import other.tickets;", message: "duplicate import");
 }
 
-test linear_interfaces_across_modules_and_adjacent_tests {
-    check.put(name: "input", src: "abcdefgh");
-    check.put(
-        name: "files.sloppy",
-        src: check.source(
-            [
-                "module files; import std.fs;",
-                "pub fn pass(f:fs.File)->fs.File{return move f;}",
-                "pub fn chunk(f:borrow fs.File,n:uint64)->Result<fs.ReadChunk,fs.FileError> {return try fs.read_chunk(file: borrow f, limit: n);}",
-                "pub fn remaining(f:fs.File)->Result<bytes,fs.FileError> {",
-                "    let data:bytes=try fs.read_all(borrow f);",
-                "    fs.close(move f);",
-                "    return data;",
-                "}"
-            ]
-        )
-    );
+test ownership_diagnostics_include_original_locations {
     check.put(
         name: "app.sloppy",
         src: check.source(
             [
-                "import files; import std.fs;",
-                "fn open(path:bytes)->Result<fs.File,fs.FileError> {",
-                "    let r:fs.File=try fs.open_read(path);",
-                "    return files.pass(move r);",
+                "import std.fs;fn bad(f:fs.File)->void{",
+                "    fs.close(move f);",
+                "    fs.close(move f);",
                 "}",
-                "fn next(f:borrow fs.File)->Result<fs.ReadChunk,fs.FileError> {",
-                "    return try files.chunk(n:2,f:borrow f);",
-                "}",
-                "fn finish(h:fs.File)->Result<bytes,fs.FileError> {",
-                "    let a:fs.ReadChunk=try next(borrow h);",
-                "    assert(a.data==\"ab\");",
-                "    let b:fs.ReadChunk=try next(borrow h);",
-                "    assert(b.data==\"cd\");",
-                "    return try files.remaining(files.pass(move h));",
-                "}"
+                "fn leak(f:fs.File)->void {}",
+                "fn reader(f:borrow fs.File)->Result<bytes,fs.FileError> {return try fs.read_all(borrow f);}",
+                "fn top(f:borrow fs.File)->bytes{return reader(borrow f);}"
             ]
         )
     );
-    check.put(
-        name: "app.test.sloppy",
-        src: check.source(
-            [
-                "test success -> Result<void,fs.FileError>{",
-                "    let file=try open(\"input\");assert(try finish(move file)==\"efgh\");",
-                "}",
-                "test failure{",
-                "    let file=try open(\"absent\") match {(e:fs.FileError)=>{assert(e.missing && len(e.message)>0);return;}};",
-                "    panic(try finish(move file) match {(e:fs.FileError)=>panic(e.message)});",
-                "}"
-            ]
-        )
-    );
-    assert(len(formatted("files.sloppy")) > 0);
-    assert(len(formatted("app.test.sloppy")) > 0);
-    includes(data: formatted("app.sloppy"), parts: ["f: borrow fs.File", "f: borrow f", "move h", "move r"]);
     includes(
-        data: success(["inspect", "app.sloppy"]),
+        data: invoke(argv: ["check", "--json", "app.sloppy"], code: 2, custom_std: false),
         parts: [
-            "\"type\":\"std.fs.File\",\"linear\":true,\"mode\":\"borrow\"",
-            "\"type\":\"std.fs.File\",\"linear\":true,\"mode\":\"move\"",
-            "\"return\":\"Result<std.fs.ReadChunk, std.fs.FileError>\""
+            "\"code\":\"E0701\"",
+            "\"code\":\"E0702\"",
+            "\"function\":\"bad\"",
+            "\"location\":{\"file\":\"app.sloppy\",\"line\":3,\"column\":14}",
+            "\"label\":\"binding\",\"location\":{\"file\":\"app.sloppy\",\"line\":1",
+            "\"label\":\"move\",\"location\":{\"file\":\"app.sloppy\",\"line\":2",
+            "\"chain\":[\"top\",\"reader\"]"
         ]
     );
-    includes(data: success(["test", "app.sloppy"]), parts: ["2 passed"]);
-    check.put(
-        name: "app.test.sloppy",
-        src: "test leak -> Result<void,fs.FileError>{let h:fs.File=try open(\"input\");}"
-    );
-    includes(
-        data: invoke(argv: ["check", "app.test.sloppy", "--json"], code: 2, custom_std: false),
-        parts: ["E0702", "app.test.sloppy"]
-    );
-}
-
-test formatting_is_stable_and_rejects_broken_source -> Result<void, fs.FileError> {
-    let unformatted: bytes = check.source(
-        [
-            "// adjacent comment",
-            "struct R{a:int64} struct Failure{e:str}",
-            "fn f(success:bool)->Result<R,Failure>{if success{return new R{a:-(1),};} // preserves // comment",
-            "return err(new Failure{e:\"x//\\\"y\"});}"
-        ]
-    );
-    let file: bytes = check.path("app.sloppy");
-    check.put(name: "app.sloppy", src: unformatted);
-    let verify: check.Output = check.run(program: check.compiler(), argv: ["fmt", "--check", file]);
-    assert(verify.code == 2 && contains(data: verify.stderr, part: "needs formatting"));
-    let before: bytes = try fs.read(file);
-    assert(before == unformatted);
-    includes(data: formatted("app.sloppy"), parts: ["// preserves // comment", "e: \"x//\\\"y\""]);
-    assert(success(["check", "app.sloppy"]) == "");
-    check.put(name: "app.sloppy", src: "fn broken (");
-    let broken: check.Output = check.run(program: check.compiler(), argv: ["fmt", file]);
-    assert(broken.code == 2 && contains(data: broken.stderr, part: "E0001"));
-    let after: bytes = try fs.read(file);
-    assert(after == "fn broken (");
-}
-
-test error_identity_and_visibility_across_modules {
-    let modules: [bytes] = ["left", "right"];
-    for name in modules {
-        check.put(
-            name: name + ".sloppy",
-            src: check.source(
-                [
-                    "module " + name + ";",
-                    "pub struct Fault { origin:bytes, private secret:int32 }",
-                    "pub fn fail()->Result<void,Fault> {",
-                    "    return err(new Fault{origin:\"" + name + "\",secret:7});",
-                    "}"
-                ]
-            )
-        );
+    for i in 1..8 {
+        assert(len(success(["explain", "E070" + bytes(text(i))])) > 0);
     }
     check.rejects(
-        src: "import left; import right; fn f()->Result<void,left.Fault>{try right.fail();}",
-        message: "unhandled error 'right.Fault'"
+        src: "import std.fs; fn f(x:fs.File)->void{fs.close(move x);fs.close(move x);}",
+        message: "move at " + check.path("app.sloppy") + ":"
     );
-    check.rejects(
-        src: "import left; fn f()->int32{try left.fail() match {(e:left.Fault)=>return e.secret};return 0;}",
-        message: "private field"
-    );
-    check.put(
-        name: "app.sloppy",
-        src: check.source(
-            [
-                "import left; import right;",
-                "fn choose(b:bool)->Result<void,left.Fault | right.Fault>{",
-                "    if b{try left.fail();}else{try right.fail();}",
-                "}",
-                "fn main()->uint8{",
-                "try choose(false) match {",
-                "(e:left.Fault)=>panic(e.origin),",
-                "(e:right.Fault)=>{assert(e.origin==\"right\");return 0;}};return 1;",
-                "}"
-            ]
-        )
-    );
-    includes(data: formatted("app.sloppy"), parts: [
-        "Result<void, left.Fault | right.Fault>",
-        "try choose(false) match {",
-        "(e: left.Fault) =>",
-        "try right.fail();"
-    ]);
-    includes(
-        data: success(["inspect", "app.sloppy"]),
-        parts: ["\"return\":\"Result<void, left.Fault | right.Fault>\""]
-    );
-    assert(success(["run", "app.sloppy"]) == "");
+    let names: [bytes] = ["open_read", "read_chunk", "read_all", "close"];
+    check.accepts("struct FileError{} struct ReadChunk{}");
+    for name in names {
+        check.accepts("fn " + name + "()->void{}");
+    }
 }
 
 test unexpected_error_fails_the_test {
@@ -491,32 +519,4 @@ test unexpected_error_fails_the_test {
         data: failed.stdout,
         parts: ["uncaught Unexpected", "fails_after_wait", "2 failed"]
     );
-}
-
-test lexer_reports_byte_columns_and_distinguishes_overflow {
-    check.put(name: "app.sloppy", src: "// heading\r\n\"λ\" b\"\\xG0\"");
-    includes(
-        data: invoke(argv: ["check", "app.sloppy", "--json"], code: 2, custom_std: false),
-        parts: ["\"code\":\"E0001\"", "expected two hex digits", "\"line\":2,\"column\":6"]
-    );
-    check.put(name: "app.sloppy", src: "\n  340282366920938463463374607431768211457");
-    includes(
-        data: invoke(argv: ["check", "app.sloppy", "--json"], code: 2, custom_std: false),
-        parts: ["\"code\":\"E0101\"", "integer out of range", "\"line\":2,\"column\":3"]
-    );
-}
-
-test checked_in_sources_are_formatted -> Result<void, fs.FileError> {
-    let directories: [bytes] = ["examples", "compiler", "libs/ebnf-generator", "std", "tests/check"];
-    for dir in directories {
-        for name in try fs.list_dir(dir) {
-            if len(name) >= 7 && name[len(name) - 7..] == ".sloppy" {
-                let file: bytes = dir + "/" + name;
-                let out: check.Output = check.run(program: check.compiler(), argv: ["fmt", "--check", file]);
-                if out.code != 0 {
-                    panic(file + "\n" + out.stderr);
-                }
-            }
-        }
-    }
 }
