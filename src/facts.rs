@@ -12,6 +12,8 @@ pub enum Key {
     Path(String),
     Len(String),
     Offset(Box<Key>, Int),
+    Remainder(Box<Key>, Int),
+    Logical(String, Box<Key>, Box<Key>),
 }
 use Key::*;
 
@@ -21,7 +23,8 @@ impl Key {
             Path(p) | Len(p) => p.strip_prefix(name).is_some_and(|tail| {
                 tail.is_empty() || tail.starts_with(['.', '[']) || name.ends_with('[')
             }),
-            Offset(k, _) => k.depends_on(name),
+            Offset(k, _) | Remainder(k, _) => k.depends_on(name),
+            Logical(_, a, b) => a.depends_on(name) || b.depends_on(name),
             Num(_) => false,
         }
     }
@@ -29,7 +32,8 @@ impl Key {
     fn uses_length(&self, name: &str) -> bool {
         match self {
             Len(path) => path == name,
-            Offset(base, _) => base.uses_length(name),
+            Offset(base, _) | Remainder(base, _) => base.uses_length(name),
+            Logical(_, a, b) => a.uses_length(name) || b.uses_length(name),
             _ => false,
         }
     }
@@ -224,6 +228,7 @@ pub fn key(e: &Expr) -> Option<Key> {
                 let delta = match op.as_str() {
                     "+" => b,
                     "-" => b.negated(),
+                    "%" if b != Int::ZERO => return Some(Remainder(Box::new(base), b)),
                     _ => return None,
                 };
                 return Some(Offset(Box::new(base), delta));
@@ -239,6 +244,26 @@ pub fn key(e: &Expr) -> Option<Key> {
             .map(Num)
         }
         _ => path(e).map(Path),
+    }
+}
+
+// Record a disjunction as a single fact without deriving combinations.
+fn logical_key(e: &Expr) -> Option<Key> {
+    if let Some(k) = key(e) {
+        return Some(k);
+    }
+    match &e.kind {
+        E::Binary(op, a, b) => Some(Logical(
+            op.clone(),
+            Box::new(logical_key(a)?),
+            Box::new(logical_key(b)?),
+        )),
+        E::Unary(op, a) => Some(Logical(
+            op.clone(),
+            Box::new(logical_key(a)?),
+            Box::new(Num(Int::ZERO)),
+        )),
+        _ => None,
     }
 }
 
@@ -499,9 +524,10 @@ impl Facts {
             }
             _ => (Int::MIN, Int::MAX),
         };
-        for (a, op, b) in &self.0 {
+        // Only visit the contiguous range of facts for this key.
+        for (a, op, b) in self.0.range((k.clone(), String::new(), Num(Int::MIN))..) {
             if a != k {
-                continue;
+                break;
             }
             if let Num(n) = *b {
                 match op.as_str() {
@@ -611,6 +637,11 @@ impl Facts {
             E::Unary(op, a) if op == "!" => Some(!self.truth(a)?),
             E::Binary(op, a, b) if op == "&&" || op == "||" => {
                 let decisive = op == "||";
+                if let Some(k) = logical_key(e) {
+                    if self.has(&k, "==", &Num(Int::from(decisive as u128))) {
+                        return Some(decisive);
+                    }
+                }
                 match (self.truth(a), self.truth(b)) {
                     (Some(x), _) if x == decisive => Some(x),
                     (_, Some(y)) if y == decisive => Some(y),
@@ -631,6 +662,11 @@ impl Facts {
     pub fn assume(&mut self, e: &Expr, value: bool) {
         match &e.kind {
             E::Unary(op, a) if op == "!" => self.assume(a, !value),
+            E::Binary(op, _, _) if (op == "||" && value) || (op == "&&" && !value) => {
+                if let Some(k) = logical_key(e) {
+                    self.add(k, "==", Num(Int::from(value as u128)));
+                }
+            }
             E::Binary(op, a, b) if (op == "&&" && value) || (op == "||" && !value) => {
                 self.assume(a, value);
                 self.forget_borrows(b);
@@ -656,6 +692,10 @@ impl Facts {
 
 // Contract syntax deliberately excludes arbitrary calls and mutable expressions.
 pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
+    replace(e, values, false)
+}
+
+pub fn replace(e: &Expr, values: &BTreeMap<String, &Expr>, strict: bool) -> Result<Expr> {
     let mut out = e.clone();
     match &mut out.kind {
         E::Var(name) => {
@@ -666,18 +706,21 @@ pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
                 return Ok((*v).clone());
             }
         }
-        E::Field(a, _) | E::Unary(_, a) => **a = substitute(a, values)?,
+        E::Field(a, _) | E::Unary(_, a) => **a = replace(a, values, strict)?,
         E::Binary(op, a, b)
-            if matches!(
-                op.as_str(),
-                "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
-            ) =>
+            if strict
+                || matches!(
+                    op.as_str(),
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
+                ) =>
         {
-            **a = substitute(a, values)?;
-            **b = substitute(b, values)?;
+            **a = replace(a, values, strict)?;
+            **b = replace(b, values, strict)?;
         }
-        E::Call(n, args, CallMode::PLAIN) if n == "len" && args.len() == 1 => {
-            args[0].value = substitute(&args[0].value, values)?;
+        E::Call(n, args, CallMode::PLAIN) if strict || (n == "len" && args.len() == 1) => {
+            for arg in args {
+                arg.value = replace(&arg.value, values, strict)?;
+            }
         }
         E::Int(_) | E::Constant(..) | E::Byte(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) => {}
         _ => {

@@ -36,8 +36,32 @@ pub enum IndexKind {
     Offset,
 }
 
+#[derive(Clone)]
+pub struct Refinement {
+    pub name: String,
+    pub binder: String,
+    pub conditions: Vec<Expr>,
+    pub base: Type,
+    pub local: bool,
+}
+
+impl PartialEq for Refinement {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.conditions[0].pos == other.conditions[0].pos
+            && self.base == other.base
+    }
+}
+impl Eq for Refinement {}
+impl fmt::Debug for Refinement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Type {
+    Refined(Rc<Refinement>),
     Number(IntKind, Option<Interval>),
     Index(IndexKind, String),
     Bool,
@@ -56,6 +80,7 @@ pub enum Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Refined(r) => f.write_str(&r.name),
             Self::Number(kind, bounds) => {
                 f.write_str(kind.name())?;
                 if let Some(Interval { lo, hi }) = bounds {
@@ -128,6 +153,7 @@ pub struct Variant {
 
 #[derive(Clone)]
 pub struct Nominal {
+    pub refinement: Option<Type>,
     pub generics: Vec<Generic>,
     pub public: bool,
     pub name: String,
@@ -167,6 +193,9 @@ pub struct Binding {
 
 #[derive(Clone)]
 pub struct Function {
+    pub pure: bool,
+    pub strict: bool,
+    pub outputs: Vec<String>,
     pub generics: Vec<Generic>,
     pub asynchronous: bool,
     pub external: bool,

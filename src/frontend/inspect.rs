@@ -34,9 +34,11 @@ fn expr(e: &Expr) -> sM7_inspect_Expr {
             m_op: op.as_str().into(),
             m_right: expr(b),
         })),
-        Call(_, args, _) => V9(Rc::new(sM7_inspect_Length {
-            m_operand: expr(&args[0].value),
-        })),
+        Call(name, args, _) => V9(sM7_inspect_Invocation {
+            m_name: name.as_str().into(),
+            m_labels: list(args.iter().map(|a| a.label.as_deref().unwrap_or("").into())),
+            m_arguments_list: list(args.iter().map(|a| expr(&a.value))),
+        }),
         _ => unreachable!("contract already validated"),
     }
 }
@@ -111,6 +113,14 @@ pub fn json(program: &Program, env: &Types) -> String {
         m_imports: list(program.imports.iter().map(|(_, n)| n.as_str().into())),
         m_nominal: list(program.nominal.iter().map(|n| sM7_inspect_Nominal {
             m_header: header(&n.name, n.public, &n.generics, env),
+            m_binder: match &n.refinement {
+                Some(Type::Refined(r)) => r.binder.as_str().into(),
+                _ => "".into(),
+            },
+            m_conditions: match &n.refinement {
+                Some(Type::Refined(r)) => list(r.conditions.iter().map(expr)),
+                _ => list(std::iter::empty()),
+            },
             m_variants: list(n.variants.iter().map(|v| v.ty.to_string().as_str().into())),
         })),
         m_records: list(program.records.iter().map(|r| sM7_inspect_Record {
@@ -122,6 +132,9 @@ pub fn json(program: &Program, env: &Types) -> String {
             m_header: header(&f.name, f.public, &f.generics, env),
             m_asynchronous: f.asynchronous,
             m_testing: f.test,
+            m_is_pure: f.pure,
+            m_strict: f.strict,
+            m_outputs: list(f.outputs.iter().map(|n| n.as_str().into())),
             m_external: f.external,
             m_signature: signature(&f.params, &f.result, &f.failures, env),
             m_linear: env.resource(&f.result),

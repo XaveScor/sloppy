@@ -6,52 +6,83 @@ fn integer(n: &sM3_ast_Integer) -> crate::integer::Int {
     crate::integer::Int::new(n.m_negative, n.m_magnitude.text().parse().unwrap())
 }
 
-fn named(n: &sM3_ast_Named) -> Type {
-    let name = n.m_name.text().to_owned();
-    if name == "$tuple" {
-        Type::Tuple(n.m_arguments_list.iter().map(ty).collect())
-    } else if n.m_parameter {
-        Type::Param(name)
-    } else if n.m_arguments_list.is_empty() {
-        Type::Record(name)
-    } else {
-        Type::Applied(name, n.m_arguments_list.iter().map(ty).collect())
+struct Source(Rc<str>, Rc<std::collections::BTreeMap<String, Type>>);
+impl Source {
+    fn named(&self, n: &sM3_ast_Named) -> Type {
+        let name = n.m_name.text().to_owned();
+        if name == "$tuple" {
+            Type::Tuple(n.m_arguments_list.iter().map(|t| self.ty(t)).collect())
+        } else if n.m_parameter {
+            Type::Param(name)
+        } else if n.m_arguments_list.is_empty() {
+            self.1.get(&name).cloned().unwrap_or(Type::Record(name))
+        } else {
+            Type::Applied(
+                name,
+                n.m_arguments_list.iter().map(|t| self.ty(t)).collect(),
+            )
+        }
     }
-}
 
-fn ty(t: &sM3_ast_Type) -> Type {
-    use sM3_ast_Type::*;
-    match t {
-        V0(p) => match p.m_name.text() {
-            "bool" => Type::Bool,
-            "bytes" => Type::bytes(),
-            "str" => Type::Str,
-            "void" => Type::Void,
-            "Buffer" => Type::Buffer,
-            name => IntKind::parse(name).unwrap().ty(),
-        },
-        V1(r) => Type::Number(
-            IntKind::parse(r.m_name.text()).unwrap(),
-            Some(Interval {
-                lo: integer(&r.m_lo),
-                hi: integer(&r.m_hi),
-            }),
-        ),
-        V2(i) => Type::Index(
-            match i.m_kind.text() {
-                "$LastIndex" => IndexKind::LastIndex,
-                "$Offset" => IndexKind::Offset,
-                "$Index" => IndexKind::Index,
-                _ => unreachable!(),
+    fn ty(&self, t: &sM3_ast_Type) -> Type {
+        use sM3_ast_Type::*;
+        match t {
+            V0(p) => match p.m_name.text() {
+                "bool" => Type::Bool,
+                "bytes" => Type::bytes(),
+                "str" => Type::Str,
+                "void" => Type::Void,
+                "Buffer" => Type::Buffer,
+                name => IntKind::parse(name).unwrap().ty(),
             },
-            i.m_source.text().into(),
-        ),
-        V3(list) => Type::List(Box::new(ty(&list.m_item))),
-        V4(n) => named(n),
-        V5(loan) => Type::Borrow(Box::new(ty(&loan.m_target))),
+            V1(r) => Type::Number(
+                IntKind::parse(r.m_name.text()).unwrap(),
+                Some(Interval {
+                    lo: integer(&r.m_lo),
+                    hi: integer(&r.m_hi),
+                }),
+            ),
+            V2(i) => Type::Index(
+                match i.m_kind.text() {
+                    "$LastIndex" => IndexKind::LastIndex,
+                    "$Offset" => IndexKind::Offset,
+                    "$Index" => IndexKind::Index,
+                    _ => unreachable!(),
+                },
+                i.m_source.text().into(),
+            ),
+            V3(list) => Type::List(Box::new(self.refined(
+                self.ty(&list.m_item),
+                "<element>",
+                list.m_binder.text(),
+                &list.m_conditions,
+                false,
+            ))),
+            V4(n) => self.named(n),
+            V5(loan) => Type::Borrow(Box::new(self.ty(&loan.m_target))),
+        }
+    }
+
+    fn refined(
+        &self,
+        base: Type,
+        name: &str,
+        binder: &str,
+        items: &[sM3_ast_Expr],
+        local: bool,
+    ) -> Type {
+        if items.is_empty() {
+            return base;
+        }
+        Type::Refined(Rc::new(Refinement {
+            name: name.into(),
+            binder: binder.into(),
+            base,
+            local,
+            conditions: items.iter().map(|e| self.expr(e)).collect(),
+        }))
     }
 }
-
 fn literal(lit: &sM3_ast_Literal) -> Expression {
     use sM3_ast_Literal::*;
     match lit {
@@ -62,8 +93,6 @@ fn literal(lit: &sM3_ast_Literal) -> Expression {
         V4(b) => Expression::Byte(*b),
     }
 }
-
-struct Source(Rc<str>);
 
 impl Source {
     fn pos(&self, at: &sM5_lexer_Cursor) -> Pos {
@@ -89,7 +118,7 @@ impl Source {
                 pos: self.pos(&b.m_at),
                 private: b.m_hidden,
                 name: b.m_name.text().into(),
-                ty: ty(&b.m_ty),
+                ty: self.ty(&b.m_ty),
             })
             .collect()
     }
@@ -97,14 +126,14 @@ impl Source {
     fn effects(&self, items: &[sM3_ast_ErrorType]) -> Vec<(Pos, Type)> {
         items
             .iter()
-            .map(|e| (self.pos(&e.m_at), ty(&e.m_ty)))
+            .map(|e| (self.pos(&e.m_at), self.ty(&e.m_ty)))
             .collect()
     }
 
     fn prototype(&self, p: &sM3_ast_Prototype) -> Prototype {
         Prototype {
             params: self.bindings(&p.m_params),
-            result: ty(&p.m_output),
+            result: self.ty(&p.m_output),
             failures: self.effects(&p.m_failures),
         }
     }
@@ -137,7 +166,7 @@ impl Source {
             V3(m) => E::Move(boxed(&m.m_value)),
             V4(b) => E::Borrow(boxed(&b.m_value)),
             V5(n) => E::New(
-                ty(&n.m_ty),
+                self.ty(&n.m_ty),
                 n.m_fields
                     .iter()
                     .map(|f| (f.m_label.text().into(), self.expr(&f.m_value)))
@@ -220,7 +249,7 @@ impl Source {
                 };
                 Selector::Capture(v.m_name.text().into())
             }
-            sM3_ast_Selector::V0(b) => Selector::Variant(b.m_name.text().into(), ty(&b.m_ty)),
+            sM3_ast_Selector::V0(b) => Selector::Variant(b.m_name.text().into(), self.ty(&b.m_ty)),
             sM3_ast_Selector::V1(items) if items.is_empty() => Selector::Else,
             sM3_ast_Selector::V1(items) => Selector::Values(
                 items
@@ -263,7 +292,13 @@ impl Source {
                     V1(b) => S::Bind(
                         b.m_mutable,
                         b.m_name.text().into(),
-                        ty(&b.m_ty),
+                        self.refined(
+                            self.ty(&b.m_ty),
+                            "<local>",
+                            b.m_name.text(),
+                            &b.m_conditions,
+                            true,
+                        ),
                         self.expr(&b.m_value),
                     ),
                     V2(a) => S::Assign(
@@ -304,14 +339,20 @@ impl Source {
                         Arm {
                             pos: self.pos(&i.m_yes.m_at),
                             name: i.m_yes.m_name.text().into(),
-                            ty: ty(&i.m_yes.m_ty),
+                            ty: self.ty(&i.m_yes.m_ty),
                             body: self.block(&i.m_yes.m_body),
                         },
                         self.block(&i.m_no),
                     ),
                     V12(g) => S::Guard(
                         g.m_binding.m_name.text().into(),
-                        ty(&g.m_binding.m_ty),
+                        self.refined(
+                            self.ty(&g.m_binding.m_ty),
+                            "<local>",
+                            g.m_binding.m_name.text(),
+                            &g.m_conditions,
+                            true,
+                        ),
                         self.expr(&g.m_value),
                         self.block(&g.m_failure),
                     ),
@@ -336,6 +377,15 @@ impl Source {
 
     fn nominal(&self, n: &sM3_ast_Nominal) -> Nominal {
         Nominal {
+            refinement: (!n.m_conditions.is_empty()).then(|| {
+                self.refined(
+                    self.ty(&n.m_variants[0]),
+                    n.m_name.text(),
+                    n.m_binder.text(),
+                    &n.m_conditions,
+                    false,
+                )
+            }),
             public: n.m_public,
             name: n.m_name.text().into(),
             generics: self.generics(&n.m_generics),
@@ -343,7 +393,7 @@ impl Source {
                 .m_variants
                 .iter()
                 .map(|t| Variant {
-                    ty: ty(t),
+                    ty: self.ty(t),
                     indirect: false,
                 })
                 .collect(),
@@ -362,7 +412,11 @@ impl Source {
     }
 
     fn function(&self, f: &sM3_ast_Function) -> Function {
+        let outputs: Vec<String> = f.m_outputs.iter().map(|n| n.text().into()).collect();
         Function {
+            pure: f.m_is_pure,
+            strict: f.m_strict,
+            outputs,
             pos: self.pos(&f.m_at),
             public: f.m_public,
             name: f.m_name.text().into(),
@@ -371,7 +425,7 @@ impl Source {
             external: f.m_external,
             test: f.m_testing,
             params: self.bindings(&f.m_params),
-            result: ty(&f.m_output),
+            result: self.ty(&f.m_output),
             failures: self.effects(&f.m_failures),
             requires: f.m_pre.iter().map(|e| self.expr(e)).collect(),
             ensures: f.m_post.iter().map(|e| self.expr(e)).collect(),
@@ -412,7 +466,7 @@ pub struct Unit {
 }
 
 pub fn read(unit: &mut Unit, file: &str, text: &str, tests: bool) -> Result<()> {
-    let source = Source(file.into());
+    let source = Source(file.into(), Default::default());
     let input = Str::owned(text.as_bytes().to_vec());
     let tree = match fM6_parser_parse(input, tests, unit.module.is_some(), false) {
         outM6_parser_parse::Done(parsed) => parsed.m_file,
@@ -483,9 +537,17 @@ impl Resolved {
         let mut out = Program::default();
         let checked = output.m_checked;
         let expanded = checked.m_program;
+        // Generic expansion emits dependencies before their users.
+        let mut refinements = Rc::new(std::collections::BTreeMap::new());
         for v in expanded.m_nominal.iter() {
-            out.nominal.push(source(v.m_file).nominal(&v.m_item));
+            let n = Source(source(v.m_file).0.clone(), refinements.clone()).nominal(&v.m_item);
+            if let Some(t) = &n.refinement {
+                Rc::make_mut(&mut refinements).insert(n.name.clone(), t.clone());
+            }
+            out.nominal.push(n);
         }
+        let source =
+            |index: u64| Source(self.files[index as usize].0 .0.clone(), refinements.clone());
         for edge in checked.m_indirect.iter() {
             out.nominal[edge.m_nominal as usize].variants[edge.m_variant as usize].indirect = true;
         }
@@ -571,7 +633,9 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
 pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
     match f_format(Str::owned(text.as_bytes().to_vec()), tests) {
         out_format::Done(formatted) => Ok(formatted.text().to_owned()),
-        out_format::errM6_parser_ParseError(e) => Err(Source(file.into()).error(e)),
+        out_format::errM6_parser_ParseError(e) => {
+            Err(Source(file.into(), Default::default()).error(e))
+        }
         out_format::errM3_fmt_ChangedTokens(_) => {
             Err(format!("{file}: formatting changed tokens").into())
         }

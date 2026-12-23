@@ -43,6 +43,9 @@ pub struct Scope {
     private used: set.Set,
     private locals: set.Set,
     private params: set.Set,
+    private outputs: set.Set,
+    private loans: set.Set,
+    private postcondition: bool,
 }
 
 pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
@@ -53,6 +56,9 @@ pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
         used: set.empty(),
         locals: set.empty(),
         params: set.empty(),
+        outputs: set.empty(),
+        loans: set.empty(),
+        postcondition: false,
     };
 }
 
@@ -269,7 +275,13 @@ fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> Result
         return ast.Type(try named(borrow .s, .at, item: n, .public));
     }
     if let l: ast.List = item {
-        return ast.Type(new ast.List { item: try ty(borrow .s, .at, item: l.item, .public) });
+        var list: ast.List = l;
+        if len(l.binder) > 0 {
+            try binding(.s, .at, name: l.binder);
+        }
+        list.item = try ty(borrow .s, .at, item: l.item, .public);
+        list.conditions = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: l.conditions);
+        return ast.Type(list);
     }
     if let loan: ast.Loan = item {
         return ast.Type(
@@ -286,7 +298,38 @@ fn local_type(s: borrow Scope, at: lexer.Cursor, item: ast.Type) -> Result<ast.T
 }
 
 fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
+    if let binary: ast.Binary = kind {
+        if binary.op == "satisfies" {
+            var probe: ast.Binary = binary;
+            var name: bytes = "";
+            if let v: ast.Variable = binary.right.kind {
+                name = v.name;
+            } else if let field: ast.Field = binary.right.kind {
+                if let base: ast.Variable = field.base.kind {
+                    name = base.name + "." + field.name;
+                }
+            }
+            if len(name) == 0 {
+                return err(issue(.at, message: "expected a refinement type after satisfies"));
+            }
+            let id: bytes = try qualify(borrow .s, .at, .name, public: false);
+            probe.right = new ast.Expr { .at, kind: ast.Expression(ast.Literal(id)) };
+            return ast.Expression(probe);
+        }
+    }
     if let v: ast.Variable = kind {
+        if set.contains(s: s.loans, key: v.name) {
+            return err(
+                new parser.ParseError {
+                    .at,
+                    code: "E0501",
+                    message: b"ambiguous constraint on mutable parameter '" + v.name + "'",
+                }
+            );
+        }
+        if set.contains(s: s.outputs, key: v.name) {
+            s.postcondition = true;
+        }
         if let c: optional.Some<ast.Constant> = map.get<ast.Constant>(m: s.registry.constants, key: s.prefix + v.name) {
             return ast.Expression(c.value);
         }
@@ -387,6 +430,10 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
         var n: ast.Nominal = original;
         n.generics = try generics(borrow .s, items: n.generics, public: n.public);
         n.variants = try types(borrow .s, at: n.at, items: n.variants, public: n.public);
+        if len(n.binder) > 0 {
+            try binding(.s, at: n.at, name: n.binder);
+        }
+        n.conditions = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: n.conditions);
         n.name = s.prefix + n.name;
         push(out.nominal, n);
     }
@@ -403,11 +450,49 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
     for original in file.functions {
         var f: ast.Function = original;
         f.generics = try generics(borrow .s, items: f.generics, public: f.public);
+        for name in f.outputs {
+            try binding(.s, at: f.at, .name);
+        }
         f.params = try bindings(borrow .s, items: f.params, public: f.public, parameters: true);
         f.output = try ty(borrow .s, at: f.at, item: f.output, public: f.public);
         f.failures = try failures(borrow .s, items: f.failures, public: f.public);
-        f.pre = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: f.pre);
-        f.post = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: f.post);
+        if f.strict {
+            // Classify during name resolution. Argument labels and field names
+            // do not count as references to an output.
+            for name in f.outputs {
+                if !set.insert(s: borrow s.outputs, key: name) {
+                    return err(
+                        new parser.ParseError {
+                            at: f.at,
+                            code: "E0501",
+                            message: "output conflicts with another output",
+                        }
+                    );
+                }
+            }
+            for param in f.params {
+                if let _: ast.Loan = param.ty {
+                    if !set.insert(s: borrow s.loans, key: param.name) {
+                        return err(issue(at: param.at, message: "duplicate binding"));
+                    }
+                }
+            }
+            f.pre = [];
+            for item in original.pre {
+                s.postcondition = false;
+                let e: ast.Expr = try walk.expr<Scope, local_type, head, binding>(borrow .s, .item);
+                if s.postcondition {
+                    push(f.post, e);
+                } else {
+                    push(f.pre, e);
+                }
+            }
+            s.outputs = set.empty();
+            s.loans = set.empty();
+        } else {
+            f.pre = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: f.pre);
+            f.post = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: f.post);
+        }
         f.body = try walk.block<Scope, local_type, head, binding>(borrow .s, items: f.body);
         f.name = s.prefix + f.name;
         push(out.functions, f);

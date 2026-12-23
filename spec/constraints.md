@@ -1,0 +1,72 @@
+# Refinements and function contracts
+
+```sloppy
+pure fn even(n: int64) -> bool {
+    return n % 2 == 0;
+}
+
+type Positive = n: int64 satisfies n > 0;
+type PositiveEven = n: Positive satisfies even(n);
+
+fn choose(x: int64) -> out: PositiveEven
+    satisfies out > 0
+{
+    if x satisfies PositiveEven {
+        return x;
+    }
+    return 2;
+}
+```
+
+A refinement uses the storage of its base type. Its binder names the value
+inside its conditions. Each condition must have type `bool`. Multiple
+conditions are conjunctive. An assignment, argument, field initializer or
+return must prove the destination's conditions. Failure to prove one is a
+compile error. An operation that mutates part of a refined aggregate is
+rejected. Replace the whole value with a checked value instead.
+
+```sloppy
+fn read(xs: bytes, offset: int64) -> byte {
+    let i: uint64 satisfies i < len(xs) = offset else {
+        return 0;
+    }
+    return xs[i];
+}
+```
+
+An explicit guard checks representability before testing its conditions.
+The failure branch must exit. The expression `x satisfies Positive` tests a
+value of the base type and establishes the property on the successful path.
+A negated test can exclude the failure path through an early return.
+A write invalidates facts about the affected paths. A write to an element
+preserves the length of its containing list. A join retains shared facts.
+
+An element binder in `[n: uint8 satisfies n < 5]` restricts each element.
+A binder in a result, including `Result<port: uint16, Error>` or
+`(lo: int64, hi: int64)`, names a successful result only in contracts.
+All clauses follow the complete signature. A clause referencing an output
+is a postcondition. Other clauses are preconditions. Constraints referencing
+a mutable loan are ambiguous and rejected. Output names must be distinct
+from parameters and from one another.
+
+## Predicate checking
+
+A `pure fn` may mutate locals and call other pure functions. It cannot
+borrow a parameter, perform I/O, panic explicitly, call arbitrary foreign
+code, suspend or return `Result`. Ordinary calls have no predicate budget.
+
+Direct constraints support comparisons, conjunction, negation, fields,
+`len`, and constant integer offsets. They exclude arithmetic between two
+variables. The checker uses integer intervals and facts about stable
+expressions. It does not enumerate alternatives to prove a disjunction.
+
+The checker allows 256 units of symbolic expansion across a signature or
+a composed refinement. Each expression node costs one unit. Calls charge
+their arguments and expanded bodies, including copied argument trees.
+Local bindings, updates and bounded loop iterations also consume fuel.
+The supported subset includes scalar locals, returning Boolean branches
+and literal integer ranges with simple assignments. Unknown trip counts,
+unbounded string operations, unsupported bodies and exhausted fuel are
+compile errors. Guards must establish safe arithmetic before use.
+
+See [executable examples and rejection tests](../tests/check/constraints.test.sloppy).

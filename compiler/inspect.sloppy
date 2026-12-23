@@ -33,6 +33,8 @@ pub struct Header {
 }
 
 pub struct Nominal {
+    binder: str,
+    conditions: [Expr],
     header: Header,
     variants: [str],
 }
@@ -74,13 +76,18 @@ pub struct Binary {
     right: Expr,
 }
 
-pub struct Length {
-    operand: Expr,
+pub struct Invocation {
+    name: str,
+    labels: [str],
+    arguments_list: [Expr],
 }
 
-pub type Expr = bool | Number | byte | str | bytes | Variable | Field | Unary | Binary | Length;
+pub type Expr = bool | Number | byte | str | bytes | Variable | Field | Unary | Binary | Invocation;
 
 pub struct Function {
+    is_pure: bool,
+    strict: bool,
+    outputs: [str],
     header: Header,
     asynchronous: bool,
     testing: bool,
@@ -149,8 +156,17 @@ fn contract(expr: Expr) -> bytes {
         (v: Binary) => {
             return b"(" + contract(v.left) + " " + bytes(v.op) + " " + contract(v.right) + ")";
         },
-        (v: Length) => {
-            return b"len(" + contract(v.operand) + ")";
+        (v: Invocation) => {
+            var parts: [bytes] = [];
+            for i, arg in v.arguments_list {
+                assert(i < len(v.labels));
+                var label: bytes = bytes(v.labels[i]);
+                if len(label) > 0 {
+                    label += ": ";
+                }
+                push(parts, label + contract(arg));
+            }
+            return bytes(v.name) + "(" + byteops.join(.parts, separator: ", ") + ")";
         },
     }
 }
@@ -227,6 +243,10 @@ fn types(program: Program) -> json.Value {
             continue;
         }
         var item: [json.Member] = header(h: n.header, asynchronous: false);
+        if len(n.conditions) > 0 {
+            push(item, json.member(key: "binder", value: json.string(n.binder)));
+            push(item, json.member(key: "satisfies", value: contracts(n.conditions)));
+        }
         if len(n.variants) == 1 {
             push(item, json.member(key: "base", value: json.string(n.variants[0])));
         } else {
@@ -272,8 +292,22 @@ fn functions(items: [Function]) -> json.Value {
         if f.linear {
             push(item, json.member(key: "return_linear", value: json.boolean(true)));
         }
-        push(item, json.member(key: "requires", value: contracts(f.pre)));
-        push(item, json.member(key: "ensures", value: contracts(f.post)));
+        if f.is_pure {
+            push(item, json.member(key: "pure", value: json.boolean(true)));
+        }
+        if len(f.outputs) > 0 {
+            push(item, json.member(key: "outputs", value: json.strings(f.outputs)));
+        }
+        if f.strict {
+            var restrictions: [Expr] = f.pre;
+            for condition in f.post {
+                push(restrictions, condition);
+            }
+            push(item, json.member(key: "satisfies", value: contracts(restrictions)));
+        } else {
+            push(item, json.member(key: "requires", value: contracts(f.pre)));
+            push(item, json.member(key: "ensures", value: contracts(f.post)));
+        }
         push(entries, json.object(item));
     }
     return json.array(entries);

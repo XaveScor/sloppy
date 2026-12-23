@@ -7,7 +7,7 @@ excludes the following words wherever an ordinary identifier is required.
 | --- | --- |
 | Modules and visibility | `module`, `import`, `pub`, `private` |
 | Declarations | `const`, `type`, `struct`, `resource`, `fn`, `extern`, `test` |
-| Contracts and asynchronous calls | `requires`, `ensures`, `async`, `await` |
+| Contracts and asynchronous calls | `pure`, `satisfies`, `requires`, `ensures`, `async`, `await` |
 | Bindings and operations | `let`, `var`, `new`, `move`, `borrow`, `push` |
 | Control flow | `if`, `else`, `for`, `in`, `while`, `break`, `continue`, `return`, `match`, `try` |
 | [Base types](base_types.md) and Boolean literals | `bool`, `true`, `false`, `byte`, `bytes`, `str`, `Buffer`, `void` |

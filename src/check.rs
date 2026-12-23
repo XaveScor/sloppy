@@ -1,3 +1,4 @@
+mod constraints;
 mod pattern;
 mod product;
 mod result;
@@ -15,6 +16,7 @@ use Statement as S;
 use crate::effects::{self, Effects};
 
 struct Value {
+    refinement: Option<Type>,
     code: String,
     ty: Type,
     range: Option<Interval>,
@@ -26,6 +28,7 @@ impl Value {
     fn new(code: String, ty: Type) -> Self {
         Self {
             code,
+            refinement: None,
             range: ty.bounds(),
             index: None,
             ty,
@@ -165,6 +168,7 @@ struct Checker<'a> {
     effects: Effects,
     in_attempt: bool,
     in_group: bool,
+    checking_constraint: bool,
     depth: usize,
     facts: Facts,
 }
@@ -174,9 +178,9 @@ impl Checker<'_> {
         // A union of the arm intervals could hide a statically impossible
         // assignment in one branch. Fit each result at its own source site.
         let value = if let E::Choice(subject, cases) = &expr.kind {
-            self.choice(env, &expr.pos, subject, cases, Some(ty), true)?
+            self.choice(env, &expr.pos, subject, cases, Some(ty.storage()), true)?
         } else {
-            self.expr(env, expr, Some(ty))?
+            self.expr(env, expr, Some(ty.storage()))?
         };
         self.fit(expr, value, ty, None)
     }
@@ -222,6 +226,7 @@ impl Checker<'_> {
             }
         }
         value.expect_base(pos, ty)?;
+        self.prove_type(ty, expr, &value)?;
         if let Type::Index(kind, name) = ty {
             let limit = len_arg.unwrap_or_else(|| self.length_bound(Some(Key::Len(name.clone()))));
             let proof = self.prove_index(*kind, &value.bound(expr), &limit);
@@ -322,7 +327,12 @@ impl Checker<'_> {
                 for condition in &sig.ensures {
                     post.assume(condition, true);
                 }
-                bound.range = post.bounds(&Key::Len("result".into()));
+                let name = if sig.strict {
+                    sig.outputs.first().map(String::as_str).unwrap_or("$unused")
+                } else {
+                    "result"
+                };
+                bound.range = post.bounds(&Key::Len(name.into()));
             }
         }
         bound
@@ -636,6 +646,7 @@ impl Checker<'_> {
                         }
                     };
                     return Ok(Value {
+                        refinement: None,
                         code: format!("({}).wrapping_neg()", v.code),
                         ty: kind.ty(),
                         range: Some(range),
@@ -646,6 +657,7 @@ impl Checker<'_> {
                     return Err(pos.issue("E0101", "integer out of range after negation"));
                 }
                 Value {
+                    refinement: None,
                     code: format!(
                         "({}).checked_neg().expect({:?})",
                         v.code,
@@ -659,6 +671,7 @@ impl Checker<'_> {
                     }),
                 }
             }
+            E::Binary(op, lhs, rhs) if op == "satisfies" => self.test_type(env, lhs, rhs)?,
             E::Binary(op, lhs, rhs) => {
                 let bitwise = matches!(op.as_str(), "&" | "|" | "^" | "<<" | ">>");
                 let arith = bitwise || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
@@ -672,7 +685,7 @@ impl Checker<'_> {
                     let a = self.expr(env, lhs, if arith { expected } else { None })?;
                     let b = if op == "&&" || op == "||" {
                         let old = self.facts.clone();
-                        self.facts.assume(lhs, op == "&&");
+                        self.assume_condition(lhs, op == "&&")?;
                         let b = self.expr(env, rhs, Some(&a.ty))?;
                         self.facts = old;
                         self.facts.forget_borrows(rhs);
@@ -683,6 +696,9 @@ impl Checker<'_> {
                     b.expect_base(&rhs.pos, &a.ty)?;
                     (a, b)
                 };
+                if self.checking_constraint && a.ty.string() {
+                    return Err(pos.issue("E0501", "unbounded string operation in satisfies"));
+                }
                 match op.as_str() {
                     "+" if a.ty.string() && !wrapping => {
                         Value::new(format!("concat({}, {})", a.code, b.code), a.ty)
@@ -734,6 +750,13 @@ impl Checker<'_> {
             }
             E::Call(name, args, mode) => {
                 let sig = self.types.signatures.get(name);
+                if self.f.pure
+                    && !sig.is_some_and(|s| s.pure)
+                    && IntKind::parse(name).is_none()
+                    && !matches!(name.as_str(), "len" | "bool" | "bytes" | "number_overflow")
+                {
+                    return Err(pos.issue("E0501", format!("pure function cannot call '{name}'")));
+                }
                 let asynchronous = sig.is_some_and(|s| s.asynchronous);
                 if mode.awaited && !self.f.asynchronous {
                     return Err(pos.issue("E0301", "await requires an async function or test"));
@@ -775,6 +798,15 @@ impl Checker<'_> {
                 v
             }
         };
+        if matches!(value.ty, Type::Refined(_)) {
+            if facts::path(expr).is_some() {
+                self.assume_type(&value.ty, expr)?;
+            }
+            if matches!(&value.ty,Type::Refined(r) if !r.local) {
+                value.refinement = Some(value.ty.clone());
+            }
+            value.ty = value.ty.storage().clone();
+        }
         // Facts about a checked offset such as x + 1 do not hold after wrapping.
         if wrapping {
             return Ok(value);
@@ -817,6 +849,23 @@ impl Checker<'_> {
         };
         let x = a.bounds();
         let y = b.bounds();
+        if self.checking_constraint {
+            // A proof cannot silently assume successful checked arithmetic.
+            if division && y.lo <= Int::ZERO && y.hi >= Int::ZERO {
+                return Err(pos.issue("E0501", "possible division by zero in satisfies"));
+            }
+            for left in [x.lo, x.hi] {
+                for right in [y.lo, y.hi] {
+                    Interval::point(left).arithmetic(
+                        pos,
+                        op,
+                        Interval::point(right),
+                        kind,
+                        false,
+                    )?;
+                }
+            }
+        }
         let range = x.arithmetic(pos, op, y, kind, wrapping)?;
         let mode = if wrapping { "wrapping" } else { "checked" };
         let rhs = if division && y.lo <= Int::ZERO && y.hi >= Int::ZERO {
@@ -833,6 +882,7 @@ impl Checker<'_> {
             write!(code, ".expect({:?})", pos.site("integer overflow")).unwrap();
         }
         Ok(Value {
+            refinement: None,
             code,
             ty: kind.ty(),
             range: Some(range),
@@ -1009,6 +1059,7 @@ impl Checker<'_> {
         };
         let ty = Type::Record(name.into());
         Ok(Value {
+            refinement: None,
             code: format!("{}::V{index}({payload})", ty.rust()),
             ty,
             range: if variants.len() == 1 {
@@ -1194,13 +1245,20 @@ impl Checker<'_> {
             }
         }
         for pre in &sig.requires {
-            let condition = facts::substitute(pre, &bindings)?;
+            let condition = facts::replace(pre, &bindings, sig.strict)?;
             let known = if nested {
                 None
             } else {
                 self.facts.truth(&condition)
             };
-            if known.or_else(|| arguments.truth(pre)) == Some(false) {
+            let proven = known.or_else(|| arguments.truth(pre));
+            if sig.strict && proven != Some(true) {
+                return Err(pos.issue(
+                    "E0501",
+                    format!("cannot prove precondition of '{name}' ({})", pre.pos),
+                ));
+            }
+            if proven == Some(false) {
                 return Err(pos.issue(
                     "E0501",
                     format!("precondition of '{name}' is false ({})", pre.pos),
@@ -1253,6 +1311,11 @@ impl Checker<'_> {
     }
 
     fn assume_postconditions(&mut self, e: &Expr, result: Option<&str>) -> Result<()> {
+        let names: Vec<_> = result.into_iter().map(str::to_owned).collect();
+        self.assume_outputs(e, &names)
+    }
+
+    fn assume_outputs(&mut self, e: &Expr, names: &[String]) -> Result<()> {
         let E::Call(n, args, _) = &e.kind else {
             return Ok(());
         };
@@ -1272,17 +1335,24 @@ impl Checker<'_> {
             .cloned()
             .zip(order.iter().map(|&i| &args[i].value))
             .collect();
-        let value;
-        if let Some(name) = result {
-            value = Expr {
+        let outputs: Vec<_> = names
+            .iter()
+            .map(|name| Expr {
                 pos: e.pos.clone(),
-                kind: E::Var(name.into()),
-            };
-            bindings.insert("result".into(), &value);
+                kind: E::Var(name.clone()),
+            })
+            .collect();
+        if sig.strict {
+            if names.len() != sig.outputs.len() || names.iter().any(|n| n == "_") {
+                return Ok(());
+            }
+            bindings.extend(sig.outputs.iter().cloned().zip(&outputs));
+        } else if let [value] = &outputs[..] {
+            bindings.insert("result".into(), value);
         }
         for post in &sig.ensures {
             self.facts
-                .assume(&facts::substitute(post, &bindings)?, true);
+                .assume(&facts::replace(post, &bindings, sig.strict)?, true);
         }
         Ok(())
     }
@@ -1311,6 +1381,9 @@ impl Checker<'_> {
             Type::Borrow(inner) => (*inner.clone(), format!("&mut *v_{name}")),
             ty => (ty.clone(), format!("&mut v_{name}")),
         };
+        if loan && matches!(ty, Type::Refined(_)) {
+            return Err(pos.issue("E0501", "cannot lend refined storage for mutation"));
+        }
         if !local.mutable && !(loan && projections.is_empty() && self.types.resource(&ty)) {
             if loan {
                 return Err(pos.issue("E0704", format!("cannot borrow immutable '{name}'")));
@@ -1319,6 +1392,9 @@ impl Checker<'_> {
         }
         let mut setup = String::new();
         for (k, e) in projections.iter().rev().enumerate() {
+            if matches!(ty, Type::Refined(_)) {
+                return Err(pos.issue("E0501", "partial mutation of refined value"));
+            }
             match &e.kind {
                 E::Field(_, field) => {
                     ty = self.field(&e.pos, &ty, field)?;
@@ -1343,6 +1419,9 @@ impl Checker<'_> {
                 }
                 _ => unreachable!(),
             }
+        }
+        if loan && matches!(ty, Type::Refined(_)) {
+            return Err(pos.issue("E0501", "cannot lend refined storage for mutation"));
         }
         Ok(Place { setup, target, ty })
     }
@@ -1421,6 +1500,9 @@ impl Checker<'_> {
                 self.facts.restrict(&path, bounds);
             }
         }
+        if whole && !push {
+            self.assume_binding(&ty, name, pos)?;
+        }
         if whole
             && op == Assignment::Set
             && (number(rhs).is_some() || matches!(rhs.kind, E::List(_) | E::Str(_) | E::Bytes(_)))
@@ -1451,6 +1533,12 @@ impl Checker<'_> {
     fn postconditions(&mut self, env: &Env, value: Option<(&Expr, &Value)>) -> Result<String> {
         let mut checks = String::new();
         if self.f.ensures.is_empty() {
+            return Ok(checks);
+        }
+        if self.f.strict {
+            let saved = self.facts.clone();
+            self.prove_outputs(value)?;
+            self.facts = saved;
             return Ok(checks);
         }
         let mut params = env[..self.f.params.len()].to_vec();
@@ -1497,6 +1585,7 @@ impl Checker<'_> {
             define(env, pos, name, ty.clone(), false)?;
             self.facts.declare(name, ty);
             self.facts.declare_index(name, ty);
+            self.assume_binding(ty, name, pos)?;
         }
         Ok(())
     }
@@ -1553,6 +1642,7 @@ impl Checker<'_> {
                 S::Unpack(names, expr) => code.push_str(&self.unpack(env, pos, names, expr)?),
                 S::Bind(mutable, name, ty, init) => {
                     self.types.validate(pos, ty)?;
+                    self.validate_refinement(env, ty)?;
                     ty.validate_index(pos, env.iter().map(|l| (l.name.as_str(), &l.ty)))?;
                     if *mutable && self.types.resource(ty) {
                         return Err(pos.issue("E0705", "linear bindings require let"));
@@ -1560,6 +1650,7 @@ impl Checker<'_> {
                     let value = self.typed(env, init, ty)?;
                     define(env, pos, name, ty.clone(), *mutable)?;
                     self.facts.bind(name, ty, init);
+                    self.assume_binding(ty, name, pos)?;
                     self.assume_postconditions(init, Some(name))?;
                     self.facts.add_index(name, value.index);
                     if let Some(bounds) = value.range {
@@ -1595,7 +1686,7 @@ impl Checker<'_> {
                     let v = self.typed(env, expr, &Type::Void)?;
                     falls = name != "panic";
                     if name == "assert" {
-                        self.facts.assume(&args[0].value, true);
+                        self.assume_condition(&args[0].value, true)?;
                     }
                     self.assume_postconditions(expr, None)?;
                     writeln!(code, "{};", v.code).unwrap();
@@ -1612,6 +1703,41 @@ impl Checker<'_> {
                     let (body, continues) = self.select(env, pos, subject, cases, depth)?;
                     code.push_str(&body);
                     falls = continues;
+                }
+                S::Guard(name, ty @ Type::Refined(_), expr, failure) => {
+                    self.validate_refinement(env, ty)?;
+                    let v = self.expr(env, expr, Some(ty.storage()))?;
+                    let success = self.facts.clone();
+                    let (body, continues) = self.block(env, failure, depth)?;
+                    if continues {
+                        return Err(pos.issue("E0402", "let else must exit the current block"));
+                    }
+                    self.facts = success;
+                    define(env, pos, name, ty.clone(), false)?;
+                    let init = if v.ty.numeric() && ty.numeric() && v.ty.base() != ty.base() {
+                        format!(
+                            "match {}::try_from({}) {{ Ok(n)=>n, Err(_)=>{body} }}",
+                            ty.rust(),
+                            v.code
+                        )
+                    } else {
+                        v.expect_base(pos, ty)?;
+                        v.code
+                    };
+                    writeln!(code, "let v_{name}: {} = {init};", ty.rust()).unwrap();
+                    for c in constraints::conditions(
+                        ty,
+                        &Expr {
+                            pos: pos.clone(),
+                            kind: E::Var(name.clone()),
+                        },
+                    )? {
+                        let mut scope = env.clone();
+                        scope.last_mut().unwrap().ty = ty.storage().clone();
+                        let test = self.typed(&scope, &c, &Type::Bool)?;
+                        writeln!(code, "if !({}) {body}", test.code).unwrap();
+                    }
+                    self.assume_binding(ty, name, pos)?;
                 }
                 S::Guard(name, ty, expr, failure) => {
                     let value = self.expr(env, expr, None)?;
@@ -1685,10 +1811,10 @@ impl Checker<'_> {
                 S::If(cond, yes, no) => {
                     let condition = self.condition(env, cond)?;
                     let initial = self.facts.clone();
-                    self.facts.assume(cond, true);
+                    self.assume_condition(cond, true)?;
                     let (yes, yes_falls) = self.block(env, yes, depth)?;
                     let yes_facts = std::mem::replace(&mut self.facts, initial);
-                    self.facts.assume(cond, false);
+                    self.assume_condition(cond, false)?;
                     let (no, no_falls) = self.block(env, no, depth)?;
                     if yes_falls && no_falls {
                         self.facts.intersect(&yes_facts);
@@ -1741,11 +1867,11 @@ impl Checker<'_> {
                     self.facts.forget_writes(body);
                     let condition = self.condition(env, cond)?;
                     let after = self.facts.clone();
-                    self.facts.assume(cond, true);
+                    self.assume_condition(cond, true)?;
                     let (body_code, _) = self.block(env, body, depth + 1)?;
                     self.facts = after;
                     if !exits_early(body) {
-                        self.facts.assume(cond, false);
+                        self.assume_condition(cond, false)?;
                     }
                     writeln!(
                         code,
@@ -1915,36 +2041,43 @@ impl Checker<'_> {
             rust_id("out", &f.name)
         };
         writeln!(code, ") -> {output} {{").unwrap();
-        for e in f.requires.iter().chain(&f.ensures) {
-            facts::substitute(e, &BTreeMap::new())?;
+        for p in &f.params {
+            self.assume_binding(&p.ty, &p.name, &p.pos)?;
         }
-        for pre in &f.requires {
-            let cond = self.typed(&env, pre, &Type::Bool)?;
-            if self.facts.truth(pre) == Some(false) {
-                return Err(pre.pos.issue("E0501", "precondition is false"));
+        if f.strict {
+            self.strict_signature(&env)?;
+        } else {
+            for e in f.requires.iter().chain(&f.ensures) {
+                facts::substitute(e, &BTreeMap::new())?;
             }
-            self.facts.assume(pre, true);
-            writeln!(
-                code,
-                "assert!({}, \"{{}}\", {:?});",
-                cond.code,
-                pre.pos.site("precondition failed")
-            )
-            .unwrap();
+            for pre in &f.requires {
+                let cond = self.typed(&env, pre, &Type::Bool)?;
+                if self.facts.truth(pre) == Some(false) {
+                    return Err(pre.pos.issue("E0501", "precondition is false"));
+                }
+                self.facts.assume(pre, true);
+                writeln!(
+                    code,
+                    "assert!({}, \"{{}}\", {:?});",
+                    cond.code,
+                    pre.pos.site("precondition failed")
+                )
+                .unwrap();
+            }
+            if f.name == "main" && !f.requires.is_empty() {
+                return Err(f.pos.issue("E0501", "main cannot have preconditions"));
+            }
+            let mut post_env = env.clone();
+            if f.result != Type::Void && !f.ensures.is_empty() {
+                define(&mut post_env, &f.pos, "result", f.result.clone(), false)?;
+            }
+            let entry = self.facts.clone();
+            for post in &f.ensures {
+                self.typed(&post_env, post, &Type::Bool)?;
+                self.facts.assume(post, true);
+            }
+            self.facts = entry;
         }
-        if f.name == "main" && !f.requires.is_empty() {
-            return Err(f.pos.issue("E0501", "main cannot have preconditions"));
-        }
-        let mut post_env = env.clone();
-        if f.result != Type::Void && !f.ensures.is_empty() {
-            define(&mut post_env, &f.pos, "result", f.result.clone(), false)?;
-        }
-        let entry = self.facts.clone();
-        for post in &f.ensures {
-            self.typed(&post_env, post, &Type::Bool)?;
-            self.facts.assume(post, true);
-        }
-        self.facts = entry;
         let (body, falls) = self.block(&mut env, &f.body, 0)?;
         if falls && f.result != Type::Void {
             return Err(f.pos.error(format!("'{}' can end without return", f.name)));
@@ -2048,7 +2181,8 @@ fn check_instances(
     context: &effects::Context,
     executable: bool,
 ) -> Result<(String, Types)> {
-    let types = Types::collect(program);
+    let mut types = Types::collect(program);
+    constraints::prepare(&mut types, program)?;
     if executable && !types.signatures.contains_key("main") {
         return Err("expected fn main() with an integer result".into());
     }
@@ -2057,6 +2191,7 @@ fn check_instances(
     if program.functions.iter().any(|f| f.asynchronous) {
         code.push_str(include_str!("async_runtime.rs"));
     }
+    constraints::validate_declarations(program, &types, context)?;
     types.emit_records(&mut code);
     for (name, sig) in &types.signatures {
         if crate::frontend::symbolic(name) {
@@ -2085,9 +2220,14 @@ fn check_instances(
             effects: Effects::new(context, f, index),
             in_attempt: false,
             in_group: false,
+            checking_constraint: false,
             depth: 0,
             facts: Facts::default(),
         };
+        for binding in &f.params {
+            checker.validate_refinement(&vec![], &binding.ty)?;
+        }
+        checker.validate_refinement(&vec![], &f.result)?;
         match checker.function() {
             Ok(body) if !crate::frontend::symbolic(&f.name) => code.push_str(&body),
             Ok(_) => (),

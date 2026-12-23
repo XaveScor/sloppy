@@ -38,14 +38,21 @@ impl Type {
     }
 
     pub fn numeric(&self) -> bool {
-        matches!(self, Self::Number(..) | Self::Index(..))
+        matches!(self.storage(), Self::Number(..) | Self::Index(..))
+    }
+
+    pub fn storage(&self) -> &Self {
+        match self {
+            Self::Refined(r) => r.base.storage(),
+            _ => self,
+        }
     }
 
     pub fn base(&self) -> Self {
-        match self {
+        match self.storage() {
             Self::Number(kind, _) => kind.ty(),
             Self::Index(..) => Self::UINT64,
-            _ => self.clone(),
+            other => other.clone(),
         }
     }
 
@@ -86,7 +93,7 @@ impl Type {
     // Only the numeric envelope is invariant. Relations with a particular
     // collection belong in Facts and can expire when that collection changes.
     pub fn bounds(&self) -> Option<Interval> {
-        match self {
+        match self.storage() {
             Self::Number(kind, bounds) => Some(bounds.unwrap_or_else(|| kind.bounds())),
             Self::Index(IndexKind::Offset, _) => Some(IntKind::U64.bounds()),
             Self::Index(..) => Some(Interval {
@@ -99,6 +106,7 @@ impl Type {
 
     pub fn rust(&self) -> String {
         match self {
+            Self::Refined(r) => r.base.rust(),
             Self::Number(kind, _) => kind.rust().into(),
             Self::Index(..) => IntKind::U64.rust().into(),
             Self::Bool => "bool".into(),
@@ -120,6 +128,10 @@ impl Type {
 }
 
 pub struct Signature {
+    pub strict: bool,
+    pub pure: bool,
+    pub template: Option<Block>,
+    pub outputs: Vec<String>,
     pub asynchronous: bool,
     pub labels: Vec<String>,
     pub requires: Vec<Expr>,
@@ -132,6 +144,7 @@ pub struct Signature {
 type Fields = Vec<(String, Type)>;
 
 pub struct Types {
+    pub refinements: BTreeMap<String, Type>,
     pub resources: BTreeMap<String, Option<String>>,
     pub private: BTreeMap<String, BTreeSet<String>>,
     pub nominal: BTreeMap<String, Vec<Variant>>,
@@ -143,6 +156,7 @@ impl Types {
     fn prelude() -> Self {
         use Type::*;
         let mut types = Self {
+            refinements: BTreeMap::new(),
             resources: BTreeMap::new(),
             private: BTreeMap::new(),
             nominal: BTreeMap::new(),
@@ -200,6 +214,10 @@ impl Types {
                 Signature {
                     asynchronous: false,
                     labels,
+                    strict: false,
+                    pure: false,
+                    template: None,
+                    outputs: vec![],
                     requires: vec![],
                     ensures: vec![],
                     params,
@@ -214,7 +232,11 @@ impl Types {
     pub fn collect(program: &Program) -> Self {
         let mut types = Self::prelude();
         for n in &program.nominal {
-            types.nominal.insert(n.name.clone(), n.variants.clone());
+            if let Some(ty) = &n.refinement {
+                types.refinements.insert(n.name.clone(), ty.clone());
+            } else {
+                types.nominal.insert(n.name.clone(), n.variants.clone());
+            }
         }
         for r in &program.records {
             if r.resource {
@@ -242,6 +264,10 @@ impl Types {
                 Signature {
                     asynchronous: false,
                     labels: callback.params.iter().map(|p| p.name.clone()).collect(),
+                    strict: false,
+                    pure: false,
+                    template: None,
+                    outputs: vec![],
                     requires: vec![],
                     ensures: vec![],
                     params: callback.params.iter().map(|p| p.ty.clone()).collect(),
@@ -263,6 +289,10 @@ impl Types {
                 Signature {
                     asynchronous: f.asynchronous,
                     labels: f.params.iter().map(|p| p.name.clone()).collect(),
+                    template: f.pure.then(|| f.body.clone()),
+                    strict: f.strict,
+                    pure: f.pure,
+                    outputs: f.outputs.clone(),
                     requires: f.requires.clone(),
                     ensures: f.ensures.clone(),
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
@@ -326,6 +356,7 @@ impl Types {
 
     pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
         match ty {
+            Type::Refined(r) => self.validate(pos, &r.base),
             Type::Tuple(items) => {
                 for t in items {
                     self.validate(pos, t)?;

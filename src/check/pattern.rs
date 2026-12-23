@@ -151,6 +151,7 @@ impl Checker<'_> {
         code.push_str(tail);
         self.facts = after.ok_or_else(|| pos.error("match expression has no value"))?;
         Ok(Value {
+            refinement: None,
             code,
             ty: result.unwrap(),
             range,
