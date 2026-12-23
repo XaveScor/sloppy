@@ -58,19 +58,19 @@ fn process_run_inherits_stdio_cwd_and_environment_without_implicit_shell() {
         r#"import std.process;
 fn main()->uint8{
     assert(run_fails() && output_fails());
-    let done:process.Status=try process.run(program:"command",args:[]) match {
+    let done:process.Status=try process.run(program:"command",arguments:[]) match {
         (e:process.ProcessError)=>{panic(e.message);},
     };
     assert(done.code==23 && done.signal==0);
     return 0;
 }
 fn run_fails()->bool {
-    panic(text((try process.run(program:"./plain",args:[]) match {
+    panic(text((try process.run(program:"./plain",arguments:[]) match {
         (e:process.ProcessError)=>return len(e.message)>0,
     }).code));
 }
 fn output_fails()->bool {
-    panic((try process.output(program:"plain",args:[]) match {
+    panic((try process.output(program:"plain",arguments:[]) match {
         (e:process.ProcessError)=>return len(e.message)>0,
     }).stdout);
 }"#,

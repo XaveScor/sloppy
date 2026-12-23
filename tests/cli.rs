@@ -103,7 +103,7 @@ test changed_operator -> Result<void, ParseError> {
     let inner:ast.Binary=outer.right.kind else {panic("precedence");}
     assert(outer.op=="??" && inner.op=="&&");
     let old:Parsed=try parse(source:"fn f()->T{return a || b;}", tests:false, has_module:false, formatting:false) match {
-        (err:ParseError)=>{assert(err.code=="E0001");return;},
+        (failure:ParseError)=>{assert(failure.code=="E0001");return;},
     };
     panic(text(len(old.file.functions)));
 }

@@ -63,7 +63,7 @@ fn expression<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result
         },
         (original: ast.Call) => {
             var v: ast.Call = original;
-            v.args = try arguments<S, ty, head, binding>(borrow .s, items: v.args);
+            v.arguments_list = try arguments<S, ty, head, binding>(borrow .s, items: v.arguments_list);
             return ast.Expression(v);
         },
         (original: ast.Construct) => {
@@ -127,7 +127,9 @@ fn selector<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<a
     match item {
         (original: ast.Binding) => {
             var v: ast.Binding = original;
-            try binding(.s, .at, name: v.name);
+            if v.name != "_" {
+                try binding(.s, .at, name: v.name);
+            }
             v.ty = try ty(borrow .s, .at, item: v.ty);
             return ast.Selector(v);
         },
@@ -140,7 +142,18 @@ fn selector<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<a
             return ast.Selector(new ast.Product { .items });
         },
         (items: [ast.Pattern]) => {
-            return ast.Selector(try patterns<S, ty, head, binding>(borrow .s, .items));
+            // A single bare name left after constant resolution captures the value.
+            let resolved: [ast.Pattern] = try patterns<S, ty, head, binding>(borrow .s, .items);
+            if len(resolved) == 1 {
+                if let _: ast.Absent = resolved[0].end {
+                    if let capture: ast.Variable = resolved[0].start.kind {
+                        if capture.name != "_" {
+                            try binding(.s, .at, name: capture.name);
+                        }
+                    }
+                }
+            }
+            return ast.Selector(resolved);
         },
     }
 }
@@ -166,7 +179,9 @@ fn choice<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast
 
 fn arm<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.Arm) -> Result<ast.Arm, parser.ParseError> {
     var v: ast.Arm = item;
-    try binding(.s, at: v.at, name: v.name);
+    if v.name != "_" {
+        try binding(.s, at: v.at, name: v.name);
+    }
     v.ty = try ty(borrow .s, at: v.at, item: v.ty);
     v.body = try block<S, ty, head, binding>(borrow .s, items: v.body);
     return v;
@@ -200,8 +215,21 @@ fn statement<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<
         },
         (original: ast.Unpack) => {
             var v: ast.Unpack = original;
+            var named: bool = false;
             for name in v.names {
-                try binding(.s, .at, .name);
+                if name != "_" {
+                    named = true;
+                    try binding(.s, .at, .name);
+                }
+            }
+            if !named {
+                return err(
+                    new parser.ParseError {
+                        .at,
+                        code: "E0105",
+                        message: "a binding must name at least one value",
+                    }
+                );
             }
             v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
             return ast.Statement(v);
@@ -215,7 +243,9 @@ fn statement<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<
         },
         (original: ast.Guard) => {
             var v: ast.Guard = original;
-            try binding(.s, .at, name: v.binding.name);
+            if v.binding.name != "_" {
+                try binding(.s, .at, name: v.binding.name);
+            }
             v.binding.ty = try ty(borrow .s, .at, item: v.binding.ty);
             v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
             v.failure = try block<S, ty, head, binding>(borrow .s, items: v.failure);

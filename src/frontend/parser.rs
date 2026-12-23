@@ -14,13 +14,13 @@ fn integer(n: &sM3_ast_Integer) -> i128 {
 fn named(n: &sM3_ast_Named) -> Type {
     let name = n.m_name.text().to_owned();
     if name == "$tuple" {
-        Type::Tuple(n.m_args.iter().map(ty).collect())
+        Type::Tuple(n.m_arguments_list.iter().map(ty).collect())
     } else if n.m_parameter {
         Type::Param(name)
-    } else if n.m_args.is_empty() {
+    } else if n.m_arguments_list.is_empty() {
         Type::Record(name)
     } else {
-        Type::Applied(name, n.m_args.iter().map(ty).collect())
+        Type::Applied(name, n.m_arguments_list.iter().map(ty).collect())
     }
 }
 
@@ -150,7 +150,7 @@ impl Source {
             ),
             V6(c) => E::Call(
                 c.m_name.text().into(),
-                c.m_args
+                c.m_arguments_list
                     .iter()
                     .map(|a| Arg {
                         label: a.m_label.optional(),
@@ -361,7 +361,7 @@ impl Source {
             name: r.m_name.text().into(),
             generics: self.generics(&r.m_generics),
             resource: r.m_linear,
-            cleanup: r.m_cleanup.optional(),
+            cleanup: r.m_cleanup_fn.optional(),
             fields: self.bindings(&r.m_fields),
         }
     }
@@ -423,6 +423,9 @@ pub fn read(unit: &mut Unit, file: &str, text: &str, tests: bool) -> Result<()> 
         outM6_parser_parse::Done(parsed) => parsed.m_file,
         outM6_parser_parse::errM6_parser_ParseError(e) => return Err(source.error(e)),
     };
+    if let outM7_resolve_headers::errM6_parser_ParseError(e) = fM7_resolve_headers(tree.clone()) {
+        return Err(source.error(e));
+    }
     let header = |h: &sM3_ast_Header| (source.pos(&h.m_at), h.m_name.text().into());
     if let sM3_ast_Module::V1(h) = &tree.m_header {
         unit.module = Some(header(h));
@@ -512,7 +515,7 @@ pub struct Registry(sM7_resolve_Registry);
 
 impl Default for Registry {
     fn default() -> Self {
-        Self(f_registry())
+        Self(f_new_registry())
     }
 }
 

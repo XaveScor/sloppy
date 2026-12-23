@@ -1418,9 +1418,6 @@ impl Checker<'_> {
     }
 
     fn bind_pattern(&mut self, env: &mut Env, pos: &Pos, name: &str, ty: &Type) -> Result<()> {
-        if name == "result" && !self.f.ensures.is_empty() {
-            return Err(pos.issue("E0501", "result is reserved in postconditions"));
-        }
         if name != "_" {
             define(env, pos, name, ty.clone(), false)?;
             self.facts.declare(name, ty);
@@ -1484,9 +1481,6 @@ impl Checker<'_> {
                     ty.validate_index(pos, env.iter().map(|l| (l.name.as_str(), &l.ty)))?;
                     if *mutable && self.types.resource(ty) {
                         return Err(pos.issue("E0705", "linear bindings require let"));
-                    }
-                    if name == "result" && !self.f.ensures.is_empty() {
-                        return Err(pos.issue("E0501", "result is reserved in postconditions"));
                     }
                     let value = self.typed(env, init, ty)?;
                     define(env, pos, name, ty.clone(), *mutable)?;
@@ -1686,11 +1680,6 @@ impl Checker<'_> {
                     .unwrap();
                 }
                 S::For(index, item, start, end, inclusive, body) => {
-                    if !self.f.ensures.is_empty()
-                        && (item == "result" || index.as_deref() == Some("result"))
-                    {
-                        return Err(pos.issue("E0501", "result is reserved in postconditions"));
-                    }
                     let outer = env.len();
                     self.facts.forget_borrows(start);
                     if let Some(end) = end {

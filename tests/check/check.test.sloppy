@@ -395,7 +395,7 @@ test record_width_limit_counts_inline_fields_and_empty_records {
 }
 
 test function_signatures_are_validated_before_bodies {
-    accepts("fn identity(result:byte)->byte{return result;}");
+    rejects(src: "fn identity(result:byte)->byte{return result;}", message: "E0105");
     accepts("fn main()->uint8(0..=1){return 0;}");
     diagnostics(
         src: "fn main(x:byte)->byte{return x;}",
@@ -407,7 +407,7 @@ test function_signatures_are_validated_before_bodies {
     );
     diagnostics(
         src: "fn f(result:bool)->bool ensures(result){return true;}",
-        expected: ["E0501 result is reserved in postconditions"]
+        expected: ["E0105 reserved identifier 'result'"]
     );
     diagnostics(
         src: "fn f(x:bool,x:byte)->byte{return unknown;}",
@@ -441,4 +441,117 @@ test borrow_signatures_follow_single_alternatives_and_specializations {
         src: "fn f<T>(x:borrow T)->T{return x;} fn use(x:byte)->byte{return f<byte>(borrow x);}",
         .expected
     );
+}
+
+test reserved_names_are_not_bindings {
+    let reserved: [bytes] = [
+        "len",
+        "text",
+        "lower",
+        "slice",
+        "find_byte",
+        "contains_byte",
+        "args",
+        "buffer",
+        "buffer_len",
+        "buffer_prefix",
+        "buffer_append",
+        "freeze",
+        "release",
+        "assert",
+        "panic",
+        "utf8",
+        "err",
+        "result",
+        "cleanup",
+        "main",
+        "std",
+        "Success",
+        "BufferError",
+        "Utf8Error",
+        "_"
+    ];
+    for word in reserved {
+        rejects(src: "fn f(" + word + ":bool)->bool{return " + word + ";}", message: "E0105");
+        rejects(src: "struct Data{" + word + ":bool}", message: "E0105");
+    }
+    let cases: [bytes] = [
+        "fn err(x:bool)->bool{return x;}",
+        "fn f()->void{let assert:bool=true;assert(assert);}",
+        "fn f()->void{var result:bool=false;}",
+        "fn f()->void{for len in 0..3{}}",
+        "fn f()->void{let (a,err)=(true,false);}",
+        "fn f()->void{let _:bool=true;}",
+        "fn f()->void{let (_,_)=(true,false);}",
+        "fn f<Success>()->void{}",
+        "fn f<op:fn(result:bool)->bool>()->void{}",
+        "struct Success{}",
+        "type BufferError=byte;",
+        "module std;",
+        "import pkg.std.data;",
+        "import pkg.assert;"
+    ];
+    for src in cases {
+        rejects(.src, message: "E0105");
+    }
+    accepts("fn f()->bool{let (_,b)=(false,true);return b;}");
+    accepts("fn main()->uint8 ensures(result==0){return 0;}");
+}
+
+test spelling_is_mandatory_in_every_declaration {
+    let invalid_functions: [bytes] = [
+        "module BadName;",
+        "import badPackage.data;",
+        "fn readFile()->void{}",
+        "fn _hidden()->void{}",
+        "fn x__y()->void{}",
+        "fn trail_()->void{}",
+        "fn f(xY:byte)->void{}",
+        "fn f()->void{var Bad:bool=false;}",
+        "fn f()->void{for badName in 0..2{}}",
+        "fn f()->void{let (badName,b)=(true,false);}",
+        "struct User{firstName:str}",
+        "fn f<BadOp:fn(bool)->bool>()->void{}"
+    ];
+    for src in invalid_functions {
+        rejects(.src, message: "expected snake_case");
+    }
+    let invalid_types: [bytes] = [
+        "type user=byte;",
+        "struct userId{}",
+        "resource file{}",
+        "struct HTTPClient{}",
+        "struct Box<item>{value:item}",
+        "fn f<t>()->void{}"
+    ];
+    for src in invalid_types {
+        rejects(.src, message: "expected PascalCase");
+    }
+    let invalid_constants: [bytes] = ["low", "Mixed", "A__B", "_X", "X_"];
+    for word in invalid_constants {
+        rejects(src: "const " + word + ":byte=1;", message: "expected SCREAMING_SNAKE_CASE");
+    }
+    accepts("const MAX_SIZE:byte=1;struct HttpClient<Key>{user_id:Key} fn get_size()->byte{return MAX_SIZE;}");
+}
+
+test shadowing_is_independent_of_declaration_order {
+    let cases: [bytes] = [
+        "fn f(f:bool)->bool{return f;}",
+        "fn f()->bool{let g:bool=true;return g;}fn g()->void{}",
+        "struct Data{}fn f(Data:bool)->bool{return Data;}",
+        "fn f()->void{for f in 0..2{}}",
+        "fn f()->void{let (f,b)=(true,false);}",
+        "type Value=bool|byte;fn f(v:Value)->void{if let f:bool=v{}}",
+        "type Value=bool|byte;fn f(v:Value)->void{match v{(f:bool)=>{},(_:byte)=>{}}}",
+        "fn f()->bool{return match (true,false){(f,_)=>f};}"
+    ];
+    for src in cases {
+        rejects(.src, message: "E0106");
+    }
+    rejects(
+        src: "fn f(x:bool)->bool{if x{let x:bool=false;return x;}return x;}",
+        message: "duplicate binding"
+    );
+    accepts("fn f(x:bool)->bool{if x{let v:bool=false;return v;}else{let v:bool=true;return v;}}");
+    accepts("struct A{id:byte}struct B{id:byte}fn id(id_value:byte)->byte{return id_value;}");
 }
