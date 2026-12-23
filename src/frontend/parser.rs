@@ -13,7 +13,9 @@ fn integer(n: &sM3_ast_Integer) -> i128 {
 
 fn named(n: &sM3_ast_Named) -> Type {
     let name = n.m_name.text().to_owned();
-    if n.m_args.is_empty() {
+    if n.m_parameter {
+        Type::Param(name)
+    } else if n.m_args.is_empty() {
         Type::Record(name)
     } else {
         Type::Applied(name, n.m_args.iter().map(ty).collect())
@@ -98,23 +100,26 @@ impl Source {
     fn exceptions(&self, items: &[sM3_ast_Exception]) -> Vec<(Pos, Type)> {
         items
             .iter()
-            .map(|e| (self.pos(&e.m_at), named(&e.m_ty)))
+            .map(|e| (self.pos(&e.m_at), ty(&e.m_ty)))
             .collect()
+    }
+
+    fn prototype(&self, p: &sM3_ast_Prototype) -> Prototype {
+        Prototype {
+            params: self.bindings(&p.m_params),
+            result: ty(&p.m_output),
+            throws: self.exceptions(&p.m_exceptions),
+        }
     }
 
     fn generics(&self, items: &[sM3_ast_Generic]) -> Vec<Generic> {
         items
             .iter()
             .map(|g| Generic {
-                pos: self.pos(&g.m_at),
                 name: g.m_name.text().into(),
                 callback: match &g.m_callback {
                     sM3_ast_Callback::V0(_) => None,
-                    sM3_ast_Callback::V1(p) => Some(Prototype {
-                        params: self.bindings(&p.m_params),
-                        result: ty(&p.m_output),
-                        throws: self.exceptions(&p.m_exceptions),
-                    }),
+                    sM3_ast_Callback::V1(p) => Some(self.prototype(p)),
                 },
             })
             .collect()
@@ -126,12 +131,16 @@ impl Source {
         let boxed = |v| Box::new(self.expr(v));
         let kind = match &e.m_kind {
             V0(lit) => literal(lit),
+            V13(c) => E::Constant(
+                IntKind::parse(c.m_base.text()).unwrap(),
+                integer(&c.m_value),
+            ),
             V1(v) => E::Var(v.m_name.text().into()),
             V2(items) => E::List(items.iter().map(|item| self.expr(item)).collect()),
             V3(m) => E::Move(boxed(&m.m_value)),
             V4(b) => E::Borrow(boxed(&b.m_value)),
             V5(n) => E::New(
-                named(&n.m_ty),
+                ty(&n.m_ty),
                 n.m_fields
                     .iter()
                     .map(|f| (f.m_label.text().into(), self.expr(&f.m_value)))
@@ -139,7 +148,6 @@ impl Source {
             ),
             V6(c) => E::Call(
                 c.m_name.text().into(),
-                c.m_types.iter().map(ty).collect(),
                 c.m_args
                     .iter()
                     .map(|a| Arg {
@@ -304,16 +312,50 @@ impl Source {
             .collect()
     }
 
-    fn append(&self, program: &mut Program, unit: &sM3_ast_File) {
-        let header = |h: &sM3_ast_Header| (self.pos(&h.m_at), h.m_name.text().into());
-        if let sM3_ast_Module::V1(h) = &unit.m_header {
-            program.module = Some(header(h));
+    fn nominal(&self, n: &sM3_ast_Nominal) -> Nominal {
+        Nominal {
+            pos: self.pos(&n.m_at),
+            public: n.m_public,
+            name: n.m_name.text().into(),
+            generics: self.generics(&n.m_generics),
+            variants: n.m_variants.iter().map(ty).collect(),
         }
-        program.imports.extend(unit.m_imports.iter().map(header));
+    }
+
+    fn record(&self, r: &sM3_ast_Record) -> Record {
+        Record {
+            pos: self.pos(&r.m_at),
+            public: r.m_public,
+            name: r.m_name.text().into(),
+            generics: self.generics(&r.m_generics),
+            resource: r.m_linear,
+            cleanup: r.m_cleanup.optional(),
+            fields: self.bindings(&r.m_fields),
+        }
+    }
+
+    fn function(&self, f: &sM3_ast_Function) -> Function {
+        Function {
+            pos: self.pos(&f.m_at),
+            public: f.m_public,
+            name: f.m_name.text().into(),
+            generics: self.generics(&f.m_generics),
+            asynchronous: f.m_asynchronous,
+            external: f.m_external,
+            test: f.m_testing,
+            params: self.bindings(&f.m_params),
+            result: ty(&f.m_output),
+            throws: self.exceptions(&f.m_exceptions),
+            requires: f.m_pre.iter().map(|e| self.expr(e)).collect(),
+            ensures: f.m_post.iter().map(|e| self.expr(e)).collect(),
+            body: self.block(&f.m_body),
+        }
+    }
+
+    fn append(&self, program: &mut Program, unit: &sM3_ast_File) {
         program
             .constants
             .extend(unit.m_constants.iter().map(|c| Constant {
-                pos: self.pos(&c.m_at),
                 public: c.m_public,
                 name: c.m_name.text().into(),
                 kind: IntKind::parse(c.m_base.text()).unwrap(),
@@ -321,54 +363,188 @@ impl Source {
             }));
         program
             .nominal
-            .extend(unit.m_nominal.iter().map(|n| Nominal {
-                pos: self.pos(&n.m_at),
-                public: n.m_public,
-                name: n.m_name.text().into(),
-                generics: self.generics(&n.m_generics),
-                variants: n.m_variants.iter().map(ty).collect(),
-            }));
+            .extend(unit.m_nominal.iter().map(|n| self.nominal(n)));
         program
             .records
-            .extend(unit.m_records.iter().map(|r| Record {
-                pos: self.pos(&r.m_at),
-                public: r.m_public,
-                name: r.m_name.text().into(),
-                generics: self.generics(&r.m_generics),
-                resource: r.m_linear,
-                cleanup: r.m_cleanup.optional(),
-                fields: self.bindings(&r.m_fields),
-            }));
+            .extend(unit.m_records.iter().map(|r| self.record(r)));
         program
             .functions
-            .extend(unit.m_functions.iter().map(|f| Function {
-                pos: self.pos(&f.m_at),
-                public: f.m_public,
-                name: f.m_name.text().into(),
-                generics: self.generics(&f.m_generics),
-                asynchronous: f.m_asynchronous,
-                external: f.m_external,
-                test: f.m_testing,
-                params: self.bindings(&f.m_params),
-                result: ty(&f.m_output),
-                throws: self.exceptions(&f.m_exceptions),
-                requires: f.m_pre.iter().map(|e| self.expr(e)).collect(),
-                ensures: f.m_post.iter().map(|e| self.expr(e)).collect(),
-                body: self.block(&f.m_body),
-            }));
+            .extend(unit.m_functions.iter().map(|f| self.function(f)));
     }
 }
 
-pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Result<()> {
+// Keep the parsed trees in Sloppy until the loader has visited dependencies.
+// A source and its adjacent suite share a scope but have distinct positions.
+#[derive(Default)]
+pub struct Unit {
+    pub module: Option<(Pos, String)>,
+    pub imports: Vec<(Pos, String)>,
+    pub external: Option<Pos>,
+    pub has_tests: bool,
+    files: Vec<(Source, sM3_ast_File)>,
+}
+
+pub fn read(unit: &mut Unit, file: &str, text: &str, tests: bool) -> Result<()> {
     let source = Source(file.into());
     let input = Str::owned(text.as_bytes().to_vec());
-    match fM6_parser_parse(input, tests, program.module.is_some(), false) {
-        outM6_parser_parse::Done(parsed) => {
-            source.append(program, &parsed.m_file);
-            Ok(())
-        }
-        outM6_parser_parse::errM6_parser_ParseError(e) => Err(source.error(e)),
+    let tree = match fM6_parser_parse(input, tests, unit.module.is_some(), false) {
+        outM6_parser_parse::Done(parsed) => parsed.m_file,
+        outM6_parser_parse::errM6_parser_ParseError(e) => return Err(source.error(e)),
+    };
+    let header = |h: &sM3_ast_Header| (source.pos(&h.m_at), h.m_name.text().into());
+    if let sM3_ast_Module::V1(h) = &tree.m_header {
+        unit.module = Some(header(h));
     }
+    unit.imports.extend(tree.m_imports.iter().map(header));
+    for f in tree.m_functions.iter() {
+        unit.has_tests |= f.m_testing;
+        if f.m_external && unit.external.is_none() {
+            unit.external = Some(source.pos(&f.m_at));
+        }
+    }
+    unit.files.push((source, tree));
+    Ok(())
+}
+
+pub struct Imports(sM7_resolve_Imports);
+
+impl Imports {
+    pub fn new() -> Self {
+        Self(fM7_resolve_imports())
+    }
+
+    pub fn add(&mut self, pos: &Pos, path: &str) -> Result<()> {
+        let alias = path.rsplit('.').next().unwrap();
+        if !fM7_resolve_add_import(&mut self.0, alias.into(), path.into()) {
+            return Err(pos.issue("E0601", format!("duplicate import '{alias}'")));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Resolved {
+    files: Vec<(Source, sM3_ast_File)>,
+    module: Option<(Pos, String)>,
+    imports: Vec<(Pos, String)>,
+    pub adapters: Vec<std::path::PathBuf>,
+}
+
+impl Resolved {
+    // Inspect describes the original templates, independent of instantiation.
+    pub fn interface(&self) -> Program {
+        let mut out = Program {
+            module: self.module.clone(),
+            imports: self.imports.clone(),
+            ..Program::default()
+        };
+        for (source, tree) in &self.files {
+            source.append(&mut out, tree);
+        }
+        out
+    }
+
+    pub fn expand(&self) -> Result<Program> {
+        let source = |index: u64| &self.files[index as usize].0;
+        let expanded = match f_expand(list(self.files.iter().map(|(_, tree)| tree.clone()))) {
+            out_expand::Done(output) => output,
+            out_expand::errM8_generics_Failure(e) => return Err(source(e.m_file).error(e.m_error)),
+        };
+        let mut out = Program::default();
+        for v in expanded.m_nominal.iter() {
+            out.nominal.push(source(v.m_file).nominal(&v.m_item));
+        }
+        for v in expanded.m_records.iter() {
+            out.records.push(source(v.m_file).record(&v.m_item));
+        }
+        for v in expanded.m_functions.iter() {
+            out.functions.push(source(v.m_file).function(&v.m_item));
+        }
+        for cb in expanded.m_callbacks.iter() {
+            let p = &cb.m_proto;
+            out.callbacks.insert(
+                cb.m_name.text().into(),
+                source(p.m_file).prototype(&p.m_item),
+            );
+        }
+        for c in expanded.m_checks.iter() {
+            let expected = &c.m_expected;
+            let actual = &c.m_actual;
+            out.callback_checks.push((
+                source(c.m_file).pos(&c.m_at),
+                c.m_name.text().into(),
+                source(expected.m_file).prototype(&expected.m_item),
+                source(actual.m_file).prototype(&actual.m_item),
+            ));
+        }
+        Ok(out)
+    }
+}
+
+pub struct Registry(sM7_resolve_Registry);
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self(f_registry())
+    }
+}
+
+pub fn builtin(name: &str) -> bool {
+    fM7_resolve_builtin(name.into())
+}
+
+impl Registry {
+    pub fn resolve(
+        &mut self,
+        unit: Unit,
+        prefix: &str,
+        imports: Imports,
+        program: &mut Resolved,
+    ) -> Result<()> {
+        let mut scope = fM7_resolve_begin(std::mem::take(self).0, prefix.into(), imports.0);
+        for (source, file) in &unit.files {
+            if let outM7_resolve_collect::errM6_parser_ParseError(e) =
+                fM7_resolve_collect(&mut scope, file.clone())
+            {
+                return Err(source.error(e));
+            }
+        }
+        for (source, file) in unit.files {
+            match fM7_resolve_rewrite(&mut scope, file) {
+                outM7_resolve_rewrite::Done(tree) => program.files.push((source, tree)),
+                outM7_resolve_rewrite::errM6_parser_ParseError(e) => return Err(source.error(e)),
+            }
+        }
+        if let Some(alias) = fM7_resolve_unused(scope.clone()).optional() {
+            let (pos, _) = unit
+                .imports
+                .iter()
+                .find(|(_, path)| path.rsplit('.').next() == Some(alias.as_str()))
+                .expect("unknown import returned by resolver");
+            return Err(pos.issue("E0601", format!("unused import '{alias}'")));
+        }
+        if prefix.is_empty() {
+            program.module = unit.module;
+            program.imports = unit.imports;
+        }
+        self.0 = fM7_resolve_finish(scope);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Result<()> {
+    let mut unit = Unit {
+        module: program.module.clone(),
+        ..Unit::default()
+    };
+    read(&mut unit, file, text, tests)?;
+    program.module = unit.module;
+    program.imports.extend(unit.imports);
+    for (source, tree) in unit.files {
+        source.append(program, &tree);
+    }
+    Ok(())
 }
 
 pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {

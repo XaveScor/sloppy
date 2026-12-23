@@ -96,14 +96,12 @@ pub struct Program {
     pub module: Option<(Pos, String)>,
     pub imports: Vec<(Pos, String)>,
     pub constants: Vec<Constant>,
-    pub adapters: Vec<std::path::PathBuf>,
     pub nominal: Vec<Nominal>,
     pub records: Vec<Record>,
     pub functions: Vec<Function>,
 }
 
 pub struct Constant {
-    pub pos: Pos,
     pub public: bool,
     pub name: String,
     pub kind: IntKind,
@@ -121,7 +119,6 @@ pub struct Nominal {
 
 #[derive(Clone)]
 pub struct Generic {
-    pub pos: Pos,
     pub name: String,
     pub callback: Option<Prototype>,
 }
@@ -292,7 +289,7 @@ pub enum Expression {
     Move(Box<Expr>),
     Borrow(Box<Expr>),
     New(Type, Vec<(String, Expr)>),
-    Call(String, Vec<Type>, Vec<Arg>, CallMode),
+    Call(String, Vec<Arg>, CallMode),
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>, bool),

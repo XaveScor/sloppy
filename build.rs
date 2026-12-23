@@ -14,6 +14,9 @@ const IMPORTS: &[&str] = &[
     "fmt.sloppy",
     "diagnostic.sloppy",
     "inspect.sloppy",
+    "walk.sloppy",
+    "resolve.sloppy",
+    "generics.sloppy",
     "frontend.sloppy",
 ];
 

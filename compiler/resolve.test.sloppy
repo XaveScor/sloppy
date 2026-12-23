@@ -1,0 +1,87 @@
+fn parse_file(source: bytes) -> ast.File throws parser.ParseError {
+    return (
+        try parser.parse(.source, tests: false, has_module: false, formatting: false)
+    ).file;
+}
+
+fn resolve_file(s: borrow Scope, source: bytes) -> ast.File throws parser.ParseError {
+    let file: ast.File = try parse_file(source);
+    try collect(borrow .s, .file);
+    return try rewrite(borrow .s, .file);
+}
+
+fn returned(f: ast.Function) -> ast.Expression {
+    let body: [ast.Stmt] = f.body;
+    assert(len(body) == 1);
+    let r: ast.Return = body[0].kind else {
+        panic("return");
+    }
+    let e: ast.Expr = r.value else {
+        panic("expression");
+    }
+    return e.kind;
+}
+
+test imported_constants_keep_width_and_sign throws parser.ParseError {
+    var dep: Scope = begin(registry: empty(), prefix: "pkg.limits.", table: imports());
+    let lib: ast.File = try resolve_file(s: borrow dep, source: "pub const LOW: int8 = -128;");
+    assert(len(lib.constants) == 1 && lib.constants[0].name == "pkg.limits.LOW");
+    var table: Imports = imports();
+    assert(add_import(borrow .table, alias: "limits", path: "pkg.limits"));
+    assert(!add_import(borrow .table, alias: "limits", path: "other.limits"));
+    var s: Scope = begin(registry: finish(dep), prefix: "", .table);
+    assert(unused(s) == "limits");
+    let app: ast.File = try resolve_file(borrow .s, source: "fn low()->int8{return limits.LOW;}");
+    assert(unused(s) == "" && len(app.functions) == 1);
+    let c: ast.Constant = returned(app.functions[0]) else {
+        panic("constant");
+    }
+    assert(c.base == "int8" && c.value.negative && c.value.magnitude == 128);
+}
+
+test forward_references_generics_and_dependency_isolation throws parser.ParseError {
+    var s: Scope = begin(registry: empty(), prefix: "lib.", table: imports());
+    let file: ast.File = try resolve_file(
+        borrow .s,
+        source: "fn f<T>(x:T)->T{return id<T>(x);} fn id<T>(x:T)->T{return x;} fn g()->int64{return missing();}"
+    );
+    assert(len(file.functions) == 3);
+    let f: ast.Function = file.functions[0];
+    let t: ast.Named = f.output else {
+        panic("type");
+    }
+    assert(f.name == "lib.f" && t.parameter && t.name == "T");
+    let call: ast.Call = returned(f) else {
+        panic("call");
+    }
+    assert(call.name == "lib.id" && len(call.types) == 1);
+    let arg: ast.Named = call.types[0] else {
+        panic("type argument");
+    }
+    assert(arg.parameter && arg.name == "T");
+    let unknown: ast.Call = returned(file.functions[2]) else {
+        panic("call");
+    }
+    assert(unknown.name == "lib.missing");
+}
+
+fn rejected(source: bytes) -> parser.ParseError {
+    var s: Scope = begin(registry: empty(), prefix: "", table: imports());
+    try {
+        let file: ast.File = resolve_file(borrow .s, .source);
+        panic(text(len(file.functions)));
+    } catch {
+        (e: parser.ParseError) {
+            return e;
+        }
+    }
+}
+
+test visibility_collisions_and_shadowing {
+    let hidden: parser.ParseError = rejected("struct Hidden {}\npub fn expose()->Hidden{return new Hidden{};}");
+    assert(hidden.code == "E0601" && hidden.at.line == 2 && hidden.message == "private type 'Hidden' exposed in public interface");
+    assert(rejected("struct A {} fn A()->void{}").code == "E0601");
+    assert(rejected("const N:uint8=1; fn f(N:uint8)->void{}").code == "E0601");
+    assert(rejected("fn f<T>(T:T)->void{}").code == "E0901");
+    assert(rejected("fn f<T,T>()->void{}").code == "E0901");
+}

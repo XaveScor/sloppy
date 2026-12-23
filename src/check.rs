@@ -288,7 +288,7 @@ impl Checker<'_> {
     fn collection_bound(&self, expr: &Expr, stable: bool) -> Bound {
         let key = length(expr).filter(|k| stable || matches!(k, Key::Num(_)));
         let mut bound = self.length_bound(key);
-        if let E::Call(name, _, _, _) = &expr.kind {
+        if let E::Call(name, _, _) = &expr.kind {
             if let Some(sig) = self.types.signatures.get(name) {
                 let mut post = Facts::default();
                 for condition in &sig.ensures {
@@ -671,7 +671,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            E::Call(name, _, args, mode) => {
+            E::Call(name, args, mode) => {
                 let sig = self.types.signatures.get(name);
                 let asynchronous = sig.is_some_and(|s| s.asynchronous);
                 if mode.awaited && !self.f.asynchronous {
@@ -1164,7 +1164,7 @@ impl Checker<'_> {
     }
 
     fn assume_postconditions(&mut self, e: &Expr, result: Option<&str>) -> Result<()> {
-        let E::Call(n, _, args, _) = &e.kind else {
+        let E::Call(n, args, _) = &e.kind else {
             return Ok(());
         };
         let Some(sig) = self.types.signatures.get(n) else {
@@ -1477,7 +1477,7 @@ impl Checker<'_> {
                     writeln!(code, "{}", self.assign(env, lhs, rhs, *op)?).unwrap()
                 }
                 S::Call(expr) => {
-                    let E::Call(name, _, args, _) = &expr.kind else {
+                    let E::Call(name, args, _) = &expr.kind else {
                         return Err(pos.error("expected a call or assignment"));
                     };
                     let v = self.typed(env, expr, &Type::Void)?;
@@ -2005,12 +2005,13 @@ fn entry_call(name: &str, asynchronous: bool) -> String {
     }
 }
 
-pub fn compile(program: &Program, executable: bool) -> Result<String> {
+pub fn compile(program: &crate::parser::Resolved, executable: bool) -> Result<String> {
     checked(program, executable).map(|(code, _)| code)
 }
 
-pub fn checked(program: &Program, executable: bool) -> Result<(String, Types)> {
-    crate::generics::expand(program)
+pub fn checked(program: &crate::parser::Resolved, executable: bool) -> Result<(String, Types)> {
+    program
+        .expand()
         .and_then(|mut expanded| check_instances(&mut expanded, executable))
         .map_err(Errors::source_names)
 }
@@ -2027,7 +2028,7 @@ fn check_instances(program: &mut Program, executable: bool) -> Result<(String, T
     }
     types.emit_records(&mut code);
     for (name, sig) in &types.signatures {
-        if crate::generics::symbolic(name) {
+        if crate::frontend::symbolic(name) {
             continue;
         }
         exceptions::emit(&mut code, name, &sig.result, &sig.throws);
@@ -2055,7 +2056,7 @@ fn check_instances(program: &mut Program, executable: bool) -> Result<(String, T
             facts: Facts::default(),
         };
         match checker.function() {
-            Ok(body) if !crate::generics::symbolic(&f.name) => code.push_str(&body),
+            Ok(body) if !crate::frontend::symbolic(&f.name) => code.push_str(&body),
             Ok(_) => (),
             Err(e) => {
                 errors.push(e.in_function(&f.name));

@@ -4,14 +4,13 @@ mod exceptions;
 mod facts;
 mod ffi;
 mod frontend;
-mod generics;
 mod integer;
 mod lint;
 mod modules;
 mod ownership;
 mod types;
 
-use ast::{Program, Result};
+use ast::Result;
 use frontend::{diagnostic, inspect, parser};
 use std::env;
 use std::fs;
@@ -66,24 +65,24 @@ fn source_pair(path: &Path) -> Result<(PathBuf, PathBuf)> {
     ))
 }
 
-fn load(program: &mut Program, path: &Path, tests: bool) -> Result<()> {
+fn load(program: &mut parser::Unit, path: &Path, tests: bool) -> Result<()> {
     let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parser::parse(program, &path.to_string_lossy(), &source, tests)
+    parser::read(program, &path.to_string_lossy(), &source, tests)
 }
 
-fn program(path: &Path, tests: bool) -> Result<Program> {
+fn program(path: &Path, tests: bool) -> Result<parser::Resolved> {
     let (src, suite) = source_pair(path)?;
     let source = fs::read_to_string(&src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let mut program = Program::default();
-    parser::parse(&mut program, &src.to_string_lossy(), &source, false)?;
+    let mut program = parser::Unit::default();
+    parser::read(&mut program, &src.to_string_lossy(), &source, false)?;
     if tests {
         // Resolve the unmodified unit separately so tests can't hide errors in the source.
         check::compile(&modules::resolve(program, &src)?, false)?;
-        program = Program::default();
-        parser::parse(&mut program, &src.to_string_lossy(), &source, false)?;
+        program = parser::Unit::default();
+        parser::read(&mut program, &src.to_string_lossy(), &source, false)?;
         modules::check_suite(&src, &suite)?;
         load(&mut program, &suite, true)?;
-        if !program.functions.iter().any(|f| f.test) {
+        if !program.has_tests {
             return Err(format!("{}: no test declarations", suite.display()).into());
         }
     }
@@ -242,7 +241,7 @@ fn cli() -> Result<u8> {
                 let program = program(input, tests)?;
                 let (_, types) = check::checked(&program, false)?;
                 if cmd == "inspect" {
-                    println!("{}", inspect::json(&program, &types));
+                    println!("{}", inspect::json(&program.interface(), &types));
                 }
             }
             Ok(())
@@ -344,8 +343,8 @@ mod tests {
     fn unwinding_releases_files_before_the_process_exits() {
         let scratch = Scratch::new().unwrap();
         let binary = scratch.0.join("unwind");
-        let mut program = Program::default();
-        parser::parse(
+        let mut program = parser::Unit::default();
+        parser::read(
             &mut program,
             "unwind.sloppy",
             r#"
@@ -395,8 +394,8 @@ fn main() {
     // The public CLI does not expose the generated Rust representation.
     #[test]
     fn emits_only_concrete_specializations_once() {
-        let mut program = Program::default();
-        parser::parse(
+        let mut program = parser::Unit::default();
+        parser::read(
             &mut program,
             "specialize.sloppy",
             r#"
@@ -443,8 +442,9 @@ fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
                  fn limits() -> [{name}] {{ return [{lo}, {hi}]; }}
                  fn identity(n: {name}) -> {name} {{ return n; }}"
             );
-            let mut program = Program::default();
-            parser::parse(&mut program, "storage.sloppy", &src, false).unwrap();
+            let mut program = parser::Unit::default();
+            parser::read(&mut program, "storage.sloppy", &src, false).unwrap();
+            let program = modules::resolve(program, Path::new("storage.sloppy")).unwrap();
             let code = check::compile(&program, false).unwrap();
             assert!(code.contains(&format!("m_field: {rust},")));
             assert!(code.contains(&format!("fn f_identity(v_n: {rust},) -> {rust}")));

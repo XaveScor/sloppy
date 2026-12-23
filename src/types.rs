@@ -24,34 +24,7 @@ pub fn rust_id(prefix: &str, name: &str) -> String {
     }
 }
 
-pub fn builtin(name: &str) -> bool {
-    IntKind::parse(name).is_some()
-        || matches!(
-            name,
-            "len"
-                | "text"
-                | "lower"
-                | "slice"
-                | "find_byte"
-                | "contains_byte"
-                | "args"
-                | "Buffer"
-                | "BufferError"
-                | "buffer"
-                | "buffer_len"
-                | "buffer_prefix"
-                | "buffer_append"
-                | "freeze"
-                | "release"
-                | "assert"
-                | "panic"
-                | "utf8"
-                | "str"
-                | "bytes"
-                | "bool"
-                | "Utf8Error"
-        )
-}
+pub use crate::parser::builtin;
 
 impl Type {
     pub const INT64: Self = IntKind::I64.ty();
@@ -590,7 +563,7 @@ impl Types {
 
     pub fn emit_records(&self, code: &mut String) {
         for (name, variants) in &self.nominal {
-            if crate::generics::symbolic(name) {
+            if crate::frontend::symbolic(name) {
                 continue;
             }
             let eq = if self.scalar_base(name).is_some() {
@@ -607,7 +580,7 @@ impl Types {
             code.push_str("}\n");
         }
         for (name, fields) in &self.records {
-            if crate::generics::symbolic(name) {
+            if crate::frontend::symbolic(name) {
                 continue;
             }
             if !self.resources.contains_key(name) {

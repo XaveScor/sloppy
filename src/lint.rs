@@ -96,7 +96,7 @@ impl Analysis<'_> {
                     self.expr(live, x);
                 }
             }
-            Call(_, _, args, _) => {
+            Call(_, args, _) => {
                 self.exceptional(live, &e.pos);
                 if self.routes.escapes.contains(&e.pos) {
                     live.branch(&self.outputs);

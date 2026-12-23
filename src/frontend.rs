@@ -36,3 +36,7 @@ impl Str {
         (!self.bytes().is_empty()).then(|| self.text().to_owned())
     }
 }
+
+pub fn symbolic(name: &str) -> bool {
+    fM8_generics_symbolic(name.into())
+}

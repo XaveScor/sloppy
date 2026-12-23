@@ -143,7 +143,7 @@ impl Flow<'_> {
                     s.loan = Some(e.pos.clone());
                 }
             }
-            E::Call(_, _, args, _) => {
+            E::Call(_, args, _) => {
                 // A direct loan lasts through all later arguments, including
                 // nested calls. Evaluate in source order, even for named args.
                 for arg in args {

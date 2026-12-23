@@ -72,7 +72,7 @@ pub fn root(e: &Expr) -> Option<&str> {
 pub fn length(e: &Expr) -> Option<Key> {
     match &e.kind {
         E::Borrow(place) => length(place),
-        E::Call(n, _, args, CallMode::PLAIN) if n == "bytes" && args.len() == 1 => {
+        E::Call(n, args, CallMode::PLAIN) if n == "bytes" && args.len() == 1 => {
             length(&args[0].value)
         }
         E::Str(s) | E::Bytes(s) => Some(Num(s.len() as i128)),
@@ -101,7 +101,7 @@ fn visit_expr(e: &Expr, visit: &mut impl FnMut(&Expr)) {
                 visit_expr(e, visit);
             }
         }
-        E::Call(_, _, args, _) => args.iter().for_each(|arg| visit_expr(&arg.value, visit)),
+        E::Call(_, args, _) => args.iter().for_each(|arg| visit_expr(&arg.value, visit)),
         E::List(items) => items.iter().for_each(|item| visit_expr(item, visit)),
         E::New(_, fields) => fields
             .iter()
@@ -221,10 +221,10 @@ pub fn key(e: &Expr) -> Option<Key> {
         E::Int(n) | E::Constant(_, n) => Some(Num(*n)),
         E::Bool(b) => Some(Num(*b as i128)),
         E::Byte(b) => Some(Num(*b as i128)),
-        E::Call(n, _, args, CallMode::PLAIN) if n == "len" && args.len() == 1 => {
+        E::Call(n, args, CallMode::PLAIN) if n == "len" && args.len() == 1 => {
             length(&args[0].value)
         }
-        E::Call(n, _, args, CallMode::PLAIN) if IntKind::parse(n).is_some() && args.len() == 1 => {
+        E::Call(n, args, CallMode::PLAIN) if IntKind::parse(n).is_some() && args.len() == 1 => {
             key(&args[0].value)
         }
         E::Unary(op, x) if op == "-" => number(x)?.checked_neg().map(Num),
@@ -433,7 +433,7 @@ impl Facts {
         self.declare(name, ty);
         // A failed search returns -1, which is also strictly below the
         // length. The caller still has to prove nonnegativity before indexing.
-        if let E::Call(n, _, args, CallMode::PLAIN) = &value.kind {
+        if let E::Call(n, args, CallMode::PLAIN) = &value.kind {
             if n == "find_byte" {
                 self.add(Path(name.into()), ">=", Num(-1));
                 if let Some(len) = args
@@ -686,7 +686,7 @@ pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
             **a = substitute(a, values)?;
             **b = substitute(b, values)?;
         }
-        E::Call(n, _, args, CallMode::PLAIN) if n == "len" && args.len() == 1 => {
+        E::Call(n, args, CallMode::PLAIN) if n == "len" && args.len() == 1 => {
             args[0].value = substitute(&args[0].value, values)?;
         }
         E::Int(_) | E::Constant(..) | E::Byte(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) => {}

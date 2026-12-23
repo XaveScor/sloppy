@@ -36,7 +36,7 @@ fn expr(e: &Expr) -> sM7_inspect_Expr {
             m_op: op.as_str().into(),
             m_right: expr(b),
         })),
-        Call(_, _, args, _) => V9(Rc::new(sM7_inspect_Length {
+        Call(_, args, _) => V9(Rc::new(sM7_inspect_Length {
             m_operand: expr(&args[0].value),
         })),
         _ => unreachable!("contract already validated"),

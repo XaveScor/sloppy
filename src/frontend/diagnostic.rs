@@ -57,7 +57,7 @@ impl Errors {
         // Report its own diagnostic once at the declaration site.
         let mut all: Vec<_> = errors.into_iter().flat_map(|e| e.0).collect();
         let template =
-            |d: &Diagnostic| d.function.as_deref().is_some_and(crate::generics::symbolic);
+            |d: &Diagnostic| d.function.as_deref().is_some_and(crate::frontend::symbolic);
         all.sort_by_key(|d| !template(d));
         let mut seen = std::collections::BTreeSet::new();
         all.retain(|d| {
@@ -78,7 +78,9 @@ impl Errors {
                 .chain(&mut d.chain)
                 .chain(std::iter::once(&mut d.message))
             {
-                crate::generics::source_names(text);
+                *text = super::fM8_generics_source_names(text.as_str().into())
+                    .text()
+                    .to_owned();
             }
         }
         self
