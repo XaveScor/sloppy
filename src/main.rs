@@ -6,7 +6,6 @@ mod frontend;
 mod integer;
 mod lint;
 mod modules;
-mod ownership;
 mod types;
 
 use ast::Result;

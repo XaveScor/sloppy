@@ -28,10 +28,14 @@ pub fn emit(code: &mut String, name: &str, ty: &Type, failures: &[String]) {
     code.push_str("}\n");
 }
 
-pub struct Context(pub(super) sM7_effects_Context);
+pub struct Context(
+    pub(super) sM7_effects_Context,
+    pub(super) sM8_generics_Output,
+);
 
 pub struct Effects {
     flow: sM7_effects_Flow,
+    pub(super) index: usize,
     pub routes: Routes,
 }
 
@@ -50,13 +54,14 @@ fn payload(ty: &Type) -> sM7_effects_Payload {
 }
 
 impl Effects {
-    pub fn new(ctx: &Context, f: &Function) -> Self {
+    pub fn new(ctx: &Context, f: &Function, index: usize) -> Self {
         let declared = list(
             f.failures
                 .iter()
                 .map(|(_, ty)| ty.to_string().as_str().into()),
         );
         Self {
+            index,
             flow: fM7_effects_begin(ctx.0.clone(), f.name.as_str().into(), declared),
             routes: Routes::default(),
         }

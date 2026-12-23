@@ -21,6 +21,8 @@ const IMPORTS: &[&str] = &[
     "layout.sloppy",
     "signatures.sloppy",
     "effects.sloppy",
+    "flow.sloppy",
+    "ownership.sloppy",
     "frontend.sloppy",
 ];
 

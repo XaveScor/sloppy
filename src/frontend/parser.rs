@@ -507,7 +507,7 @@ impl Resolved {
                 source(p.m_file).prototype(&p.m_item),
             );
         }
-        Ok((out, effects::Context(output.m_context)))
+        Ok((out, effects::Context(output.m_context, expanded)))
     }
 }
 

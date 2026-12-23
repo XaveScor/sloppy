@@ -16,6 +16,7 @@ include!(concat!(env!("OUT_DIR"), "/frontend.rs"));
 
 pub mod diagnostic;
 pub mod effects;
+pub mod flow;
 pub mod inspect;
 pub mod parser;
 

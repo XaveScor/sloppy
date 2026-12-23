@@ -1,0 +1,455 @@
+module ownership;
+import ast;
+import flow;
+import lexer;
+import std.optional;
+
+pub struct Related {
+    label: str,
+    at: lexer.Cursor,
+}
+
+pub struct Problem {
+    at: lexer.Cursor,
+    code: str,
+    message: bytes,
+    related: [Related],
+}
+
+struct Slot {
+    name: bytes,
+    origin: lexer.Cursor,
+    owned: bool,
+    moved: optional.Optional<lexer.Cursor>,
+    loan: optional.Optional<lexer.Cursor>,
+}
+
+struct Edges {
+    next: [Slot],
+    done: [Slot],
+}
+
+struct State {
+    input: flow.Input,
+    post: [ast.Expr],
+    slots: [Slot],
+    loops: [Edges],
+}
+
+fn problem(
+    slot: Slot,
+    at: lexer.Cursor,
+    code: str,
+    message: bytes,
+    label: str,
+    site: lexer.Cursor
+) -> Problem {
+    var related: [Related] = [new Related { label: "binding", at: slot.origin }];
+    if label != "" {
+        push(related, new Related { .label, at: site });
+    }
+    return new Problem { .at, .code, .message, .related };
+}
+
+fn available(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
+    if let m: optional.Some<lexer.Cursor> = slot.moved {
+        return err(
+            problem(
+                .slot,
+                .at,
+                code: "E0701",
+                message: b"use of moved resource '" + slot.name + "'",
+                label: "move",
+                site: m.value
+            )
+        );
+    }
+    if let l: optional.Some<lexer.Cursor> = slot.loan {
+        return err(
+            problem(
+                .slot,
+                .at,
+                code: "E0704",
+                message: b"'" + slot.name + "' is already borrowed",
+                label: "borrow",
+                site: l.value
+            )
+        );
+    }
+}
+
+fn consumed(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
+    if slot.owned {
+        if let _: optional.None = slot.moved {
+            return err(
+                problem(
+                    .slot,
+                    .at,
+                    code: "E0702",
+                    message: b"unconsumed resource '" + slot.name + "'",
+                    label: "",
+                    site: at
+                )
+            );
+        }
+    }
+}
+
+fn bind(s: borrow State, at: lexer.Cursor, name: bytes, kind: flow.Kind) -> void {
+    if kind.tracked {
+        push(
+            s.slots,
+            new Slot {
+                .name,
+                origin: at,
+                owned: kind.owned,
+                moved: optional.none<lexer.Cursor>(),
+                loan: optional.none<lexer.Cursor>(),
+            }
+        );
+    }
+}
+
+fn difference(left: Slot, right: Slot) -> optional.Optional<lexer.Cursor> {
+    if let _: optional.None = left.moved {
+        return right.moved;
+    }
+    if let _: optional.None = right.moved {
+        return left.moved;
+    }
+    return optional.none<lexer.Cursor>();
+}
+
+fn merge(before: [Slot], after: [Slot], at: lexer.Cursor, looping: bool) -> Result<void, Problem> {
+    for i, slot in before {
+        assert(i < len(after));
+        let change: optional.Some<lexer.Cursor> = difference(left: slot, right: after[i]) else {
+            continue;
+        }
+        let site: lexer.Cursor = change.value;
+        if looping {
+            return err(
+                problem(
+                    .slot,
+                    .at,
+                    code: "E0707",
+                    message: b"loop changes ownership of '" + slot.name + "'",
+                    label: "move",
+                    .site
+                )
+            );
+        }
+        return err(
+            problem(
+                .slot,
+                .at,
+                code: "E0706",
+                message: b"inconsistent ownership of '" + slot.name + "'",
+                label: "move",
+                .site
+            )
+        );
+    }
+}
+
+fn edge(slots: [Slot], expected: [Slot], at: lexer.Cursor) -> Result<void, Problem> {
+    for i in len(expected)..len(slots) {
+        try consumed(slot: slots[i], .at);
+    }
+    try merge(before: expected, after: slots, .at, looping: true);
+}
+
+fn access(s: borrow State, place: ast.Expr, at: lexer.Cursor, moving: bool) -> Result<void, Problem> {
+    // Evaluate indices before reserving the entire root of a projected loan.
+    if let _: ast.Variable = place.kind {
+    } else {
+        try expr(borrow .s, item: place);
+    }
+    let name: bytes = flow.root(place);
+    for i, slot in s.slots {
+        if slot.name == name {
+            try available(.slot, .at);
+            if moving {
+                s.slots[i].moved = optional.some<lexer.Cursor>(at);
+            } else {
+                s.slots[i].loan = optional.some<lexer.Cursor>(at);
+            }
+            return;
+        }
+    }
+    panic("missing owner");
+}
+
+fn maybe(s: borrow State, item: ast.OptionalExpr) -> Result<void, Problem> {
+    if let e: ast.Expr = item {
+        try expr(borrow .s, item: e);
+    }
+}
+
+fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
+    match item.kind {
+        (_: ast.Literal) => {
+        },
+        (_: ast.Constant) => {
+        },
+        (v: ast.Variable) => {
+            for slot in s.slots {
+                if slot.name == v.name {
+                    try available(.slot, at: item.at);
+                    break;
+                }
+            }
+        },
+        (v: ast.Move) => {
+            try access(borrow .s, place: v.value, at: item.at, moving: true);
+        },
+        (v: ast.Borrow) => {
+            try access(borrow .s, place: v.value, at: item.at, moving: false);
+        },
+        (v: ast.Call) => {
+            // Direct loans survive nested calls in later arguments.
+            for arg in v.arguments_list {
+                try expr(borrow .s, item: arg.value);
+            }
+            for arg in v.arguments_list {
+                if let loan: ast.Borrow = arg.value.kind {
+                    let name: bytes = flow.root(loan.value);
+                    for i, slot in s.slots {
+                        if slot.name == name {
+                            s.slots[i].loan = optional.none<lexer.Cursor>();
+                            break;
+                        }
+                    }
+                }
+            }
+        },
+        (v: ast.Binary) => {
+            try expr(borrow .s, item: v.left);
+            let before: [Slot] = s.slots;
+            try expr(borrow .s, item: v.right);
+            if v.op == "&&" || v.op == "||" {
+                try merge(.before, after: s.slots, at: item.at, looping: false);
+            }
+        },
+        (v: ast.Choice) => {
+            assert(try choice(borrow .s, .v, at: item.at, expression: true));
+        },
+        (v: ast.Slice) => {
+            try expr(borrow .s, item: v.base);
+            try maybe(borrow .s, item: v.start);
+            try maybe(borrow .s, item: v.end);
+        },
+        (v: ast.Field) => {
+            try expr(borrow .s, item: v.base);
+        },
+        (v: ast.Unary) => {
+            try expr(borrow .s, item: v.value);
+        },
+        (v: ast.Subscript) => {
+            try expr(borrow .s, item: v.base);
+            try expr(borrow .s, item: v.index);
+        },
+        (v: ast.Construct) => {
+            for field in v.fields {
+                try expr(borrow .s, item: field.value);
+            }
+        },
+        (items: [ast.Expr]) => {
+            for e in items {
+                try expr(borrow .s, item: e);
+            }
+        },
+    }
+}
+
+fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) -> Result<bool, Problem> {
+    try expr(borrow .s, item: v.value);
+    let before: [Slot] = s.slots;
+    var after: [Slot] = before;
+    // A successful try skips every error handler.
+    var falls: bool = expression && flow.calls(item: v.value, name: "$try");
+    for arm in v.cases {
+        s.slots = before;
+        if let body: [ast.Stmt] = arm.action {
+            if !try block(borrow .s, .body) {
+                continue;
+            }
+        } else {
+            let e: ast.Expr = arm.action else {
+                panic("invalid arm");
+            }
+            try expr(borrow .s, item: e);
+            if flow.calls(item: e, name: "panic") {
+                continue;
+            }
+        }
+        if falls {
+            if expression {
+                try merge(before: after, after: s.slots, at: arm.at, looping: false);
+            } else {
+                try merge(before: after, after: s.slots, .at, looping: false);
+            }
+        } else {
+            after = s.slots;
+            falls = true;
+        }
+    }
+    s.slots = after;
+    return falls;
+}
+
+fn branches(
+    s: borrow State,
+    condition: ast.Expr,
+    yes: [ast.Stmt],
+    no: [ast.Stmt],
+    at: lexer.Cursor
+) -> Result<bool, Problem> {
+    try expr(borrow .s, item: condition);
+    let before: [Slot] = s.slots;
+    let first: bool = try block(borrow .s, body: yes);
+    let after: [Slot] = s.slots;
+    s.slots = before;
+    let second: bool = try block(borrow .s, body: no);
+    if first {
+        if second {
+            try merge(before: after, after: s.slots, .at, looping: false);
+        }
+        s.slots = after;
+    }
+    return first || second;
+}
+
+fn finish(s: borrow State, at: lexer.Cursor) -> Result<void, Problem> {
+    for post in s.post {
+        try expr(borrow .s, item: post);
+    }
+    for slot in s.slots {
+        try consumed(.slot, .at);
+    }
+}
+
+fn loop_body(s: borrow State, body: [ast.Stmt], at: lexer.Cursor, next: [Slot]) -> Result<void, Problem> {
+    let done: [Slot] = s.slots;
+    let outer: [Edges] = s.loops;
+    push(s.loops, new Edges { .next, .done });
+    if try block(borrow .s, .body) {
+        try edge(slots: s.slots, expected: next, .at);
+    }
+    s.loops = outer;
+    s.slots = done;
+}
+
+// False means control cannot reach the following statement.
+fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
+    let outer: uint64 = len(s.slots);
+    for stmt in body {
+        let at: lexer.Cursor = stmt.at;
+        match stmt.kind {
+            (v: ast.Unpack) => {
+                try expr(borrow .s, item: v.value);
+                let kinds: [flow.Kind] = flow.inferred(input: s.input, .at);
+                for i, name in v.names {
+                    if name != "_" {
+                        assert(i < len(kinds));
+                        bind(borrow .s, .at, .name, kind: kinds[i]);
+                    }
+                }
+            },
+            (v: ast.Bind) => {
+                try expr(borrow .s, item: v.value);
+                let kind: flow.Kind = flow.classify(input: s.input, item: v.ty);
+                bind(borrow .s, .at, name: v.name, .kind);
+            },
+            (v: ast.Assign) => {
+                try expr(borrow .s, item: v.target);
+                try expr(borrow .s, item: v.value);
+            },
+            (v: ast.Push) => {
+                try expr(borrow .s, item: v.target);
+                try expr(borrow .s, item: v.item);
+            },
+            (v: ast.Invoke) => {
+                try expr(borrow .s, item: v.value);
+                if flow.calls(item: v.value, name: "panic") {
+                    return false;
+                }
+            },
+            (v: ast.Return) => {
+                try maybe(borrow .s, item: v.value);
+                try finish(borrow .s, .at);
+                return false;
+            },
+            (v: ast.ReturnError) => {
+                try expr(borrow .s, item: v.value);
+                return false;
+            },
+            (v: ast.Guard) => {
+                try expr(borrow .s, item: v.value);
+                let success: [Slot] = s.slots;
+                assert(!try block(borrow .s, body: v.failure));
+                s.slots = success;
+                let kind: flow.Kind = flow.classify(input: s.input, item: v.binding.ty);
+                bind(borrow .s, .at, name: v.binding.name, .kind);
+            },
+            (v: ast.Choice) => {
+                if !try choice(borrow .s, .v, .at, expression: false) {
+                    return false;
+                }
+            },
+            (v: ast.IfLet) => {
+                if !try branches(borrow .s, condition: v.value, yes: v.yes.body, no: v.no, .at) {
+                    return false;
+                }
+            },
+            (v: ast.If) => {
+                if !try branches(borrow .s, condition: v.condition, yes: v.yes, no: v.no, .at) {
+                    return false;
+                }
+            },
+            (v: ast.While) => {
+                let next: [Slot] = s.slots;
+                try expr(borrow .s, item: v.condition);
+                try loop_body(borrow .s, body: v.body, .at, .next);
+            },
+            (v: ast.For) => {
+                try expr(borrow .s, item: v.value);
+                try maybe(borrow .s, item: v.end);
+                let next: [Slot] = s.slots;
+                try loop_body(borrow .s, body: v.body, .at, .next);
+            },
+            (_: ast.Break) => {
+                assert(len(s.loops) > 0);
+                try edge(slots: s.slots, expected: s.loops[len(s.loops) - 1].done, .at);
+                return false;
+            },
+            (_: ast.Continue) => {
+                assert(len(s.loops) > 0);
+                try edge(slots: s.slots, expected: s.loops[len(s.loops) - 1].next, .at);
+                return false;
+            },
+        }
+    }
+    for i in outer..len(s.slots) {
+        try consumed(slot: s.slots[i], at: s.slots[i].origin);
+    }
+    if outer < len(s.slots) {
+        s.slots = s.slots[..outer];
+    }
+    return true;
+}
+
+pub fn check(input: flow.Input, f: ast.Function) -> Result<void, Problem> {
+    var s: State = new State { .input, post: f.post, slots: [], loops: [] };
+    for p in f.params {
+        bind(
+            borrow .s,
+            at: p.at,
+            name: p.name,
+            kind: flow.classify(.input, item: p.ty)
+        );
+    }
+    if try block(borrow .s, body: f.body) {
+        try finish(borrow .s, at: f.at);
+    }
+}

@@ -1987,7 +1987,7 @@ fn check_instances(
     }
     let mut errors = vec![];
     let mut valid = vec![];
-    for f in &program.functions {
+    for (index, f) in program.functions.iter().enumerate() {
         if f.external {
             crate::ffi::emit(f, &mut code);
             continue;
@@ -2003,7 +2003,7 @@ fn check_instances(
         let mut checker = Checker {
             types: &types,
             f,
-            effects: Effects::new(context, f),
+            effects: Effects::new(context, f, index),
             in_attempt: false,
             in_group: false,
             depth: 0,
@@ -2023,7 +2023,7 @@ fn check_instances(
         errors.extend(effects::validate(context, &valid));
     }
     for (f, effects) in valid {
-        if let Err(e) = crate::ownership::check(f, &types, &effects.routes) {
+        if let Err(e) = crate::frontend::flow::check(context, f, &types, &effects) {
             errors.push(e.in_function(&f.name));
             continue;
         }
