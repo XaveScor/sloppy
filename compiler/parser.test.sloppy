@@ -16,10 +16,16 @@ fn rejected(source: bytes) -> ParseError {
 }
 
 fn expression(source: bytes) -> ast.Expr throws ParseError {
-    var spans: [Span] = [];
-    var p: Parser = try scan(.source, formatting: false, spelling: borrow spans);
-    let value: ast.Expr = try expr(borrow p);
-    assert(at(.p, word: "") && len(spans) == 0);
+    let unit: ast.File = (try read(b"fn f()->T{return " + source + ";}")).file;
+    assert(len(unit.functions) == 1);
+    let body: [ast.Stmt] = unit.functions[0].body;
+    assert(len(body) == 1);
+    let result: ast.Return = body[0].kind else {
+        panic("return");
+    }
+    let value: ast.Expr = result.value else {
+        panic("value");
+    }
     return value;
 }
 
@@ -33,9 +39,9 @@ fn pair(e: ast.Expr) -> ast.Binary {
 test precedence_and_left_associativity throws ParseError {
     let tree: ast.Expr = try expression("a-b-c*d");
     let root: ast.Binary = pair(tree);
-    assert(root.op == "-" && tree.at.column == 4);
-    assert(pair(root.left).op == "-" && root.left.at.column == 2);
-    assert(pair(root.right).op == "*" && root.right.at.column == 6);
+    assert(root.op == "-" && tree.at.column == 4 + len("fn f()->T{return "));
+    assert(pair(root.left).op == "-" && root.left.at.column == 2 + len("fn f()->T{return "));
+    assert(pair(root.right).op == "*" && root.right.at.column == 6 + len("fn f()->T{return "));
     let ops: [bytes] = ["||", "&&", "==", "<", "|", "^", "&", ">>", "+", "%"];
     for i in 1..len(ops) {
         let low: bytes = ops[i - 1];
@@ -264,4 +270,17 @@ test comma_lists_propagate_separator_and_element_errors {
     assert(rejected("fn f()->void{g(new S{x});}").message == "expected ':'");
     assert(rejected("fn f()->void{g([1,,2]);}").message == "expected identifier");
     assert(rejected("fn f()->void{g(new S{x:1,y:[2,,]});}").message == "expected identifier");
+}
+
+test match_arm_forms_are_independent_of_order throws ParseError {
+    let unit: ast.File = (try read("fn f()->T{match x{(1),2=>{},else=>{}} return match x{(a:A)=>a};}")).file;
+    assert(len(unit.functions) == 1 && len(unit.functions[0].body) == 2);
+    assert(rejected("fn f()->T{match x{(a:A)=>{},1=>{}}}").code == "E0001");
+    assert(rejected("fn f()->T{match x{1=>{},(a:A)=>{}}}").code == "E0001");
+}
+
+test type_errors_use_the_enclosing_declaration {
+    assert(rejected("const n:bool=true;").code == "E0100");
+    assert(rejected("struct S{n:borrow T}").code == "E0704");
+    assert(rejected("fn f()->T{let n:borrow T=x;}").code == "E0704");
 }

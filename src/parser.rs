@@ -404,3 +404,7 @@ pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/grammar/mod.rs"]
+mod grammar;

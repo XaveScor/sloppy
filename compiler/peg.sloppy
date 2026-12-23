@@ -1,0 +1,188 @@
+module peg;
+import dfa;
+import lexer;
+import token;
+
+pub struct Input {
+    raw: bytes,
+    kind: byte,
+    at: lexer.Cursor,
+    value: token.Kind,
+}
+
+pub struct Miss {
+}
+
+pub type Result<T> = Miss | T;
+
+pub struct Problem {
+    at: lexer.Cursor,
+    code: str,
+    message: bytes,
+}
+
+pub struct State {
+    tokens: [Input],
+    pos: uint64,
+    formatting: bool,
+    angles: [lexer.Cursor],
+    count: uint64,
+    problem: Problem,
+    far: uint64,
+    expected: bytes,
+    context: bytes,
+    rank: uint64,
+    diagnose: bool,
+}
+
+pub fn parser(tokens: [Input]) -> State {
+    return new State {
+        .tokens,
+        pos: 0,
+        formatting: false,
+        angles: [],
+        count: 0,
+        problem: new Problem { at: lexer.start(), code: "", message: "" },
+        far: 0,
+        expected: "",
+        context: "",
+        rank: 0,
+        diagnose: false,
+    };
+}
+
+// The only speculative side effects are format marks and the first
+// semantic diagnostic. AST values are local to the production that owns them.
+pub struct Mark {
+    pos: uint64,
+    count: uint64,
+    valid: bool,
+}
+
+pub fn mark(s: borrow State) -> Mark {
+    return new Mark { pos: s.pos, count: s.count, valid: s.problem.code == "" };
+}
+
+pub fn restore(s: borrow State, m: Mark) -> void {
+    s.pos = m.pos;
+    s.count = m.count;
+    if m.valid {
+        s.problem.code = "";
+    }
+}
+
+pub fn problem(s: borrow State, at: lexer.Cursor, code: str, message: bytes) -> void {
+    if s.problem.code == "" {
+        s.problem = new Problem { .at, .code, .message };
+    }
+}
+
+pub fn location(s: borrow State, pos: uint64) -> lexer.Cursor {
+    let i: uint64 = pos / 2;
+    assert(i < len(s.tokens));
+    var at: lexer.Cursor = s.tokens[i].at;
+    at.offset += pos % 2;
+    at.column += pos % 2;
+    return at;
+}
+
+pub fn here(s: borrow State) -> lexer.Cursor {
+    let pos: uint64 = s.pos;
+    return location(borrow .s, .pos);
+}
+
+pub fn bracket(s: borrow State) -> void {
+    if !s.formatting {
+        return;
+    }
+    let at: lexer.Cursor = here(borrow s);
+    if s.count < len(s.angles) {
+        s.angles[s.count] = at;
+    } else {
+        push(s.angles, at);
+    }
+    s.count += 1;
+}
+
+pub fn payload(s: borrow State, pos: uint64) -> token.Kind {
+    let i: uint64 = pos / 2;
+    assert(i < len(s.tokens));
+    return s.tokens[i].value;
+}
+
+// Odd positions address the remainder of a split >> or >= token.
+pub fn word(s: borrow State) -> bytes {
+    let i: uint64 = s.pos / 2;
+    if i >= len(s.tokens) {
+        return "";
+    }
+    let raw: bytes = s.tokens[i].raw;
+    if s.pos % 2 == 0 {
+        return raw;
+    }
+    assert(len(raw) == 2);
+    return raw[1..];
+}
+
+pub fn consume(s: borrow State) -> void {
+    s.pos = (s.pos / 2 + 1) * 2;
+}
+
+pub fn expect(s: borrow State, key: bytes, context: bytes) -> bool {
+    if word(borrow s) == key {
+        consume(borrow s);
+        return true;
+    }
+    failure(borrow .s, .key, .context);
+    return false;
+}
+
+pub fn angle(s: borrow State) -> bool {
+    let raw: bytes = word(borrow s);
+    if raw == ">>" || raw == ">=" {
+        s.pos += 1;
+        return true;
+    }
+    return expect(borrow .s, key: ">", context: "close");
+}
+
+pub fn kind(s: borrow State) -> byte {
+    let i: uint64 = s.pos / 2;
+    if i < len(s.tokens) {
+        return s.tokens[i].kind;
+    }
+    return 0;
+}
+
+pub fn category(s: borrow State, tag: byte, key: bytes, context: bytes) -> bool {
+    let i: uint64 = s.pos / 2;
+    if i < len(s.tokens) {
+        let kind: byte = s.tokens[i].kind;
+        if kind == tag || (tag == dfa.k_string && kind == dfa.k_c_abi) {
+            consume(borrow s);
+            return true;
+        }
+    }
+    failure(borrow .s, .key, .context);
+    return false;
+}
+
+pub fn failure(s: borrow State, key: bytes, context: bytes) -> void {
+    if !s.diagnose || s.pos < s.far || context == "conversion" {
+        return;
+    }
+    let rank: uint64 = match key {
+        "->", ";", "catch" => 7,
+        "," => 6,
+        "}", ")", "]" => 5,
+        "identifier" => 4,
+        ":", "=", "=>", "{" => 3,
+        else => 0,
+    };
+    if s.pos > s.far || rank > s.rank {
+        s.far = s.pos;
+        s.expected = key;
+        s.context = context;
+        s.rank = rank;
+    }
+}

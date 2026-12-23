@@ -5,11 +5,43 @@ use std::{
 };
 
 const IMPORTS: &[&str] = &[
+    "peg.sloppy",
+    "actions.sloppy",
     "token.sloppy",
     "lexer.sloppy",
     "ast.sloppy",
     "parser.sloppy",
 ];
+
+fn generate(root: &Path, compiler: &Path, out: &Path) {
+    let generator = out.join("ebnf");
+    let status = Command::new(compiler)
+        .env("SLOPPY_STD", root.join("std"))
+        .args(["build", "tools/ebnf.sloppy", "-o"])
+        .arg(&generator)
+        .status()
+        .expect("building EBNF compiler");
+    assert!(status.success(), "cannot build the grammar compiler");
+    for (module, args) in [("dfa.sloppy", &["dfa"][..]), ("generated.sloppy", &[])] {
+        let result = Command::new(&generator)
+            .args(args)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "invalid EBNF");
+        let path = out.join(module);
+        fs::write(&path, result.stdout).unwrap();
+        assert!(
+            Command::new(compiler)
+                .arg("fmt")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success(),
+            "cannot format {module}"
+        );
+    }
+}
 
 fn frontend(root: &Path, compiler: &Path, out: &Path) {
     for file in IMPORTS {
@@ -48,7 +80,9 @@ fn main() {
     for path in [
         "src",
         "compiler/fmt.sloppy",
-        "std/ascii.sloppy",
+        "std",
+        "tools/ebnf.sloppy",
+        "spec",
         "bootstrap/rustc",
     ] {
         println!("cargo:rerun-if-changed={path}");
@@ -65,6 +99,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let seed = out.join("seed");
     fs::create_dir_all(&seed).unwrap();
+    generate(&root, &previous, &seed);
     frontend(&root, &previous, &seed);
 
     let compiler = seed.join("sloppy");
@@ -77,5 +112,12 @@ fn main() {
     assert!(status.success(), "failed to build intermediate compiler");
 
     // Regenerate with the current backend even when stage 0 used a different ABI.
+    generate(&root, &compiler, &out);
+    for module in ["dfa.sloppy", "generated.sloppy"] {
+        assert!(
+            fs::read(seed.join(module)).unwrap() == fs::read(out.join(module)).unwrap(),
+            "bootstrap produced different versions of {module}"
+        );
+    }
     frontend(&root, &compiler, &out);
 }

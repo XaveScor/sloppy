@@ -67,6 +67,7 @@ fn checked_in_sources_are_formatted() {
     for file in fs::read_dir("examples")
         .unwrap()
         .chain(fs::read_dir("compiler").unwrap())
+        .chain(fs::read_dir("tools").unwrap())
         .chain(fs::read_dir("std").unwrap())
         .chain(fs::read_dir("tests/check").unwrap())
     {
@@ -92,3 +93,48 @@ mod srg;
 
 #[path = "cli/library.rs"]
 mod library;
+
+#[test]
+fn changing_ebnf_changes_the_frontend_without_editing_parser_code() {
+    let project = Project::new();
+    fs::create_dir(project.0.join("spec")).unwrap();
+    for file in ["lexical.ebnf", "grammar.ebnf"] {
+        let source = fs::read_to_string(PathBuf::from("spec").join(file)).unwrap();
+        project.put(&format!("spec/{file}"), &source.replace("'||'", "'??'"));
+    }
+    for file in ["ast", "token", "lexer", "peg", "actions", "parser"] {
+        let path = format!("{file}.sloppy");
+        fs::copy(PathBuf::from("compiler").join(&path), project.0.join(path)).unwrap();
+    }
+    let generator = PathBuf::from(env!("OUT_DIR")).join("ebnf");
+    for (module, args) in [("dfa.sloppy", &["dfa"][..]), ("generated.sloppy", &[])] {
+        let output = Command::new(&generator)
+            .args(args)
+            .current_dir(&project.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        fs::write(project.0.join(module), output.stdout).unwrap();
+    }
+    project.put("parser.test.sloppy", r#"
+test changed_operator throws ParseError {
+    let parsed: Parsed = try parse(source:"fn f()->T{return a ?? b && c;}", tests:false, has_module:false, formatting:false);
+    assert(len(parsed.file.functions)==1);
+    let body:[ast.Stmt]=parsed.file.functions[0].body;
+    assert(len(body)==1);
+    let stmt:ast.Return=body[0].kind else {panic("return");}
+    let value:ast.Expr=stmt.value else {panic("value");}
+    let outer:ast.Binary=value.kind else {panic("binary");}
+    let inner:ast.Binary=outer.right.kind else {panic("precedence");}
+    assert(outer.op=="??" && inner.op=="&&");
+    try {
+        let old:Parsed=parse(source:"fn f()->T{return a || b;}", tests:false, has_module:false, formatting:false);
+        panic(text(len(old.file.functions)));
+    } catch {
+        (err:ParseError){assert(err.code=="E0001");}
+    }
+}
+"#);
+    let result = project.cmd(&["test", "parser.sloppy"]);
+    assert!(result.status.success(), "{result:?}");
+}

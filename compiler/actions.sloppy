@@ -1,0 +1,370 @@
+module actions;
+import ast;
+import lexer;
+import peg;
+import token;
+
+pub fn integer(value: token.Kind, negative: bool) -> ast.Integer {
+    let n: token.Integer = value else {
+        panic("integer token");
+    }
+    return new ast.Integer { negative: negative && n.value != 0, magnitude: n.value };
+}
+
+// Zero distinguishes other words from integer types.
+fn maximum(word: bytes) -> uint64 {
+    return match word {
+        "int8" => 127,
+        "int16" => 32767,
+        "int32" => 2147483647,
+        "int64" => 9223372036854775807,
+        "byte", "uint8" => 255,
+        "uint16" => 65535,
+        "uint32" => 4294967295,
+        "uint64" => 18446744073709551615,
+        else => 0,
+    };
+}
+
+fn fits(base: bytes, n: ast.Integer) -> bool
+    requires(len(base) > 0)
+{
+    if n.negative {
+        return base[0] == 'i' && n.magnitude <= maximum(base) + 1;
+    }
+    return n.magnitude <= maximum(base);
+}
+
+fn less(a: ast.Integer, b: ast.Integer) -> bool {
+    if a.negative != b.negative {
+        return a.negative;
+    }
+    if a.negative {
+        return a.magnitude > b.magnitude;
+    }
+    return a.magnitude < b.magnitude;
+}
+
+fn decimal(n: ast.Integer) -> bytes {
+    if n.negative {
+        return b"-" + bytes(text(n.magnitude));
+    }
+    return bytes(text(n.magnitude));
+}
+
+pub fn primitive(word: bytes) -> ast.Type {
+    return ast.Type(new ast.Primitive { name: word });
+}
+
+pub fn constant(
+    s: borrow peg.State,
+    at: lexer.Cursor,
+    id: bytes,
+    base: bytes,
+    value: ast.Integer
+) -> ast.Constant {
+    assert(len(base) > 0);
+    if !fits(.base, n: value) {
+        peg.problem(borrow .s, .at, code: "E0101", message: "constant out of range");
+    }
+    return new ast.Constant { .at, public: false, name: id, .base, .value };
+}
+
+pub fn interval(
+    s: borrow peg.State,
+    at: lexer.Cursor,
+    base: bytes,
+    lo: ast.Integer,
+    op: bytes,
+    upper: ast.Integer
+) -> ast.Type {
+    var hi: ast.Integer = upper;
+    if op == ".." {
+        if hi.negative || hi.magnitude == 0 {
+            hi.negative = true;
+            if hi.magnitude < 18446744073709551615 {
+                hi.magnitude += 1;
+            }
+        } else {
+            hi.magnitude -= 1;
+        }
+    }
+    let r: ast.Range = new ast.Range { name: base, .lo, .hi };
+    if less(a: upper, b: lo) {
+        peg.problem(
+            borrow .s,
+            .at,
+            code: "E0101",
+            message: "range lower bound exceeds upper bound"
+        );
+    }
+    if op == ".." && !less(a: lo, b: upper) {
+        peg.problem(
+            borrow .s,
+            .at,
+            code: "E0101",
+            message: "empty range, use ..= to include the upper bound"
+        );
+    }
+    assert(len(base) > 0);
+    if !fits(.base, n: lo) || !fits(.base, n: hi) {
+        peg.problem(
+            borrow .s,
+            .at,
+            code: "E0101",
+            message: b"bounds " + decimal(lo) + "..=" + decimal(hi) + " out of range for " + base
+        );
+    }
+    return ast.Type(r);
+}
+
+pub fn literal(s: borrow peg.State, pos: uint64) -> ast.Expr {
+    let at: lexer.Cursor = peg.location(borrow .s, .pos);
+    let value: token.Kind = peg.payload(borrow .s, .pos);
+    match value {
+        (_: token.Integer) {
+            return new ast.Expr {
+                .at,
+                kind: ast.Expression(ast.Literal(integer(.value, negative: false))),
+            };
+        }
+        (v: token.StringLiteral) {
+            try {
+                return new ast.Expr {
+                    .at,
+                    kind: ast.Expression(ast.Literal(utf8(v.decoded))),
+                };
+            } catch {
+                (_: Utf8Error) {
+                    peg.problem(
+                        borrow .s,
+                        .at,
+                        code: "E0001",
+                        message: "invalid UTF-8 in str, use a byte string"
+                    );
+                }
+            }
+        }
+        (v: token.BytesLiteral) {
+            return new ast.Expr { .at, kind: ast.Expression(ast.Literal(v.decoded)) };
+        }
+        (v: token.ByteLiteral) {
+            return new ast.Expr { .at, kind: ast.Expression(ast.Literal(v.value)) };
+        }
+        (_: token.Word) {
+            panic("expected literal");
+        }
+        (_: token.End) {
+            panic("expected literal");
+        }
+        (_: token.Comment) {
+            panic("expected literal");
+        }
+    }
+    return new ast.Expr { .at, kind: ast.Expression(ast.Literal(false)) };
+}
+
+pub fn variable(at: lexer.Cursor, id: bytes) -> ast.Expr {
+    return new ast.Expr { .at, kind: ast.Expression(new ast.Variable { name: id }) };
+}
+
+pub fn unary(at: lexer.Cursor, op: bytes, value: ast.Expr) -> ast.Expr {
+    let kind: ast.Expression = match op {
+        "move" => ast.Expression(new ast.Move { .value }),
+        "borrow" => ast.Expression(new ast.Borrow { .value }),
+        else => ast.Expression(new ast.Unary { .op, .value }),
+    };
+    return new ast.Expr { .at, .kind };
+}
+
+pub fn invoke(
+    at: lexer.Cursor,
+    id: bytes,
+    call: ast.Call,
+    propagate: bool,
+    awaited: bool
+) -> ast.Expr {
+    var result: ast.Call = call;
+    result.name = id;
+    result.propagate = propagate;
+    result.awaited = awaited;
+    return new ast.Expr { .at, kind: ast.Expression(result) };
+}
+
+pub struct Slice {
+    end: ast.OptionalExpr,
+    inclusive: bool,
+}
+
+pub struct Index {
+    start: ast.OptionalExpr,
+    slice: Slice,
+    single: bool,
+}
+
+pub fn index(at: lexer.Cursor, base: ast.Expr, item: Index) -> ast.Expr {
+    if item.single {
+        let index: ast.Expr = item.start else {
+            panic("index");
+        }
+        return new ast.Expr {
+            .at,
+            kind: ast.Expression(new ast.Subscript { .base, .index }),
+        };
+    }
+    return new ast.Expr {
+        .at,
+        kind: ast.Expression(
+            new ast.Slice {
+                .base,
+                start: item.start,
+                end: item.slice.end,
+                inclusive: item.slice.inclusive,
+            }
+        ),
+    };
+}
+
+pub fn arm(at: lexer.Cursor, b: ast.Binding, body: [ast.Stmt]) -> ast.Arm {
+    return new ast.Arm { .at, name: b.name, ty: b.ty, .body };
+}
+
+pub fn bind(b: ast.Binding, value: ast.Expr, mutable: bool) -> ast.Statement {
+    return ast.Statement(new ast.Bind { .mutable, name: b.name, ty: b.ty, .value });
+}
+
+pub fn loop_stmt(id: bytes, second: bytes, bounds: ast.Pattern, body: [ast.Stmt]) -> ast.Statement {
+    var index: bytes = "";
+    var name: bytes = id;
+    if second != "" {
+        index = id;
+        name = second;
+    }
+    return ast.Statement(
+        new ast.For {
+            .index,
+            .name,
+            value: bounds.start,
+            end: bounds.end,
+            inclusive: bounds.inclusive,
+            .body,
+        }
+    );
+}
+
+pub type Declaration = ast.Function | ast.Record | ast.Nominal | ast.Constant;
+
+pub fn append(file: borrow ast.File, d: Declaration, at: lexer.Cursor, public: bool) -> void {
+    match d {
+        (entry: ast.Function) {
+            var item: ast.Function = entry;
+            item.at = at;
+            item.public = public;
+            push(file.functions, item);
+        }
+        (entry: ast.Record) {
+            var item: ast.Record = entry;
+            item.at = at;
+            item.public = public;
+            push(file.records, item);
+        }
+        (entry: ast.Nominal) {
+            var item: ast.Nominal = entry;
+            item.at = at;
+            item.public = public;
+            push(file.nominal, item);
+        }
+        (entry: ast.Constant) {
+            var item: ast.Constant = entry;
+            item.at = at;
+            item.public = public;
+            push(file.constants, item);
+        }
+    }
+}
+
+pub fn file() -> ast.File {
+    return new ast.File {
+        header: ast.Module(new ast.Absent {}),
+        imports: [],
+        constants: [],
+        nominal: [],
+        records: [],
+        functions: [],
+    };
+}
+
+pub fn signature() -> ast.Function {
+    return new ast.Function {
+        at: lexer.start(),
+        public: false,
+        name: "",
+        generics: [],
+        external: false,
+        asynchronous: false,
+        testing: false,
+        params: [],
+        output: primitive("void"),
+        exceptions: [],
+        pre: [],
+        post: [],
+        body: [],
+    };
+}
+
+pub struct Entry {
+    at: lexer.Cursor,
+    public: bool,
+    value: Declaration,
+}
+
+pub fn add(file: borrow ast.File, entry: Entry) -> void {
+    append(borrow .file, d: entry.value, at: entry.at, public: entry.public);
+}
+
+pub fn parameter(ty: ast.Type, loan: bool) -> ast.Type {
+    if loan {
+        return ast.Type(new ast.Loan { target: ty });
+    }
+    return ty;
+}
+
+pub fn record(
+    at: lexer.Cursor,
+    linear: bool,
+    id: bytes,
+    params: [ast.Generic],
+    cleanup: bytes,
+    fields: [ast.Binding]
+) -> ast.Record {
+    var result: [ast.Binding] = fields;
+    if linear {
+        for i in 0..len(result) {
+            result[i].hidden = true;
+        }
+    }
+    return new ast.Record {
+        .at,
+        public: false,
+        .linear,
+        name: id,
+        generics: params,
+        .cleanup,
+        fields: result,
+    };
+}
+
+pub fn selection(value: ast.Expr, arms: [ast.Arm], cases: [ast.Case]) -> ast.Statement {
+    if len(arms) > 0 {
+        return ast.Statement(new ast.Match { .value, .arms });
+    }
+    return ast.Statement(new ast.Choice { .value, .cases });
+}
+
+pub fn conditional(bindings: [ast.Binding], value: ast.Expr, yes: [ast.Stmt], no: [ast.Stmt]) -> ast.Statement {
+    if len(bindings) > 0 {
+        let b: ast.Binding = bindings[0];
+        return ast.Statement(new ast.IfLet { .value, yes: arm(at: b.at, .b, body: yes), .no });
+    }
+    return ast.Statement(new ast.If { condition: value, .yes, .no });
+}
