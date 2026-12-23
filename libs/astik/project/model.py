@@ -17,7 +17,7 @@ def validate(path):
 def module(store, tree, previous):
     previous_key = previous
     previous = store.load('module', previous) if previous else {}
-    result = {k: tree[k] for k in ('header', 'imports')}
+    result = {k: tree[k] for k in ('header', 'imports', 'tail') if k in tree}
     result['declarations'] = {}
     for section in sloppy.SECTIONS:
         for node in tree[section]:
@@ -29,7 +29,10 @@ def module(store, tree, previous):
             signature = node.copy()
             docs = signature.pop('documentation')
             body = signature.pop('body', None)
+            spelling = {k: signature.pop(k) for k in ('body_source', 'signature_source', 'prefix')
+                        if k in signature}
             result['declarations'][key] = dict(
+                **spelling,
                 section=section,
                 documentation=store.save('documentation', docs, prior.get('documentation')),
                 signature=store.save('signature', signature, prior.get('signature')),
@@ -40,9 +43,14 @@ def module(store, tree, previous):
 def tree(store, key):
     unit = store.load('module', key)
     result = dict(header=unit['header'], imports=unit['imports'], tag='File')
+    if 'tail' in unit:
+        result['tail'] = unit['tail']
     result.update({k: [] for k in sloppy.SECTIONS})
     for item in unit['declarations'].values():
         node = store.load('signature', item['signature'])
+        for k in ('body_source', 'signature_source', 'prefix'):
+            if k in item:
+                node[k] = item[k]
         node['documentation'] = store.load('documentation', item['documentation'])
         if item['body']:
             node['body'] = store.load('body', item['body'])
@@ -52,11 +60,17 @@ def tree(store, key):
     return result
 
 
+def manifest(store, rev):
+    if not rev:
+        return {}
+    commit = store.load('commit', rev)
+    return store.load('snapshot', commit['snapshot'])
+
+
 def snapshot(store, rev):
     if not rev:
         return {}, {}
-    commit = store.load('commit', rev)
-    snap = store.load('snapshot', commit['snapshot'])
+    snap = manifest(store, rev)
     return store.load('layout', snap['layout']), store.load('project', snap['project'])
 
 
@@ -75,10 +89,35 @@ def commit(store, parents, layout, project, message, **metadata):
             raise ValueError('file shadows directory ' + path)
     base = store.load('commit', parents[0])['snapshot'] if parents else None
     previous = store.load('snapshot', base) if base else {}
+    # Freeze the checked projection in the same transaction as the AST.
+    # Historical exports need neither this parser nor this printer.
+    sources = {}
+    for oid, (kind, key) in project.items():
+        path = layout[oid][0]
+        if kind in ('module', 'tests'):
+            sources[oid] = checked_source(store, path, kind, key)
+        else:
+            store.get(kind, key)
     snap = store.save('snapshot', dict(
+        schema=sloppy.SCHEMA, sources=sources,
         layout=store.save('layout', layout, previous.get('layout')),
         project=store.save('project', project, previous.get('project'))))
     return store.save('commit', dict(parents=parents, snapshot=snap, message=message, **metadata))
+
+
+def checked_source(store, path, kind, key):
+    cache_key = identity(sloppy.codec_version(), kind, key)
+    cached = store.db.execute('SELECT value FROM rendered WHERE key=?', (cache_key,)).fetchone()
+    if cached:
+        store.get('source', cached[0])
+        return cached[0]
+    try:
+        data = sloppy.render(tree(store, key), kind == 'tests')
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        raise ValueError(f'{path}: cannot export module: {e}') from e
+    source = store.put('source', data)
+    store.db.execute('INSERT INTO rendered VALUES(?,?)', (cache_key, source))
+    return source
 
 
 def resource(data):
@@ -94,15 +133,21 @@ def combine(store, keys):
         return keys[0]
     declarations, imports = {}, {}
     header = None
+    tail = []
     for key in keys:
         fragment = store.load('module', key)
+        tail.extend(fragment.get('tail', []))
         h = fragment['header']
         if header is not None and h.get('name') != header.get('name'):
             raise ValueError('conflicting module headers')
-        if header is None or not header.get('documentation'):
+        if header is None:
             header = h
-        elif h.get('documentation') and h != header:
-            raise ValueError('conflicting module documentation')
+        else:
+            for field in ('documentation', 'prefix', 'signature_source'):
+                if h.get(field):
+                    if header.get(field) and header[field] != h[field]:
+                        raise ValueError('conflicting module comments')
+                    header[field] = h[field]
         for item in fragment['imports']:
             name = item['name']
             if name in imports and imports[name] != item:
@@ -112,8 +157,10 @@ def combine(store, keys):
             if name in declarations:
                 raise ValueError('duplicate declaration ' + name)
             declarations[name] = decl
-    return store.save('module', dict(header=header, imports=[imports[k] for k in sorted(imports)],
-                                     declarations=declarations))
+    unit = dict(header=header, imports=[imports[k] for k in sorted(imports)], declarations=declarations)
+    if tail:
+        unit['tail'] = tail
+    return store.save('module', unit)
 
 
 def reconcile(store, previous, current):
@@ -165,7 +212,7 @@ def project_units(store, files, prior, archive):
         if path.endswith('.sloppy'):
             tests = path.endswith('.test.sloppy')
             kind = 'tests' if tests else 'module'
-            cache_key = identity('schema-1', kind, digest(data))
+            cache_key = identity(sloppy.codec_version(), kind, digest(data))
             cached = store.db.execute('SELECT value FROM parsed WHERE key=?', (cache_key,)).fetchone()
             if cached:
                 key = cached[0]
@@ -176,6 +223,8 @@ def project_units(store, files, prior, archive):
                     if not archive:
                         raise ValueError(f'{path}: {error}') from error
                     kind = 'archive'
+                except ValueError as error:
+                    raise ValueError(f'{path}: {error}') from error
                 else:
                     key = module(store, parsed, old_key if old_kind == kind else None)
                     store.db.execute('INSERT INTO parsed VALUES(?,?)', (cache_key, key))
@@ -210,6 +259,8 @@ def ingest(store, files, parents, message, *, archive=False, **metadata):
     old_layout, old = snapshot(store, parents[0] if parents else None)
     by_path = {path: key for key, (path, _) in old_layout.items()}
     prior = {path: old[key] for path, key in by_path.items()}
+    if parents and manifest(store, parents[0]).get('schema') != sloppy.SCHEMA:
+        prior = {}
     units = project_units(store, files, prior, archive)
     layout, project = {}, {}
     # Reuse identities for unambiguous moves, including across directories.
@@ -232,11 +283,17 @@ def ingest(store, files, parents, message, *, archive=False, **metadata):
 
 
 def materialize(store, rev):
+    snap = manifest(store, rev)
     layout, project = snapshot(store, rev)
     for oid, (path, mode) in layout.items():
         validate(path)
         kind, value = project[oid]
-        if kind in ('module', 'tests'):
+        if kind in ('module', 'tests') and 'schema' in snap:
+            if oid not in snap.get('sources', {}):
+                raise ValueError(f'{path}: missing saved source')
+            data = store.get('source', snap['sources'][oid])
+        elif kind in ('module', 'tests'):
+            # Snapshots written before versioning have no saved projection.
             try:
                 data = sloppy.render(tree(store, value), kind == 'tests')
             except ValueError as e:
@@ -277,6 +334,9 @@ def merge(store, left, right):
     common = next((k for k in history(store, right) if k in ancestors), None)
     if common in (left, right):
         return right if common == left else left
+    for rev in (common, left, right):
+        if rev and manifest(store, rev).get('schema') != sloppy.SCHEMA:
+            raise ValueError('incompatible AST schema for merge')
     snapshots = [snapshot(store, rev) for rev in (common, left, right)]
     layouts, projects = zip(*snapshots)
     for project in projects:

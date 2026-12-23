@@ -26,6 +26,7 @@ class Store:
                 id TEXT PRIMARY KEY, data BLOB, offset INTEGER, size INTEGER, base TEXT
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, tip TEXT);
+            CREATE TABLE IF NOT EXISTS rendered (key TEXT PRIMARY KEY, value TEXT);
             BEGIN IMMEDIATE;
         """)
         self.pack_path = self.root / 'objects.pack'

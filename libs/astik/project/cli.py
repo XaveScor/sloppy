@@ -62,7 +62,8 @@ def run(s, a):
         files = fs.scan(a.directory, a.exclude)
         rev = model.ingest(s, files, [tip] if tip else [], getattr(a, 'message', 'status'))
         before, after = model.snapshot(s, tip), model.snapshot(s, rev)
-        if tip and before == after:
+        if tip and before == after and (a.op == 'status' or
+                model.manifest(s, tip).get('schema') == model.manifest(s, rev)['schema']):
             print('clean')
             return
         if a.op == 'status':

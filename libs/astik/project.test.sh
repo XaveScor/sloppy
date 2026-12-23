@@ -119,6 +119,113 @@ project -b rename export renamed
 grep -F 'fn another' renamed/compiler/math.sloppy
 grep -F 'return 3;' renamed/compiler/math.sloppy
 project -b rename status renamed | grep clean
+# Comments participate in status and survive sorting, combining and packing.
+mkdir notes
+cat >notes/first.sloppy <<'SRC'
+// Detached license
+
+// Module docs
+module notes;
+fn zebra() -> bytes {
+    // Выбор ветки
+    if true {
+        return b"// literal }"; // inline
+    }
+    return b"";
+} // after zebra
+SRC
+cat >notes/second.sloppy <<'SRC'
+module notes;
+// Separate
+
+// Alpha docs
+fn alpha(
+    // argument
+    x: byte
+) -> byte {
+    return x;
+}
+struct Pair {
+    // Field docs
+    a: byte, // after field
+    b: byte,
+}
+// End
+SRC
+printf '// Only comments\r\n' >notes/empty.sloppy
+printf 'test check { // test body\n assert(true); }\n' >notes/first.test.sloppy
+notes_project() { project -C records "$@"; }
+initial=$(notes_project import notes -m notes)
+notes_project export saved
+notes_project status saved | grep -x clean
+for line in 'Detached license' 'Module docs' 'Выбор ветки' inline 'after zebra' Separate 'Alpha docs' argument 'Field docs' 'after field' End; do
+    test "$(grep -Fc "// $line" saved/notes.sloppy)" = 1
+done
+grep -F 'b"// literal }"' saved/notes.sloppy
+grep -F '// Only comments' saved/empty.sloppy
+grep -F '// test body' saved/notes.test.sloppy
+sed 's/inline/changed/' notes/first.sloppy >notes/new
+mv notes/new notes/first.sloppy
+notes_project status notes | grep -x notes.sloppy
+notes_project import notes -m comment
+notes_project pack
+notes_project verify
+notes_project export updated
+grep -F '// changed' updated/notes.sloppy
+notes_project status updated | grep -x clean
+
+# Simulate a new AST and a printer that accepts input but changes the tree.
+# It must not reuse either cache or publish a broken revision.
+mkdir next
+cp "$a" "$(dirname "$a")/fields" "$(dirname "$a")/tree.sloppy" next/
+cp -R "$(dirname "$a")/project" next/
+export PREVIOUS_CODEC="$(dirname "$a")/astik-local"
+cat >next/astik-local <<'SH'
+#!/bin/sh
+if [ "$1" = format ]; then
+    echo 'fn wrong() -> void {}'
+else
+    exec "$PREVIOUS_CODEC" "$@"
+fi
+SH
+chmod +x next/astik-local
+# A merge may synthesize a module neither parent has seen before.
+project branch left
+project branch right
+cp -R merged left
+cp -R merged right
+echo 'fn first() -> void {}' >>left/compiler/math.sloppy
+echo 'fn second() -> void {}' >>right/compiler/math.sloppy
+project -b left import left -m left
+project -b right import right -m right
+before=$(project -b left log)
+fail next/astik project -b left merge right
+grep -F 'cannot export module' error
+test "$(project -b left log)" = "$before"
+echo 'FutureNode extra' >>next/fields
+fail next/astik project -b left merge right
+grep -F 'incompatible AST schema' error
+test "$(project -b left log)" = "$before"
+project -b left merge right
+project -b left export combined
+grep -F 'fn first' combined/compiler/math.sloppy
+grep -F 'fn second' combined/compiler/math.sloppy
+tip=$(notes_project log)
+fail next/astik project -C records import notes -m rejected
+test "$(notes_project log)" = "$tip"
+fail next/astik project -C rejected git-import repo readable
+fail project -C rejected log
+# A schema-only upgrade must create a snapshot even when the AST is identical.
+cp "$PREVIOUS_CODEC" next/astik-local
+next/astik project -C records import notes -m upgrade
+test "$(notes_project log)" != "$tip"
+next/astik project -C records import notes -m unchanged | grep -x clean
+# Old snapshots export from the pack without the parser executable.
+mv next/astik-local next/disabled
+next/astik project -C records export recovered --rev "$initial"
+diff -r saved recovered
+next/astik project -C records git-export repo recovered
+git --git-dir=repo show recovered:notes.sloppy | cmp - updated/notes.sloppy
 printf 'bad' >.astik/objects.pack
 fail project verify
 echo 'mixed project tests passed'

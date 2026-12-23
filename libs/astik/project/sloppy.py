@@ -1,12 +1,25 @@
-"""Projection of the generated Sloppy AST. Positions and spelling never enter snapshots."""
+"""Checked projection of the generated Sloppy AST and its comments."""
 from pathlib import Path
 import subprocess
 import tempfile
+from functools import cache
+
+from .store import digest, encode
 
 ROOT = Path(__file__).resolve().parent.parent
 FIELDS = {tag: names for tag, *names in
           (line.split() for line in (ROOT / 'fields').read_text().splitlines())}
+# The generated visitor covers union variants as well as record fields.
+SCHEMA = digest(encode(['astik-project-v2', digest((ROOT / 'fields').read_bytes()),
+                        digest((ROOT / 'tree.sloppy').read_bytes())]))
 SECTIONS = ('constants', 'nominal', 'records', 'functions')
+
+
+@cache
+def codec_version():
+    # A grammar or formatter change can affect parsing without changing the schema.
+    files = (ROOT / 'astik-local', Path(__file__), Path(__file__).with_name('model.py'))
+    return digest(encode([SCHEMA, *(digest(path.read_bytes()) for path in files)]))
 
 
 class ParseError(ValueError):
@@ -27,8 +40,8 @@ def codec(op, data, tests):
         return p.stdout
 
 
-def parse(data, tests):
-    raw = codec('encode', data, tests)
+def decode(data, tests):
+    starts, marks, raw = codec('encode', data, tests).split(b'\n', 2)
 
     def nodes(pos, end, parent):
         while pos < end:
@@ -55,9 +68,80 @@ def parse(data, tests):
             raise ValueError('invalid AST record length')
 
     file, = nodes(0, len(raw), '')
+    return file, starts, marks
+
+
+def parse(data, tests, *, formatted=False):
+    file, starts, marks = decode(data, tests)
+    if b':' in marks:
+        # Normalize whitespace before retaining commented fragments. Never let
+        # formatting change which comments the parser treats as documentation.
+        if not formatted:
+            normalized = codec('format', data, tests)
+            if normalized != data:
+                other, starts, marks = decode(normalized, tests)
+                if other != file:
+                    raise ValueError('formatter changed the AST')
+                data = normalized
+        attach_comments(file, starts, marks, data.decode('latin1'))
     for section in (*SECTIONS, 'imports'):
         file[section].sort(key=lambda item: item['name'])
     return file
+
+
+def attach_comments(file, starts, marks, source):
+    """Keep detached lines and only those formatted fragments that need spelling."""
+    items = [file['header']] if file['header']['tag'] == 'Header' else []
+    for section in ('imports', *SECTIONS):
+        items.extend(file[section])
+    ordered = sorted(zip(map(int, starts.split()), items, strict=True), key=lambda pair: pair[0])
+    positions = [tuple(map(int, mark.split(b':'))) for mark in marks.split()]
+
+    def detached(end, owner, key):
+        # Only consume comments separated from the boundary by whitespace.
+        lines = []
+        while positions and len(positions[-1]) == 2:
+            pos, stop = positions[-1]
+            if source[stop:end].strip():
+                break
+            lines.append(source[pos:stop])
+            positions.pop()
+            end = pos
+        if lines:
+            owner[key] = list(reversed(lines))
+        return end
+
+    end = detached(len(source), file, 'tail')
+    for start, item in reversed(ordered):
+        inside = []
+        block_start = None
+        while positions and positions[-1][0] >= start:
+            mark = positions.pop()
+            if len(mark) == 1:
+                if block_start is None:
+                    block_start = mark[0]
+            else:
+                inside.append(mark[0])
+        if item['tag'] == 'Function' and not item['external']:
+            if block_start is None:
+                raise ValueError('missing function block')
+            if any(pos > block_start for pos in inside):
+                item['body_source'] = source[block_start:end].rstrip()
+            inside = [pos for pos in inside if pos < block_start]
+            end = block_start
+        # Field documentation already lives in the record AST.
+        if item['tag'] == 'Record' and len(inside) == sum(len(f['documentation']) for f in item['fields']):
+            inside = []
+        if inside:
+            item['signature_source'] = source[start:end].rstrip()
+        end = start
+        for _ in item['documentation']:
+            if not positions or len(positions[-1]) != 2:
+                raise ValueError('missing documentation span')
+            end, _ = positions.pop()
+        end = detached(end, item, 'prefix')
+    if positions:
+        raise ValueError('unattached comment')
 
 
 def quoted(value, quote='"'):
@@ -80,7 +164,8 @@ def block(items):
 
 
 def docs(item):
-    return ''.join('// ' + line + '\n' for line in item['documentation'])
+    prefix = ''.join(line + '\n\n' for line in item.get('prefix', []))
+    return prefix + ''.join('// ' + line + '\n' for line in item['documentation'])
 
 
 def conditions(item):
@@ -101,6 +186,11 @@ def signature(n):
 
 
 def declaration(n):
+    if 'signature_source' in n:
+        head = docs(n) + n['signature_source']
+        if n['tag'] != 'Function' or n['external']:
+            return head
+        return head + '\n' + (n.get('body_source') or block(n['body']))
     head = docs(n) + ('pub ' if n.get('public') else '')
     name = n['name'] + angles(n.get('generics', []))
     if n['tag'] == 'Constant':
@@ -130,7 +220,7 @@ def declaration(n):
     else:
         head += 'fn ' + name + signature(n)
     head += ''.join(' satisfies ' + write(e) for e in n['pre'])
-    return head + (';' if n['external'] else ' ' + block(n['body']))
+    return head + (';' if n['external'] else ' ' + (n.get('body_source') or block(n['body'])))
 
 
 PRECEDENCE = {op: rank for rank, group in enumerate(
@@ -269,11 +359,12 @@ def render(file, tests):
     parts = []
     header = file['header']
     if header['tag'] == 'Header':
-        parts.append(docs(header) + 'module ' + header['name'] + ';')
-    parts.extend(docs(i) + 'import ' + i['name'] + ';' for i in file['imports'])
+        parts.append(docs(header) + header.get('signature_source', 'module ' + header['name'] + ';'))
+    parts.extend(docs(i) + i.get('signature_source', 'import ' + i['name'] + ';') for i in file['imports'])
     parts.extend(declaration(n) for k in SECTIONS for n in file[k])
+    parts.extend(file.get('tail', []))
     source = '\n'.join(parts).encode('latin1')
     result = codec('format', source, tests)
-    if parse(result, tests) != file:
+    if parse(result, tests, formatted=True) != file:
         raise ValueError('projection changed the AST')
     return result
