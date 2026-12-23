@@ -31,45 +31,8 @@ pub fn adapter(pos: &Pos, source: &Path, root: Option<&Path>) -> Result<Option<P
     Ok(None)
 }
 
-pub fn symbol(f: &Function) -> &str {
+fn symbol(f: &Function) -> &str {
     f.name.rsplit('.').next().unwrap()
-}
-
-pub fn validate(f: &Function) -> Result<()> {
-    let scalar = |ty: &Type| matches!(ty, Type::Number(_, None));
-    if f.public
-        || !f.throws.is_empty()
-        || !f.requires.is_empty()
-        || !f.ensures.is_empty()
-        || symbol(f) == "main"
-    {
-        return Err(f.pos.issue(
-            "E0801",
-            "extern functions must be private and cannot declare throws or contracts",
-        ));
-    }
-    if !scalar(&f.result) && f.result != Type::Void {
-        return Err(f
-            .pos
-            .issue("E0801", "C result must be a fixed-width integer or void"));
-    }
-    for p in &f.params {
-        if f.asynchronous && matches!(p.ty, Type::Borrow(_)) {
-            return Err(p
-                .pos
-                .issue("E0801", "async C waits cannot take borrowed memory"));
-        }
-        if !scalar(&p.ty)
-            && !p.ty.is_bytes()
-            && !matches!(&p.ty,Type::Borrow(t) if **t==Type::Buffer)
-        {
-            return Err(p.pos.issue(
-                "E0801",
-                "C parameters require fixed-width integers, bytes or borrow Buffer",
-            ));
-        }
-    }
-    Ok(())
 }
 
 pub fn emit(f: &Function, code: &mut String) {

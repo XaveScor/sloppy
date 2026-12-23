@@ -347,3 +347,98 @@ test ranges_prove_arithmetic_conversions_indices_and_calls {
         accepts(src);
     }
 }
+
+test declaration_members_are_checked_after_type_collection {
+    accepts("struct A{b:B,errors:[Utf8Error]} type B=BufferError|[A];");
+    diagnostics(src: "struct S{value:[[Missing]]}", expected: ["E0100 unknown type 'Missing'"]);
+    diagnostics(
+        src: "struct S{value:[void]}",
+        expected: ["E0100 void is only allowed as a function result"]
+    );
+    diagnostics(
+        src: "type Bad=bool|$Index<data>;",
+        expected: ["E0100 unknown collection 'data' in $Index<data>"]
+    );
+    diagnostics(
+        src: "struct S{x:[[$Offset<data>]]}",
+        expected: ["E0100 collection-dependent indices cannot be list elements"]
+    );
+    diagnostics(
+        src: "type Bad=bool|[[Buffer]];",
+        expected: ["E0705 a list cannot contain linear values"]
+    );
+    diagnostics(
+        src: "struct S{x:R} resource R{}",
+        expected: ["E0705 a struct cannot contain a resource"]
+    );
+    diagnostics(
+        src: "type Bad=bool|R; resource R{}",
+        expected: ["E0705 a nominal type cannot contain a resource"]
+    );
+    diagnostics(
+        src: "type D=[byte(0..3)]|[uint8(0..=2)];",
+        expected: ["E0100 duplicate alternative '[uint8(0..=2)]' in 'D'"]
+    );
+}
+
+test record_width_limit_counts_inline_fields_and_empty_records {
+    var src: bytes = "struct S0{x:byte} struct Empty{}";
+    for i in 0..12 {
+        let prev: bytes = b"S" + bytes(text(i));
+        src += b"struct S" + bytes(text(i + 1)) + "{a:" + prev + ",b:" + prev + "}";
+    }
+    accepts(src + "struct Fits{a:S12,b:Empty}");
+    diagnostics(
+        src: src + "struct Overflow{a:S12,b:byte}",
+        expected: ["E0100 struct 'Overflow' is too large"]
+    );
+}
+
+test function_signatures_are_validated_before_bodies {
+    accepts("fn identity(result:byte)->byte{return result;}");
+    accepts("fn main()->uint8(0..=1){return 0;}");
+    diagnostics(
+        src: "fn main(x:byte)->byte{return x;}",
+        expected: ["E0100 expected fn main() with an integer result"]
+    );
+    diagnostics(
+        src: "fn main()->byte throws Utf8Error{return 0;}",
+        expected: ["E0202 main must handle all exceptions"]
+    );
+    diagnostics(
+        src: "fn f(result:bool)->bool ensures(result){return true;}",
+        expected: ["E0501 result is reserved in postconditions"]
+    );
+    diagnostics(
+        src: "fn f(x:bool,x:byte)->byte{return unknown;}",
+        expected: ["E0100 duplicate binding 'x'"]
+    );
+    diagnostics(
+        src: "fn f(x:borrow Missing)->void{}",
+        expected: ["E0100 unknown type 'Missing'"]
+    );
+    diagnostics(
+        src: "fn f()->[[Buffer]]{}",
+        expected: ["E0705 a list cannot contain linear values"]
+    );
+    diagnostics(
+        src: "fn f()->$Offset<data>{}",
+        expected: ["E0100 unknown collection 'data' in $Offset<data>"]
+    );
+    diagnostics(
+        src: "fn f(x:byte)->$Index<x>{}",
+        expected: ["E0100 $Index<x> requires a list, bytes or str, got uint8"]
+    );
+}
+
+test borrow_signatures_follow_single_alternatives_and_specializations {
+    accepts("type A=B; type B=bytes; fn apply<op:fn(borrow A)->void>()->void{}");
+    accepts("type A=B; type B=bool|A; fn apply<op:fn(borrow A)->void>()->void{}");
+    let expected: [bytes] = ["E0704 borrow requires a resource, struct, list or aggregate nominal type"];
+    diagnostics(src: "type A=B; type B=byte; fn f(x:borrow A)->void{}", .expected);
+    diagnostics(src: "type A=B; type B=str; fn apply<op:fn(borrow A)->void>()->void{}", .expected);
+    diagnostics(
+        src: "fn f<T>(x:borrow T)->T{return x;} fn use(x:byte)->byte{return f<byte>(borrow x);}",
+        .expected
+    );
+}

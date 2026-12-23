@@ -17,6 +17,10 @@ const IMPORTS: &[&str] = &[
     "walk.sloppy",
     "resolve.sloppy",
     "generics.sloppy",
+    "types.sloppy",
+    "layout.sloppy",
+    "signatures.sloppy",
+    "effects.sloppy",
     "frontend.sloppy",
 ];
 

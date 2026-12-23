@@ -1,0 +1,174 @@
+module types;
+import ast;
+import generics;
+import lexer;
+import parser;
+import std.map;
+import std.set;
+
+pub struct Registry {
+    records: set.Set,
+    resources: set.Set,
+    nominal: map.Map<uint64>,
+}
+
+pub fn issue(file: uint64, at: lexer.Cursor, code: str, message: bytes) -> generics.Failure {
+    return new generics.Failure {
+        .file,
+        error: new parser.ParseError { .at, .code, .message },
+    };
+}
+
+pub fn declared(registry: Registry, name: bytes) -> bool {
+    return set.contains(s: registry.records, key: name) || map.contains<uint64>(m: registry.nominal, key: name);
+}
+
+fn is_resource(registry: Registry, item: ast.Type) -> bool {
+    if let p: ast.Primitive = item {
+        return p.name == "Buffer";
+    }
+    if let n: ast.Named = item {
+        return !n.parameter && set.contains(s: registry.resources, key: n.name);
+    }
+    return false;
+}
+
+// All declaration sites share the rules for list elements and named values.
+pub fn validate(registry: Registry, file: uint64, at: lexer.Cursor, item: ast.Type) -> void throws generics.Failure {
+    var ty: ast.Type = item;
+    var nested: bool = false;
+    while true {
+        let list: ast.List = ty else {
+            break;
+        }
+        nested = true;
+        ty = list.item;
+    }
+    if nested {
+        if let _: ast.Index = ty {
+            throw issue(
+                .file,
+                .at,
+                code: "E0100",
+                message: "collection-dependent indices cannot be list elements"
+            );
+        }
+        if is_resource(.registry, item: ty) {
+            throw issue(.file, .at, code: "E0705", message: "a list cannot contain linear values");
+        }
+    }
+    if let n: ast.Named = ty {
+        if !n.parameter && !declared(.registry, name: n.name) {
+            throw issue(.file, .at, code: "E0100", message: b"unknown type '" + n.name + "'");
+        }
+    }
+    if let p: ast.Primitive = ty {
+        if p.name == "void" {
+            throw issue(
+                .file,
+                .at,
+                code: "E0100",
+                message: "void is only allowed as a function result"
+            );
+        }
+    }
+}
+
+// Fields and alternatives have no parameter scope for collection-dependent indices.
+fn member(
+    registry: Registry,
+    file: uint64,
+    at: lexer.Cursor,
+    item: ast.Type,
+    owner: bytes
+) -> void throws generics.Failure {
+    try validate(.registry, .file, .at, .item);
+    if let i: ast.Index = item {
+        throw issue(
+            .file,
+            .at,
+            code: "E0100",
+            message: b"unknown collection '" + i.source + "' in " + generics.spelling(.item, key: false)
+        );
+    }
+    if is_resource(.registry, .item) {
+        throw issue(
+            .file,
+            .at,
+            code: "E0705",
+            message: b"a " + owner + " cannot contain a resource"
+        );
+    }
+}
+
+pub fn builtin_records() -> [bytes] {
+    return ["BufferError", "Utf8Error"];
+}
+
+pub fn collect(program: generics.Output) -> Registry throws generics.Failure {
+    var registry: Registry = new Registry {
+        records: set.empty(),
+        resources: set.empty(),
+        nominal: map.empty<uint64>(),
+    };
+    for name in builtin_records() {
+        assert(set.insert(s: borrow registry.records, key: name));
+    }
+    for i, n in program.nominal {
+        let name: bytes = n.item.name;
+        if set.contains(s: registry.records, key: name) || !map.put<uint64>(m: borrow registry.nominal, key: name, value: i) {
+            throw issue(
+                file: n.file,
+                at: n.item.at,
+                code: "E0100",
+                message: b"duplicate type '" + name + "'"
+            );
+        }
+    }
+    for r in program.records {
+        let name: bytes = r.item.name;
+        if map.contains<uint64>(m: registry.nominal, key: name) || !set.insert(s: borrow registry.records, key: name) {
+            throw issue(
+                file: r.file,
+                at: r.item.at,
+                code: "E0100",
+                message: b"duplicate struct '" + name + "'"
+            );
+        }
+        if r.item.linear {
+            assert(set.insert(s: borrow registry.resources, key: name));
+        }
+        var fields: set.Set = set.empty();
+        for field in r.item.fields {
+            if !set.insert(s: borrow fields, key: field.name) {
+                throw issue(
+                    file: r.file,
+                    at: field.at,
+                    code: "E0100",
+                    message: b"duplicate field '" + field.name + "'"
+                );
+            }
+        }
+    }
+    for r in program.records {
+        for field in r.item.fields {
+            try member(.registry, file: r.file, at: field.at, item: field.ty, owner: "struct");
+        }
+    }
+    for n in program.nominal {
+        var seen: set.Set = set.empty();
+        for item in n.item.variants {
+            try member(.registry, file: n.file, at: n.item.at, .item, owner: "nominal type");
+            if !set.insert(s: borrow seen, key: generics.spelling(.item, key: true)) {
+                let label: bytes = generics.spelling(.item, key: false);
+                throw issue(
+                    file: n.file,
+                    at: n.item.at,
+                    code: "E0100",
+                    message: b"duplicate alternative '" + label + "' in '" + n.item.name + "'"
+                );
+            }
+        }
+    }
+    return registry;
+}

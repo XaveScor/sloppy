@@ -91,8 +91,6 @@ impl fmt::Display for Type {
 pub struct Program {
     // Signatures of static callbacks while checking unspecialized bodies.
     pub callbacks: std::collections::BTreeMap<String, Prototype>,
-    // Compare exception sets once the specialized nominal types are available.
-    pub callback_checks: Vec<(Pos, String, Prototype, Prototype)>,
     pub module: Option<(Pos, String)>,
     pub imports: Vec<(Pos, String)>,
     pub constants: Vec<Constant>,
@@ -109,12 +107,17 @@ pub struct Constant {
 }
 
 #[derive(Clone)]
+pub struct Variant {
+    pub ty: Type,
+    pub indirect: bool,
+}
+
+#[derive(Clone)]
 pub struct Nominal {
     pub generics: Vec<Generic>,
-    pub pos: Pos,
     pub public: bool,
     pub name: String,
-    pub variants: Vec<Type>,
+    pub variants: Vec<Variant>,
 }
 
 #[derive(Clone)]
@@ -130,34 +133,12 @@ pub struct Prototype {
     pub throws: Vec<(Pos, Type)>,
 }
 
-impl fmt::Display for Prototype {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("fn(")?;
-        for (i, p) in self.params.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            if !p.name.is_empty() {
-                write!(f, "{}: ", p.name)?;
-            }
-            write!(f, "{}", p.ty)?;
-        }
-        write!(f, ") -> {}", self.result)?;
-        for (i, (_, ty)) in self.throws.iter().enumerate() {
-            f.write_str(if i == 0 { " throws " } else { " | " })?;
-            write!(f, "{ty}")?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone)]
 pub struct Record {
     pub generics: Vec<Generic>,
     pub resource: bool,
     pub cleanup: Option<String>,
     pub public: bool,
-    pub pos: Pos,
     pub name: String,
     pub fields: Vec<Binding>,
 }

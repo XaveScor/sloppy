@@ -24,8 +24,6 @@ pub fn rust_id(prefix: &str, name: &str) -> String {
     }
 }
 
-pub use crate::parser::builtin;
-
 impl Type {
     pub const INT64: Self = IntKind::I64.ty();
     pub const BYTE: Self = IntKind::U8.ty();
@@ -129,11 +127,6 @@ pub struct Signature {
 
 type Fields = Vec<(String, Type)>;
 
-pub struct Variant {
-    pub ty: Type,
-    pub indirect: bool,
-}
-
 pub struct Types {
     pub resources: BTreeMap<String, Option<String>>,
     pub private: BTreeMap<String, BTreeSet<String>>,
@@ -214,28 +207,12 @@ impl Types {
         types
     }
 
-    pub fn collect(program: &mut Program) -> Result<Self> {
+    pub fn collect(program: &Program) -> Self {
         let mut types = Self::prelude();
         for n in &program.nominal {
-            let variants = n
-                .variants
-                .iter()
-                .cloned()
-                .map(|ty| Variant {
-                    ty,
-                    indirect: false,
-                })
-                .collect();
-            if types.records.contains_key(&n.name)
-                || types.nominal.insert(n.name.clone(), variants).is_some()
-            {
-                return Err(n.pos.error(format!("duplicate type '{}'", n.name)));
-            }
+            types.nominal.insert(n.name.clone(), n.variants.clone());
         }
         for r in &program.records {
-            if types.records.contains_key(&r.name) || types.nominal.contains_key(&r.name) {
-                return Err(r.pos.error(format!("duplicate struct '{}'", r.name)));
-            }
             if r.resource {
                 types.resources.insert(r.name.clone(), r.cleanup.clone());
             }
@@ -248,68 +225,14 @@ impl Types {
             if !hidden.is_empty() {
                 types.private.insert(r.name.clone(), hidden);
             }
-            let mut fields = Vec::new();
-            for field in &r.fields {
-                if fields.iter().any(|(n, _)| n == &field.name) {
-                    return Err(field.pos.error(format!("duplicate field '{}'", field.name)));
-                }
-                fields.push((field.name.clone(), field.ty.clone()));
-            }
+            let fields = r
+                .fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.clone()))
+                .collect();
             types.records.insert(r.name.clone(), fields);
         }
-        for r in &program.records {
-            for field in &r.fields {
-                field.ty.validate_index(&field.pos, std::iter::empty())?;
-                types.validate(&field.pos, &field.ty)?;
-                if types.resource(&field.ty) {
-                    return Err(field
-                        .pos
-                        .issue("E0705", "a struct cannot contain a resource"));
-                }
-            }
-        }
-        for n in &program.nominal {
-            for (i, ty) in n.variants.iter().enumerate() {
-                ty.validate_index(&n.pos, std::iter::empty())?;
-                types.validate(&n.pos, ty)?;
-                if types.resource(ty) {
-                    return Err(n
-                        .pos
-                        .issue("E0705", "a nominal type cannot contain a resource"));
-                }
-                if n.variants[..i].contains(ty) {
-                    return Err(n
-                        .pos
-                        .error(format!("duplicate alternative '{ty}' in '{}'", n.name)));
-                }
-            }
-        }
-        types.validate_layouts(program)?;
-        for (pos, name, expected, actual) in &program.callback_checks {
-            // Named sets and reordered declarations describe the same effects.
-            let effects = |proto: &Prototype| -> Result<BTreeSet<String>> {
-                Ok(types
-                    .expand_throws(&proto.throws)?
-                    .into_iter()
-                    .map(|(_, name)| name)
-                    .collect())
-            };
-            if effects(expected)? != effects(actual)? {
-                return Err(pos.issue(
-                    "E0901",
-                    format!("callback '{name}' does not match {expected}, got {actual}"),
-                ));
-            }
-        }
         for (name, callback) in &program.callbacks {
-            for param in &callback.params {
-                types.validate(&param.pos, &param.ty)?;
-            }
-            let throws = types
-                .expand_throws(&callback.throws)?
-                .into_iter()
-                .map(|(_, name)| name)
-                .collect();
             types.signatures.insert(
                 name.clone(),
                 Signature {
@@ -319,56 +242,17 @@ impl Types {
                     ensures: vec![],
                     params: callback.params.iter().map(|p| p.ty.clone()).collect(),
                     result: callback.result.clone(),
-                    throws,
+                    throws: callback
+                        .throws
+                        .iter()
+                        .map(|(_, ty)| ty.to_string())
+                        .collect(),
                 },
             );
         }
-        let mut symbols = BTreeSet::new();
-        let mut names = BTreeSet::new();
-        for f in &mut program.functions {
-            if builtin(&f.name)
-                || types.nominal.contains_key(&f.name)
-                || types.records.contains_key(&f.name)
-                || types.signatures.contains_key(&f.name)
-                || !names.insert(&f.name)
-            {
-                return Err(f.pos.error(format!("duplicate function '{}'", f.name)));
-            }
-            if f.name == "main" && !f.throws.is_empty() {
-                return Err(f.pos.issue("E0202", "main must handle all exceptions"));
-            }
-            f.throws = types
-                .expand_throws(&f.throws)?
-                .into_iter()
-                .map(|(pos, name)| (pos, Type::Record(name)))
-                .collect();
+        for f in &program.functions {
             if f.test {
                 continue;
-            }
-            if f.external {
-                crate::ffi::validate(f)?;
-                if !symbols.insert(crate::ffi::symbol(f)) {
-                    return Err(f.pos.issue("E0801", "duplicate C symbol"));
-                }
-            }
-            let mut params = BTreeSet::new();
-            let bindings = || f.params.iter().map(|p| (p.name.as_str(), &p.ty));
-            for p in &f.params {
-                if !params.insert(&p.name) {
-                    return Err(p.pos.error(format!("duplicate binding '{}'", p.name)));
-                }
-                if !f.ensures.is_empty() && p.name == "result" {
-                    return Err(p.pos.issue("E0501", "result is reserved in postconditions"));
-                }
-                types.validate(&p.pos, &p.ty)?;
-                p.ty.validate_index(&p.pos, bindings())?;
-            }
-            if f.result != Type::Void {
-                types.validate(&f.pos, &f.result)?;
-                f.result.validate_index(&f.pos, bindings())?;
-            }
-            if f.name == "main" && (!f.params.is_empty() || !f.result.numeric()) {
-                return Err(f.pos.error("expected fn main() with an integer result"));
             }
             types.signatures.insert(
                 f.name.clone(),
@@ -383,44 +267,7 @@ impl Types {
                 },
             );
         }
-        for r in &program.records {
-            if let Some(cleanup) = &r.cleanup {
-                let borrowed = Type::Borrow(Box::new(Type::Record(r.name.clone())));
-                if !program.functions.iter().any(|f| {
-                    f.name == *cleanup
-                        && !f.asynchronous
-                        && !f.test
-                        && !f.public
-                        && !f.external
-                        && f.params.len() == 1
-                        && f.params[0].ty == borrowed
-                        && f.result == Type::Void
-                        && f.requires.is_empty()
-                        && f.ensures.is_empty()
-                        && f.throws.is_empty()
-                }) {
-                    return Err(r.pos.issue("E0705","cleanup requires a private non-throwing synchronous function with one borrowed resource and void result"));
-                }
-            }
-        }
-        Ok(types)
-    }
-
-    // Keep source names for inspect, but check each exception structure
-    // independently for both ordinary functions and static callbacks.
-    fn expand_throws(&self, declared: &[(Pos, Type)]) -> Result<Vec<(Pos, String)>> {
-        let mut names = BTreeSet::new();
-        let mut result = Vec::new();
-        for (pos, ty) in declared {
-            for case in self.exception_cases(pos, ty)? {
-                let name = case.name;
-                if !names.insert(name.clone()) {
-                    return Err(pos.issue("E0202", format!("duplicate exception '{name}'")));
-                }
-                result.push((pos.clone(), name));
-            }
-        }
-        Ok(result)
+        types
     }
 
     pub fn scalar_base(&self, name: &str) -> Option<&Type> {
@@ -454,17 +301,6 @@ impl Types {
             Type::List(inner) if inner.index_source().is_some() => {
                 Err(pos.error("collection-dependent indices cannot be list elements"))
             }
-            Type::Borrow(inner) => {
-                self.validate(pos, inner)?;
-                if self.resource(inner) || self.aggregate(inner) {
-                    Ok(())
-                } else {
-                    Err(pos.issue(
-                        "E0704",
-                        "borrow requires a resource, struct, list or aggregate nominal type",
-                    ))
-                }
-            }
             Type::List(inner) if self.resource(inner) => {
                 Err(pos.issue("E0705", "a list cannot contain linear values"))
             }
@@ -475,79 +311,6 @@ impl Types {
             Type::Void => Err(pos.error("void is only allowed as a function result")),
             _ => Ok(()),
         }
-    }
-
-    fn validate_layouts(&mut self, program: &Program) -> Result<()> {
-        // Known types have both a finite representation and a finite value.
-        // A list always has the empty value, regardless of its element type.
-        fn width(ty: &Type, known: &BTreeMap<String, usize>) -> Option<usize> {
-            match ty {
-                Type::Record(n) => known.get(n).copied(),
-                _ => Some(1),
-            }
-        }
-        let mut known = BTreeMap::new();
-        while known.len() < self.records.len() + self.nominal.len() {
-            let old = known.len();
-            for (name, fields) in &self.records {
-                if known.contains_key(name) {
-                    continue;
-                }
-                if let Some(n) = fields
-                    .iter()
-                    .map(|(_, ty)| width(ty, &known))
-                    .sum::<Option<usize>>()
-                {
-                    if n > 4096 {
-                        return Err(format!("struct '{name}' is too large").into());
-                    }
-                    known.insert(name.clone(), n);
-                }
-            }
-            for (name, variants) in &self.nominal {
-                if known.contains_key(name) {
-                    continue;
-                }
-                if let Some(widths) = variants
-                    .iter()
-                    .map(|v| width(&v.ty, &known))
-                    .collect::<Option<Vec<_>>>()
-                {
-                    known.insert(
-                        name.clone(),
-                        widths.into_iter().max().unwrap() + usize::from(variants.len() > 1),
-                    );
-                }
-            }
-            if known.len() != old {
-                continue;
-            }
-            // Inline expansion stalled. A sum with a finite alternative can
-            // break a cycle. Only its unresolved payloads need indirection.
-            if let Some((name, variants)) = self.nominal.iter_mut().find(|(name, variants)| {
-                !known.contains_key(*name)
-                    && variants.iter().any(|v| width(&v.ty, &known).is_some())
-            }) {
-                let mut largest = 1;
-                for v in variants {
-                    match width(&v.ty, &known) {
-                        Some(n) => largest = largest.max(n),
-                        None => v.indirect = true,
-                    }
-                }
-                known.insert(name.clone(), largest + 1);
-                continue;
-            }
-            let (name, pos) = program
-                .records
-                .iter()
-                .map(|r| (&r.name, &r.pos))
-                .chain(program.nominal.iter().map(|n| (&n.name, &n.pos)))
-                .find(|(name, _)| !known.contains_key(*name))
-                .unwrap();
-            return Err(pos.error(format!("recursive layout for '{name}' has no finite value")));
-        }
-        Ok(())
     }
 
     pub fn field(&self, pos: &Pos, ty: &Type, name: &str) -> Result<Type> {

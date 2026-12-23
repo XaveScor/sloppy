@@ -3,7 +3,7 @@ mod pattern;
 use crate::ast::*;
 use crate::facts::{self, key, length, number, Facts, IndexFact, Key};
 use crate::integer::{IntKind, Interval};
-use crate::types::{rust_id, Types, Variant};
+use crate::types::{rust_id, Types};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -690,9 +690,15 @@ impl Checker<'_> {
                     ));
                 }
                 let throws = sig.map_or(&[][..], |sig| &sig.throws[..]);
-                v.code = self
-                    .exceptions
-                    .call(self.f, pos, name, mode.propagate, throws, v.code)?;
+                v.code = self.exceptions.call(
+                    self.types,
+                    self.f,
+                    pos,
+                    name,
+                    mode.propagate,
+                    throws,
+                    v.code,
+                )?;
                 if !throws.is_empty() {
                     self.exceptional(env, pos);
                 }
@@ -1598,12 +1604,12 @@ impl Checker<'_> {
                     self.facts = after.unwrap_or_default();
                 }
                 S::Try(body, catches) => {
-                    let outer = self.exceptions.enter(self.types, catches)?;
+                    let outer = self.exceptions.enter(catches)?;
                     for c in catches {
                         self.handlers.insert(c.pos.clone(), (env.len(), None));
                     }
                     let (body, normal) = self.block(env, body, depth)?;
-                    self.exceptions.leave(outer);
+                    self.exceptions.leave(outer)?;
                     let mut after = normal.then(|| self.facts.clone());
 
                     // Each catch is a separate labeled block. This keeps moves
@@ -1626,10 +1632,7 @@ impl Checker<'_> {
                     }
                     for c in catches {
                         let (_, incoming) = self.handlers.remove(&c.pos).unwrap();
-                        self.facts = incoming.ok_or_else(|| {
-                            c.pos
-                                .issue("E0202", format!("unreachable catch for '{}'", c.ty))
-                        })?;
+                        self.facts = incoming.expect("reachable handler has incoming facts");
                         let (handler, continues) = self.arm(env, c, depth, &mut after)?;
                         writeln!(code, "}}; {handler}").unwrap();
                         if continues {
@@ -2012,12 +2015,16 @@ pub fn compile(program: &crate::parser::Resolved, executable: bool) -> Result<St
 pub fn checked(program: &crate::parser::Resolved, executable: bool) -> Result<(String, Types)> {
     program
         .expand()
-        .and_then(|mut expanded| check_instances(&mut expanded, executable))
+        .and_then(|(expanded, context)| check_instances(&expanded, &context, executable))
         .map_err(Errors::source_names)
 }
 
-fn check_instances(program: &mut Program, executable: bool) -> Result<(String, Types)> {
-    let types = Types::collect(program)?;
+fn check_instances(
+    program: &Program,
+    context: &exceptions::Context,
+    executable: bool,
+) -> Result<(String, Types)> {
+    let types = Types::collect(program);
     if executable && !types.signatures.contains_key("main") {
         return Err("expected fn main() with an integer result".into());
     }
@@ -2051,7 +2058,7 @@ fn check_instances(program: &mut Program, executable: bool) -> Result<(String, T
         let mut checker = Checker {
             types: &types,
             f,
-            exceptions: Exceptions::default(),
+            exceptions: Exceptions::new(context, f),
             handlers: BTreeMap::new(),
             facts: Facts::default(),
         };
@@ -2066,7 +2073,7 @@ fn check_instances(program: &mut Program, executable: bool) -> Result<(String, T
         valid.push((f, checker.exceptions));
     }
     if errors.is_empty() {
-        errors.extend(exceptions::validate(&valid, &program.callbacks));
+        errors.extend(exceptions::validate(context, &valid));
     }
     for (f, exceptions) in valid {
         if let Err(e) = crate::ownership::check(f, &types, &exceptions.routes) {

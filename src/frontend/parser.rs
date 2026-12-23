@@ -314,17 +314,22 @@ impl Source {
 
     fn nominal(&self, n: &sM3_ast_Nominal) -> Nominal {
         Nominal {
-            pos: self.pos(&n.m_at),
             public: n.m_public,
             name: n.m_name.text().into(),
             generics: self.generics(&n.m_generics),
-            variants: n.m_variants.iter().map(ty).collect(),
+            variants: n
+                .m_variants
+                .iter()
+                .map(|t| Variant {
+                    ty: ty(t),
+                    indirect: false,
+                })
+                .collect(),
         }
     }
 
     fn record(&self, r: &sM3_ast_Record) -> Record {
         Record {
-            pos: self.pos(&r.m_at),
             public: r.m_public,
             name: r.m_name.text().into(),
             generics: self.generics(&r.m_generics),
@@ -444,15 +449,20 @@ impl Resolved {
         out
     }
 
-    pub fn expand(&self) -> Result<Program> {
+    pub fn expand(&self) -> Result<(Program, exceptions::Context)> {
         let source = |index: u64| &self.files[index as usize].0;
-        let expanded = match f_expand(list(self.files.iter().map(|(_, tree)| tree.clone()))) {
+        let output = match f_expand(list(self.files.iter().map(|(_, tree)| tree.clone()))) {
             out_expand::Done(output) => output,
             out_expand::errM8_generics_Failure(e) => return Err(source(e.m_file).error(e.m_error)),
         };
         let mut out = Program::default();
+        let checked = output.m_checked;
+        let expanded = checked.m_program;
         for v in expanded.m_nominal.iter() {
             out.nominal.push(source(v.m_file).nominal(&v.m_item));
+        }
+        for edge in checked.m_indirect.iter() {
+            out.nominal[edge.m_nominal as usize].variants[edge.m_variant as usize].indirect = true;
         }
         for v in expanded.m_records.iter() {
             out.records.push(source(v.m_file).record(&v.m_item));
@@ -467,17 +477,7 @@ impl Resolved {
                 source(p.m_file).prototype(&p.m_item),
             );
         }
-        for c in expanded.m_checks.iter() {
-            let expected = &c.m_expected;
-            let actual = &c.m_actual;
-            out.callback_checks.push((
-                source(c.m_file).pos(&c.m_at),
-                c.m_name.text().into(),
-                source(expected.m_file).prototype(&expected.m_item),
-                source(actual.m_file).prototype(&actual.m_item),
-            ));
-        }
-        Ok(out)
+        Ok((out, exceptions::Context(output.m_context)))
     }
 }
 
@@ -487,10 +487,6 @@ impl Default for Registry {
     fn default() -> Self {
         Self(f_registry())
     }
-}
-
-pub fn builtin(name: &str) -> bool {
-    fM7_resolve_builtin(name.into())
 }
 
 impl Registry {

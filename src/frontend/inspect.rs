@@ -98,7 +98,7 @@ pub fn json(program: &Program, env: &Types) -> String {
         m_imports: list(program.imports.iter().map(|(_, n)| n.as_str().into())),
         m_nominal: list(program.nominal.iter().map(|n| sM7_inspect_Nominal {
             m_header: header(&n.name, n.public, &n.generics, env),
-            m_variants: list(n.variants.iter().map(|ty| ty.to_string().as_str().into())),
+            m_variants: list(n.variants.iter().map(|v| v.ty.to_string().as_str().into())),
         })),
         m_records: list(program.records.iter().map(|r| sM7_inspect_Record {
             m_header: header(&r.name, r.public, &r.generics, env),

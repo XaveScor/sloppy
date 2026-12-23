@@ -199,3 +199,68 @@ test every_escaping_type_requires_a_declaration_and_explicit_try {
     );
     check.accepts(src + "fn f()->void throws B {try{try both(true);}catch { (_:A){return;} }}");
 }
+
+test recursion_must_have_a_source_for_each_leaf {
+    let prefix: bytes = b"struct A{} struct B{} type Both=A|B;" + "fn first(n:bool)->void throws Both{if n{throw new A{};}try second(n);}";
+    check.diagnostics(
+        src: prefix + "fn second(n:bool)->void throws B|A{try first(n);}",
+        expected: ["E0202 unused exception 'B' in 'first'", "E0202 unused exception 'B' in 'second'"]
+    );
+    check.accepts(prefix + "fn second(n:bool)->void throws B|A{if n{throw new B{};}try first(n);}");
+}
+
+test exception_graphs_reject_cycles_and_overlapping_paths {
+    rejects(
+        src: "type Loop=A|Loop; fn f()->void throws Loop{}",
+        message: "duplicate exception 'Loop' in 'Loop'"
+    );
+    rejects(
+        src: "type L=A|B; type R=A; type Both=L|R; fn f()->void throws Both{}",
+        message: "duplicate exception 'A' in 'Both'"
+    );
+    rejects(
+        src: "type Bad=str|bool; fn f()->void throws Bad{}",
+        message: "exception must be a struct, got 'str'"
+    );
+    rejects(
+        src: "type Nested=A|B; fn f()->void{try{fail();}catch{(_:B){return;}(_:Nested){return;}}}",
+        message: "duplicate catch for 'B'"
+    );
+}
+
+struct Offline {
+}
+
+type LookupError = Missing | Invalid;
+
+type ServiceError = Offline | LookupError;
+
+test inner_handler_shadows_only_its_own_leaf {
+    try {
+        try {
+            assert(lookup(0) == 0);
+        } catch {
+            (e: Missing) {
+                assert(e.key == "id");
+            }
+        }
+        try {
+            assert(lookup(-17) == 0);
+        } catch {
+            (_: Missing) {
+                panic("wrong inner handler");
+            }
+        }
+        panic("expected Invalid");
+    } catch {
+        (e: ServiceError) {
+            let group: LookupError = e else {
+                panic("unexpected offline error");
+            }
+            let bad: Invalid = group else {
+                panic("inner handler missed Missing");
+            }
+            assert(bad.code == -17);
+        }
+    }
+}

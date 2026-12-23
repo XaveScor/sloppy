@@ -1,6 +1,5 @@
 mod ast;
 mod check;
-mod exceptions;
 mod facts;
 mod ffi;
 mod frontend;
@@ -11,7 +10,7 @@ mod ownership;
 mod types;
 
 use ast::Result;
-use frontend::{diagnostic, inspect, parser};
+use frontend::{diagnostic, exceptions, inspect, parser};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
