@@ -86,6 +86,14 @@ impl Str {
         self.end += 1;
     }
 
+    fn append(&mut self, suffix: Str) {
+        if suffix.len() == 0 {
+            return;
+        }
+        self.make_mut().extend_from_slice(suffix.bytes());
+        self.end += suffix.len();
+    }
+
     fn len(&self) -> usize {
         self.end - self.start
     }

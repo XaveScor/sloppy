@@ -1303,7 +1303,13 @@ impl Checker<'_> {
             ty = *item;
         }
         let compound = matches!(op, Assignment::Add | Assignment::Subtract);
-        let v = if compound {
+        // Indexed destinations must still be bounds-checked before the RHS.
+        // If the RHS can overwrite the destination, keep the original snapshot.
+        let append = op == Assignment::Add
+            && ty.string()
+            && facts::local_path(lhs).is_some()
+            && !facts::changes(rhs, lhs);
+        let v = if compound && !append {
             let mut old = Value::new("old".into(), ty.clone());
             if let (Some(k), Some(bounds)) = (key(lhs), old.range) {
                 old.range = bounds.intersect(self.facts.bounds(&k)).or(Some(bounds));
@@ -1354,14 +1360,16 @@ impl Checker<'_> {
         {
             self.facts.bind(name, &ty, rhs);
         }
-        let update = if push && ty == Type::BYTE {
+        let update = if append {
+            format!("Str::append({target}, val);")
+        } else if push && ty == Type::BYTE {
             format!("Str::push({target}, val);")
         } else if push {
             format!("Rc::make_mut({target}).push(val);")
         } else {
             format!("*({target}) = val;")
         };
-        let read = if compound {
+        let read = if compound && !append {
             format!("let old = (*({target})).clone();")
         } else {
             String::new()
