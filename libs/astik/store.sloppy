@@ -1,0 +1,103 @@
+module store;
+import std.fs;
+import std.vault;
+import std.ascii;
+import std.map;
+import std.optional;
+
+pub type Failure = fs.FileError | vault.Error;
+
+pub fn error(message: bytes) -> vault.Error {
+    return new vault.Error { .message };
+}
+
+pub fn valid(name: bytes) -> bool {
+    if len(name) == 0 {
+        return false;
+    }
+    for b in name {
+        if !ascii.is_alnum(b) && b != '_' {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn hash(id: bytes) -> bool {
+    if len(id) != 64 {
+        return false;
+    }
+    for b in id {
+        if !ascii.is_digit(b) && (b < 'a' || b > 'f') {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn split(data: bytes, sep: byte) -> [bytes] {
+    var parts: [bytes] = [];
+    var start: uint64 = 0;
+    for i, b in data {
+        if b == sep {
+            assert(start <= i);
+            push(parts, data[start..i]);
+            start = i + 1;
+        }
+    }
+    assert(start <= len(data));
+    push(parts, data[start..]);
+    return parts;
+}
+
+pub fn lookup(table: map.Map<bytes>, key: bytes) -> bytes {
+    return optional.value_or<bytes>(item: map.get<bytes>(m: table, .key), fallback: "");
+}
+
+pub fn exists(path: bytes) -> Result<bool, fs.FileError> {
+    let item = try fs.info(path) match {
+        (e: fs.FileError) => {
+            if e.missing {
+                return false;
+            }
+            return err(e);
+        },
+    };
+    return item.file || item.dir || item.link;
+}
+
+pub fn read(path: bytes) -> Result<bytes, Failure> {
+    let item = try fs.info(path);
+    if !item.file {
+        return err(error("expected regular file: " + path));
+    }
+    return try fs.read(path);
+}
+
+pub fn put(kind: bytes, data: bytes, save: bool) -> Result<bytes, Failure> {
+    let raw: bytes = b"astik/1 " + kind + "\n" + data;
+    let id: bytes = vault.digest(raw);
+    if save {
+        let path: bytes = b".astik/objects/" + id;
+        if try exists(path) {
+            if try read(path) != raw {
+                return err(error("corrupt object " + id));
+            }
+        } else {
+            try vault.write(.path, data: raw);
+        }
+    }
+    return id;
+}
+
+pub fn get(kind: bytes, id: bytes) -> Result<bytes, Failure> {
+    if !hash(id) {
+        return err(error("invalid object ID"));
+    }
+    let raw = try read(".astik/objects/" + id);
+    let prefix: bytes = b"astik/1 " + kind + "\n";
+    if len(raw) < len(prefix) || raw[..len(prefix)] != prefix || vault.digest(raw) != id {
+        return err(error("corrupt " + kind + " " + id));
+    }
+    return raw[len(prefix)..];
+}

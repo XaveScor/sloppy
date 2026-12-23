@@ -1,0 +1,257 @@
+module workspace;
+import model;
+import store;
+import std.fs;
+import std.vault;
+import std.map;
+import std.optional;
+import std.byteops;
+
+pub fn folder(path: bytes) -> Result<[bytes], store.Failure> {
+    let info = try fs.info(path);
+    if !info.dir {
+        return err(store.error("expected directory: " + path));
+    }
+    return try fs.list_dir(path);
+}
+
+fn ends(name: bytes, suffix: bytes) -> bool {
+    if len(name) < len(suffix) {
+        return false;
+    }
+    let start: uint64 = len(name) - len(suffix);
+    assert(start <= len(name));
+    return name[start..] == suffix;
+}
+
+// A committed AST is reusable when both its spelling and the set of
+// visible declaration identities are unchanged.
+struct Cache {
+    files: map.Map<model.Entry>,
+    names: map.Map<bytes>,
+}
+
+fn declaration(scope: bytes, file: bytes, source: bytes, cache: Cache) -> Result<model.Entry, vault.Error> {
+    var id: bytes = "";
+    if let old: optional.Some<model.Entry> = map.get<model.Entry>(m: cache.files, key: scope + "/" + file) {
+        let previous = try model.render(data: old.value.head + old.value.body, table: cache.names);
+        if previous == source {
+            return old.value;
+        }
+        id = old.value.id;
+    }
+    var e: model.Entry = try model.describe(.scope, .file, .source);
+    if len(id) == 0 {
+        id = vault.unique();
+    }
+    e.id = id;
+    return e;
+}
+
+pub fn scan(path: bytes, base: [model.Entry], save: bool) -> Result<[model.Entry], store.Failure> {
+    let names = try model.names(base);
+    var cache: Cache = new Cache { files: map.empty<model.Entry>(), .names };
+    for old in base {
+        if !map.put<model.Entry>(
+            m: borrow cache.files,
+            key: old.scope + "/" + model.filename(old),
+            value: old
+        ) {
+            return err(store.error("duplicate path"));
+        }
+    }
+    var entries: [model.Entry] = [];
+    let scopes = try folder(path);
+    for scope in scopes {
+        if scope == ".DS_Store" {
+            continue;
+        }
+        if !store.valid(scope) {
+            return err(store.error("invalid module: " + scope));
+        }
+        let dir: bytes = path + "/" + scope;
+        let files = try folder(dir);
+        var imports: bytes = "";
+        for file in files {
+            if file == "signatures.sloppy" || file == ".DS_Store" {
+                continue;
+            }
+            if !ends(name: file, suffix: ".sloppy") {
+                return err(store.error("unexpected file: " + file));
+            }
+            let source = try store.read(dir + "/" + file);
+            if file == "imports.sloppy" {
+                imports = source;
+                continue;
+            }
+            let e = try declaration(.scope, .file, .source, .cache);
+            push(entries, e);
+        }
+        let item = try declaration(.scope, file: "imports.sloppy", source: imports, .cache);
+        push(entries, item);
+    }
+    let symbols = try model.index_symbols(.entries, calls: false);
+    var calls: map.Map<bytes> = try model.index_symbols(.entries, calls: true);
+    var stable: bool = len(base) == len(entries);
+    for old in base {
+        if store.lookup(table: symbols, key: model.key(old)) != old.id {
+            stable = false;
+        }
+        if old.kind == "fn" && !map.contains<bytes>(m: calls, key: model.key(old)) {
+            // Tombstones keep a deleted target from turning into an external.
+            assert(map.put<bytes>(m: borrow calls, key: model.key(old), value: "-"));
+            stable = false;
+        }
+    }
+    for current in entries {
+        if current.kind == "fn" {
+            if let prior: optional.Some<model.Entry> = map.get<model.Entry>(m: cache.files, key: current.scope + "/" + model.filename(current)) {
+                if prior.value.kind != "fn" {
+                    stable = false;
+                }
+            }
+        }
+    }
+    var result: [model.Entry] = [];
+    for entry in entries {
+        if stable && len(entry.root) > 0 {
+            push(result, entry);
+            continue;
+        }
+        var e: model.Entry = entry;
+        if len(e.root) > 0 {
+            e.head = try model.render(data: entry.head + entry.body, table: names);
+            e.body = "";
+        }
+        let p = try model.parse(source: e.head, tests: e.kind == "test", path: model.key(e));
+        let encoded = try model.encode(.e, .p, .symbols, .calls, .save);
+        push(result, encoded);
+    }
+    return result;
+}
+
+// Reparse merged projections before publishing. Recompute links in the
+// combined scope and reject changes that would silently rebind a caller.
+pub fn compile(entries: [model.Entry]) -> Result<[model.Entry], store.Failure> {
+    let symbols = try model.index_symbols(.entries, calls: false);
+    let calls = try model.index_symbols(.entries, calls: true);
+    let table = try model.names(entries);
+    var result: [model.Entry] = [];
+    for original in entries {
+        if !map.contains<bytes>(m: symbols, key: original.scope + ".imports") {
+            return err(store.error("missing module " + original.scope));
+        }
+        let source = try model.render(data: original.head + original.body, .table);
+        var e: model.Entry = try model.describe(scope: original.scope, file: model.filename(original), .source);
+        e.id = original.id;
+        let p = try model.parse(source: e.head, tests: e.kind == "test", path: model.key(e));
+        e = try model.encode(.e, .p, .symbols, .calls, save: true);
+        if e.head != original.head || e.body != original.body {
+            return err(store.error("reference conflict: " + model.key(e)));
+        }
+        push(result, e);
+    }
+    return result;
+}
+
+pub fn signatures(path: bytes, entries: [model.Entry]) -> Result<void, store.Failure> {
+    let table = try model.names(entries);
+    for m in entries {
+        if m.kind != "module" {
+            continue;
+        }
+        var rows: [bytes] = [b"// module " + m.scope];
+        for e in entries {
+            if e.scope == m.scope && e.kind != "module" {
+                let header = try model.render(data: e.head, .table);
+                for line in store.split(data: header, sep: '\n') {
+                    if len(line) > 0 {
+                        push(rows, b"// " + line);
+                    }
+                }
+            }
+        }
+        let dst: bytes = path + "/" + m.scope + "/signatures.sloppy";
+        if try store.exists(dst) {
+            let old = try store.read(dst);
+            for line in store.split(data: old, sep: '\n') {
+                if len(line) > 0 && (len(line) < 2 || line[..2] != "//") {
+                    return err(store.error("refusing to replace source in " + dst));
+                }
+            }
+        }
+        try vault.write(path: dst, data: byteops.join(parts: rows, separator: "\n") + "\n");
+    }
+}
+
+pub fn project(path: bytes, entries: [model.Entry]) -> Result<void, store.Failure> {
+    let table = try model.names(entries);
+    try vault.mkdir(path);
+    for m in entries {
+        if m.kind == "module" {
+            try vault.mkdir(path + "/" + m.scope);
+        }
+    }
+    for e in entries {
+        let source = try model.render(data: e.head + e.body, .table);
+        let dest: bytes = path + "/" + e.scope + "/" + model.filename(e);
+        if try store.exists(dest) {
+            return err(store.error("projection collision: " + dest));
+        }
+        try vault.write(path: dest, data: source);
+    }
+    try signatures(.path, .entries);
+}
+
+pub struct Unit {
+    name: bytes,
+    source: bytes,
+    tests: bytes,
+    imports: [bytes],
+}
+
+pub fn units(entries: [model.Entry]) -> Result<[Unit], vault.Error> {
+    let table = try model.names(entries);
+    var result: [Unit] = [];
+    for m in entries {
+        if m.kind != "module" {
+            continue;
+        }
+        var source: bytes = "";
+        if m.scope != "main" {
+            source = b"module " + m.scope + ";\n";
+        }
+        source += m.head + "\n";
+        var tests: bytes = "";
+        for e in entries {
+            if e.scope != m.scope || e.kind == "module" {
+                continue;
+            }
+            let data = try model.render(data: e.head + e.body, .table);
+            if e.kind == "test" {
+                tests += data + "\n";
+            } else {
+                source += data + "\n";
+            }
+        }
+        let p = try model.parse(source: m.head, tests: false, path: model.key(m));
+        var imports: [bytes] = [];
+        for h in p.file.imports {
+            push(imports, h.name);
+        }
+        push(result, new Unit { name: m.scope, .source, .tests, .imports });
+    }
+    return result;
+}
+
+// Materialize conventional compiler units in a new, caller-selected directory.
+pub fn export_units(path: bytes, files: [Unit]) -> Result<void, vault.Error> {
+    try vault.mkdir(path);
+    for f in files {
+        let base: bytes = path + "/" + f.name;
+        try vault.write(path: base + ".sloppy", data: f.source);
+        if len(f.tests) > 0 {
+            try vault.write(path: base + ".test.sloppy", data: f.tests);
+        }
+    }
+}

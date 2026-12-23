@@ -1,0 +1,69 @@
+module pack;
+import std.vault;
+import std.byteops;
+import std.map;
+import store;
+
+// Postorder pack. Each record is length-prefixed, including arbitrary binary literals.
+pub struct State {
+    owner: bytes,
+    scope: bytes,
+    symbols: map.Map<bytes>,
+    sites: map.Map<bytes>,
+    locals: map.Map<bytes>,
+    records: [bytes],
+}
+
+pub fn scalar(s: borrow State, tag: bytes, data: bytes) -> bytes {
+    let raw: bytes = tag + ":" + data;
+    let id: bytes = vault.digest(raw);
+    push(s.records, bytes(text(len(raw))) + ":" + raw);
+    return id;
+}
+
+pub fn node(s: borrow State, tag: bytes, parts: [bytes]) -> bytes {
+    return scalar(borrow .s, .tag, data: byteops.join(.parts, separator: ""));
+}
+
+pub fn symbol(s: borrow State, tag: bytes, value: bytes) -> bytes {
+    if tag == "Binding" || tag == "Bind" || tag == "Generic" || tag == "Arm" || tag == "For" {
+        let id: bytes = vault.digest(s.owner + "/" + value);
+        if !map.contains<bytes>(m: s.locals, key: value) {
+            assert(map.put<bytes>(m: borrow s.locals, key: value, value: id));
+        }
+        return scalar(borrow .s, tag: "def", data: id + value);
+    }
+    let local: bytes = store.lookup(table: s.locals, key: value);
+    if len(local) > 0 {
+        return scalar(borrow .s, tag: "ref", data: local);
+    }
+    var key: bytes = s.scope + "." + value;
+    if contains_byte(data: value, needle: '.') {
+        key = value;
+    }
+    let target: bytes = store.lookup(table: s.symbols, .key);
+    if len(target) > 0 {
+        return scalar(borrow .s, tag: "ref", data: target);
+    }
+    return scalar(borrow .s, tag: "external", data: value);
+}
+
+pub fn boolean(value: bool) -> bytes {
+    if value {
+        return "1";
+    }
+    return "0";
+}
+
+pub fn site(s: borrow State, offset: uint64, value: bytes) -> void {
+    var key: bytes = s.scope + "." + value;
+    if contains_byte(data: value, needle: '.') {
+        key = value;
+    }
+    if !map.contains<bytes>(m: s.locals, .key) && !map.contains<bytes>(m: s.locals, key: value) {
+        let pos: bytes = bytes(text(offset));
+        if !map.contains<bytes>(m: s.sites, key: pos) {
+            assert(map.put<bytes>(m: borrow s.sites, key: pos, value: key));
+        }
+    }
+}

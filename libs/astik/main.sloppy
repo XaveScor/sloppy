@@ -1,0 +1,281 @@
+import model;
+import history;
+import workspace;
+import verify;
+import store;
+import std.io;
+import std.fs;
+import std.vault;
+
+fn report(message: bytes) -> uint8 {
+    try io.eprintln(message) match {
+        (_: io.WriteError) => {
+            return 1;
+        },
+    };
+    return 1;
+}
+
+fn main() -> uint8 {
+    try run() match {
+        (e: fs.FileError) => return report(bytes(e.message)),
+        (e: io.WriteError) => return report(bytes(e.message)),
+        (e: vault.Error) => return report(e.message),
+    };
+    return 0;
+}
+
+type Failure = store.Failure | io.WriteError;
+
+fn usage() -> vault.Error {
+    return store.error("usage: astik init | status | diff [REV REV] | signatures | commit MESSAGE | log | branch NAME [REV] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | check COMPILER | export DIR | show REV MODULE.NAME");
+}
+
+fn init() -> Result<void, Failure> {
+    if try store.exists("work") {
+        return err(store.error("work already exists"));
+    }
+    try vault.mkdir(".astik");
+    try vault.lock();
+    try vault.mkdir(".astik/objects");
+    try vault.mkdir(".astik/refs");
+    try vault.mkdir("work");
+    try vault.mkdir("work/main");
+    let first = try history.commit(parent: "-", other: "-", entries: [], message: "init");
+    try vault.write(path: ".astik/refs/main", data: first);
+    try vault.write(path: ".astik/HEAD", data: "main");
+    try io.println("work/main");
+}
+
+fn revision(value: bytes) -> Result<bytes, store.Failure> {
+    if store.hash(value) {
+        return value;
+    }
+    return try history.tip(value);
+}
+
+fn branch(name: bytes, id: bytes) -> Result<void, Failure> {
+    if !store.valid(name) || store.hash(name) {
+        return err(store.error("invalid branch name"));
+    }
+    let path: bytes = b"work/" + name;
+    let ref: bytes = b".astik/refs/" + name;
+    if try store.exists(ref) {
+        return err(store.error("branch exists"));
+    }
+    let entries = try history.load(id);
+    try workspace.project(.path, .entries);
+    try vault.write(path: ref, data: id);
+    try io.println(path);
+}
+
+// The journal is written only after the entire new projection exists. Each
+// transition can be replayed under the repository lock after process exit.
+fn recover(current: bytes) -> Result<void, store.Failure> {
+    if !try store.exists(".astik/pending") {
+        return;
+    }
+    let pending = try store.read(".astik/pending");
+    if len(pending) == 0 {
+        return;
+    }
+    let fields: [bytes] = store.split(data: pending, sep: ' ');
+    if len(fields) != 3 || fields[0] != current || !store.valid(current) || !store.hash(fields[1]) || !store.hash(fields[2]) {
+        return err(store.error("invalid publication journal"));
+    }
+    let id: bytes = fields[1];
+    let stage: bytes = b".astik/stage_" + fields[2];
+    let backup: bytes = b".astik/previous_" + fields[2];
+    let path: bytes = b"work/" + current;
+    let c = try history.read(id);
+    if !store.hash(c.snapshot) {
+        return err(store.error("invalid snapshot"));
+    }
+    if try store.exists(stage) {
+        if !try store.exists(backup) {
+            try vault.replace(source: path, target: backup);
+        }
+        if try store.exists(path) {
+            return err(store.error("workspace changed during recovery"));
+        }
+        try vault.replace(source: stage, target: path);
+    }
+    if !try store.exists(backup) || !try store.exists(path) {
+        return err(store.error("incomplete publication"));
+    }
+    try vault.write(path: ".astik/refs/" + current, data: id);
+    try vault.write(path: ".astik/pending", data: "");
+}
+
+fn publish(current: bytes, entries: [model.Entry], id: bytes) -> Result<void, Failure> {
+    let token: bytes = vault.unique();
+    try workspace.project(path: ".astik/stage_" + token, .entries);
+    try vault.write(path: ".astik/pending", data: current + " " + id + " " + token);
+    try recover(current);
+    try io.println(id + " (previous workspace: .astik/previous_" + token + ")");
+}
+
+fn rename(entries: [model.Entry], key: bytes, name: bytes) -> Result<[model.Entry], vault.Error> {
+    if !store.valid(name) {
+        return err(store.error("invalid name"));
+    }
+    var result: [model.Entry] = [];
+    var found: bool = false;
+    for original in entries {
+        var e: model.Entry = original;
+        if model.key(e) == key && e.kind == "fn" {
+            e.name = name;
+            found = true;
+        }
+        push(result, e);
+    }
+    if !found {
+        return err(store.error("unknown function " + key));
+    }
+    return result;
+}
+
+fn run() -> Result<void, Failure> {
+    let argv: [bytes] = args();
+    if len(argv) == 0 {
+        return err(usage());
+    }
+    let op: bytes = argv[0];
+    if op == "--help" && len(argv) == 1 {
+        let help: vault.Error = usage();
+        try io.println(help.message);
+        return;
+    }
+    if op == "init" && len(argv) == 1 {
+        try init();
+        return;
+    }
+    try vault.lock();
+    let dirs: [bytes] = ["work", ".astik/refs", ".astik/objects"];
+    for dir in dirs {
+        let info = try fs.info(dir);
+        if !info.dir {
+            return err(store.error("expected repository directory: " + dir));
+        }
+    }
+    let current = try store.read(".astik/HEAD");
+    try recover(current);
+    let tip = try history.tip(current);
+    let path: bytes = b"work/" + current;
+    let ref: bytes = b".astik/refs/" + current;
+    if op == "branch" && len(argv) == 2 {
+        try branch(name: argv[1], id: tip);
+        return;
+    }
+    if op == "branch" && len(argv) == 3 {
+        let rev = try revision(argv[2]);
+        try branch(name: argv[1], id: rev);
+        return;
+    }
+    if op == "switch" && len(argv) == 2 {
+        let id = try history.tip(argv[1]);
+        try vault.write(path: ".astik/HEAD", data: argv[1]);
+        try io.println(b"work/" + argv[1] + " " + id);
+        return;
+    }
+    if op == "log" && len(argv) == 1 {
+        let ids = try history.ancestors(tip);
+        for id in ids {
+            let c = try history.read(id);
+            try io.println(id + " " + c.message);
+        }
+        return;
+    }
+    if op == "show" && len(argv) == 3 {
+        let rev = try revision(argv[1]);
+        let items = try history.load(rev);
+        let table = try model.names(items);
+        for e in items {
+            if model.key(e) == argv[2] {
+                let source = try model.render(data: e.head + e.body, .table);
+                try io.stdout(source);
+                return;
+            }
+        }
+        return err(store.error("unknown declaration"));
+    }
+    if op == "diff" && len(argv) == 3 {
+        let left = try revision(argv[1]);
+        let right = try revision(argv[2]);
+        let old = try history.load(left);
+        let fresh = try history.load(right);
+        if !try history.diff(base: old, entries: fresh, display: true) {
+            try io.println("clean");
+        }
+        return;
+    }
+    let base = try history.load(tip);
+    let edits = try workspace.scan(.path, .base, save: op == "commit");
+    if op == "signatures" && len(argv) == 1 {
+        try workspace.signatures(.path, entries: edits);
+        return;
+    }
+    if op == "check" && len(argv) == 2 {
+        let files = try workspace.units(edits);
+        try verify.check(compiler: argv[1], .files);
+        return;
+    }
+    if op == "export" && len(argv) == 2 {
+        let files = try workspace.units(edits);
+        try workspace.export_units(path: argv[1], .files);
+        return;
+    }
+    if (op == "status" || op == "diff") && len(argv) == 1 {
+        try io.println(path + " " + tip);
+        if !try history.diff(.base, entries: edits, display: true) {
+            try io.println("clean");
+        }
+        return;
+    }
+    let dirty = try history.diff(.base, entries: edits, display: false);
+    if op == "commit" && len(argv) == 2 {
+        if !dirty {
+            return err(store.error("nothing to commit"));
+        }
+        try workspace.signatures(.path, entries: edits);
+        let id = try history.commit(parent: tip, other: "-", entries: edits, message: argv[1]);
+        try vault.write(path: ref, data: id);
+        try io.println(id);
+        return;
+    }
+    if dirty {
+        return err(store.error("commit workspace changes first"));
+    }
+    if op == "rename" && len(argv) == 3 {
+        let renamed = try rename(entries: base, key: argv[1], name: argv[2]);
+        let checked = try workspace.compile(entries: renamed);
+        let id = try history.commit(
+            parent: tip,
+            other: "-",
+            entries: checked,
+            message: b"rename " + argv[1] + " -> " + argv[2]
+        );
+        try publish(.current, entries: checked, .id);
+        return;
+    }
+    if op == "merge" && len(argv) == 2 {
+        let other = try history.tip(argv[1]);
+        let common = try history.common(left: tip, right: other);
+        if common == other {
+            try io.println("already merged");
+            return;
+        }
+        let right = try history.load(other);
+        if common == tip {
+            try publish(.current, entries: right, id: other);
+            return;
+        }
+        let ancestor = try history.load(common);
+        let merged = try history.merge(base: ancestor, left: base, .right);
+        let checked = try workspace.compile(entries: merged);
+        let id = try history.commit(parent: tip, .other, entries: checked, message: b"merge " + argv[1]);
+        try publish(.current, entries: checked, .id);
+        return;
+    }
+    return err(usage());
+}

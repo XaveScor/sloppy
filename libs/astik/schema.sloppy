@@ -1,0 +1,146 @@
+// Build-time generator. Derive the Merkle visitor from the compiler's AST
+// using the very same parser as the repository importer.
+import ast;
+import parser;
+import std.ascii;
+import std.fs;
+import std.io;
+import std.byteops;
+import std.set;
+
+fn snake(name: bytes) -> bytes {
+    var out: bytes = "";
+    for i, b in name {
+        if i > 0 && ascii.to_lower(b) != b {
+            push(out, '_');
+        }
+        push(out, ascii.to_lower(b));
+    }
+    return out;
+}
+
+fn base(ty: ast.Type) -> bytes {
+    if let p: ast.Primitive = ty {
+        return p.name;
+    }
+    if let n: ast.Named = ty {
+        return n.name;
+    }
+    panic("unsupported AST schema field");
+}
+
+fn native(name: bytes) -> bytes {
+    if name == "bool" || name == "bytes" || name == "str" || name == "byte" {
+        return name;
+    }
+    return b"ast." + name;
+}
+
+fn encode(name: bytes, value: bytes) -> bytes {
+    if native(name) != name {
+        return b"node_" + snake(name) + "(borrow .s, item: " + value + ")";
+    }
+    var data: bytes = value;
+    if name == "bool" {
+        data = b"pack.boolean(" + value + ")";
+    }
+    if name == "str" {
+        data = b"bytes(" + value + ")";
+    }
+    if name == "byte" {
+        data = b"bytes(text(" + value + "))";
+    }
+    return b"pack.scalar(borrow .s, tag: \"" + name + "\", data: " + data + ")";
+}
+
+fn signature(name: bytes, ty: bytes) -> bytes {
+    return b"pub fn node_" + name + "(s: borrow pack.State, item: " + ty + ") -> bytes {\n";
+}
+
+fn finish(tag: bytes) -> bytes {
+    return b"return pack.node(borrow .s, tag: \"" + tag + "\", .parts);\n}\n";
+}
+
+fn symbol(owner: bytes) -> bool {
+    return owner == "Call" || owner == "Named" || owner == "Variable" || owner == "Binding" || owner == "Bind" || owner == "Generic" || owner == "Arm" || owner == "For";
+}
+
+fn emit_field(lists: borrow set.Set, ty: ast.Type, expr: bytes) -> bytes {
+    if let l: ast.List = ty {
+        let name: bytes = base(l.item);
+        if !set.contains(s: lists, key: name) {
+            assert(set.insert(s: borrow lists, key: name));
+        }
+        return b"node_many_" + snake(name) + "(borrow .s, item: " + expr + ")";
+    }
+    return encode(name: base(ty), value: expr);
+}
+
+fn generate(file: ast.File) -> bytes {
+    var code: bytes = "module tree;\nimport ast;\nimport pack;\n";
+    var lists: set.Set = set.empty();
+    var empty: set.Set = set.empty();
+    for r in file.records {
+        if len(r.fields) == 0 {
+            assert(set.insert(s: borrow empty, key: r.name));
+            continue;
+        }
+        code += signature(name: snake(r.name), ty: native(r.name));
+        if r.name == "Expr" {
+            code += "if let call: ast.Call = item.kind { pack.site(borrow .s, offset: item.at.offset, value: call.name); }\n";
+        }
+        var parts: [bytes] = [];
+        for f in r.fields {
+            if let n: ast.Named = f.ty {
+                if n.name == "lexer.Cursor" {
+                    continue;
+                }
+            }
+            if f.name == "name" && symbol(r.name) {
+                push(parts, b"pack.symbol(borrow .s, tag: \"" + r.name + "\", value: item.name)");
+            } else {
+                push(parts, emit_field(borrow .lists, ty: f.ty, expr: b"item." + f.name));
+            }
+        }
+        code += b"let parts: [bytes] = [" + byteops.join(.parts, separator: ", ") + "];\n" + finish(r.name);
+    }
+    for t in file.nominal {
+        code += signature(name: snake(t.name), ty: native(t.name)) + "match item {\n";
+        for variant in t.variants {
+            if let l: ast.List = variant {
+                let ty: bytes = b"[" + native(base(l.item)) + "]";
+                code += b"(part: " + ty + ") => return " + emit_field(borrow .lists, ty: variant, expr: "part") + ",\n";
+                continue;
+            }
+            let tag: bytes = base(variant);
+            let ty: bytes = native(tag);
+            if set.contains(s: empty, key: tag) {
+                code += b"(_: " + ty + ") => return pack.node(borrow .s, tag: \"" + tag + "\", parts: []),\n";
+                continue;
+            }
+            code += b"(part: " + ty + ") => return " + emit_field(borrow .lists, ty: variant, expr: "part") + ",\n";
+        }
+        code += "}\n}\n";
+    }
+    for name in set.values(lists) {
+        code += signature(name: b"many_" + snake(name), ty: b"[" + native(name) + "]");
+        code += b"var parts: [bytes] = [];\nfor part in item { push(parts, " + encode(.name, value: "part") + "); }\n";
+        code += finish(b"[" + name + "]");
+    }
+    return code;
+}
+
+fn run() -> Result<void, fs.FileError | parser.ParseError | io.WriteError> {
+    let source = try fs.read("compiler/ast.sloppy");
+    let p = try parser.parse(.source, tests: false, has_module: false, formatting: false);
+    try io.stdout(generate(p.file));
+}
+
+fn main() -> uint8 {
+    try run() match {
+        (_: fs.FileError) => return 1,
+        (_: parser.ParseError) => return 1,
+        (_: io.WriteError) => return 1,
+    };
+    return 0;
+}
