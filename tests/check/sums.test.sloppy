@@ -21,65 +21,56 @@ test nominal_lists_nested_alternatives_and_external_generics {
     assert(names_count(NamedList(Names(["one", "two"]))) == 2);
     let item: optional.Optional<uint64> = optional.some<uint64>(17);
     match item {
-        (_: optional.None) {
+        (_: optional.None) => {
             panic("missing");
-        }
-        (present: optional.Some<uint64>) {
+        },
+        (present: optional.Some<uint64>) => {
             assert(present.value == 17);
-        }
+        },
     }
 }
 
 test typed_arms_evaluate_once_and_can_control_loops {
     var counter: [uint64] = [];
     match pick(borrow counter) {
-        (_: int64) {
+        (_: int64) => {
             panic("signed");
-        }
-        (n: uint64) {
+        },
+        (n: uint64) => {
             assert(n == 18446744073709551615);
-        }
+        },
     }
     assert(len(counter) == 1);
     let values: [Number] = [Number(int64: -1), Number(uint64(1)), Number(int64: 3)];
     var total: int64 = 0;
     for x in values {
         match x {
-            (_: uint64) {
+            (_: uint64) => {
                 continue;
-            }
-            (n: int64) {
+            },
+            (n: int64) => {
                 total = total + n;
-            }
+            },
         }
     }
     assert(total == 2);
 }
 
-test grouped_exception_and_partial_forwarding {
-    try {
-        assert(recover(false) == 3);
-        panic(text(recover(true)));
-    } catch {
-        (e: Missing) {
-            assert(e.key == "name");
-        }
-    }
-    try {
-        forward(false);
-        panic("expected failure");
-    } catch {
-        (e: Problem) {
-            match e {
-                (_: Missing) {
-                    panic("wrong alternative");
-                }
-                (bad: Invalid) {
-                    assert(bad.code == 3);
-                }
-            }
-        }
-    }
+test grouped_error_and_partial_forwarding {
+    assert(try recover(false) match {
+        (_: Missing) => panic("wrong branch"),
+    } == 3);
+    assert(try recover(true) match {
+        (_: Missing) => 42,
+    } == 42);
+    try forward(false) match {
+        (_: Missing) => panic("wrong alternative"),
+        (bad: Invalid) => {
+            assert(bad.code == 3);
+            return;
+        },
+    };
+    panic("expected failure");
 }
 
 test finite_values_and_finite_specialization_are_independent {
@@ -96,34 +87,34 @@ test finite_values_and_finite_specialization_are_independent {
 
 test match_is_closed_and_bindings_are_local {
     let prefix: bytes = "struct A{x:int64} struct B{} type V=A|B; fn f(v:V)->int64{";
-    check.rejects(src: prefix + "match v{(a:A){return a.x;}}}", message: "missing B");
+    check.rejects(src: prefix + "match v{(a:A)=>{return a.x;},}}", message: "non-exhaustive match");
     check.rejects(
-        src: prefix + "match v{(_:A){return 1;}(_:A){return 2;}(_:B){return 3;}}}",
-        message: "duplicate match arm"
+        src: prefix + "match v{(_:A)=>{return 1;},(_:A)=>{return 2;},(_:B)=>{return 3;},}}",
+        message: "unreachable match arm"
     );
     check.rejects(
-        src: prefix + "match v{(_:str){return 1;}(_:B){return 2;}}}",
+        src: prefix + "match v{(_:str)=>{return 1;},(_:B)=>{return 2;},}}",
         message: "not an alternative"
     );
-    check.rejects(src: prefix + "match v{(_:A){}(_:B){return 2;}}}", message: "without return");
+    check.rejects(src: prefix + "match v{(_:A)=>{},(_:B)=>{return 2;},}}", message: "without return");
     check.rejects(
-        src: prefix + "match v{(a:A){return a.x;}(_:B){return a.x;}}}",
+        src: prefix + "match v{(a:A)=>{return a.x;},(_:B)=>{return a.x;},}}",
         message: "unknown variable"
     );
     check.rejects(
-        src: prefix + "match v{(a:A){a.x=2;return a.x;}(_:B){return 0;}}}",
+        src: prefix + "match v{(a:A)=>{a.x=2;return a.x;},(_:B)=>{return 0;},}}",
         message: "immutable"
     );
     check.rejects(
-        src: prefix + "match v{(a:A){return 1;}(_:B){return 0;}}}",
+        src: prefix + "match v{(a:A)=>{return 1;},(_:B)=>{return 0;},}}",
         message: "unused match binding"
     );
     check.rejects(
-        src: prefix + "match v{(_:A){return 1;}(_:B){return 0;}}return 2;}",
+        src: prefix + "match v{(_:A)=>{return 1;},(_:B)=>{return 0;},}return 2;}",
         message: "unreachable"
     );
     check.rejects(src: prefix + "return v.x;}", message: "no field");
-    check.rejects(src: "fn f(n:int64)->void{match n{(_:int64){}}}", message: "match requires");
+    check.rejects(src: "fn f(n:int64)->void{match n{(_:int64)=>{},}}", message: "not an alternative");
     check.rejects(src: "type T=str|str;", message: "duplicate alternative");
     check.rejects(src: "type V=str|bool; fn f()->V{return true;}", message: "expected V");
     check.rejects(
@@ -140,44 +131,47 @@ test match_is_closed_and_bindings_are_local {
 
 test arm_ownership_and_facts_merge_only_continuing_paths {
     let prefix: bytes = "type V=str|bool;fn run(x:V,b:Buffer)->void{";
-    check.accepts(prefix + "match x{(_:str){release(move b);}(_:bool){release(move b);}}}");
+    check.accepts(prefix + "match x{(_:str)=>{release(move b);},(_:bool)=>{release(move b);},}}");
     check.rejects(
-        src: prefix + "match x{(_:str){release(move b);}(_:bool){}}}",
+        src: prefix + "match x{(_:str)=>{release(move b);},(_:bool)=>{},}}",
         message: "inconsistent ownership"
     );
     check.rejects(
-        src: prefix + "match x{(_:str){return;}(_:bool){release(move b);}}}",
+        src: prefix + "match x{(_:str)=>{return;},(_:bool)=>{release(move b);},}}",
         message: "unconsumed resource"
     );
-    check.accepts("type V=str|bool;fn f(x:V,n:int64)->int64(1..=2){match x{(_:str){assert(n==1);}(_:bool){assert(n==2);}}return n;}");
+    check.accepts("type V=str|bool;fn f(x:V,n:int64)->int64(1..=2){match x{(_:str)=>{assert(n==1);},(_:bool)=>{assert(n==2);},}return n;}");
     check.rejects(
-        src: "type V=str|bool;fn f(x:V,n:int64)->int64(1..=2){match x{(_:str){return 1;}(_:bool){assert(n==3);}}return n;}",
+        src: "type V=str|bool;fn f(x:V,n:int64)->int64(1..=2){match x{(_:str)=>{return 1;},(_:bool)=>{assert(n==3);},}return n;}",
         message: "integer out of range"
     );
 }
 
-test exception_sets_are_checked_by_structure {
-    let prefix: bytes = "struct A{}struct B{}type E=A|B;fn fail(b:bool)->void throws E{if b{throw new A{};}throw new B{};}";
+test error_sets_are_checked_by_structure {
+    let prefix: bytes = "struct A{}struct B{}type E=A|B;fn fail(b:bool)->Result<void,E>{if b{return err(new A{});}return err(new B{});}";
     check.rejects(
-        src: prefix + "fn f()->void throws E|A{try fail(true);}",
+        src: prefix + "fn f()->Result<void,E|A>{try fail(true);}",
         message: "duplicate error"
     );
-    check.rejects(src: prefix + "fn f()->void throws E{throw new A{};}", message: "unused error 'B'");
     check.rejects(
-        src: prefix + "fn f()->void{try{fail(true);}catch{(_:E){return;}(_:B){return;}}}",
-        message: "duplicate catch"
+        src: prefix + "fn f()->Result<void,E>{return err(new A{});}",
+        message: "unused error 'B'"
     );
     check.rejects(
-        src: prefix + "fn f()->void{try{fail(true);}catch{(_:A){return;}}}",
-        message: "requires try for B"
+        src: prefix + "fn f()->void{try fail(true) match {(_:B)=>return,(_:B)=>return};}",
+        message: "unreachable"
     );
-    check.rejects(src: prefix + "fn f()->void throws A,B{try fail(true);}", message: "E0001");
     check.rejects(
-        src: prefix + "fn f()->void{try{fail(true);}catch(e:E){throw e;}}",
+        src: prefix + "fn f()->void{try fail(true) match {(_:A)=>return};}",
+        message: "unhandled error"
+    );
+    check.rejects(src: prefix + "fn f()->Result<void,A>,B{try fail(true);}", message: "E0001");
+    check.rejects(
+        src: prefix + "fn f()->void{try fail(true) match {(e:E) return err(e)};}",
         message: "E0001"
     );
     check.rejects(
-        src: "struct A{}type Bad=A|str;fn f()->void throws Bad{}",
+        src: "struct A{}type Bad=A|str;fn f()->Result<void,Bad>{}",
         message: "error must be a struct"
     );
 }
@@ -189,9 +183,9 @@ test generics_visibility_format_and_inspect {
     );
     check.put(
         name: "app.sloppy",
-        src: "import values;fn main()->uint8{let v:values.Value<uint8>=values.Value<uint8>(7);match v{(_:values.Empty){return 1;}(n:uint8){return n;}}}"
+        src: "import values;fn main()->uint8{let v:values.Value<uint8>=values.Value<uint8>(7);match v{(_:values.Empty)=>{return 1;},(n:uint8)=>{return n;},}}"
     );
-    cli.includes(data: cli.formatted("app.sloppy"), parts: ["match v {", "(n: uint8) {"]);
+    cli.includes(data: cli.formatted("app.sloppy"), parts: ["match v {", "(n: uint8) => {"]);
     cli.includes(data: cli.formatted("values.sloppy"), parts: ["type Value<T> = Empty | T;"]);
     cli.includes(
         data: cli.success(["inspect", "app.sloppy"]),
@@ -217,18 +211,19 @@ test loan_replaces_the_whole_sum_and_preserves_snapshots {
     );
 }
 
-test partial_throw_keeps_writes_visible_on_each_exit {
+test partial_failure_keeps_writes_visible_on_each_exit {
     var state: [uint64] = [];
-    try {
-        partial_throw(problem: Problem(new Invalid { code: 1 }), state: borrow state);
-        assert(len(state) == 1 && state[0] == 2);
-        partial_throw(problem: Problem(new Missing { key: "key" }), state: borrow state);
-        panic("missing exception");
-    } catch {
-        (e: Missing) {
+    try partial_failure(problem: Problem(new Invalid { code: 1 }), state: borrow state) match {
+        (_: Missing) => panic("unexpected failure"),
+    };
+    assert(len(state) == 1 && state[0] == 2);
+    try partial_failure(problem: Problem(new Missing { key: "key" }), state: borrow state) match {
+        (e: Missing) => {
             assert(e.key == "key" && len(state) == 1 && state[0] == 1);
-        }
-    }
+            return;
+        },
+    };
+    panic("missing error");
 }
 
 test generic_sum_can_recur_through_a_list {
@@ -236,22 +231,15 @@ test generic_sum_can_recur_through_a_list {
     assert(height<str>(tree) == 2);
 }
 
-test generic_exception_sets_preserve_the_payload {
-    try {
-        raise<str>(x: "reason", missing: false);
-        panic("expected failure");
-    } catch {
-        (error: Failure<str>) {
-            match error {
-                (_: Missing) {
-                    panic("wrong exception");
-                }
-                (fault: Fault<str>) {
-                    assert(fault.value == "reason");
-                }
-            }
-        }
-    }
+test generic_error_sets_preserve_the_payload {
+    try raise<str>(x: "reason", missing: false) match {
+        (_: Missing) => panic("wrong error"),
+        (fault: Fault<str>) => {
+            assert(fault.value == "reason");
+            return;
+        },
+    };
+    panic("expected failure");
 }
 
 fn leftmost<T>(tree: Tree<T>) -> T {
@@ -310,7 +298,7 @@ test if_let_checks_scope_types_and_control_flow {
         message: "not an alternative"
     );
     check.rejects(src: "fn f(n:int64)->void{if let _:int64=n{}}", message: "if let requires");
-    check.rejects(src: prefix + "match v{(s:str){return s;}}}", message: "non-exhaustive match");
+    check.rejects(src: prefix + "match v{(s:str)=>{return s;},}}", message: "non-exhaustive match");
     let owned: bytes = "type V=str|bool;fn f(v:V,b:Buffer)->void{";
     check.rejects(
         src: owned + "if let _:str=v{release(move b);}}",

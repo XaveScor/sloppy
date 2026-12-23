@@ -144,7 +144,7 @@ pub struct Generic {
 pub struct Prototype {
     pub params: Vec<Binding>,
     pub result: Type,
-    pub throws: Vec<(Pos, Type)>,
+    pub failures: Vec<(Pos, Type)>,
 }
 
 #[derive(Clone)]
@@ -167,7 +167,6 @@ pub struct Binding {
 
 #[derive(Clone)]
 pub struct Function {
-    pub bootstrap: bool,
     pub generics: Vec<Generic>,
     pub asynchronous: bool,
     pub external: bool,
@@ -178,7 +177,7 @@ pub struct Function {
     pub name: String,
     pub params: Vec<Binding>,
     pub result: Type,
-    pub throws: Vec<(Pos, Type)>,
+    pub failures: Vec<(Pos, Type)>,
     pub body: Block,
     pub test: bool,
 }
@@ -232,10 +231,8 @@ pub enum Assignment {
 
 #[derive(Clone)]
 pub enum Statement {
-    Throw(Expr),
-    Try(Block, Vec<Arm>),
-    // Only if let has a fallback, including the implicit empty else.
-    Match(Expr, Vec<Arm>, Option<Block>),
+    ReturnError(Expr),
+    IfLet(Expr, Arm, Block),
     Unpack(Vec<String>, Expr),
     Bind(bool, String, Type, Expr),
     Guard(String, Type, Expr, Block),

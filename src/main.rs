@@ -10,7 +10,7 @@ mod ownership;
 mod types;
 
 use ast::Result;
-use frontend::{diagnostic, exceptions, inspect, parser};
+use frontend::{diagnostic, effects, inspect, parser};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

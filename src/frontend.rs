@@ -9,12 +9,13 @@
     while_true,
     unused_mut,
     unused_variables,
-    unreachable_code
+    unreachable_code,
+    unreachable_patterns
 )]
 include!(concat!(env!("OUT_DIR"), "/frontend.rs"));
 
 pub mod diagnostic;
-pub mod exceptions;
+pub mod effects;
 pub mod inspect;
 pub mod parser;
 

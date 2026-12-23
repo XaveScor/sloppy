@@ -25,7 +25,7 @@ pub struct Error {
     message: bytes,
 }
 
-fn words(data: bytes) -> [bytes] throws Error {
+fn words(data: bytes) -> Result<[bytes], Error> {
     var result: [bytes] = [];
     var comment: bool = false;
     var i: $Offset<data> = 0;
@@ -49,7 +49,7 @@ fn words(data: bytes) -> [bytes] throws Error {
         }
     }
     if comment {
-        throw new Error { message: "unterminated comment" };
+        return err(new Error { message: "unterminated comment" });
     }
     return result;
 }
@@ -61,10 +61,10 @@ fn peek(r: Reader) -> bytes {
     return "";
 }
 
-fn take(r: borrow Reader) -> bytes throws Error {
+fn take(r: borrow Reader) -> Result<bytes, Error> {
     let word: bytes = peek(r);
     if len(word) == 0 {
-        throw new Error { message: "unexpected end of grammar" };
+        return err(new Error { message: "unexpected end of grammar" });
     }
     r.pos += 1;
     return word;
@@ -86,7 +86,7 @@ fn group(op: byte, children: [Term]) -> Term {
     return new Term { .op, value: "", .children };
 }
 
-fn atom(r: borrow Reader) -> Term throws Error {
+fn atom(r: borrow Reader) -> Result<Term, Error> {
     let word: bytes = try take(borrow r);
     if word == "{{" {
         var parts: [bytes] = [];
@@ -104,7 +104,7 @@ fn atom(r: borrow Reader) -> Term throws Error {
         let label: bytes = word[1..];
         let item: Term = try atom(borrow r);
         if !valid_name(label) || item.op != '@' {
-            throw new Error { message: b"bad capture " + word };
+            return err(new Error { message: b"bad capture " + word });
         }
         return new Term { op: ':', value: label, children: [item] };
     }
@@ -128,7 +128,7 @@ fn atom(r: borrow Reader) -> Term throws Error {
     let first: byte = word[0];
     if first == '?' || first == '\'' || first == '"' {
         if len(word) < 3 || word[len(word) - 1] != first {
-            throw new Error { message: b"bad terminal " + word };
+            return err(new Error { message: b"bad terminal " + word });
         }
         assert(len(word) >= 3);
         return new Term {
@@ -141,12 +141,12 @@ fn atom(r: borrow Reader) -> Term throws Error {
         };
     }
     if !valid_name(word) {
-        throw new Error { message: b"unexpected " + word };
+        return err(new Error { message: b"unexpected " + word });
     }
     return new Term { op: '@', value: word, children: [] };
 }
 
-fn expression(r: borrow Reader, end: bytes) -> Term throws Error {
+fn expression(r: borrow Reader, end: bytes) -> Result<Term, Error> {
     var choices: [Term] = [];
     while true {
         var sequence: [Term] = [];
@@ -154,7 +154,7 @@ fn expression(r: borrow Reader, end: bytes) -> Term throws Error {
             push(sequence, try atom(borrow r));
         }
         if len(sequence) == 0 {
-            throw new Error { message: b"empty sequence before " + end };
+            return err(new Error { message: b"empty sequence before " + end });
         }
         push(choices, group(op: '&', children: sequence));
         if try take(borrow r) == end {
@@ -206,17 +206,17 @@ pub struct Options {
     decoders: [Binding],
 }
 
-pub fn add(items: borrow [bytes], value: bytes) -> void throws Error {
+pub fn add(items: borrow [bytes], value: bytes) -> Result<void, Error> {
     if !valid_name(value) || slot(names: items, name: value) < len(items) {
-        throw new Error { message: b"bad or duplicate name " + value };
+        return err(new Error { message: b"bad or duplicate name " + value });
     }
     push(items, value);
 }
 
-pub fn bind(items: borrow [Binding], key: bytes, value: bytes) -> void throws Error {
+pub fn bind(items: borrow [Binding], key: bytes, value: bytes) -> Result<void, Error> {
     for item in items {
         if item.key == key {
-            throw new Error { message: b"duplicate directive " + key };
+            return err(new Error { message: b"duplicate directive " + key });
         }
     }
     push(items, new Binding { .key, .value });
@@ -231,21 +231,21 @@ pub fn option(o: Options, key: bytes, default_value: bytes) -> bytes {
     return default_value;
 }
 
-fn expect(r: borrow Reader, word: bytes) -> void throws Error {
+fn expect(r: borrow Reader, word: bytes) -> Result<void, Error> {
     if try take(borrow r) != word {
-        throw new Error { message: b"expected " + word };
+        return err(new Error { message: b"expected " + word });
     }
 }
 
-fn action(r: borrow Reader) -> bytes throws Error {
+fn action(r: borrow Reader) -> Result<bytes, Error> {
     let t: Term = try atom(borrow r);
     if t.op != '~' || len(t.value) == 0 {
-        throw new Error { message: "expected action" };
+        return err(new Error { message: "expected action" });
     }
     return t.value;
 }
 
-fn binary(r: borrow Reader, g: borrow Grammar) -> void throws Error {
+fn binary(r: borrow Reader, g: borrow Grammar) -> Result<void, Error> {
     let name: bytes = try take(borrow r);
     try add(items: borrow g.names, value: name);
     try expect(borrow .r, word: ":");
@@ -261,22 +261,22 @@ fn binary(r: borrow Reader, g: borrow Grammar) -> void throws Error {
         while peek(r) != "left" && peek(r) != "right" && peek(r) != "{{" {
             let t: Term = try atom(borrow r);
             if t.op != '=' {
-                throw new Error { message: "expected literal operator" };
+                return err(new Error { message: "expected literal operator" });
             }
             if slot(names: seen, name: t.value) < len(seen) {
-                throw new Error { message: b"duplicate binary operator " + t.value };
+                return err(new Error { message: b"duplicate binary operator " + t.value });
             }
             push(seen, t.value);
             push(level, quote(t.value));
         }
         if len(level) == 0 {
-            throw new Error { message: "empty precedence level" };
+            return err(new Error { message: "empty precedence level" });
         }
         push(operators, level);
     }
     let code: bytes = try action(borrow r);
     if len(operators) == 0 || len(code) <= 2 || code[..2] != "= " {
-        throw new Error { message: "invalid binary action" };
+        return err(new Error { message: "invalid binary action" });
     }
     assert(len(code) > 2);
     push(
@@ -295,55 +295,66 @@ fn binary(r: borrow Reader, g: borrow Grammar) -> void throws Error {
     push(g.rules, new Term { op: '@', value: operand, children: [] });
 }
 
-fn directive(r: borrow Reader, o: borrow Options, key: bytes, lexical: bool) -> void throws Error {
+fn directive(r: borrow Reader, o: borrow Options, key: bytes, lexical: bool) -> Result<void, Error> {
     if key == "%entry" {
-        try add(items: borrow o.roots, value: try take(borrow r));
+        let entry = try take(borrow r);
+        try add(items: borrow o.roots, value: entry);
     } else if key == "%module" || (!lexical && key == "%runtime") {
         let value: bytes = try take(borrow r);
         if !valid_name(value) {
-            throw new Error { message: "invalid module name" };
+            return err(new Error { message: "invalid module name" });
         }
         try bind(items: borrow o.settings, .key, .value);
     } else if lexical {
         if key == "%skip" {
-            try add(items: borrow o.skip, value: try take(borrow r));
+            let entry = try take(borrow r);
+            try add(items: borrow o.skip, value: entry);
         } else if key == "%reject" {
-            try add(items: borrow o.reject, value: try take(borrow r));
+            let entry = try take(borrow r);
+            try add(items: borrow o.reject, value: entry);
         } else {
-            throw new Error { message: b"unknown lexical directive " + key };
+            return err(new Error { message: b"unknown lexical directive " + key });
         }
     } else {
         match key {
             "%import" => {
-                try add(items: borrow o.imports, value: try take(borrow r));
+                let entry = try take(borrow r);
+                try add(items: borrow o.imports, value: entry);
             },
             "%runtime_import" => {
-                try add(items: borrow o.runtime_imports, value: try take(borrow r));
+                let entry = try take(borrow r);
+                try add(items: borrow o.runtime_imports, value: entry);
             },
             "%external" => {
                 try bind(items: borrow o.settings, .key, value: "yes");
             },
             "%payload", "%context", "%cursor" => {
-                try bind(items: borrow o.settings, .key, value: try take(borrow r));
+                let entry = try take(borrow r);
+                try bind(items: borrow o.settings, .key, value: entry);
             },
             "%code", "%rank", "%init", "%default", "%end" => {
-                try bind(items: borrow o.settings, .key, value: try action(borrow r));
+                let entry = try action(borrow r);
+                try bind(items: borrow o.settings, .key, value: entry);
             },
             "%decode" => {
                 let name: bytes = try take(borrow r);
-                try bind(items: borrow o.decoders, key: name, value: try action(borrow r));
+                let entry = try action(borrow r);
+                try bind(items: borrow o.decoders, key: name, value: entry);
             },
             "%checkpoint" => {
-                try bind(items: borrow o.settings, .key, value: try take(borrow r));
+                let entry = try take(borrow r);
+                try bind(items: borrow o.settings, .key, value: entry);
                 try expect(borrow .r, word: "save");
-                try bind(items: borrow o.settings, key: "save", value: try action(borrow r));
+                let save = try action(borrow r);
+                try bind(items: borrow o.settings, key: "save", value: save);
                 try expect(borrow .r, word: "restore");
-                try bind(items: borrow o.settings, key: "restore", value: try action(borrow r));
+                let restore = try action(borrow r);
+                try bind(items: borrow o.settings, key: "restore", value: restore);
             },
             "%terminal" => {
                 let name: bytes = try take(borrow r);
                 if !valid_name(name) {
-                    throw new Error { message: "bad terminal" };
+                    return err(new Error { message: "bad terminal" });
                 }
                 try expect(borrow .r, word: "first");
                 try expect(borrow .r, word: "(");
@@ -351,7 +362,7 @@ fn directive(r: borrow Reader, o: borrow Options, key: bytes, lexical: bool) -> 
                 push(o.terminals, new Terminal { .name, .starts, action: try action(borrow r) });
             },
             else => {
-                throw new Error { message: b"unknown directive " + key };
+                return err(new Error { message: b"unknown directive " + key });
             },
         }
     }
@@ -360,7 +371,7 @@ fn directive(r: borrow Reader, o: borrow Options, key: bytes, lexical: bool) -> 
     }
 }
 
-pub fn read(data: bytes, lexical: bool) -> Grammar throws Error {
+pub fn read(data: bytes, lexical: bool) -> Result<Grammar, Error> {
     var r: Reader = new Reader { words: try words(data), pos: 0 };
     var g: Grammar = new Grammar {
         options: new Options {
@@ -397,7 +408,7 @@ pub fn read(data: bytes, lexical: bool) -> Grammar throws Error {
         }
         push(g.results, result);
         if !valid_name(name) || try take(borrow r) != "=" || slot(names: g.names, .name) != len(g.names) {
-            throw new Error { message: b"bad or duplicate rule " + name };
+            return err(new Error { message: b"bad or duplicate rule " + name });
         }
         push(g.names, name);
         push(g.rules, try expression(borrow .r, end: ";"));
@@ -405,20 +416,20 @@ pub fn read(data: bytes, lexical: bool) -> Grammar throws Error {
     return g;
 }
 
-pub fn lookup(g: Grammar, name: bytes) -> uint64 throws Error {
+pub fn lookup(g: Grammar, name: bytes) -> Result<uint64, Error> {
     let i: uint64 = slot(names: g.names, .name);
     if i == len(g.names) {
-        throw new Error { message: b"undefined rule " + name };
+        return err(new Error { message: b"undefined rule " + name });
     }
     return i;
 }
 
 // Visit references before the first consumption separately to rule out
 // indirect left recursion, including through optional groups and predicates.
-pub fn nullable(g: Grammar, t: Term, stack: [bytes]) -> bool throws Error {
+pub fn nullable(g: Grammar, t: Term, stack: [bytes]) -> Result<bool, Error> {
     if t.op == '@' {
         if slot(names: stack, name: t.value) < len(stack) {
-            throw new Error { message: b"left recursion in " + t.value };
+            return err(new Error { message: b"left recursion in " + t.value });
         }
         let i: uint64 = try lookup(.g, name: t.value);
         assert(i < len(g.rules));
@@ -445,7 +456,7 @@ pub fn nullable(g: Grammar, t: Term, stack: [bytes]) -> bool throws Error {
     return t.op != '|' || empty;
 }
 
-fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> void throws Error {
+fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> Result<void, Error> {
     if t.op == '@' {
         let i: uint64 = try lookup(.g, name: t.value);
         assert(i < len(seen) && i < len(g.rules));
@@ -463,17 +474,17 @@ fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> void throws
             };
         }
         if !allowed {
-            throw new Error { message: b"unknown special " + t.value };
+            return err(new Error { message: b"unknown special " + t.value });
         }
     }
     var prior: [bytes] = [];
     for i, child in t.children {
         if t.op == '{' && try nullable(.g, t: child, stack: []) {
-            throw new Error { message: "nullable repetition" };
+            return err(new Error { message: "nullable repetition" });
         }
         if t.op == '|' {
             if i + 1 < len(t.children) && (child.op == '[' || child.op == '{') {
-                throw new Error { message: "unreachable alternative" };
+                return err(new Error { message: "unreachable alternative" });
             }
             var head: Term = child;
             if child.op == '&' && len(child.children) > 0 {
@@ -483,7 +494,7 @@ fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> void throws
                 let key: bytes = [head.op] + head.value;
                 for prev in prior {
                     if key == prev && (!lexical || child.op != '&') {
-                        throw new Error { message: b"shadowed alternative " + head.value };
+                        return err(new Error { message: b"shadowed alternative " + head.value });
                     }
                 }
                 if child.op != '&' {
@@ -495,12 +506,12 @@ fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> void throws
     }
 }
 
-pub fn validate(g: Grammar, roots: [bytes], lexical: bool) -> void throws Error {
+pub fn validate(g: Grammar, roots: [bytes], lexical: bool) -> Result<void, Error> {
     var seen: [bool] = [];
     for name in g.names {
         push(seen, false);
         if try nullable(.g, t: new Term { op: '@', value: name, children: [] }, stack: []) && lexical {
-            throw new Error { message: b"nullable token " + name };
+            return err(new Error { message: b"nullable token " + name });
         }
     }
     for name in roots {
@@ -514,7 +525,7 @@ pub fn validate(g: Grammar, roots: [bytes], lexical: bool) -> void throws Error 
     for i, name in g.names {
         assert(i < len(seen));
         if !seen[i] {
-            throw new Error { message: b"unreachable rule " + name };
+            return err(new Error { message: b"unreachable rule " + name });
         }
     }
 }

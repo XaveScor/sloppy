@@ -1,10 +1,9 @@
 //! Forward ownership analysis. Every normal exit consumes all local owners.
-//! On an exception, owners leaving scope are released automatically.
+//! On an error return, owners leaving scope are released automatically.
 use crate::ast::*;
-use crate::exceptions::Routes;
+use crate::effects::Routes;
 use crate::facts::root;
 use crate::types::Types;
-use std::collections::BTreeMap;
 use Expression as E;
 use Statement as S;
 
@@ -25,8 +24,6 @@ struct Flow<'a> {
     slots: State,
     loops: Vec<Edges>,
     routes: &'a Routes,
-    // Number of outer bindings and incoming ownership at each active catch.
-    handlers: BTreeMap<Pos, (usize, Option<State>)>,
 }
 
 struct Edges {
@@ -88,24 +85,6 @@ impl Flow<'_> {
         }
     }
 
-    fn exceptional(&mut self, pos: &Pos) -> Result<()> {
-        for target in self.routes.handlers(pos) {
-            let (count, entry) = self.handlers.get_mut(target).unwrap();
-            let outer = &self.slots[..*count];
-            if let Some(prev) = entry {
-                merge(prev, outer, pos)?;
-            } else {
-                let mut slots = outer.to_vec();
-                // Leaving a nested argument also ends loans in earlier arguments.
-                for s in &mut slots {
-                    s.loan = None;
-                }
-                *entry = Some(slots);
-            }
-        }
-        Ok(())
-    }
-
     fn loop_edge(&self, expected: &[Slot], pos: &Pos) -> Result<()> {
         for s in &self.slots[expected.len()..] {
             s.finish(pos)?;
@@ -159,7 +138,6 @@ impl Flow<'_> {
                         self.slots.iter_mut().find(|s| s.name == name).unwrap().loan = None;
                     }
                 }
-                self.exceptional(&e.pos)?;
             }
             E::Binary(op, a, b) if op == "&&" || op == "||" => {
                 self.expr(a)?;
@@ -264,29 +242,9 @@ impl Flow<'_> {
                     self.finish(pos)?;
                     return Ok(false);
                 }
-                S::Throw(e) => {
+                S::ReturnError(e) => {
                     self.expr(e)?;
-                    self.exceptional(pos)?;
                     return Ok(false);
-                }
-                S::Try(body, catches) => {
-                    for c in catches {
-                        self.handlers
-                            .insert(c.pos.clone(), (self.slots.len(), None));
-                    }
-                    let mut after = None;
-                    if self.block(body)? {
-                        self.join(&mut after, pos)?;
-                    }
-                    for c in catches {
-                        let (_, incoming) = self.handlers.remove(&c.pos).unwrap();
-                        self.slots = incoming.expect("reachable catch");
-                        if self.block(&c.body)? {
-                            self.join(&mut after, pos)?;
-                        }
-                    }
-                    let Some(state) = after else { return Ok(false) };
-                    self.slots = state;
                 }
                 S::Guard(name, ty, value, failure) => {
                     self.expr(value)?;
@@ -308,20 +266,7 @@ impl Flow<'_> {
                     let Some(state) = after else { return Ok(false) };
                     self.slots = state;
                 }
-                S::Match(expr, arms, fallback) => {
-                    self.expr(expr)?;
-                    let before = self.slots.clone();
-                    let mut after = None;
-                    for branch in arms.iter().map(|a| &a.body).chain(fallback) {
-                        self.slots.clone_from(&before);
-                        if self.block(branch)? {
-                            self.join(&mut after, pos)?;
-                        }
-                    }
-                    let Some(state) = after else { return Ok(false) };
-                    self.slots = state;
-                }
-                S::If(cond, yes, no) => {
+                S::IfLet(cond, Arm { body: yes, .. }, no) | S::If(cond, yes, no) => {
                     self.expr(cond)?;
                     let before = self.slots.clone();
                     let mut after = None;
@@ -387,7 +332,6 @@ pub fn check(f: &Function, types: &Types, routes: &Routes) -> Result<()> {
         post: &f.ensures,
         slots: vec![],
         loops: vec![],
-        handlers: BTreeMap::new(),
     };
     for p in &f.params {
         flow.bind(&p.pos, &p.name, &p.ty);

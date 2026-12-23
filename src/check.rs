@@ -12,7 +12,7 @@ use std::fmt::Write;
 use Expression as E;
 use Statement as S;
 
-use crate::exceptions::{self, Exceptions};
+use crate::effects::{self, Effects};
 
 struct Value {
     code: String,
@@ -158,31 +158,14 @@ fn arm_binding(arm: &Arm) -> String {
 struct Checker<'a> {
     types: &'a Types,
     f: &'a Function,
-    exceptions: Exceptions,
+    effects: Effects,
     in_attempt: bool,
     in_group: bool,
     depth: usize,
-    // Only names visible outside the try block can survive a jump to catch.
-    handlers: BTreeMap<Pos, (usize, Option<Facts>)>,
     facts: Facts,
 }
 
 impl Checker<'_> {
-    fn exceptional(&mut self, env: &Env, pos: &Pos) {
-        for target in self.exceptions.routes.handlers(pos) {
-            let (outer, entry) = self.handlers.get_mut(target).unwrap();
-            if let Some(previous) = entry {
-                previous.intersect(&self.facts);
-            } else {
-                let mut incoming = self.facts.clone();
-                for local in &env[*outer..] {
-                    incoming.forget(&local.name);
-                }
-                *entry = Some(incoming);
-            }
-        }
-    }
-
     fn typed(&mut self, env: &Env, expr: &Expr, ty: &Type) -> Result<Value> {
         // A union of the arm intervals could hide a statically impossible
         // assignment in one branch. Fit each result at its own source site.
@@ -732,19 +715,10 @@ impl Checker<'_> {
                         format!("cannot await synchronous call to '{name}'"),
                     ));
                 }
-                let throws = sig.map_or(&[][..], |sig| &sig.throws[..]);
-                v.code = self.exceptions.call(
-                    self.types,
-                    self.f,
-                    pos,
-                    name,
-                    mode.propagate,
-                    throws,
-                    v.code,
-                )?;
-                if !throws.is_empty() {
-                    self.exceptional(env, pos);
-                }
+                let failures = sig.map_or(&[][..], |sig| &sig.failures[..]);
+                v.code = self
+                    .effects
+                    .call(self.f, pos, name, mode.propagate, failures, v.code)?;
                 v
             }
         };
@@ -1492,7 +1466,7 @@ impl Checker<'_> {
             if self.in_group
                 && matches!(
                     stmt.kind,
-                    S::Return(_) | S::Throw(_) | S::Break | S::Continue
+                    S::Return(_) | S::ReturnError(_) | S::Break | S::Continue
                 )
             {
                 return Err(pos.issue(
@@ -1557,12 +1531,11 @@ impl Checker<'_> {
                     self.assume_postconditions(expr, None)?;
                     writeln!(code, "{};", v.code).unwrap();
                 }
-                S::Throw(e) => {
+                S::ReturnError(e) => {
                     let v = self.expr(env, e, None)?;
                     let jump = self
-                        .exceptions
-                        .throw(self.types, self.f, pos, &v.ty, &v.code)?;
-                    self.exceptional(env, pos);
+                        .effects
+                        .return_error(self.types, self.f, pos, &v.ty, &v.code)?;
                     writeln!(code, "{jump};").unwrap();
                     falls = false;
                 }
@@ -1588,123 +1561,27 @@ impl Checker<'_> {
                     )
                     .unwrap();
                 }
-                S::Match(expr, arms, fallback) => {
+                S::IfLet(expr, arm, other) => {
                     let value = self.expr(env, expr, None)?;
-                    if let Some(other) = fallback {
-                        let arm = &arms[0];
-                        let (pattern, payload) =
-                            self.checked_pattern(env, &arm.pos, &value.ty, &arm.ty)?;
-                        let initial = self.facts.clone();
-                        let mut after = None;
-                        let (yes, _) = self.arm(env, arm, depth, &mut after)?;
-                        self.facts = initial;
-                        let (no, continues) = self.block(env, other, depth)?;
-                        if continues {
-                            self.join_facts(&mut after);
-                        }
-                        falls = after.is_some();
-                        self.facts = after.unwrap_or_default();
-                        writeln!(code, "match {} {{ {pattern} => {{ let {} = {payload}; {yes} }}, _ => {no} }}", value.code, arm_binding(arm)).unwrap();
-                        continue;
-                    }
-                    let variants = match &value.ty {
-                        Type::Record(name) => self.types.nominal.get(name),
-                        _ => None,
-                    }
-                    .ok_or_else(|| {
-                        pos.error(format!("match requires a nominal type, got '{}'", value.ty))
-                    })?;
-                    let mut seen = BTreeSet::new();
+                    let (pattern, payload) =
+                        self.checked_pattern(env, &arm.pos, &value.ty, &arm.ty)?;
                     let initial = self.facts.clone();
                     let mut after = None;
-                    writeln!(code, "match {} {{", value.code).unwrap();
-                    for arm in arms {
-                        let index =
-                            variants
-                                .iter()
-                                .position(|v| v.ty == arm.ty)
-                                .ok_or_else(|| {
-                                    arm.pos.error(format!(
-                                        "'{}' is not an alternative of '{}'",
-                                        arm.ty, value.ty
-                                    ))
-                                })?;
-                        if !seen.insert(index) {
-                            return Err(arm
-                                .pos
-                                .error(format!("duplicate match arm for '{}'", arm.ty)));
-                        }
-                        self.facts.clone_from(&initial);
-                        let (body, _) = self.arm(env, arm, depth, &mut after)?;
-                        let binding = if variants[index].indirect {
-                            "Rc::unwrap_or_clone(payload)"
-                        } else {
-                            "payload"
-                        };
-                        writeln!(
-                            code,
-                            "{}::V{index}(payload) => {{ let {} = {binding}; {body} }},",
-                            value.ty.rust(),
-                            arm_binding(arm)
-                        )
-                        .unwrap();
+                    let (yes, _) = self.arm(env, arm, depth, &mut after)?;
+                    self.facts = initial;
+                    let (no, continues) = self.block(env, other, depth)?;
+                    if continues {
+                        self.join_facts(&mut after);
                     }
-                    if seen.len() != variants.len() {
-                        let missing = variants
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| !seen.contains(i))
-                            .map(|(_, v)| v.ty.to_string())
-                            .collect::<Vec<_>>();
-                        return Err(pos.error(format!(
-                            "non-exhaustive match on '{}', missing {}",
-                            value.ty,
-                            missing.join(", ")
-                        )));
-                    }
-                    code.push_str("}\n");
                     falls = after.is_some();
                     self.facts = after.unwrap_or_default();
-                }
-                S::Try(body, catches) => {
-                    let outer = self.exceptions.enter(catches)?;
-                    for c in catches {
-                        self.handlers.insert(c.pos.clone(), (env.len(), None));
-                    }
-                    let (body, normal) = self.block(env, body, depth)?;
-                    self.exceptions.leave(outer)?;
-                    let mut after = normal.then(|| self.facts.clone());
-
-                    // Each catch is a separate labeled block. This keeps moves
-                    // on different exceptional paths distinct in native code.
-                    let end = format!("'done_{}_{}", pos.line, pos.column);
-                    writeln!(code, "{end}: {{").unwrap();
-                    for c in catches.iter().rev() {
-                        writeln!(
-                            code,
-                            "let {}: {} = {}: {{",
-                            arm_binding(c),
-                            c.ty.rust(),
-                            exceptions::label(&c.pos)
-                        )
-                        .unwrap();
-                    }
-                    code.push_str(&body);
-                    if normal {
-                        writeln!(code, "break {end};").unwrap();
-                    }
-                    for c in catches {
-                        let (_, incoming) = self.handlers.remove(&c.pos).unwrap();
-                        self.facts = incoming.expect("reachable handler has incoming facts");
-                        let (handler, continues) = self.arm(env, c, depth, &mut after)?;
-                        writeln!(code, "}}; {handler}").unwrap();
-                        if continues {
-                            writeln!(code, "break {end};").unwrap();
-                        }
-                    }
-                    code.push_str("}\n");
-                    falls = after.is_some();
-                    self.facts = after.unwrap_or_default();
+                    writeln!(
+                        code,
+                        "match {} {{ {pattern} => {{ let {} = {payload}; {yes} }}, _ => {no} }}",
+                        value.code,
+                        arm_binding(arm)
+                    )
+                    .unwrap();
                 }
                 S::Return(expr) => {
                     match expr {
@@ -1765,13 +1642,10 @@ impl Checker<'_> {
                     fn exits_early(block: &Block) -> bool {
                         block.iter().any(|stmt| match &stmt.kind {
                             S::Break => true,
-                            S::Try(body, catches) => {
-                                exits_early(body) || catches.iter().any(|c| exits_early(&c.body))
-                            }
                             S::Bind(_, _, _, e)
                             | S::Unpack(_, e)
                             | S::Call(e)
-                            | S::Throw(e)
+                            | S::ReturnError(e)
                             | S::Return(Some(e)) => exits_expr(e),
                             S::Assign(a, _, b) => exits_expr(a) || exits_expr(b),
                             S::Guard(_, _, e, failure) => exits_expr(e) || exits_early(failure),
@@ -1781,10 +1655,8 @@ impl Checker<'_> {
                             S::If(e, yes, no) => {
                                 exits_expr(e) || exits_early(yes) || exits_early(no)
                             }
-                            S::Match(e, arms, fallback) => {
-                                exits_expr(e)
-                                    || arms.iter().any(|a| exits_early(&a.body))
-                                    || fallback.as_ref().is_some_and(exits_early)
+                            S::IfLet(e, arm, other) => {
+                                exits_expr(e) || exits_early(&arm.body) || exits_early(other)
                             }
                             _ => false, // A nested loop owns its own breaks.
                         })
@@ -1917,7 +1789,7 @@ impl Checker<'_> {
     }
 
     fn success(&self, value: &str) -> String {
-        if self.f.throws.is_empty() {
+        if self.f.failures.is_empty() {
             value.into()
         } else {
             format!("{}::Done({value})", rust_id("out", &self.f.name))
@@ -1931,7 +1803,7 @@ impl Checker<'_> {
         if f.test {
             code.push_str("#[test]\n");
             let entry = entry_call(&f.name, f.asynchronous);
-            if !f.throws.is_empty() {
+            if !f.failures.is_empty() {
                 let out = rust_id("out", &f.name);
                 writeln!(
                     code,
@@ -1939,7 +1811,7 @@ impl Checker<'_> {
                     f.name,
                 )
                 .unwrap();
-                for (_, ty) in &f.throws {
+                for (_, ty) in &f.failures {
                     writeln!(
                         code,
                         "{out}::{}(_) => panic!(\"uncaught {ty}\"),",
@@ -1969,7 +1841,7 @@ impl Checker<'_> {
             }
             write!(code, "v_{}: {},", p.name, p.ty.rust()).unwrap();
         }
-        let output = if f.throws.is_empty() {
+        let output = if f.failures.is_empty() {
             f.result.rust()
         } else {
             rust_id("out", &f.name)
@@ -2105,7 +1977,7 @@ pub fn checked(program: &crate::parser::Resolved, executable: bool) -> Result<(S
 
 fn check_instances(
     program: &Program,
-    context: &exceptions::Context,
+    context: &effects::Context,
     executable: bool,
 ) -> Result<(String, Types)> {
     let types = Types::collect(program);
@@ -2122,7 +1994,7 @@ fn check_instances(
         if crate::frontend::symbolic(name) {
             continue;
         }
-        exceptions::emit(&mut code, name, &sig.result, &sig.throws);
+        effects::emit(&mut code, name, &sig.result, &sig.failures);
     }
     let mut errors = vec![];
     let mut valid = vec![];
@@ -2132,21 +2004,20 @@ fn check_instances(
             continue;
         }
         if f.test {
-            let throws = f
-                .throws
+            let failures = f
+                .failures
                 .iter()
                 .map(|(_, n)| n.to_string())
                 .collect::<Vec<_>>();
-            exceptions::emit(&mut code, &f.name, &f.result, &throws);
+            effects::emit(&mut code, &f.name, &f.result, &failures);
         }
         let mut checker = Checker {
             types: &types,
             f,
-            exceptions: Exceptions::new(context, f),
+            effects: Effects::new(context, f),
             in_attempt: false,
             in_group: false,
             depth: 0,
-            handlers: BTreeMap::new(),
             facts: Facts::default(),
         };
         match checker.function() {
@@ -2157,18 +2028,18 @@ fn check_instances(
                 continue;
             }
         }
-        valid.push((f, checker.exceptions));
+        valid.push((f, checker.effects));
     }
     if errors.is_empty() {
-        errors.extend(exceptions::validate(context, &valid));
+        errors.extend(effects::validate(context, &valid));
     }
-    for (f, exceptions) in valid {
-        if let Err(e) = crate::ownership::check(f, &types, &exceptions.routes) {
+    for (f, effects) in valid {
+        if let Err(e) = crate::ownership::check(f, &types, &effects.routes) {
             errors.push(e.in_function(&f.name));
             continue;
         }
         errors.extend(
-            crate::lint::check(f, &types, &exceptions.routes)
+            crate::lint::check(f, &types, &effects.routes)
                 .into_iter()
                 .map(|e| e.in_function(&f.name)),
         );

@@ -68,7 +68,7 @@ fn literal(lit: &sM3_ast_Literal) -> Expression {
     }
 }
 
-struct Source(Rc<str>, bool);
+struct Source(Rc<str>);
 
 impl Source {
     fn pos(&self, at: &sM5_lexer_Cursor) -> Pos {
@@ -99,7 +99,7 @@ impl Source {
             .collect()
     }
 
-    fn exceptions(&self, items: &[sM3_ast_Exception]) -> Vec<(Pos, Type)> {
+    fn effects(&self, items: &[sM3_ast_ErrorType]) -> Vec<(Pos, Type)> {
         items
             .iter()
             .map(|e| (self.pos(&e.m_at), ty(&e.m_ty)))
@@ -110,7 +110,7 @@ impl Source {
         Prototype {
             params: self.bindings(&p.m_params),
             result: ty(&p.m_output),
-            throws: self.exceptions(&p.m_exceptions),
+            failures: self.effects(&p.m_failures),
         }
     }
 
@@ -254,38 +254,24 @@ impl Source {
             .collect()
     }
 
-    fn arms(&self, items: &[sM3_ast_Arm]) -> Vec<Arm> {
-        items
-            .iter()
-            .map(|a| Arm {
-                pos: self.pos(&a.m_at),
-                name: a.m_name.text().into(),
-                ty: ty(&a.m_ty),
-                body: self.block(&a.m_body),
-            })
-            .collect()
-    }
-
     fn block(&self, body: &[sM3_ast_Stmt]) -> Block {
         use sM3_ast_Statement::*;
         use Statement as S;
         body.iter()
             .map(|s| {
                 let kind = match &s.m_kind {
-                    V0(t) => S::Throw(self.expr(&t.m_value)),
-                    V1(t) => S::Try(self.block(&t.m_body), self.arms(&t.m_arms)),
-                    V2(m) => S::Match(self.expr(&m.m_value), self.arms(&m.m_arms), None),
-                    V16(b) => S::Unpack(
+                    V0(t) => S::ReturnError(self.expr(&t.m_value)),
+                    V14(b) => S::Unpack(
                         b.m_names.iter().map(|s| s.text().into()).collect(),
                         self.expr(&b.m_value),
                     ),
-                    V3(b) => S::Bind(
+                    V1(b) => S::Bind(
                         b.m_mutable,
                         b.m_name.text().into(),
                         ty(&b.m_ty),
                         self.expr(&b.m_value),
                     ),
-                    V4(a) => S::Assign(
+                    V2(a) => S::Assign(
                         self.expr(&a.m_target),
                         match a.m_op.text() {
                             "=" => Assignment::Set,
@@ -295,19 +281,19 @@ impl Source {
                         },
                         self.expr(&a.m_value),
                     ),
-                    V5(p) => S::Assign(
+                    V3(p) => S::Assign(
                         self.expr(&p.m_target),
                         Assignment::Push,
                         self.expr(&p.m_item),
                     ),
-                    V6(c) => S::Call(self.expr(&c.m_value)),
-                    V7(i) => S::If(
+                    V4(c) => S::Call(self.expr(&c.m_value)),
+                    V5(i) => S::If(
                         self.expr(&i.m_condition),
                         self.block(&i.m_yes),
                         self.block(&i.m_no),
                     ),
-                    V8(w) => S::While(self.expr(&w.m_condition), self.block(&w.m_body)),
-                    V9(f) => S::For(
+                    V6(w) => S::While(self.expr(&w.m_condition), self.block(&w.m_body)),
+                    V7(f) => S::For(
                         f.m_index.optional(),
                         f.m_name.text().into(),
                         self.expr(&f.m_value),
@@ -315,21 +301,26 @@ impl Source {
                         f.m_inclusive,
                         self.block(&f.m_body),
                     ),
-                    V10(r) => S::Return(self.optional_expr(&r.m_value)),
-                    V11(sM3_ast_Break {}) => S::Break,
-                    V12(sM3_ast_Continue {}) => S::Continue,
-                    V13(i) => S::Match(
+                    V8(r) => S::Return(self.optional_expr(&r.m_value)),
+                    V9(sM3_ast_Break {}) => S::Break,
+                    V10(sM3_ast_Continue {}) => S::Continue,
+                    V11(i) => S::IfLet(
                         self.expr(&i.m_value),
-                        self.arms(std::slice::from_ref(&i.m_yes)),
-                        Some(self.block(&i.m_no)),
+                        Arm {
+                            pos: self.pos(&i.m_yes.m_at),
+                            name: i.m_yes.m_name.text().into(),
+                            ty: ty(&i.m_yes.m_ty),
+                            body: self.block(&i.m_yes.m_body),
+                        },
+                        self.block(&i.m_no),
                     ),
-                    V14(g) => S::Guard(
+                    V12(g) => S::Guard(
                         g.m_binding.m_name.text().into(),
                         ty(&g.m_binding.m_ty),
                         self.expr(&g.m_value),
                         self.block(&g.m_failure),
                     ),
-                    V15(c) => S::Select(
+                    V13(c) => S::Select(
                         self.expr(&c.m_value),
                         self.cases(&c.m_cases, |case| match &case.m_action {
                             sM3_ast_Consequence::V1(body) => self.block(body),
@@ -377,7 +368,6 @@ impl Source {
 
     fn function(&self, f: &sM3_ast_Function) -> Function {
         Function {
-            bootstrap: self.1,
             pos: self.pos(&f.m_at),
             public: f.m_public,
             name: f.m_name.text().into(),
@@ -387,7 +377,7 @@ impl Source {
             test: f.m_testing,
             params: self.bindings(&f.m_params),
             result: ty(&f.m_output),
-            throws: self.exceptions(&f.m_exceptions),
+            failures: self.effects(&f.m_failures),
             requires: f.m_pre.iter().map(|e| self.expr(e)).collect(),
             ensures: f.m_post.iter().map(|e| self.expr(e)).collect(),
             body: self.block(&f.m_body),
@@ -426,21 +416,12 @@ pub struct Unit {
     files: Vec<(Source, sM3_ast_File)>,
 }
 
-// Only the compiler and its build dependencies still target stage 0.
-fn bootstrap(file: &str) -> bool {
-    std::env::var_os("SLOPPY_BOOTSTRAP").is_some() || crate::modules::in_standard_library(file)
-}
-
 pub fn read(unit: &mut Unit, file: &str, text: &str, tests: bool) -> Result<()> {
-    read_mode(unit, file, text, tests, bootstrap(file))
-}
-
-pub fn read_mode(unit: &mut Unit, file: &str, text: &str, tests: bool, stage0: bool) -> Result<()> {
-    let source = Source(file.into(), stage0);
+    let source = Source(file.into());
     let input = Str::owned(text.as_bytes().to_vec());
-    let tree = match fM6_parser_parse_unit(input, tests, unit.module.is_some(), false, stage0) {
-        outM6_parser_parse_unit::Done(parsed) => parsed.m_file,
-        outM6_parser_parse_unit::errM6_parser_ParseError(e) => return Err(source.error(e)),
+    let tree = match fM6_parser_parse(input, tests, unit.module.is_some(), false) {
+        outM6_parser_parse::Done(parsed) => parsed.m_file,
+        outM6_parser_parse::errM6_parser_ParseError(e) => return Err(source.error(e)),
     };
     let header = |h: &sM3_ast_Header| (source.pos(&h.m_at), h.m_name.text().into());
     if let sM3_ast_Module::V1(h) = &tree.m_header {
@@ -495,7 +476,7 @@ impl Resolved {
         out
     }
 
-    pub fn expand(&self) -> Result<(Program, exceptions::Context)> {
+    pub fn expand(&self) -> Result<(Program, effects::Context)> {
         let source = |index: u64| &self.files[index as usize].0;
         let output = match f_expand(list(self.files.iter().map(|(_, tree)| tree.clone()))) {
             out_expand::Done(output) => output,
@@ -523,7 +504,7 @@ impl Resolved {
                 source(p.m_file).prototype(&p.m_item),
             );
         }
-        Ok((out, exceptions::Context(output.m_context)))
+        Ok((out, effects::Context(output.m_context)))
     }
 }
 
@@ -590,14 +571,9 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
 }
 
 pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
-    if !bootstrap(file) {
-        read(&mut Unit::default(), file, text, tests)?;
-    }
     match f_format(Str::owned(text.as_bytes().to_vec()), tests) {
         out_format::Done(formatted) => Ok(formatted.text().to_owned()),
-        out_format::errM6_parser_ParseError(e) => {
-            Err(Source(file.into(), bootstrap(file)).error(e))
-        }
+        out_format::errM6_parser_ParseError(e) => Err(Source(file.into()).error(e)),
         out_format::errM3_fmt_ChangedTokens(_) => {
             Err(format!("{file}: formatting changed tokens").into())
         }

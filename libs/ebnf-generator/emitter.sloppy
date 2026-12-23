@@ -3,7 +3,7 @@ import grammar;
 import std.ascii;
 import std.byteops;
 
-fn vocabulary(g: grammar.Grammar, t: grammar.Term, values: borrow [bytes]) -> bool throws grammar.Error {
+fn vocabulary(g: grammar.Grammar, t: grammar.Term, values: borrow [bytes]) -> Result<bool, grammar.Error> {
     if t.op == '=' {
         push(values, grammar.quote(t.value));
         return true;
@@ -46,7 +46,7 @@ fn union_into(dst: borrow [bytes], src: [bytes]) -> void {
     }
 }
 
-fn first(g: grammar.Grammar, t: grammar.Term) -> First throws grammar.Error {
+fn first(g: grammar.Grammar, t: grammar.Term) -> Result<First, grammar.Error> {
     if t.op == ':' {
         assert(len(t.children) == 1);
         return try first(.g, t: t.children[0]);
@@ -143,7 +143,7 @@ pub fn binary_code(b: grammar.Binary, public: bool, cursor: bytes) -> bytes {
     let power: bytes = b"power_" + b.name;
     let chain: bytes = b"chain_" + b.name;
     let ty: bytes = b.output;
-    let result_type: bytes = b"$peg.Result<" + ty + ">";
+    let result_type: bytes = b"$peg.Parsed<" + ty + ">";
     var code: bytes = b"fn " + power + "(word:bytes)->uint64 {return match word {\n";
     var assoc: [bytes] = [];
     for i, operators in b.operators {
@@ -185,7 +185,7 @@ fn unique(e: borrow Emitter) -> bytes {
     return b"checkpoint_" + grammar.number(e.serial);
 }
 
-pub fn result(g: grammar.Grammar, name: bytes) -> bytes throws grammar.Error {
+pub fn result(g: grammar.Grammar, name: bytes) -> Result<bytes, grammar.Error> {
     let i: uint64 = try grammar.lookup(.g, .name);
     assert(i < len(g.results));
     if g.results[i] == "" {
@@ -194,7 +194,7 @@ pub fn result(g: grammar.Grammar, name: bytes) -> bytes throws grammar.Error {
     return g.results[i];
 }
 
-fn guard(g: grammar.Grammar, t: grammar.Term) -> bytes throws grammar.Error {
+fn guard(g: grammar.Grammar, t: grammar.Term) -> Result<bytes, grammar.Error> {
     return predict(
         f: try first(.g, .t),
         word: "$peg.word(borrow s)",
@@ -216,14 +216,14 @@ fn predict(f: First, word: bytes, kind: bytes) -> bytes {
     return byteops.join(.parts, separator: " || ");
 }
 
-fn capture(g: grammar.Grammar, name: bytes, label: bytes, abort: bytes) -> bytes throws grammar.Error {
+fn capture(g: grammar.Grammar, name: bytes, label: bytes, abort: bytes) -> Result<bytes, grammar.Error> {
     return b"let " + label + ": " + try result(.g, .name) + " = recognize_" + name + "(borrow s) else {" + abort + "}\n";
 }
 
-fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) -> bytes throws grammar.Error {
+fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) -> Result<bytes, grammar.Error> {
     if t.op == '~' {
         if len(t.value) > 2 && t.value[..2] == "= " {
-            return b"return $peg.Result<" + e.output + ">(" + t.value[2..] + ");\n";
+            return b"return $peg.Parsed<" + e.output + ">(" + t.value[2..] + ");\n";
         }
         return t.value + "\n";
     }
@@ -281,7 +281,7 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
             return b"match $peg.word(borrow s){" + byteops.join(parts: values, separator: ", ") + "=>{" + abort + "},else=>{},}\n";
         }
         if c.op != '@' {
-            throw new grammar.Error { message: "expected a rule or vocabulary in predicate" };
+            return err(new grammar.Error { message: "expected a rule or vocabulary in predicate" });
         }
         return b"let " + id + ":$peg.Mark=$peg.mark(borrow s);if let _: " + try result(.g, name: c.value) + "=recognize_" + c.value + "(borrow s){$peg.restore(borrow .s,m:" + id + ");" + abort + "}\n";
     }
@@ -295,7 +295,7 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
 
 // Each successful typed alternative must return, even if it has no
 // consuming suffix. Otherwise it could fall through and run a second time.
-fn check_action(t: grammar.Term, required: bool, name: bytes) -> void throws grammar.Error {
+fn check_action(t: grammar.Term, required: bool, name: bytes) -> Result<void, grammar.Error> {
     if t.op == '&' {
         for i, c in t.children {
             try check_action(t: c, required: required && i + 1 == len(t.children), .name);
@@ -304,24 +304,24 @@ fn check_action(t: grammar.Term, required: bool, name: bytes) -> void throws gra
     }
     let yields: bool = t.op == '~' && len(t.value) > 2 && t.value[..2] == "= ";
     if required && !yields {
-        throw new grammar.Error { message: b"missing result in " + name };
+        return err(new grammar.Error { message: b"missing result in " + name });
     }
     if !required && yields {
-        throw new grammar.Error { message: b"unexpected result in " + name };
+        return err(new grammar.Error { message: b"unexpected result in " + name });
     }
     for c in t.children {
         try check_action(t: c, required: false, .name);
     }
 }
 
-pub fn production(g: grammar.Grammar, name: bytes, t: grammar.Term, public: bool) -> bytes throws grammar.Error {
+pub fn production(g: grammar.Grammar, name: bytes, t: grammar.Term, public: bool) -> Result<bytes, grammar.Error> {
     let ty: bytes = try result(.g, .name);
     var e: Emitter = new Emitter { context: name, output: ty, serial: 0 };
     var code: bytes = "";
     if public {
         code = "pub ";
     }
-    code += "fn recognize_" + name + "(s:borrow $peg.State)->$peg.Result<" + ty + ">{\n";
+    code += "fn recognize_" + name + "(s:borrow $peg.State)->$peg.Parsed<" + ty + ">{\n";
     var options: [grammar.Term] = [t];
     var values: [bytes] = [];
     if t.op == '|' && !try vocabulary(.g, .t, borrow .values) {
@@ -364,10 +364,10 @@ pub fn production(g: grammar.Grammar, name: bytes, t: grammar.Term, public: bool
         }
         code += try emit(.g, t: option, borrow .e, .abort);
         if implicit {
-            code += "return $peg.Result<bytes>(spelling);\n";
+            code += "return $peg.Parsed<bytes>(spelling);\n";
         }
         code += "}\n";
     }
-    code += "$peg.restore(borrow .s,.m);\nreturn $peg.Result<" + ty + ">(new $peg.Miss {});\n";
+    code += "$peg.restore(borrow .s,.m);\nreturn $peg.Parsed<" + ty + ">(new $peg.Miss {});\n";
     return code + "}\n";
 }

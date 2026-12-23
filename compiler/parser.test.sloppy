@@ -1,21 +1,19 @@
 import std.byteops;
 
-fn read(source: bytes) -> Parsed throws ParseError {
+fn read(source: bytes) -> Result<Parsed, ParseError> {
     return try parse(.source, tests: false, has_module: false, formatting: true);
 }
 
 fn rejected(source: bytes) -> ParseError {
-    try {
-        let parsed: Parsed = read(source);
-        panic(text(len(parsed.file.functions)));
-    } catch {
-        (e: ParseError) {
+    let parsed: Parsed = try read(source) match {
+        (e: ParseError) => {
             return e;
-        }
-    }
+        },
+    };
+    panic(text(len(parsed.file.functions)));
 }
 
-fn expression(source: bytes) -> ast.Expr throws ParseError {
+fn expression(source: bytes) -> Result<ast.Expr, ParseError> {
     let unit: ast.File = (try read(b"fn f()->T{return " + source + ";}")).file;
     assert(len(unit.functions) == 1);
     let body: [ast.Stmt] = unit.functions[0].body;
@@ -36,7 +34,7 @@ fn pair(e: ast.Expr) -> ast.Binary {
     return b;
 }
 
-test precedence_and_left_associativity throws ParseError {
+test precedence_and_left_associativity -> Result<void, ParseError> {
     let tree: ast.Expr = try expression("a-b-c*d");
     let root: ast.Binary = pair(tree);
     assert(root.op == "-" && tree.at.column == 4 + len("fn f()->T{return "));
@@ -55,7 +53,7 @@ test precedence_and_left_associativity throws ParseError {
     assert(grouped.op == "*" && pair(grouped.left).op == "+");
 }
 
-test comparisons_inside_calls_do_not_start_type_arguments throws ParseError {
+test comparisons_inside_calls_do_not_start_type_arguments -> Result<void, ParseError> {
     let less: ast.Binary = pair(try expression("a < score(b > (c))"));
     assert(less.op == "<");
     if let call: ast.Call = less.right.kind {
@@ -70,7 +68,7 @@ test comparisons_inside_calls_do_not_start_type_arguments throws ParseError {
     assert(err.code == "E0101");
 }
 
-test type_closers_and_operators_have_distinct_spans throws ParseError {
+test type_closers_and_operators_have_distinct_spans -> Result<void, ParseError> {
     let code: bytes = "// λ\r\nfn f()->bool{let x:A<B<C>>=id<A<B<C>>>(a);let y:A<B>=x;return y>>1>=0&&a<b;}";
     let parsed: Parsed = try read(code);
     assert(len(parsed.spelling) > 0);
@@ -89,14 +87,14 @@ test type_closers_and_operators_have_distinct_spans throws ParseError {
     assert(shift.op == ">=" && pair(shift.left).op == ">>");
 }
 
-test declarations_and_contracts throws ParseError {
+test declarations_and_contracts -> Result<void, ParseError> {
     let src: bytes = byteops.join(
         separator: "\n",
         parts: [
             "module demo;import std.io;pub type Value<T>=T|Missing;struct Missing{}",
             "resource F cleanup close {fd:int32}extern \"\\x43\" fn read_fd(n:int32)->void;",
-            "pub async fn use_it<T,op:fn(borrow [T])->T throws A|io.WriteError>",
-            "(xs:borrow [T],i:$Index<xs>)->T throws A|io.WriteError ",
+            "pub async fn use_it<T,op:fn(borrow [T])->Result<T,A|io.WriteError>>",
+            "(xs:borrow [T],i:$Index<xs>)->Result<T,A|io.WriteError> ",
             "requires(len(xs)>0) ensures(result==xs[i]) {return try await lib.get<T>(x:xs[i]);}"
         ]
     );
@@ -110,17 +108,17 @@ test declarations_and_contracts throws ParseError {
     assert(unit.functions[0].external);
     let f: ast.Function = unit.functions[1];
     assert(f.name == "use_it" && f.public && f.asynchronous && !f.testing);
-    assert(len(f.generics) == 2 && len(f.params) == 2 && len(f.exceptions) == 2);
-    let error_type: ast.Named = f.exceptions[1].ty else {
-        panic("exception type");
+    assert(len(f.generics) == 2 && len(f.params) == 2 && len(f.failures) == 2);
+    let error_type: ast.Named = f.failures[1].ty else {
+        panic("error type");
     }
     assert(error_type.name == "io.WriteError");
     assert(len(f.pre) == 1 && len(f.post) == 1 && len(f.body) == 1);
     if let proto: ast.Prototype = f.generics[1].callback {
         assert(len(proto.params) == 1 && proto.params[0].name == "");
-        assert(len(proto.exceptions) == 2);
-        let callback_type: ast.Named = proto.exceptions[1].ty else {
-            panic("callback exception type");
+        assert(len(proto.failures) == 2);
+        let callback_type: ast.Named = proto.failures[1].ty else {
+            panic("callback error type");
         }
         assert(callback_type.name == "io.WriteError");
     } else {
@@ -128,7 +126,7 @@ test declarations_and_contracts throws ParseError {
     }
 }
 
-test adjacent_suites_share_the_source_module throws ParseError {
+test adjacent_suites_share_the_source_module -> Result<void, ParseError> {
     let suite: Parsed = try parse(
         source: "async test sample {return;}",
         tests: true,
@@ -139,17 +137,16 @@ test adjacent_suites_share_the_source_module throws ParseError {
     assert(suite.file.functions[0].testing && suite.file.functions[0].asynchronous);
     assert(len(suite.spelling) == 0);
     assert(rejected("test sample {}").code == "E0001");
-    try {
-        let invalid: Parsed = parse(source: "module demo;", tests: true, has_module: true, formatting: false);
-        panic(text(len(invalid.spelling)));
-    } catch {
-        (e: ParseError) {
+    let invalid: Parsed = try parse(source: "module demo;", tests: true, has_module: true, formatting: false) match {
+        (e: ParseError) => {
             assert(e.message == "unexpected module header");
-        }
-    }
+            return;
+        },
+    };
+    panic(text(len(invalid.spelling)));
 }
 
-test signed_magnitudes_preserve_integer_extremes throws ParseError {
+test signed_magnitudes_preserve_integer_extremes -> Result<void, ParseError> {
     let src: bytes = byteops.join(
         separator: "\n",
         parts: [
@@ -171,7 +168,7 @@ test signed_magnitudes_preserve_integer_extremes throws ParseError {
     assert(len((try read("type N=uint64(0..=18446744073709551615);")).file.nominal) == 1);
 }
 
-test decoded_strings_must_be_utf8_but_bytes_may_be_arbitrary throws ParseError {
+test decoded_strings_must_be_utf8_but_bytes_may_be_arbitrary -> Result<void, ParseError> {
     let prefix: bytes = "fn f()->str{return \"";
     let bad: [bytes] = [
         "\\x80",
@@ -205,19 +202,19 @@ test malformed_input_reports_the_first_relevant_byte {
     assert(lexical.at.line == 2 && lexical.message == "unexpected character");
     assert(rejected("fn b\"x\"()->void{}").message == "expected identifier");
     assert(rejected("fn f()->void{match x{}}").message == "expected at least one match arm");
-    assert(rejected("fn f()->void{try{}catch{(_:E){}}}").code == "E0202");
+    assert(rejected("fn f()->void{match x{(_:E){}}}").code == "E0001");
     assert(rejected("fn f()->void{a.b.c();}").message == "expected a module name");
     assert(rejected("fn f<T,op:fn(T,T)->T>()->void{}").code == "E0901");
 }
 
-fn parsed_literal(source: bytes) -> ast.Literal throws ParseError {
+fn parsed_literal(source: bytes) -> Result<ast.Literal, ParseError> {
     let value: ast.Literal = (try expression(source)).kind else {
         panic("expected literal");
     }
     return value;
 }
 
-test literal_variants_keep_text_bytes_and_single_bytes_distinct throws ParseError {
+test literal_variants_keep_text_bytes_and_single_bytes_distinct -> Result<void, ParseError> {
     if let value: str = try parsed_literal("\"λ\\x00\"") {
         assert(value == "λ\0");
     } else {
@@ -235,12 +232,12 @@ test literal_variants_keep_text_bytes_and_single_bytes_distinct throws ParseErro
     }
 }
 
-test comma_lists_preserve_labels_visibility_and_nested_delimiters throws ParseError {
+test comma_lists_preserve_labels_visibility_and_nested_delimiters -> Result<void, ParseError> {
     let source: bytes = byteops.join(
         separator: "\n",
         parts: [
             "struct S{private a:byte,b:bytes,}resource R{a:byte,b:bytes,}",
-            "fn f<op:fn(borrow S,)->void throws E>(xs:borrow S,y:byte,)->void{",
+            "fn f<op:fn(borrow S,)->Result<void,E>>(xs:borrow S,y:byte,)->void{",
             "    call(first:new S{a:y,b:[1,2,],},second:[],);",
             "    empty();",
             "}"
@@ -279,7 +276,7 @@ test comma_lists_propagate_separator_and_element_errors {
     assert(rejected("fn f()->void{g(new S{x:1,y:[2,,]});}").message == "expected identifier");
 }
 
-test match_arm_forms_are_independent_of_order throws ParseError {
+test match_arm_forms_are_independent_of_order -> Result<void, ParseError> {
     let unit: ast.File = (try read("fn f()->T{match x{(1),2=>{},else=>{}} return match x{(a:A)=>a};}")).file;
     assert(len(unit.functions) == 1 && len(unit.functions[0].body) == 2);
     assert(len((try read("fn f()->T{match x{(a:A)=>{},1=>{}}}")).file.functions) == 1);

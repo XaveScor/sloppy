@@ -33,14 +33,7 @@ fn repository_sources() {
             let source = std::fs::read_to_string(&path).unwrap();
             eprintln!("{name}");
             let mut unit = parser::Unit::default();
-            parser::read_mode(
-                &mut unit,
-                name,
-                &source,
-                entry == "test_file",
-                !matches!(root, "examples" | "tests/results"),
-            )
-            .unwrap();
+            parser::read(&mut unit, name, &source, entry == "test_file").unwrap();
         }
     }
 }
@@ -140,7 +133,9 @@ fn declarations_and_lexical_boundaries() {
         "fn f()->borrow T{}",
         "struct S{x:borrow T}",
         "fn f(x:T,,)->T{}",
-        "fn f()->T throws E|{}",
+        "fn f()->T throws E{}",
+        "fn f()->Result<T,E|>{}",
+        "fn f()->Result<T,>{}",
         "fn f()->T requires true {}",
         "const x:int8=128;",
         "const x:byte=-1;",
@@ -208,7 +203,9 @@ fn statements_and_expressions() {
         "let x:T=y else{};",
         "push(a,b,);",
         "try{}",
-        "try{}catch{}",
+        "throw new E{};",
+        "try{f();}catch{(_:E){return;}}",
+        "match x{(_:E){return;}}",
         "try{}catch{(_:E){}}",
         "match x{}",
         "match x{()=>{}}",

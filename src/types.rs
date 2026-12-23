@@ -126,7 +126,7 @@ pub struct Signature {
     pub ensures: Vec<Expr>,
     pub params: Vec<Type>,
     pub result: Type,
-    pub throws: Vec<String>,
+    pub failures: Vec<String>,
 }
 
 type Fields = Vec<(String, Type)>;
@@ -204,7 +204,7 @@ impl Types {
                     ensures: vec![],
                     params,
                     result,
-                    throws: error.into_iter().map(String::from).collect(),
+                    failures: error.into_iter().map(String::from).collect(),
                 },
             );
         }
@@ -246,8 +246,8 @@ impl Types {
                     ensures: vec![],
                     params: callback.params.iter().map(|p| p.ty.clone()).collect(),
                     result: callback.result.clone(),
-                    throws: callback
-                        .throws
+                    failures: callback
+                        .failures
                         .iter()
                         .map(|(_, ty)| ty.to_string())
                         .collect(),
@@ -267,16 +267,16 @@ impl Types {
                     ensures: f.ensures.clone(),
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
                     result: f.result.clone(),
-                    throws: f.throws.iter().map(|(_, n)| n.to_string()).collect(),
+                    failures: f.failures.iter().map(|(_, n)| n.to_string()).collect(),
                 },
             );
         }
         types.records.insert("Success".into(), vec![]);
-        for sig in types.signatures.values().filter(|s| !s.throws.is_empty()) {
+        for sig in types.signatures.values().filter(|s| !s.failures.is_empty()) {
             for group in [false, true] {
-                let name = Self::status_name(&sig.throws, group);
+                let name = Self::status_name(&sig.failures, group);
                 types.nominal.entry(name).or_insert_with(|| {
-                    let mut alternatives = sig.throws.clone();
+                    let mut alternatives = sig.failures.clone();
                     if group {
                         alternatives.insert(0, "Success".into());
                     }

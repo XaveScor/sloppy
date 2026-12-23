@@ -94,9 +94,9 @@ pub fn unused(s: Scope) -> bytes {
     return "";
 }
 
-fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> void throws parser.ParseError {
+fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<void, parser.ParseError> {
     if builtin(name) || map.contains<bytes>(m: s.imports, key: name) || !set.insert(s: borrow s.locals, key: name) {
-        throw issue(.at, message: b"duplicate or reserved declaration '" + name + "'");
+        return err(issue(.at, message: b"duplicate or reserved declaration '" + name + "'"));
     }
     if public {
         let key: bytes = s.prefix + name;
@@ -105,7 +105,7 @@ fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> void
 }
 
 // Register all declarations before visiting any body, including adjacent tests.
-pub fn collect(s: borrow Scope, file: ast.File) -> void throws parser.ParseError {
+pub fn collect(s: borrow Scope, file: ast.File) -> Result<void, parser.ParseError> {
     for d in file.records {
         try declare(borrow .s, at: d.at, name: d.name, public: d.public);
     }
@@ -124,24 +124,26 @@ pub fn collect(s: borrow Scope, file: ast.File) -> void throws parser.ParseError
     }
 }
 
-fn binding(s: Scope, at: lexer.Cursor, name: bytes) -> void throws parser.ParseError {
+fn binding(s: Scope, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError> {
     if set.contains(s: s.params, key: name) {
-        throw generic_error(.at, message: b"binding shadows generic parameter '" + name + "'");
+        return err(
+            generic_error(.at, message: b"binding shadows generic parameter '" + name + "'")
+        );
     }
     if map.contains<ast.Constant>(m: s.registry.constants, key: s.prefix + name) || map.contains<bytes>(m: s.imports, key: name) {
-        throw issue(.at, message: b"binding shadows an import or constant '" + name + "'");
+        return err(issue(.at, message: b"binding shadows an import or constant '" + name + "'"));
     }
 }
 
-fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> bytes throws parser.ParseError {
+fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<bytes, parser.ParseError> {
     if let dot: $Index<name> = find_byte(data: name, needle: '.', start: 0) {
         let alias: bytes = name[..dot];
         let path: optional.Some<bytes> = map.get<bytes>(m: s.imports, key: alias) else {
-            throw issue(.at, message: b"unknown module '" + alias + "'");
+            return err(issue(.at, message: b"unknown module '" + alias + "'"));
         }
         let full: bytes = path.value + name[dot..];
         if !set.contains(s: s.registry.exports, key: full) {
-            throw issue(.at, message: b"private or unknown declaration '" + name + "'");
+            return err(issue(.at, message: b"private or unknown declaration '" + name + "'"));
         }
         if !used(.s, .alias) {
             assert(set.insert(s: borrow s.used, key: alias));
@@ -154,12 +156,12 @@ fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> byte
     // Unknown names in dependencies must never bind to the entry file.
     let full: bytes = s.prefix + name;
     if public && set.contains(s: s.locals, key: name) && !set.contains(s: s.registry.exports, key: full) {
-        throw issue(.at, message: b"private type '" + name + "' exposed in public interface");
+        return err(issue(.at, message: b"private type '" + name + "' exposed in public interface"));
     }
     return full;
 }
 
-fn types(s: borrow Scope, at: lexer.Cursor, items: [ast.Type], public: bool) -> [ast.Type] throws parser.ParseError {
+fn types(s: borrow Scope, at: lexer.Cursor, items: [ast.Type], public: bool) -> Result<[ast.Type], parser.ParseError> {
     var out: [ast.Type] = [];
     for item in items {
         let resolved: ast.Type = try ty(borrow .s, .at, .item, .public);
@@ -168,7 +170,7 @@ fn types(s: borrow Scope, at: lexer.Cursor, items: [ast.Type], public: bool) -> 
     return out;
 }
 
-fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> ast.Named throws parser.ParseError {
+fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> Result<ast.Named, parser.ParseError> {
     if len(item.args) == 0 && set.contains(s: s.params, key: item.name) {
         return new ast.Named { parameter: true, name: item.name, args: [] };
     }
@@ -177,7 +179,7 @@ fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> as
     return new ast.Named { parameter: false, .name, args: args_list };
 }
 
-fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> ast.Type throws parser.ParseError {
+fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> Result<ast.Type, parser.ParseError> {
     if let n: ast.Named = item {
         return ast.Type(try named(borrow .s, .at, item: n, .public));
     }
@@ -194,11 +196,11 @@ fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> ast.Ty
     return item;
 }
 
-fn local_type(s: borrow Scope, at: lexer.Cursor, item: ast.Type) -> ast.Type throws parser.ParseError {
+fn local_type(s: borrow Scope, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
     return try ty(borrow .s, .at, .item, public: false);
 }
 
-fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> ast.Expression throws parser.ParseError {
+fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
     if let v: ast.Variable = kind {
         if let c: optional.Some<ast.Constant> = map.get<ast.Constant>(m: s.registry.constants, key: s.prefix + v.name) {
             return ast.Expression(c.value);
@@ -209,7 +211,7 @@ fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> ast.Expressi
             if map.contains<bytes>(m: s.imports, key: base.name) {
                 let key: bytes = try qualify(borrow .s, .at, name: base.name + "." + v.name, public: false);
                 let c: optional.Some<ast.Constant> = map.get<ast.Constant>(m: s.registry.constants, .key) else {
-                    throw new parser.ParseError { .at, code: "E0100", message: "expected a constant" };
+                    return err(new parser.ParseError { .at, code: "E0100", message: "expected a constant" });
                 }
                 return ast.Expression(c.value);
             }
@@ -226,17 +228,17 @@ fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> ast.Expressi
     return kind;
 }
 
-fn exceptions(s: borrow Scope, items: [ast.Exception], public: bool) -> [ast.Exception] throws parser.ParseError {
-    var out: [ast.Exception] = [];
+fn failures(s: borrow Scope, items: [ast.ErrorType], public: bool) -> Result<[ast.ErrorType], parser.ParseError> {
+    var out: [ast.ErrorType] = [];
     for original in items {
-        var v: ast.Exception = original;
+        var v: ast.ErrorType = original;
         v.ty = try ty(borrow .s, at: v.at, item: v.ty, .public);
         push(out, v);
     }
     return out;
 }
 
-fn bindings(s: borrow Scope, items: [ast.Binding], public: bool, parameters: bool) -> [ast.Binding] throws parser.ParseError {
+fn bindings(s: borrow Scope, items: [ast.Binding], public: bool, parameters: bool) -> Result<[ast.Binding], parser.ParseError> {
     var out: [ast.Binding] = [];
     for original in items {
         var v: ast.Binding = original;
@@ -249,11 +251,13 @@ fn bindings(s: borrow Scope, items: [ast.Binding], public: bool, parameters: boo
     return out;
 }
 
-fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> [ast.Generic] throws parser.ParseError {
+fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> Result<[ast.Generic], parser.ParseError> {
     s.params = set.empty();
     for g in items {
         if set.contains(s: s.locals, key: g.name) || map.contains<bytes>(m: s.imports, key: g.name) || builtin(g.name) || !set.insert(s: borrow s.params, key: g.name) {
-            throw generic_error(at: g.at, message: b"duplicate or reserved generic parameter '" + g.name + "'");
+            return err(
+                generic_error(at: g.at, message: b"duplicate or reserved generic parameter '" + g.name + "'")
+            );
         }
     }
     var out: [ast.Generic] = [];
@@ -263,7 +267,7 @@ fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> [ast.Generic
             var p: ast.Prototype = proto;
             p.params = try bindings(borrow .s, items: p.params, .public, parameters: false);
             p.output = try ty(borrow .s, at: g.at, item: p.output, .public);
-            p.exceptions = try exceptions(borrow .s, items: p.exceptions, .public);
+            p.failures = try failures(borrow .s, items: p.failures, .public);
             g.callback = ast.Callback(p);
         }
         push(out, g);
@@ -271,7 +275,7 @@ fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> [ast.Generic
     return out;
 }
 
-pub fn rewrite(s: borrow Scope, file: ast.File) -> ast.File throws parser.ParseError {
+pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.ParseError> {
     var out: ast.File = new ast.File {
         header: file.header,
         imports: file.imports,
@@ -307,7 +311,7 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> ast.File throws parser.ParseE
         f.generics = try generics(borrow .s, items: f.generics, public: f.public);
         f.params = try bindings(borrow .s, items: f.params, public: f.public, parameters: true);
         f.output = try ty(borrow .s, at: f.at, item: f.output, public: f.public);
-        f.exceptions = try exceptions(borrow .s, items: f.exceptions, public: f.public);
+        f.failures = try failures(borrow .s, items: f.failures, public: f.public);
         f.pre = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: f.pre);
         f.post = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: f.post);
         f.body = try walk.block<Scope, local_type, head, binding>(borrow .s, items: f.body);

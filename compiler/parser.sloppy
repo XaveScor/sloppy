@@ -89,9 +89,6 @@ fn diagnostic(s: peg.State, items: [peg.Input]) -> ParseError {
     if p.raw == "test" {
         return syntax_error(at: p.at, message: "private tests belong in the adjacent .test.sloppy file");
     }
-    if s.expected == "catch" {
-        return issue(at: p.at, code: "E0202", message: "try block requires a catch");
-    }
     if p.raw == "<" && (before == "main" || prior == "extern" || prior == "resource" || prior == "test") {
         return issue(
             at: p.at,
@@ -110,9 +107,6 @@ fn diagnostic(s: peg.State, items: [peg.Input]) -> ParseError {
         );
     }
     if before == "{" && p.raw == "}" {
-        if prior == ")" {
-            return issue(at: p.at, code: "E0202", message: "empty catch block");
-        }
         return syntax_error(at: p.at, message: "expected at least one match arm");
     }
     if (before == "," && p.raw == ",") || s.expected == "identifier" || s.expected == "" {
@@ -121,7 +115,7 @@ fn diagnostic(s: peg.State, items: [peg.Input]) -> ParseError {
     return syntax_error(at: p.at, message: b"expected '" + s.expected + "'");
 }
 
-fn recognize(s: borrow peg.State, tests: bool, has_module: bool) -> peg.Result<ast.File> {
+fn recognize(s: borrow peg.State, tests: bool, has_module: bool) -> peg.Parsed<ast.File> {
     return match tests {
         true => generated.recognize_test_file(borrow s),
         false => match has_module {
@@ -131,65 +125,53 @@ fn recognize(s: borrow peg.State, tests: bool, has_module: bool) -> peg.Result<a
     };
 }
 
-pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> Parsed throws ParseError {
-    return try parse_unit(.source, .tests, .has_module, .formatting, bootstrap: true);
-}
-
-pub fn parse_unit(
-    source: bytes,
-    tests: bool,
-    has_module: bool,
-    formatting: bool,
-    bootstrap: bool
-) -> Parsed throws ParseError {
+pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> Result<Parsed, ParseError> {
     var scan: dfa.Scanner = dfa.scanner(source);
     var cursor: lexer.Cursor = lexer.start();
     var spelling: [Span] = [];
     var tokens: [peg.Input] = [];
-    try {
-        while true {
-            let t: lexer.Token = lexer.next_token(s: borrow scan, borrow .cursor);
-            if formatting && t.start.offset < cursor.offset {
-                push(spelling, new Span { start: t.start, end: cursor.offset });
-            }
-            if let _: token.Comment = t.kind {
-                continue;
-            }
-            assert(t.start.offset <= cursor.offset && cursor.offset <= len(source));
-            let word: bytes = source[t.start.offset..cursor.offset];
-            if !bootstrap && word == "Result" {
-                if len(tokens) == 0 || tokens[len(tokens) - 1].raw != "->" {
-                    throw syntax_error(at: t.start, message: "Result is only allowed as a function result");
-                }
-            }
-            if !bootstrap && (word == "throws" || word == "throw" || word == "catch") {
-                throw syntax_error(at: t.start, message: "use Result, return err(...) and try ... match");
-            }
-            var kind: byte = scan.kind;
-            if len(word) == 0 {
-                kind = 0;
-            }
-            push(tokens, new peg.Input { raw: word, .kind, at: t.start, value: t.kind });
-            if len(word) == 0 {
-                break;
+    while true {
+        let t: lexer.Token = try lexer.next_token(s: borrow scan, borrow .cursor) match {
+            (e: lexer.LexError) => {
+                return err(syntax_error(at: e.at, message: bytes(e.message)));
+            },
+            (e: lexer.IntegerOverflow) => {
+                return err(issue(at: e.at, code: "E0101", message: "integer out of range"));
+            },
+        };
+        if formatting && t.start.offset < cursor.offset {
+            push(spelling, new Span { start: t.start, end: cursor.offset });
+        }
+        if let _: token.Comment = t.kind {
+            continue;
+        }
+        assert(t.start.offset <= cursor.offset && cursor.offset <= len(source));
+        let word: bytes = source[t.start.offset..cursor.offset];
+        if word == "Result" {
+            if len(tokens) == 0 || tokens[len(tokens) - 1].raw != "->" {
+                return err(
+                    syntax_error(at: t.start, message: "Result is only allowed as a function result")
+                );
             }
         }
-    } catch {
-        (e: lexer.LexError) {
-            throw syntax_error(at: e.at, message: bytes(e.message));
+        var kind: byte = scan.kind;
+        if len(word) == 0 {
+            kind = 0;
         }
-        (e: lexer.IntegerOverflow) {
-            throw issue(at: e.at, code: "E0101", message: "integer out of range");
+        push(tokens, new peg.Input { raw: word, .kind, at: t.start, value: t.kind });
+        if len(word) == 0 {
+            break;
         }
     }
     assert(len(tokens) > 0);
     let end: uint64 = len(tokens) - 1;
     var s: peg.State = peg.parser(.tokens, user: syntax.context(formatting));
-    s.user.bootstrap = bootstrap;
     if let file: ast.File = recognize(borrow .s, .tests, .has_module) {
         if s.pos == end {
             if s.problem.code != "" {
-                throw issue(at: s.problem.at, code: s.problem.code, message: s.problem.message);
+                return err(
+                    issue(at: s.problem.at, code: s.problem.code, message: s.problem.message)
+                );
             }
             assert(s.user.count <= len(s.user.angles));
             return new Parsed {
@@ -211,5 +193,5 @@ pub fn parse_unit(
             panic("FIRST excluded a valid parse");
         }
     }
-    throw diagnostic(.s, items: tokens);
+    return err(diagnostic(.s, items: tokens));
 }

@@ -8,17 +8,6 @@ import std.map;
 import std.optional;
 import std.set;
 
-// A path is the sequence of nominal constructors needed to bind a grouped catch.
-pub struct Step {
-    name: bytes,
-    variant: uint64,
-}
-
-struct Case {
-    name: bytes,
-    path: [Step],
-}
-
 pub struct Context {
     private registry: types.Registry,
     private nominal: [generics.Located<ast.Nominal>],
@@ -28,11 +17,10 @@ pub struct Context {
 pub struct Problem {
     code: str,
     message: bytes,
-    index: uint64,
 }
 
-fn invalid(message: bytes, index: uint64) -> Problem {
-    return new Problem { code: "E0202", .message, .index };
+fn invalid(message: bytes) -> Problem {
+    return new Problem { code: "E0202", .message };
 }
 
 pub struct Payload {
@@ -47,31 +35,22 @@ fn payload(item: ast.Type) -> Payload {
     return new Payload { name: generics.spelling(.item, key: false), named: false };
 }
 
-struct Pending {
-    ty: Payload,
-    path: [Step],
-}
-
 // Visit in declaration order, including the first invalid alternative.
 // Reuse stack slots so popping does not copy the remaining work.
-fn cases(ctx: Context, ty: Payload, index: uint64) -> [Case] throws Problem {
-    var pending: [Pending] = [new Pending { .ty, path: [] }];
+fn cases(ctx: Context, ty: Payload) -> Result<[bytes], Problem> {
+    var pending: [Payload] = [ty];
     var depth: uint64 = 1;
     var seen: set.Set = set.empty();
-    var leaves: [Case] = [];
+    var leaves: [bytes] = [];
     while depth > 0 {
         depth = depth - 1;
         assert(depth < len(pending));
-        let node: Pending = pending[depth];
-        let current: Case = new Case { name: node.ty.name, path: node.path };
-        if !node.ty.named {
-            throw invalid(message: b"error must be a struct, got '" + current.name + "'", .index);
+        let current: Payload = pending[depth];
+        if !current.named {
+            return err(invalid(message: b"error must be a struct, got '" + current.name + "'"));
         }
         if !set.insert(s: borrow seen, key: current.name) {
-            throw invalid(
-                message: b"duplicate error '" + current.name + "' in '" + ty.name + "'",
-                .index
-            );
+            return err(invalid(message: b"duplicate error '" + current.name + "' in '" + ty.name + "'"));
         }
         if let hit: optional.Some<uint64> = map.get<uint64>(m: ctx.registry.nominal, key: current.name) {
             assert(hit.value < len(ctx.nominal));
@@ -80,9 +59,7 @@ fn cases(ctx: Context, ty: Payload, index: uint64) -> [Case] throws Problem {
             while i > 0 {
                 i = i - 1;
                 assert(i < len(variants));
-                var path: [Step] = current.path;
-                push(path, new Step { name: current.name, variant: i });
-                let child: Pending = new Pending { ty: payload(variants[i]), .path };
+                let child: Payload = payload(variants[i]);
                 if depth < len(pending) {
                     pending[depth] = child;
                 } else {
@@ -93,36 +70,38 @@ fn cases(ctx: Context, ty: Payload, index: uint64) -> [Case] throws Problem {
             }
         } else {
             if current.name == "Success" || !set.contains(s: ctx.registry.records, key: current.name) || set.contains(s: ctx.registry.resources, key: current.name) {
-                throw invalid(message: b"error must be a struct, got '" + current.name + "'", .index);
+                return err(invalid(message: b"error must be a struct, got '" + current.name + "'"));
             }
-            push(leaves, current);
+            push(leaves, current.name);
         }
     }
     return leaves;
 }
 
 struct Declaration {
-    items: [ast.Exception],
+    items: [ast.ErrorType],
     names: set.Set,
 }
 
-fn flatten(ctx: Context, file: uint64, items: [ast.Exception]) -> Declaration throws generics.Failure {
+fn flatten(ctx: Context, file: uint64, items: [ast.ErrorType]) -> Result<Declaration, generics.Failure> {
     var seen: set.Set = set.empty();
-    var out: [ast.Exception] = [];
+    var out: [ast.ErrorType] = [];
     for e in items {
-        try {
-            let leaves: [Case] = cases(.ctx, ty: payload(e.ty), index: 0);
-            for leaf in leaves {
-                if !set.insert(s: borrow seen, key: leaf.name) {
-                    throw invalid(message: b"duplicate error '" + leaf.name + "'", index: 0);
-                }
-                let ty: ast.Type = ast.Type(new ast.Named { parameter: false, name: leaf.name, args: [] });
-                push(out, new ast.Exception { at: e.at, .ty });
+        let leaves: [bytes] = try cases(.ctx, ty: payload(e.ty)) match {
+            (problem: Problem) => {
+                return err(
+                    types.issue(.file, at: e.at, code: problem.code, message: problem.message)
+                );
+            },
+        };
+        for leaf in leaves {
+            if !set.insert(s: borrow seen, key: leaf) {
+                return err(
+                    types.issue(.file, at: e.at, code: "E0202", message: b"duplicate error '" + leaf + "'")
+                );
             }
-        } catch {
-            (problem: Problem) {
-                throw types.issue(.file, at: e.at, code: problem.code, message: problem.message);
-            }
+            let ty: ast.Type = ast.Type(new ast.Named { parameter: false, name: leaf, args: [] });
+            push(out, new ast.ErrorType { at: e.at, .ty });
         }
     }
     return new Declaration { items: out, names: seen };
@@ -141,56 +120,42 @@ fn same(expected: set.Set, actual: set.Set) -> bool {
 }
 
 // Preserve original templates for inspect. Only expanded signatures use leaf types.
-pub fn prepare(program: borrow generics.Output, registry: types.Registry) -> Context throws generics.Failure {
+pub fn prepare(program: borrow generics.Output, registry: types.Registry) -> Result<Context, generics.Failure> {
     var ctx: Context = new Context {
         .registry,
         nominal: program.nominal,
         callbacks: set.empty(),
     };
     for c in program.checks {
-        let expected: Declaration = try flatten(.ctx, file: c.expected.file, items: c.expected.item.exceptions);
-        let actual: Declaration = try flatten(.ctx, file: c.actual.file, items: c.actual.item.exceptions);
+        let expected: Declaration = try flatten(.ctx, file: c.expected.file, items: c.expected.item.failures);
+        let actual: Declaration = try flatten(.ctx, file: c.actual.file, items: c.actual.item.failures);
         if !same(expected: expected.names, actual: actual.names) {
-            throw types.issue(
-                file: c.file,
-                at: c.at,
-                code: "E0901",
-                message: b"callback '" + c.name + "' does not match " + generics.signature(c.expected.item) + ", got " + generics.signature(c.actual.item)
+            return err(
+                types.issue(
+                    file: c.file,
+                    at: c.at,
+                    code: "E0901",
+                    message: b"callback '" + c.name + "' does not match " + generics.signature(c.expected.item) + ", got " + generics.signature(c.actual.item)
+                )
             );
         }
     }
     program.checks = [];
     for i, cb in program.callbacks {
         assert(set.insert(s: borrow ctx.callbacks, key: cb.name));
-        let decl: Declaration = try flatten(.ctx, file: cb.proto.file, items: cb.proto.item.exceptions);
+        let decl: Declaration = try flatten(.ctx, file: cb.proto.file, items: cb.proto.item.failures);
         assert(i < len(program.callbacks));
-        program.callbacks[i].proto.item.exceptions = decl.items;
+        program.callbacks[i].proto.item.failures = decl.items;
     }
     for i, def in program.functions {
-        if len(def.item.exceptions) > 0 {
-            let decl: Declaration = try flatten(.ctx, file: def.file, items: def.item.exceptions);
+        if len(def.item.failures) > 0 {
+            let decl: Declaration = try flatten(.ctx, file: def.file, items: def.item.failures);
             assert(i < len(program.functions));
-            program.functions[i].item.exceptions = decl.items;
+            program.functions[i].item.failures = decl.items;
         }
     }
     return ctx;
 }
-
-struct Handler {
-    name: bytes,
-    leaves: [Case],
-    used: bool,
-}
-
-pub struct Local {
-    index: uint64,
-    path: [Step],
-}
-
-pub struct Escape {
-}
-
-pub type Target = Escape | Local;
 
 struct Source {
     name: bytes,
@@ -205,109 +170,51 @@ pub struct Summary {
 
 pub struct Flow {
     private ctx: Context,
-    private handlers: [Handler],
     summary: Summary,
 }
 
 pub fn begin(ctx: Context, owner: bytes, declared: [bytes]) -> Flow {
     return new Flow {
         .ctx,
-        handlers: [],
         summary: new Summary { .owner, .declared, sources: [] },
     };
 }
 
-pub fn enter(flow: borrow Flow, catches: [Payload]) -> void throws Problem {
-    var seen: set.Set = set.empty();
-    for index, ty in catches {
-        let leaves: [Case] = try cases(ctx: flow.ctx, .ty, .index);
-        for leaf in leaves {
-            if !set.insert(s: borrow seen, key: leaf.name) {
-                throw invalid(message: b"duplicate catch for '" + leaf.name + "'", .index);
-            }
-        }
-        push(flow.handlers, new Handler { name: ty.name, .leaves, used: false });
-    }
-}
-
-pub fn leave(flow: borrow Flow, outer: uint64) -> void throws Problem {
-    assert(outer <= len(flow.handlers));
-    for i in outer..len(flow.handlers) {
-        let h: Handler = flow.handlers[i];
-        if !h.used {
-            throw invalid(message: b"unreachable catch for '" + h.name + "'", index: i);
-        }
-    }
-    flow.handlers = flow.handlers[..outer];
-}
-
-fn target(flow: Flow, name: bytes) -> Target {
-    var i: uint64 = len(flow.handlers);
-    while i > 0 {
-        i = i - 1;
-        assert(i < len(flow.handlers));
-        for leaf in flow.handlers[i].leaves {
-            if leaf.name == name {
-                return Target(new Local { index: i, path: leaf.path });
-            }
-        }
-    }
-    return Target(new Escape {});
-}
-
 fn unhandled(message: bytes) -> Problem {
-    return new Problem { code: "E0201", .message, index: 0 };
+    return new Problem { code: "E0201", .message };
 }
 
-fn route(flow: borrow Flow, name: bytes, callee: bytes) -> Target throws Problem {
-    let dest: Target = target(.flow, .name);
-    if let local: Local = dest {
-        assert(local.index < len(flow.handlers));
-        flow.handlers[local.index].used = true;
-        return dest;
-    }
+fn route(flow: borrow Flow, name: bytes, callee: bytes) -> Result<void, Problem> {
     for declared in flow.summary.declared {
         if name == declared {
             push(flow.summary.sources, new Source { .name, .callee });
-            return dest;
+            return;
         }
     }
-    throw unhandled(b"unhandled error '" + name + "' in '" + flow.summary.owner + "'");
+    return err(unhandled(b"unhandled error '" + name + "' in '" + flow.summary.owner + "'"));
 }
 
-pub fn raise(flow: borrow Flow, ty: Payload) -> [Target] throws Problem {
-    let leaves: [Case] = try cases(ctx: flow.ctx, .ty, index: 0);
-    var out: [Target] = [];
+pub fn raise(flow: borrow Flow, ty: Payload) -> Result<void, Problem> {
+    let leaves: [bytes] = try cases(ctx: flow.ctx, .ty);
     for leaf in leaves {
-        let dest: Target = try route(borrow .flow, name: leaf.name, callee: "");
-        push(out, dest);
+        try route(borrow .flow, name: leaf, callee: "");
     }
-    return out;
 }
 
-pub fn call(flow: borrow Flow, callee: bytes, explicit: bool, errors: [bytes]) -> [Target] throws Problem {
+pub fn call(flow: borrow Flow, callee: bytes, explicit: bool, errors: [bytes]) -> Result<void, Problem> {
     if len(errors) == 0 && explicit {
-        throw invalid(message: b"'" + callee + "' does not return Result", index: 0);
+        return err(invalid(message: b"'" + callee + "' does not return Result"));
     }
-    if !explicit {
-        var missing: [bytes] = [];
-        for name in errors {
-            if let _: Escape = target(.flow, .name) {
-                push(missing, name);
-            }
-        }
-        if len(missing) > 0 {
-            throw unhandled(
-                b"call to '" + callee + "' requires try for " + byteops.join(parts: missing, separator: ", ")
-            );
-        }
+    if !explicit && len(errors) > 0 {
+        return err(
+            unhandled(
+                b"call to '" + callee + "' requires try for " + byteops.join(parts: errors, separator: ", ")
+            )
+        );
     }
-    var out: [Target] = [];
     for name in errors {
-        let dest: Target = try route(borrow .flow, .name, .callee);
-        push(out, dest);
+        try route(borrow .flow, .name, .callee);
     }
-    return out;
 }
 
 pub struct Unused {
@@ -322,7 +229,7 @@ fn key(owner: bytes, name: bytes) -> bytes {
 }
 
 // A cycle of forwarding calls cannot justify a declaration. Seed the fixed
-// point with direct throws, builtins and abstract callback contracts only.
+// point with direct errors, builtins and abstract callback contracts only.
 pub fn unused(ctx: Context, functions: [Summary]) -> [Unused] {
     var known: set.Set = set.empty();
     var changed: bool = true;

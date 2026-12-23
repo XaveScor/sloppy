@@ -12,20 +12,20 @@ pub struct Response {
 }
 
 // curl appends exactly three status digits after the raw response body.
-fn response(data: bytes) -> Response throws Error {
+fn response(data: bytes) -> Result<Response, Error> {
     if len(data) < 3 {
-        throw new Error { message: "missing HTTP status" };
+        return err(new Error { message: "missing HTTP status" });
     }
     let end: uint64 = len(data) - 3;
     var status: uint16 = 0;
     for b in data[end..] {
         if !ascii.is_digit(b) {
-            throw new Error { message: "invalid HTTP status" };
+            return err(new Error { message: "invalid HTTP status" });
         }
         status = status * 10 + uint16(b - '0');
     }
     if status < 100 || status > 599 {
-        throw new Error { message: "invalid HTTP status" };
+        return err(new Error { message: "invalid HTTP status" });
     }
     return new Response { status: status, body: data[..end] };
 }
@@ -40,42 +40,43 @@ fn valid(url: str) -> bool {
 }
 
 // One GET, with normal certificate verification, no redirects or URL globbing.
-// HTTP error statuses are responses. Only transport failures throw.
-pub async fn get(url: str) -> Response throws Error {
+// HTTP error statuses are responses. Transport failures return an error.
+pub async fn get(url: str) -> Result<Response, Error> {
     if !valid(url) {
-        throw new Error { message: "expected an HTTP or HTTPS URL" };
+        return err(new Error { message: "expected an HTTP or HTTPS URL" });
     }
-    try {
-        let out: process.Output = await process.output_async(
-            program: "/usr/bin/curl",
-            args: [
-                "--disable",
-                "--silent",
-                "--show-error",
-                "--globoff",
-                "--proto",
-                "=http,https",
-                "--max-time",
-                "30",
-                "--write-out",
-                "%{http_code}",
-                "--url",
-                bytes(url)
-            ]
-        );
-        if out.status.code != 0 {
-            if len(out.stderr) > 0 {
-                throw new Error { message: utf8(out.stderr) };
-            }
-            throw new Error { message: "HTTP request failed" };
+    let out: process.Output = try await process.output_async(
+        program: "/usr/bin/curl",
+        args: [
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--globoff",
+            "--proto",
+            "=http,https",
+            "--max-time",
+            "30",
+            "--write-out",
+            "%{http_code}",
+            "--url",
+            bytes(url)
+        ]
+    ) match {
+        (e: process.ProcessError) => {
+            return err(new Error { message: e.message });
+        },
+    };
+    if out.status.code != 0 {
+        if len(out.stderr) > 0 {
+            return err(new Error {
+                message: try utf8(out.stderr) match {
+                    (_: Utf8Error) => {
+                        return err(new Error { message: "HTTP request failed" });
+                    },
+                },
+            });
         }
-        return try response(out.stdout);
-    } catch {
-        (e: process.ProcessError) {
-            throw new Error { message: e.message };
-        }
-        (_: Utf8Error) {
-            throw new Error { message: "HTTP request failed" };
-        }
+        return err(new Error { message: "HTTP request failed" });
     }
+    return try response(out.stdout);
 }

@@ -74,8 +74,8 @@ fn result_rules_are_checked_before_codegen() {
         ("let (x,y,z)=(1,2);", "arity"),
         ("let a:Result<int32,A>=f();", "Result"),
         ("let n:int32=try f() match {(_:A)=>false};", "expected"),
-        ("try {f();} catch {(_:A){return;}}", "Result"),
-        ("match true {(_:A){return;}}", "=>"),
+        ("try {f();} catch {(_:A){return;}}", "E0001"),
+        ("match true {(_:A){return;}}", "E0001"),
     ] {
         let source = format!(
             r#"

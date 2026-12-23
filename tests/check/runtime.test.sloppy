@@ -98,8 +98,8 @@ test fixed_width_values_and_runtime_range_guards {
                 "        if arg == \"end\" {return uint8(len(limits.part(start:0, end:4)));}",
                 "        if arg == \"find\" {return uint8(limits.find(4));}",
                 "    }",
-                "    try { io.print(bytes(text(max) + \" \" + text(int64(-9223372036854775808)))); } catch { (e:io.WriteError){panic(e.message);} }",
-                "    try { io.print(bytes(\" \" + text(uint32(4294967295)) + \" \" + text(uint16(65535)))); } catch { (e:io.WriteError){panic(e.message);} }",
+                "    try io.print(bytes(text(max) + \" \" + text(int64(-9223372036854775808)))) match {(e:io.WriteError)=>panic(e.message)};",
+                "    try io.print(bytes(\" \" + text(uint32(4294967295)) + \" \" + text(uint16(65535)))) match {(e:io.WriteError)=>panic(e.message)};",
                 "    assert(limits.inc(max-1) == max);",
                 "    assert(limits.small(9223372036854775807) == 9223372036854775807);",
                 "    assert(int8(limits.level(-2)) == -2 && int8(limits.level(2)) == 2);",
@@ -158,8 +158,8 @@ test collection_indices_preserve_argument_order_and_check_dynamic_bounds {
             [
                 "import indices;",
                 "import std.io;",
-                "fn value()->uint64(1..=1){ try { io.print(\"I\"); } catch { (e:io.WriteError){panic(e.message);} } return 1; }",
-                "fn data()->bytes ensures(len(result)==2){ try { io.print(\"D\"); } catch { (e:io.WriteError){panic(e.message);} } return \"xy\"; }",
+                "fn value()->uint64(1..=1){ try io.print(\"I\") match {(e:io.WriteError)=>panic(e.message)}; return 1; }",
+                "fn data()->bytes ensures(len(result)==2){ try io.print(\"D\") match {(e:io.WriteError)=>panic(e.message)}; return \"xy\"; }",
                 "fn main()->uint8{",
                 "    let xs:[bytes]=args();",
                 "    if len(xs)==0 {",
@@ -204,15 +204,13 @@ test buffer_snapshots_bits_and_shift_guards {
                 "fn shift(n:uint8)->uint8{return HIGH >> n;}",
                 "fn main()->uint8{",
                 "    if len(args())>0{return shift(8);}",
-                "    try {let b:Buffer=buffer(2);",
-                "    let old:bytes=buffer_prefix(buffer: borrow b, length: 2);",
+                "    let b:Buffer=buffer(2);",
+                "    let old:bytes=try buffer_prefix(buffer:borrow b,length:2) match {(e:BufferError)=>panic(e.message)};",
                 "    buffer_append(output: borrow b, data: b\"\\xff\\0\");",
                 "    assert(buffer_len(borrow b)==4);",
-                "    try { panic(buffer_prefix(buffer: borrow b, length: 5)); }",
-                "    catch { (e:BufferError){ assert(len(e.message)>0); } }",
+                "    while true {panic(try buffer_prefix(buffer:borrow b,length:5) match {(e:BufferError)=>{assert(len(e.message)>0);break;}});}",
                 "    let data:bytes=freeze(move b);",
                 "    assert(old==b\"\\0\\0\" && data==b\"\\0\\0\\xff\\0\");",
-                "    } catch { (e:BufferError){panic(e.message);} }",
                 "    assert(shift(7)==1 && (HIGH << 1)==0 && ~HIGH==127);",
                 "    assert((HIGH | 1 ^ 6 & 3)==131);",
                 "    assert((int8(-2) >> 1)==-1);",
@@ -235,30 +233,29 @@ test native_nested_argument_order_and_distinct_loans {
         src: check.source(
             [
                 "import std.fs;",
-                "fn one(f:borrow fs.File)->bytes throws fs.FileError {",
+                "fn one(f:borrow fs.File)->Result<bytes,fs.FileError> {",
                 "    let r:fs.ReadChunk=try fs.read_chunk(file: borrow f, limit: 1);",
                 "    return r.data;",
                 "}",
-                "fn pair(first:borrow fs.File,previous:bytes)->bytes throws fs.FileError {",
+                "fn pair(first:borrow fs.File,previous:bytes)->Result<bytes,fs.FileError> {",
                 "    return previous+try one(borrow first);",
                 "}",
-                "fn both(first:borrow fs.File,second:borrow fs.File)->bytes throws fs.FileError {",
+                "fn both(first:borrow fs.File,second:borrow fs.File)->Result<bytes,fs.FileError> {",
                 "    return try one(borrow first)+try one(borrow second);",
                 "}",
                 "fn finish(f:fs.File)->bool{fs.close(move f);return true;}",
                 "fn main()->uint8{",
-                "    try {let a:fs.File=fs.open_read(\"a\");",
-                "    let b:fs.File=fs.open_read(\"b\");",
-                "    assert(pair(previous:one(borrow a),first:borrow a)==\"AB\");",
-                "    assert(both(second:borrow b,first:borrow a)==\"CX\");",
+                "    return try read_files() match {(e:fs.FileError)=>panic(e.message)};} fn read_files()->Result<uint8,fs.FileError>{let a:fs.File=try fs.open_read(\"a\");",
+                "    let b:fs.File=try fs.open_read(\"b\");",
+                "    let previous=try one(borrow a);assert(try pair(.previous,first:borrow a)==\"AB\");",
+                "    assert(try both(second:borrow b,first:borrow a)==\"CX\");",
                 "    let x:fs.File=move a;",
                 "    let y:fs.File=move b;",
-                "    assert(both(first:borrow x,second:borrow y)==\"DY\");",
+                "    assert(try both(first:borrow x,second:borrow y)==\"DY\");",
                 "    fs.close(move x);",
                 "    fs.close(move y);",
-                "    let c:fs.File=fs.open_read(\"a\");",
+                "    let c:fs.File=try fs.open_read(\"a\");",
                 "    assert(finish(move c));",
-                "    } catch { (e:fs.FileError){panic(e.message);} }",
                 "    return 0;",
                 "}"
             ]
@@ -274,12 +271,9 @@ test environment_values_distinguish_empty_missing_and_binary {
             [
                 "import std.process;",
                 "fn main() -> uint8 {",
-                "    try {panic(process.env(\"SLOPPY_MISSING\"));}",
-                "    catch { (e:process.ProcessError){assert(len(e.message)>0);} }",
-                "    try {",
-                "        assert(process.env(\"SLOPPY_EMPTY\") == \"\");",
-                "        assert(process.env(\"SLOPPY_BINARY\") == b\"a\\xff=b\");",
-                "    } catch { (e:process.ProcessError){panic(e.message);} }",
+                "    while true {panic(try process.env(\"SLOPPY_MISSING\") match {(e:process.ProcessError)=>{assert(len(e.message)>0);break;}});}",
+                "        assert(try process.env(\"SLOPPY_EMPTY\") match {(e:process.ProcessError)=>panic(e.message)} == \"\");",
+                "        assert(try process.env(\"SLOPPY_BINARY\") match {(e:process.ProcessError)=>panic(e.message)} == b\"a\\xff=b\");",
                 "    return 0;",
                 "}"
             ]
@@ -301,33 +295,30 @@ test environment_values_distinguish_empty_missing_and_binary {
     }
 }
 
-test exceptions_do_not_catch_panics_or_bypass_range_checks {
+test handlers_do_not_intercept_panics_or_bypass_range_checks {
     check.put(
         name: "app.sloppy",
         src: check.source(
             [
                 "struct Failed{}",
-                "fn maybe(n:uint8)->uint8 throws Failed ensures(result==1){",
-                "    if n==0 {throw new Failed{};}",
+                "fn maybe(n:uint8)->Result<uint8,Failed> ensures(result==1){",
+                "    if n==0 {return err(new Failed{});}",
                 "    return n;",
                 "}",
                 "fn narrow(n:uint8)->uint8(1..=3){",
                 "    var value:uint8=1;",
-                "    try {",
                 "        if n==0 {return value;}",
                 "        value=n;",
-                "        throw new Failed{};",
-                "    } catch { (_:Failed) {return value;} }",
+                "        assert(try maybe(0) match {(_:Failed)=>return value}==1);",
+                "        return 1;",
                 "}",
                 "fn main()->uint8{",
                 "    let argv:[bytes]=args();",
-                "    try {",
-                "        if len(argv)==0 {return maybe(0);}",
-                "        if argv[0]==\"post\" {return maybe(2);}",
+                "        if len(argv)==0 {return try maybe(0) match {(_:Failed)=>42};}",
+                "        if argv[0]==\"post\" {return try maybe(2) match {(_:Failed)=>42};}",
                 "        if argv[0]==\"range\" {return narrow(4);}",
                 "        if argv[0]==\"panic\" {panic(\"stop\");}",
-                "        return maybe(1);",
-                "    } catch { (_:Failed) {return 42;} }",
+                "        return try maybe(1) match {(_:Failed)=>42};",
                 "}"
             ]
         )
@@ -336,8 +327,8 @@ test exceptions_do_not_catch_panics_or_bypass_range_checks {
     assert(run(argv: [], code: 42) == "");
     assert(run(argv: ["ok"], code: 1) == "");
     trap(argv: ["post"], location: "app.sloppy:2:", reason: "postcondition failed");
-    trap(argv: ["range"], location: "app.sloppy:12:", reason: "integer out of range");
-    trap(argv: ["panic"], location: "app.sloppy:20:", reason: "stop");
+    trap(argv: ["range"], location: "app.sloppy:10:", reason: "integer out of range");
+    trap(argv: ["panic"], location: "app.sloppy:18:", reason: "stop");
 }
 
 test dynamic_offsets_slices_and_compound_writes {

@@ -34,7 +34,7 @@ fn is_resource(registry: Registry, item: ast.Type) -> bool {
 }
 
 // All declaration sites share the rules for list elements and named values.
-pub fn validate(registry: Registry, file: uint64, at: lexer.Cursor, item: ast.Type) -> void throws generics.Failure {
+pub fn validate(registry: Registry, file: uint64, at: lexer.Cursor, item: ast.Type) -> Result<void, generics.Failure> {
     var ty: ast.Type = item;
     var nested: bool = false;
     while true {
@@ -46,15 +46,19 @@ pub fn validate(registry: Registry, file: uint64, at: lexer.Cursor, item: ast.Ty
     }
     if nested {
         if let _: ast.Index = ty {
-            throw issue(
-                .file,
-                .at,
-                code: "E0100",
-                message: "collection-dependent indices cannot be list elements"
+            return err(
+                issue(
+                    .file,
+                    .at,
+                    code: "E0100",
+                    message: "collection-dependent indices cannot be list elements"
+                )
             );
         }
         if is_resource(.registry, item: ty) {
-            throw issue(.file, .at, code: "E0705", message: "a list cannot contain linear values");
+            return err(
+                issue(.file, .at, code: "E0705", message: "a list cannot contain linear values")
+            );
         }
     }
     if let n: ast.Named = ty {
@@ -62,25 +66,31 @@ pub fn validate(registry: Registry, file: uint64, at: lexer.Cursor, item: ast.Ty
             for arg in n.args {
                 try validate(.registry, .file, .at, item: arg);
                 if is_resource(.registry, item: arg) {
-                    throw issue(.file, .at, code: "E0705", message: "cannot store a resource in a tuple");
+                    return err(
+                        issue(.file, .at, code: "E0705", message: "cannot store a resource in a tuple")
+                    );
                 }
                 if let _: ast.Index = arg {
-                    throw issue(.file, .at, code: "E0100", message: "dependent tuple element");
+                    return err(issue(.file, .at, code: "E0100", message: "dependent tuple element"));
                 }
             }
             return;
         }
         if !n.parameter && !declared(.registry, name: n.name) {
-            throw issue(.file, .at, code: "E0100", message: b"unknown type '" + n.name + "'");
+            return err(
+                issue(.file, .at, code: "E0100", message: b"unknown type '" + n.name + "'")
+            );
         }
     }
     if let p: ast.Primitive = ty {
         if p.name == "void" {
-            throw issue(
-                .file,
-                .at,
-                code: "E0100",
-                message: "void is only allowed as a function result"
+            return err(
+                issue(
+                    .file,
+                    .at,
+                    code: "E0100",
+                    message: "void is only allowed as a function result"
+                )
             );
         }
     }
@@ -93,22 +103,26 @@ fn member(
     at: lexer.Cursor,
     item: ast.Type,
     owner: bytes
-) -> void throws generics.Failure {
+) -> Result<void, generics.Failure> {
     try validate(.registry, .file, .at, .item);
     if let i: ast.Index = item {
-        throw issue(
-            .file,
-            .at,
-            code: "E0100",
-            message: b"unknown collection '" + i.source + "' in " + generics.spelling(.item, key: false)
+        return err(
+            issue(
+                .file,
+                .at,
+                code: "E0100",
+                message: b"unknown collection '" + i.source + "' in " + generics.spelling(.item, key: false)
+            )
         );
     }
     if is_resource(.registry, .item) {
-        throw issue(
-            .file,
-            .at,
-            code: "E0705",
-            message: b"a " + owner + " cannot contain a resource"
+        return err(
+            issue(
+                .file,
+                .at,
+                code: "E0705",
+                message: b"a " + owner + " cannot contain a resource"
+            )
         );
     }
 }
@@ -117,7 +131,7 @@ pub fn builtin_records() -> [bytes] {
     return ["BufferError", "Utf8Error", "Success"];
 }
 
-pub fn collect(program: generics.Output) -> Registry throws generics.Failure {
+pub fn collect(program: generics.Output) -> Result<Registry, generics.Failure> {
     var registry: Registry = new Registry {
         records: set.empty(),
         resources: set.empty(),
@@ -129,22 +143,26 @@ pub fn collect(program: generics.Output) -> Registry throws generics.Failure {
     for i, n in program.nominal {
         let name: bytes = n.item.name;
         if set.contains(s: registry.records, key: name) || !map.put<uint64>(m: borrow registry.nominal, key: name, value: i) {
-            throw issue(
-                file: n.file,
-                at: n.item.at,
-                code: "E0100",
-                message: b"duplicate type '" + name + "'"
+            return err(
+                issue(
+                    file: n.file,
+                    at: n.item.at,
+                    code: "E0100",
+                    message: b"duplicate type '" + name + "'"
+                )
             );
         }
     }
     for r in program.records {
         let name: bytes = r.item.name;
         if map.contains<uint64>(m: registry.nominal, key: name) || !set.insert(s: borrow registry.records, key: name) {
-            throw issue(
-                file: r.file,
-                at: r.item.at,
-                code: "E0100",
-                message: b"duplicate struct '" + name + "'"
+            return err(
+                issue(
+                    file: r.file,
+                    at: r.item.at,
+                    code: "E0100",
+                    message: b"duplicate struct '" + name + "'"
+                )
             );
         }
         if r.item.linear {
@@ -153,11 +171,13 @@ pub fn collect(program: generics.Output) -> Registry throws generics.Failure {
         var fields: set.Set = set.empty();
         for field in r.item.fields {
             if !set.insert(s: borrow fields, key: field.name) {
-                throw issue(
-                    file: r.file,
-                    at: field.at,
-                    code: "E0100",
-                    message: b"duplicate field '" + field.name + "'"
+                return err(
+                    issue(
+                        file: r.file,
+                        at: field.at,
+                        code: "E0100",
+                        message: b"duplicate field '" + field.name + "'"
+                    )
                 );
             }
         }
@@ -173,11 +193,13 @@ pub fn collect(program: generics.Output) -> Registry throws generics.Failure {
             try member(.registry, file: n.file, at: n.item.at, .item, owner: "nominal type");
             if !set.insert(s: borrow seen, key: generics.spelling(.item, key: true)) {
                 let label: bytes = generics.spelling(.item, key: false);
-                throw issue(
-                    file: n.file,
-                    at: n.item.at,
-                    code: "E0100",
-                    message: b"duplicate alternative '" + label + "' in '" + n.item.name + "'"
+                return err(
+                    issue(
+                        file: n.file,
+                        at: n.item.at,
+                        code: "E0100",
+                        message: b"duplicate alternative '" + label + "' in '" + n.item.name + "'"
+                    )
                 );
             }
         }

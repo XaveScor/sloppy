@@ -35,8 +35,6 @@ impl Drop for Project {
 #[test]
 fn type_system_and_validation() {
     let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
-        // These fixtures also exercise the stage-0 parser and diagnostic ABI.
-        .env("SLOPPY_BOOTSTRAP", "1")
         .args(["test", "tests/check"])
         .status()
         .unwrap();
@@ -50,7 +48,6 @@ fn compiler_reproduces_its_bootstrapped_frontend() {
     let project = Project::new();
     let rebuilt = project.0.join("rebuilt.rs");
     let result = Command::new(env!("CARGO_BIN_EXE_sloppy"))
-        .env("SLOPPY_BOOTSTRAP", "1")
         .current_dir(&out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
@@ -95,7 +92,7 @@ fn changing_ebnf_changes_the_frontend_without_editing_parser_code() {
         .unwrap();
     assert!(status.success());
     project.put("parser.test.sloppy", r#"
-test changed_operator throws ParseError {
+test changed_operator -> Result<void, ParseError> {
     let parsed: Parsed = try parse(source:"fn f()->T{return a ?? b && c;}", tests:false, has_module:false, formatting:false);
     assert(len(parsed.file.functions)==1);
     let body:[ast.Stmt]=parsed.file.functions[0].body;
@@ -105,17 +102,14 @@ test changed_operator throws ParseError {
     let outer:ast.Binary=value.kind else {panic("binary");}
     let inner:ast.Binary=outer.right.kind else {panic("precedence");}
     assert(outer.op=="??" && inner.op=="&&");
-    try {
-        let old:Parsed=parse(source:"fn f()->T{return a || b;}", tests:false, has_module:false, formatting:false);
-        panic(text(len(old.file.functions)));
-    } catch {
-        (err:ParseError){assert(err.code=="E0001");}
-    }
+    let old:Parsed=try parse(source:"fn f()->T{return a || b;}", tests:false, has_module:false, formatting:false) match {
+        (err:ParseError)=>{assert(err.code=="E0001");return;},
+    };
+    panic(text(len(old.file.functions)));
 }
 "#);
     let result = Command::new(env!("CARGO_BIN_EXE_sloppy"))
         .current_dir(&project.0)
-        .env("SLOPPY_BOOTSTRAP", "1")
         .args(["test", "parser.sloppy"])
         .output()
         .unwrap();
@@ -125,7 +119,6 @@ test changed_operator throws ParseError {
 #[test]
 fn independent_ebnf_generator() {
     let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
-        .env("SLOPPY_BOOTSTRAP", "1")
         .current_dir("libs/ebnf-generator")
         .env(
             "SLOPPY_STD",
@@ -152,7 +145,6 @@ fn bootstrap_frontend_suites() {
         .unwrap();
     }
     let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
-        .env("SLOPPY_BOOTSTRAP", "1")
         .arg("test")
         .arg(&project.0)
         .status()

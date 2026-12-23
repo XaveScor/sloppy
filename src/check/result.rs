@@ -10,12 +10,12 @@ impl Checker<'_> {
         name: &str,
         args: &[Arg],
     ) -> Result<Value> {
-        if self.in_attempt && !self.f.bootstrap {
+        if self.in_attempt {
             return Err(pos.issue("E0202", "nested try is not allowed"));
         }
-        let previous = std::mem::replace(&mut self.in_attempt, true);
+        self.in_attempt = true;
         let result = self.call(env, pos, name, args);
-        self.in_attempt = previous;
+        self.in_attempt = false;
         result
     }
 
@@ -75,7 +75,7 @@ impl Checker<'_> {
                 return Err(pos.issue("E0705", "destructure this result directly"));
             }
             self.bind_pattern(env, pos, name, &value.ty)?;
-            self.exceptions
+            self.effects
                 .routes
                 .unpacked
                 .insert(pos.clone(), vec![value.ty]);
@@ -103,7 +103,7 @@ impl Checker<'_> {
                 bindings.push(format!("mut v_{name}"));
             }
         }
-        self.exceptions.routes.unpacked.insert(pos.clone(), parts);
+        self.effects.routes.unpacked.insert(pos.clone(), parts);
         Ok(format!("let ({})={};", bindings.join(","), value.code))
     }
 
@@ -138,7 +138,7 @@ impl Checker<'_> {
                 .types
                 .signatures
                 .get(name)
-                .filter(|s| !s.throws.is_empty())
+                .filter(|s| !s.failures.is_empty())
                 .ok_or_else(|| site.issue("E0202", "try requires a Result call"))?;
             if mode.awaited != sig.asynchronous || (mode.awaited && !self.f.asynchronous) {
                 return Err(site.issue("E0301", "invalid await in try match"));
@@ -146,7 +146,7 @@ impl Checker<'_> {
             let v = self.result_call(env, site, name, params)?;
             writeln!(setup, "let outcome{i}={};", v.code).unwrap();
             outputs.push(v.ty);
-            statuses.push(Type::Record(Types::status_name(&sig.throws, group)));
+            statuses.push(Type::Record(Types::status_name(&sig.failures, group)));
             calls.push((name, sig, site));
         }
         self.in_group = outer;
@@ -198,13 +198,10 @@ impl Checker<'_> {
             } else {
                 write!(code, "{out}::Done(_)=>unreachable!(),").unwrap();
             }
-            for (j, err) in sig.throws.iter().enumerate() {
+            for (j, err) in sig.failures.iter().enumerate() {
                 write!(code, "{out}::{}(error)=>", rust_id("err", err)).unwrap();
                 if missing.contains(&j) {
-                    let jump = self
-                        .exceptions
-                        .forward(self.types, self.f, site, name, err)?;
-                    self.exceptional(env, site);
+                    let jump = self.effects.forward(self.f, site, name, err)?;
                     write!(code, "{jump},").unwrap();
                 } else {
                     write!(code, "{status}::V{}(error),", j + usize::from(group)).unwrap();

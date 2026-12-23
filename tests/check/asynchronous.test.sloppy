@@ -22,7 +22,7 @@ test explicit_await_is_required_in_both_directions {
     check.rejects(src: "async test t{}", message: "adjacent .test.sloppy");
     check.rejects(src: "async fn main()->void{}", message: "integer result");
     check.rejects(src: "async fn main()->uint8{return 256;}", message: "E0101");
-    check.rejects(src: "async fn main()->uint8 throws Utf8Error{return 1;}", message: "must handle");
+    check.rejects(src: "async fn main()->Result<uint8,Utf8Error>{return 1;}", message: "must handle");
     check.rejects(
         src: "async fn f()->int32{return 1;} async fn g()->void{await f();}",
         message: "expected void"
@@ -33,17 +33,17 @@ test explicit_await_is_required_in_both_directions {
     );
 }
 
-test await_obeys_exception_and_contract_rules {
-    let prefix: bytes = "struct E{} async fn fail()->void throws E {throw new E{};} ";
-    check.accepts(prefix + "async fn f()->void throws E{try await fail();}");
-    check.accepts(prefix + "async fn f()->void {try {await fail();} catch { (_:E){return;} }}");
+test await_obeys_error_and_contract_rules {
+    let prefix: bytes = "struct E{} async fn fail()->Result<void,E> {return err(new E{});} ";
+    check.accepts(prefix + "async fn f()->Result<void,E>{try await fail();}");
+    check.accepts(prefix + "async fn f()->void {try await fail() match {(_:E)=>return};}");
     check.rejects(
-        src: prefix + "async fn f()->void throws E{await fail();}",
+        src: prefix + "async fn f()->Result<void,E>{await fail();}",
         message: "requires try"
     );
     check.rejects(src: prefix + "async fn f()->void{try await fail();}", message: "unhandled error");
     check.rejects(
-        src: prefix + "async fn f()->void throws E{try fail();}",
+        src: prefix + "async fn f()->Result<void,E>{try fail();}",
         message: "requires await"
     );
     check.rejects(src: "async fn f()->void{try await f();}", message: "does not return Result");
@@ -83,7 +83,7 @@ test await_keeps_ownership_checks {
         message: "E0704"
     );
     check.rejects(
-        src: "import std.process; async fn f(c:process.Child)->void throws process.ProcessError {let x:process.Status=try await process.wait_async(move c);assert(process.pid(borrow c)==x.code);}",
+        src: "import std.process; async fn f(c:process.Child)->Result<void,process.ProcessError> {let x:process.Status=try await process.wait_async(move c);assert(process.pid(borrow c)==x.code);}",
         message: "E0701"
     );
 }
@@ -102,17 +102,18 @@ async test calls_resume_in_source_order_and_release_loans {
     assert(await even(8) && await odd(9));
 }
 
-async test checked_exceptions_resume_at_the_handler throws Failure {
+async test checked_errors_resume_at_the_handler -> Result<void, Failure> {
     assert(try await checked(12) == 12);
     let buf: Buffer = buffer(0);
-    try {
+    while true {
         assert(await step(buf: borrow buf, data: "x") == 1);
-        panic(text(await checked(0)));
-    } catch {
-        (e: Failure) {
-            assert(e.code == 0);
-            assert(await step(buf: borrow buf, data: "y") == 2);
-        }
+        panic(text(try await checked(0) match {
+            (e: Failure) => {
+                assert(e.code == 0);
+                assert(await step(buf: borrow buf, data: "y") == 2);
+                break;
+            },
+        }));
     }
     assert(freeze(move buf) == "xy");
 }
@@ -152,11 +153,11 @@ test async_standard_library_signatures_are_strict {
         message: "opaque type"
     );
     check.rejects(
-        src: prefix + "async fn f()->net.TcpStream throws net.Error{return try await net.connect(host:\"localhost\",port:0);}",
+        src: prefix + "async fn f()->Result<net.TcpStream,net.Error>{return try await net.connect(host:\"localhost\",port:0);}",
         message: "E0101"
     );
     check.rejects(
-        src: prefix + "async fn f(s:net.TcpStream)->void throws net.Error{net.close(move s);try await net.write(stream:borrow s,data:\"x\");}",
+        src: prefix + "async fn f(s:net.TcpStream)->Result<void,net.Error>{net.close(move s);try await net.write(stream:borrow s,data:\"x\");}",
         message: "E0701"
     );
     check.rejects(
@@ -165,16 +166,22 @@ test async_standard_library_signatures_are_strict {
     );
 }
 
-async test exceptions_in_arguments_end_loans_and_skip_the_call {
+async test errors_in_arguments_end_loans_and_skip_the_call {
     let buf: Buffer = buffer(0);
-    try {
-        assert(await step(buf: borrow buf, data: bytes(text(await checked(0)))) == 1);
+    while true {
+        assert(
+            await step(
+                buf: borrow buf,
+                data: bytes(text(try await checked(0) match {
+                    (_: Failure) => {
+                        break;
+                    },
+                }))
+            ) == 1
+        );
         panic("failed argument returned");
-    } catch {
-        (_: Failure) {
-            assert(buffer_len(borrow buf) == 0);
-        }
     }
+    assert(buffer_len(borrow buf) == 0);
     let parts: [bytes] = ["x", "y"];
     for data in parts {
         assert(await step(buf: borrow buf, data: data) > 0);

@@ -1,7 +1,7 @@
 //! Backwards liveness. A write must reach a read on some path, including
 //! jumps to a handler before a later assignment on the normal path.
 use crate::ast::*;
-use crate::exceptions::Routes;
+use crate::effects::Routes;
 use crate::facts::{local_path as path, root, writes};
 use crate::types::Types;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,18 +42,11 @@ struct Analysis<'a> {
     routes: &'a Routes,
     outputs: Live,
     loops: Vec<(Live, Live)>,
-    handlers: BTreeMap<Pos, Live>,
     errors: Vec<Errors>,
     index_sources: BTreeMap<String, String>,
 }
 
 impl Analysis<'_> {
-    fn exceptional(&self, live: &mut Live, pos: &Pos) {
-        for target in self.routes.handlers(pos) {
-            live.branch(&self.handlers[target]);
-        }
-    }
-
     fn expr(&mut self, live: &mut Live, e: &Expr) {
         use Expression::*;
         if let Some(p) = path(e) {
@@ -92,7 +85,6 @@ impl Analysis<'_> {
                 }
             }
             Call(_, args, _) => {
-                self.exceptional(live, &e.pos);
                 if self.routes.escapes.contains(&e.pos) {
                     live.branch(&self.outputs);
                 }
@@ -216,27 +208,13 @@ impl Analysis<'_> {
                     }
                     self.expr(&mut live, e);
                 }
-                Throw(e) => {
+                ReturnError(e) => {
                     live = if self.routes.escapes.contains(pos) {
                         self.outputs.clone()
                     } else {
                         Live::default()
                     };
-                    self.exceptional(&mut live, pos);
                     self.expr(&mut live, e);
-                }
-                Try(body, catches) => {
-                    for c in catches {
-                        let mut handler = self.block(&c.body, live.clone());
-                        if c.name != "_" {
-                            handler.kill(&c.name);
-                        }
-                        self.handlers.insert(c.pos.clone(), handler);
-                    }
-                    live = self.block(body, live);
-                    for c in catches {
-                        self.handlers.remove(&c.pos);
-                    }
                 }
                 Return(e) => {
                     live = self.outputs.clone();
@@ -262,32 +240,23 @@ impl Analysis<'_> {
                     self.expr(&mut before, value);
                     live = before;
                 }
-                Match(expr, arms, fallback) => {
-                    let mut before = fallback
-                        .as_ref()
-                        .map(|b| self.block(b, live.clone()))
-                        .unwrap_or_default();
-                    for a in arms {
-                        let mut branch = self.block(&a.body, live.clone());
-                        branch.read_bound(&a.ty);
-                        if a.name != "_" {
-                            self.binding(
-                                &mut branch,
-                                &a.pos,
-                                &a.name,
-                                if fallback.is_some() {
-                                    "if let binding"
-                                } else {
-                                    "match binding"
-                                },
-                                false,
-                                Some(&a.ty),
-                            );
-                        }
-                        before.branch(&branch);
+                IfLet(expr, arm, other) => {
+                    let mut before = self.block(other, live.clone());
+                    let mut branch = self.block(&arm.body, live);
+                    branch.read_bound(&arm.ty);
+                    if arm.name != "_" {
+                        self.binding(
+                            &mut branch,
+                            &arm.pos,
+                            &arm.name,
+                            "if let binding",
+                            false,
+                            Some(&arm.ty),
+                        );
                     }
+                    before.branch(&branch);
+                    self.expr(&mut before, expr);
                     live = before;
-                    self.expr(&mut live, expr);
                 }
                 If(cond, yes, no) => {
                     let other = self.block(no, live.clone());
@@ -335,7 +304,7 @@ impl Analysis<'_> {
 
 pub fn check(f: &Function, types: &Types, routes: &Routes) -> Vec<Errors> {
     // Writes through loans are observable by the caller on both normal
-    // and exceptional exits. Unused parameters must still be diagnosed.
+    // and error returns. Unused parameters must still be diagnosed.
     let mut outputs = Live::default();
     writes(&f.body, &mut |place| {
         let name = root(place).unwrap();
@@ -353,7 +322,6 @@ pub fn check(f: &Function, types: &Types, routes: &Routes) -> Vec<Errors> {
         routes,
         outputs: outputs.clone(),
         loops: vec![],
-        handlers: BTreeMap::new(),
         errors: vec![],
         index_sources: BTreeMap::new(),
     };

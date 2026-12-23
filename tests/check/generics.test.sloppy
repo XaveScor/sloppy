@@ -25,15 +25,14 @@ test static_arguments_and_dependent_indices {
     assert(last<uint8(1..=4)>([1, 4]) == 4);
 }
 
-async test generic_functions_keep_async_and_checked_exceptions throws Missing {
+async test generic_functions_keep_async_and_checked_errors -> Result<void, Missing> {
     assert(try await get<int64>([5]) == 5);
-    try {
-        panic(await get<str>([]));
-    } catch {
-        (_: Missing) {
+    panic(try await get<str>([]) match {
+        (_: Missing) => {
             assert(true);
-        }
-    }
+            return;
+        },
+    });
 }
 
 test unused_templates_are_checked_with_distinct_opaque_types {
@@ -123,7 +122,7 @@ test callback_signature_includes_effects_labels_and_exact_types {
         "fn f(x:int64)->bool{return x==0;}",
         "fn f(x:int64(1..=10))->int64{return x;}",
         "fn f(x:int64,y:int64)->int64{return x+y;}",
-        "struct E{} fn f(x:int64)->int64 throws E{if x==0{throw new E{};}return x;}",
+        "struct E{} fn f(x:int64)->Result<int64,E>{if x==0{return err(new E{});}return x;}",
         "fn f(x:borrow [int64])->int64{return x[0];}"
     ];
     for definition in mismatches {
@@ -311,28 +310,32 @@ test template_diagnostics_use_source_names_and_are_reported_once {
     );
 }
 
-test callbacks_preserve_writes_on_normal_and_exceptional_exits {
+test callbacks_preserve_writes_on_normal_and_error_exits {
     var cursor: Cursor = new Cursor { data: [65, 66, 255], offset: 0 };
-    try {
-        let first: bytes = forward<byte, consume>(borrow cursor);
+    while true {
+        let first: bytes = try forward<byte, consume>(borrow cursor) match {
+            _ => panic("first failed"),
+        };
         assert(first == "AB" && cursor.offset == 2);
-        let next: bytes = forward<byte, consume>(borrow cursor);
+        let next: bytes = try forward<byte, consume>(borrow cursor) match {
+            (e: Invalid) => {
+                assert(e.value == 255 && cursor.offset == 3);
+                break;
+            },
+            (_: Missing) => {
+                panic("wrong error");
+            },
+        };
         panic(next);
-    } catch {
-        (e: Invalid) {
-            assert(e.value == 255 && cursor.offset == 3);
-        }
-        (_: Missing) {
-            panic("wrong exception");
-        }
     }
-    try {
-        let result_data: bytes = forward<byte, consume>(borrow cursor);
+    while true {
+        let result_data: bytes = try forward<byte, consume>(borrow cursor) match {
+            _ => {
+                assert(cursor.offset == 3);
+                break;
+            },
+        };
         panic(result_data);
-    } catch {
-        (_: ReadError) {
-            assert(cursor.offset == 3);
-        }
     }
     edit<bytes, append>(borrow cursor.data);
     assert(consume_last(borrow cursor) == '!');
@@ -342,46 +345,44 @@ test callbacks_preserve_writes_on_normal_and_exceptional_exits {
 }
 
 fn consume_last(cursor: borrow Cursor) -> byte {
-    try {
-        return consume(borrow cursor);
-    } catch {
-        (_: ReadError) {
+    return try consume(borrow cursor) match {
+        _ => {
             panic("missing final byte");
-        }
-    }
+        },
+    };
 }
 
-test callback_exception_sets_and_borrow_modes_are_exact {
+test callback_error_sets_and_borrow_modes_are_exact {
     let prefix: bytes = check.source(
         [
             "struct A{}struct B{}type E=A|B;",
-            "fn run<op:fn(borrow bytes)->void throws E>(data:borrow bytes)->void throws E{try op(borrow data);}",
-            "fn start(data:borrow bytes)->void throws E{try run<change>(borrow data);}"
+            "fn run<op:fn(borrow bytes)->Result<void,E>>(data:borrow bytes)->Result<void,E>{try op(borrow data);}",
+            "fn start(data:borrow bytes)->Result<void,E>{try run<change>(borrow data);}"
         ]
     );
     let wrong: [bytes] = [
-        "fn change(data:bytes)->void throws E{if len(data)==0{throw new A{};}throw new B{};}",
+        "fn change(data:bytes)->Result<void,E>{if len(data)==0{return err(new A{});}return err(new B{});}",
         "fn change(data:borrow bytes)->void{push(data,0);}",
-        "fn change(data:borrow bytes)->void throws A{push(data,0);throw new A{};}"
+        "fn change(data:borrow bytes)->Result<void,A>{push(data,0);return err(new A{});}"
     ];
     for decl in wrong {
         check.rejects(src: prefix + decl, message: "does not match");
     }
-    check.accepts(prefix + "fn change(data:borrow bytes)->void throws B|A{if len(data)==0{throw new A{};}throw new B{};}");
+    check.accepts(prefix + "fn change(data:borrow bytes)->Result<void,B|A>{if len(data)==0{return err(new A{});}return err(new B{});}");
     check.rejects(
-        src: "struct E{}fn run<op:fn()->void throws E>()->void{op();}",
+        src: "struct E{}fn run<op:fn()->Result<void,E>>()->void{op();}",
         message: "requires try"
     );
     check.rejects(
-        src: "struct E{}fn run<op:fn()->void throws E>()->void{try op();}",
+        src: "struct E{}fn run<op:fn()->Result<void,E>>()->void{try op();}",
         message: "unhandled error"
     );
     check.rejects(
-        src: "struct E{}fn run<op:fn()->void throws E|E>()->void{}",
+        src: "struct E{}fn run<op:fn()->Result<void,E|E>>()->void{}",
         message: "duplicate error"
     );
     check.rejects(
-        src: "type Bad=str|bool;fn run<op:fn()->void throws Bad>()->void{}",
+        src: "type Bad=str|bool;fn run<op:fn()->Result<void,Bad>>()->void{}",
         message: "error must be a struct"
     );
     check.rejects(src: "fn run<op:fn(borrow byte)->void>()->void{}", message: "E0704");
@@ -398,7 +399,7 @@ test callback_exception_sets_and_borrow_modes_are_exact {
         message: "already borrowed"
     );
     check.rejects(
-        src: "struct Hidden{}pub fn run<op:fn()->void throws Hidden>()->void{try{op();}catch{(_:Hidden){return;}}}",
+        src: "struct Hidden{}pub fn run<op:fn()->Result<void,Hidden>>()->void{try op() match {(_:Hidden)=>return};}",
         message: "private type"
     );
 }
@@ -409,7 +410,7 @@ test callback_effects_work_across_modules_and_appear_in_inspect {
         src: check.source(
             [
                 "module reader;pub struct Fault<T>{value:T}",
-                "pub fn read<T,op:fn(data:borrow [T])->T throws Fault<T>>(xs:borrow [T])->T throws Fault<T>{return try op(data:borrow xs);}"
+                "pub fn read<T,op:fn(data:borrow [T])->Result<T,Fault<T>>>(xs:borrow [T])->Result<T,Fault<T>>{return try op(data:borrow xs);}"
             ]
         )
     );
@@ -418,12 +419,12 @@ test callback_effects_work_across_modules_and_appear_in_inspect {
         src: check.source(
             [
                 "import reader;",
-                "fn next(data:borrow bytes)->byte throws reader.Fault<byte>{push(data,42);throw new reader.Fault<uint8>{value:data[0]};}",
-                "fn main()->uint8{var xs:bytes=[];try{return reader.read<byte,next>(borrow xs);}catch{(e:reader.Fault<byte>){assert(len(xs)==1 && xs[0]==e.value);return e.value;}}}"
+                "fn next(data:borrow bytes)->Result<byte,reader.Fault<byte>>{push(data,42);return err(new reader.Fault<uint8>{value:data[0]});}",
+                "fn main()->uint8{var xs:bytes=[];return try reader.read<byte,next>(borrow xs) match {(e:reader.Fault<byte>)=>{assert(len(xs)==1 && xs[0]==e.value);return e.value;}};}"
             ]
         )
     );
-    cli.includes(data: cli.formatted("reader.sloppy"), parts: ["fn(data: borrow [T]) -> T throws Fault<T>>"]);
+    cli.includes(data: cli.formatted("reader.sloppy"), parts: ["fn(data: borrow [T]) -> Result<T, Fault<T>>>"]);
     cli.includes(
         data: cli.success(["inspect", "app.sloppy"]),
         parts: ["\"mode\":\"borrow\"", "\"return\":\"Result<T, reader.Fault<T>>\""]
@@ -434,21 +435,21 @@ test callback_effects_work_across_modules_and_appear_in_inspect {
 }
 
 test callback_effects_compare_nested_sets_by_leaf_identity {
-    let prefix: bytes = b"struct A{}struct B{}struct C{}type Pair=A|B;type Errors=Pair|C;" + "fn apply<op:fn()->void throws Errors>()->void throws Errors{try op();}" + "fn start()->void throws Errors{try apply<work>();}";
-    check.accepts(prefix + "fn work()->void throws C|B|A{if len(args())==0{throw new C{};}if len(args())==1{throw new B{};}throw new A{};}");
+    let prefix: bytes = b"struct A{}struct B{}struct C{}type Pair=A|B;type Errors=Pair|C;" + "fn apply<op:fn()->Result<void,Errors>>()->Result<void,Errors>{try op();}" + "fn start()->Result<void,Errors>{try apply<work>();}";
+    check.accepts(prefix + "fn work()->Result<void,C|B|A>{if len(args())==0{return err(new C{});}if len(args())==1{return err(new B{});}return err(new A{});}");
     check.diagnostics(
-        src: prefix + "struct D{}fn work()->void throws A|B|D{}",
+        src: prefix + "struct D{}fn work()->Result<void,A|B|D>{}",
         expected: ["E0901 callback 'work' does not match fn() -> Result<void, Errors>, got fn() -> Result<void, A | B | D>"]
     );
-    check.rejects(src: prefix + "fn work()->void throws Pair|A{}", message: "duplicate error 'A'");
+    check.rejects(src: prefix + "fn work()->Result<void,Pair|A>{}", message: "duplicate error 'A'");
 }
 
 test abstract_callback_contract_does_not_justify_a_concrete_cycle {
-    let apply: bytes = "struct E{}fn apply<op:fn()->void throws E>()->void throws E{try op();}";
+    let apply: bytes = "struct E{}fn apply<op:fn()->Result<void,E>>()->Result<void,E>{try op();}";
     check.accepts(apply);
     check.diagnostics(
-        src: apply + "fn work()->void throws E{try apply<work>();}",
+        src: apply + "fn work()->Result<void,E>{try apply<work>();}",
         expected: ["E0202 unused error 'E' in 'work'", "E0202 unused error 'E' in 'apply<work>'"]
     );
-    check.accepts(apply + "fn work()->void throws E{if len(args())==0{throw new E{};}try apply<work>();}");
+    check.accepts(apply + "fn work()->Result<void,E>{if len(args())==0{return err(new E{});}try apply<work>();}");
 }

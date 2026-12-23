@@ -62,17 +62,17 @@ fn bindings(items: &[Binding], env: &Types) -> Rc<Vec<sM7_inspect_Binding>> {
 fn signature(
     params: &[Binding],
     result: &Type,
-    throws: &[(Pos, Type)],
+    failures: &[(Pos, Type)],
     env: &Types,
 ) -> sM7_inspect_Signature {
     sM7_inspect_Signature {
         m_params: bindings(params, env),
-        m_output: if throws.is_empty() {
+        m_output: if failures.is_empty() {
             result.to_string()
         } else {
             format!(
                 "Result<{result}, {}>",
-                throws
+                failures
                     .iter()
                     .map(|(_, ty)| ty.to_string())
                     .collect::<Vec<_>>()
@@ -92,7 +92,10 @@ fn header(name: &str, public: bool, params: &[Generic], env: &Types) -> sM7_insp
             m_name: p.name.as_str().into(),
             m_kind: match &p.callback {
                 Some(cb) => sM7_inspect_ParameterKind::V1(signature(
-                    &cb.params, &cb.result, &cb.throws, env,
+                    &cb.params,
+                    &cb.result,
+                    &cb.failures,
+                    env,
                 )),
                 None => sM7_inspect_ParameterKind::V0(sM7_inspect_TypeParameter {}),
             },
@@ -122,7 +125,7 @@ pub fn json(program: &Program, env: &Types) -> String {
             m_asynchronous: f.asynchronous,
             m_testing: f.test,
             m_external: f.external,
-            m_signature: signature(&f.params, &f.result, &f.throws, env),
+            m_signature: signature(&f.params, &f.result, &f.failures, env),
             m_linear: env.resource(&f.result),
             m_pre: list(f.requires.iter().map(expr)),
             m_post: list(f.ensures.iter().map(expr)),

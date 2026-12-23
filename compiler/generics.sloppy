@@ -50,22 +50,22 @@ fn canonical(name: bytes) -> bytes {
 // Called after substitution. Applied names already contain their arguments.
 pub fn spelling(item: ast.Type, key: bool) -> bytes {
     match item {
-        (p: ast.Primitive) {
+        (p: ast.Primitive) => {
             return canonical(p.name);
-        }
-        (r: ast.Range) {
+        },
+        (r: ast.Range) => {
             return canonical(r.name) + "(" + number(r.lo) + "..=" + number(r.hi) + ")";
-        }
-        (i: ast.Index) {
+        },
+        (i: ast.Index) => {
             return i.kind + "<" + i.source + ">";
-        }
-        (l: ast.List) {
+        },
+        (l: ast.List) => {
             return b"[" + spelling(item: l.item, .key) + "]";
-        }
-        (l: ast.Loan) {
+        },
+        (l: ast.Loan) => {
             return b"borrow " + spelling(item: l.target, .key);
-        }
-        (n: ast.Named) {
+        },
+        (n: ast.Named) => {
             if n.name == "$tuple" {
                 var parts: [bytes] = [];
                 for arg in n.args {
@@ -77,7 +77,7 @@ pub fn spelling(item: ast.Type, key: bool) -> bytes {
                 return b"@{}" + n.name;
             }
             return n.name;
-        }
+        },
     }
 }
 
@@ -91,9 +91,9 @@ pub fn signature(p: ast.Prototype) -> bytes {
         push(parts, part);
     }
     var output: bytes = spelling(item: p.output, key: false);
-    if len(p.exceptions) > 0 {
+    if len(p.failures) > 0 {
         var errors: [bytes] = [];
-        for e in p.exceptions {
+        for e in p.failures {
             push(errors, spelling(item: e.ty, key: false));
         }
         output = b"Result<" + output + ", " + byteops.join(parts: errors, separator: " | ") + ">";
@@ -196,27 +196,31 @@ fn issue(at: lexer.Cursor, message: bytes) -> parser.ParseError {
     return new parser.ParseError { .at, code: "E0901", .message };
 }
 
-fn arity(at: lexer.Cursor, name: bytes, expected: uint64, got: uint64) -> void throws parser.ParseError {
+fn arity(at: lexer.Cursor, name: bytes, expected: uint64, got: uint64) -> Result<void, parser.ParseError> {
     if expected != got {
         var suffix: bytes = "s";
         if expected == 1 {
             suffix = "";
         }
-        throw issue(
-            .at,
-            message: b"'" + name + "' takes " + bytes(text(expected)) + " generic argument" + suffix + ", got " + bytes(text(got))
+        return err(
+            issue(
+                .at,
+                message: b"'" + name + "' takes " + bytes(text(expected)) + " generic argument" + suffix + ", got " + bytes(text(got))
+            )
         );
     }
 }
 
 // Check active templates before the cache. A recursive edge can only refer
 // to the same instance, even when another instance was already emitted.
-fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> bool throws parser.ParseError {
+fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> Result<bool, parser.ParseError> {
     if let active: optional.Some<bytes> = map.get<bytes>(m: s.active, key: base) {
         if active.value != name {
-            throw issue(
-                .at,
-                message: b"recursive specialization of '" + base + "' changes generic arguments"
+            return err(
+                issue(
+                    .at,
+                    message: b"recursive specialization of '" + base + "' changes generic arguments"
+                )
             );
         }
         return false;
@@ -228,7 +232,7 @@ fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> bool th
     return true;
 }
 
-fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> void throws parser.ParseError {
+fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> Result<void, parser.ParseError> {
     if let l: ast.List = item {
         try value_type(.s, .at, item: l.item);
         return;
@@ -251,7 +255,7 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> void throws parser.
             if map.contains<Located<ast.Nominal>>(m: s.nominal, key: n.name) || n.name == "BufferError" || n.name == "Utf8Error" || n.name == "Success" {
                 return;
             }
-            throw issue(.at, message: b"unknown type argument '" + n.name + "'");
+            return err(issue(.at, message: b"unknown type argument '" + n.name + "'"));
         }
     }
     if let p: ast.Primitive = item {
@@ -262,9 +266,11 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> void throws parser.
     if let _: ast.Range = item {
         return;
     }
-    throw issue(
-        .at,
-        message: b"expected a copyable value type, got " + spelling(.item, key: false)
+    return err(
+        issue(
+            .at,
+            message: b"expected a copyable value type, got " + spelling(.item, key: false)
+        )
     );
 }
 
@@ -272,7 +278,7 @@ fn reference(name: bytes) -> ast.Type {
     return ast.Type(new ast.Named { .name, parameter: false, args: [] });
 }
 
-fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> ast.Type throws parser.ParseError {
+fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
     if let l: ast.List = item {
         return ast.Type(new ast.List { item: try ty(borrow .s, .at, item: l.item) });
     }
@@ -292,7 +298,7 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> ast.Type throws pars
     }
     if n.parameter {
         let hit: optional.Some<ast.Type> = map.get<ast.Type>(m: s.env.types, key: n.name) else {
-            throw issue(.at, message: b"'" + n.name + "' is not a type parameter");
+            return err(issue(.at, message: b"'" + n.name + "' is not a type parameter"));
         }
         return hit.value;
     }
@@ -327,18 +333,18 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> ast.Type throws pars
         return reference(try record(borrow .s, .at, def: def.value, .env));
     }
     if len(n.args) > 0 {
-        throw issue(.at, message: b"unknown generic struct '" + n.name + "'");
+        return err(issue(.at, message: b"unknown generic struct '" + n.name + "'"));
     }
     return item;
 }
 
-fn bindings(s: borrow State, items: [ast.Binding], callback: bool) -> [ast.Binding] throws parser.ParseError {
+fn bindings(s: borrow State, items: [ast.Binding], callback: bool) -> Result<[ast.Binding], parser.ParseError> {
     var labels: set.Set = set.empty();
     var out: [ast.Binding] = [];
     for original in items {
         var v: ast.Binding = original;
         if callback && !set.insert(s: borrow labels, key: v.name) {
-            throw issue(at: v.at, message: b"duplicate callback parameter '" + v.name + "'");
+            return err(issue(at: v.at, message: b"duplicate callback parameter '" + v.name + "'"));
         }
         v.ty = try ty(borrow .s, at: v.at, item: v.ty);
         if callback {
@@ -353,10 +359,10 @@ fn bindings(s: borrow State, items: [ast.Binding], callback: bool) -> [ast.Bindi
     return out;
 }
 
-fn exceptions(s: borrow State, items: [ast.Exception]) -> [ast.Exception] throws parser.ParseError {
-    var out: [ast.Exception] = [];
+fn failures(s: borrow State, items: [ast.ErrorType]) -> Result<[ast.ErrorType], parser.ParseError> {
+    var out: [ast.ErrorType] = [];
     for original in items {
-        var v: ast.Exception = original;
+        var v: ast.ErrorType = original;
         v.ty = try ty(borrow .s, at: v.at, item: v.ty);
         push(out, v);
     }
@@ -369,7 +375,7 @@ fn prototype(
     item: ast.Prototype,
     env: Bindings,
     file: uint64
-) -> Located<ast.Prototype> throws parser.ParseError {
+) -> Result<Located<ast.Prototype>, parser.ParseError> {
     let outer: Bindings = s.env;
     let caller: uint64 = s.file;
     s.env = env;
@@ -380,31 +386,29 @@ fn prototype(
     if spelling(item: p.output, key: true) != "void" {
         try value_type(.s, .at, item: p.output);
     }
-    p.exceptions = try exceptions(borrow .s, items: p.exceptions);
+    p.failures = try failures(borrow .s, items: p.failures);
     s.env = outer;
     s.file = caller;
     return new Located<ast.Prototype> { .file, item: p };
 }
 
-fn actual_callback(s: borrow State, at: lexer.Cursor, name: bytes) -> Located<ast.Prototype> throws parser.ParseError {
+fn actual_callback(s: borrow State, at: lexer.Cursor, name: bytes) -> Result<Located<ast.Prototype>, parser.ParseError> {
     if let hit: optional.Some<Located<ast.Prototype>> = map.get<Located<ast.Prototype>>(m: s.callbacks, key: name) {
         return hit.value;
     }
     let def: optional.Some<Located<ast.Function>> = map.get<Located<ast.Function>>(m: s.functions, key: name) else {
-        throw issue(.at, message: b"unknown callback '" + name + "'");
+        return err(issue(.at, message: b"unknown callback '" + name + "'"));
     }
     let f: ast.Function = def.value.item;
     if f.testing || len(f.generics) > 0 || f.asynchronous || len(f.pre) > 0 {
-        throw issue(
-            .at,
-            message: b"'" + name + "' must be a synchronous, non-generic callback without preconditions"
+        return err(
+            issue(
+                .at,
+                message: b"'" + name + "' must be a synchronous, non-generic callback without preconditions"
+            )
         );
     }
-    let item: ast.Prototype = new ast.Prototype {
-        params: f.params,
-        output: f.output,
-        exceptions: f.exceptions,
-    };
+    let item: ast.Prototype = new ast.Prototype { params: f.params, output: f.output, failures: f.failures };
     return try prototype(borrow .s, at: f.at, .item, env: empty(), file: def.value.file);
 }
 
@@ -427,23 +431,25 @@ fn callback(
     at: lexer.Cursor,
     name: bytes,
     expected: Located<ast.Prototype>
-) -> void throws parser.ParseError {
+) -> Result<void, parser.ParseError> {
     let actual: Located<ast.Prototype> = try actual_callback(borrow .s, .at, .name);
     if !matches(actual: actual.item, expected: expected.item) {
-        throw issue(
-            .at,
-            message: b"callback '" + name + "' does not match " + signature(expected.item) + ", got " + signature(actual.item)
+        return err(
+            issue(
+                .at,
+                message: b"callback '" + name + "' does not match " + signature(expected.item) + ", got " + signature(actual.item)
+            )
         );
     }
-    // Exception sets can use different nominal names and declaration orders.
+    // ErrorType sets can use different nominal names and declaration orders.
     // Compare the flattened effects after type collection.
-    if len(actual.item.exceptions) > 0 || len(expected.item.exceptions) > 0 {
+    if len(actual.item.failures) > 0 || len(expected.item.failures) > 0 {
         let check: Check = new Check { file: s.file, .at, .name, .expected, .actual };
         push(s.out.checks, check);
     }
 }
 
-fn target(env: Bindings, at: lexer.Cursor, name: bytes, item: ast.Type) -> bytes throws parser.ParseError {
+fn target(env: Bindings, at: lexer.Cursor, name: bytes, item: ast.Type) -> Result<bytes, parser.ParseError> {
     if let n: ast.Named = item {
         if n.parameter {
             if let hit: optional.Some<bytes> = map.get<bytes>(m: env.functions, key: n.name) {
@@ -453,7 +459,7 @@ fn target(env: Bindings, at: lexer.Cursor, name: bytes, item: ast.Type) -> bytes
             return n.name;
         }
     }
-    throw issue(.at, message: b"expected a function for '" + name + "'");
+    return err(issue(.at, message: b"expected a function for '" + name + "'"));
 }
 
 fn bind(
@@ -463,7 +469,7 @@ fn bind(
     params: [ast.Generic],
     items: [ast.Type],
     file: uint64
-) -> Bindings throws parser.ParseError {
+) -> Result<Bindings, parser.ParseError> {
     try arity(.at, .name, expected: len(params), got: len(items));
     var env: Bindings = empty();
     for i, p in params {
@@ -492,13 +498,13 @@ fn bind(
     return env;
 }
 
-fn called(s: borrow State, at: lexer.Cursor, name: bytes, items: [ast.Type]) -> bytes throws parser.ParseError {
+fn called(s: borrow State, at: lexer.Cursor, name: bytes, items: [ast.Type]) -> Result<bytes, parser.ParseError> {
     if let hit: optional.Some<bytes> = map.get<bytes>(m: s.env.functions, key: name) {
         try arity(.at, .name, expected: 0, got: len(items));
         return hit.value;
     }
     if map.contains<ast.Type>(m: s.env.types, key: name) {
-        throw issue(.at, message: b"'" + name + "' is not a function parameter");
+        return err(issue(.at, message: b"'" + name + "' is not a function parameter"));
     }
     if let def: optional.Some<Located<ast.Nominal>> = map.get<Located<ast.Nominal>>(m: s.nominal, key: name) {
         let env: Bindings = try bind(
@@ -528,7 +534,7 @@ fn called(s: borrow State, at: lexer.Cursor, name: bytes, items: [ast.Type]) -> 
     return name;
 }
 
-fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> ast.Expression throws parser.ParseError {
+fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
     let original: ast.Call = kind else {
         return kind;
     }
@@ -538,9 +544,9 @@ fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> ast.Expressi
     return ast.Expression(v);
 }
 
-fn binding(s: State, at: lexer.Cursor, name: bytes) -> void throws parser.ParseError {
+fn binding(s: State, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError> {
     if map.contains<ast.Type>(m: s.env.types, key: name) || map.contains<bytes>(m: s.env.functions, key: name) {
-        throw issue(.at, message: b"binding shadows generic parameter '" + name + "'");
+        return err(issue(.at, message: b"binding shadows generic parameter '" + name + "'"));
     }
 }
 
@@ -549,7 +555,7 @@ fn nominal(
     at: lexer.Cursor,
     def: Located<ast.Nominal>,
     env: Bindings
-) -> bytes throws parser.ParseError {
+) -> Result<bytes, parser.ParseError> {
     let name: bytes = instance(.env, name: def.item.name, params: def.item.generics);
     if !try enter(borrow .s, .at, base: def.item.name, .name) {
         return name;
@@ -579,7 +585,7 @@ fn record(
     at: lexer.Cursor,
     def: Located<ast.Record>,
     env: Bindings
-) -> bytes throws parser.ParseError {
+) -> Result<bytes, parser.ParseError> {
     let name: bytes = instance(.env, name: def.item.name, params: def.item.generics);
     if !try enter(borrow .s, .at, base: def.item.name, .name) {
         return name;
@@ -604,7 +610,7 @@ fn function(
     at: lexer.Cursor,
     def: Located<ast.Function>,
     env: Bindings
-) -> bytes throws parser.ParseError {
+) -> Result<bytes, parser.ParseError> {
     let name: bytes = instance(.env, name: def.item.name, params: def.item.generics);
     if !try enter(borrow .s, .at, base: def.item.name, .name) {
         return name;
@@ -618,7 +624,7 @@ fn function(
     v.generics = [];
     v.params = try bindings(borrow .s, items: v.params, callback: false);
     v.output = try ty(borrow .s, at: v.at, item: v.output);
-    v.exceptions = try exceptions(borrow .s, items: v.exceptions);
+    v.failures = try failures(borrow .s, items: v.failures);
     v.pre = try walk.expressions<State, ty, head, binding>(borrow .s, items: v.pre);
     v.post = try walk.expressions<State, ty, head, binding>(borrow .s, items: v.post);
     v.body = try walk.block<State, ty, head, binding>(borrow .s, items: v.body);
@@ -671,7 +677,7 @@ fn index(files: [ast.File]) -> State {
 }
 
 // Check every template with opaque arguments, including unused templates.
-fn templates(s: borrow State, files: [ast.File]) -> void throws parser.ParseError {
+fn templates(s: borrow State, files: [ast.File]) -> Result<void, parser.ParseError> {
     for file, unit in files {
         s.file = file;
         for item in unit.nominal {
@@ -716,14 +722,12 @@ pub struct Failure {
     error: parser.ParseError,
 }
 
-pub fn expand(files: [ast.File]) -> Output throws Failure {
+pub fn expand(files: [ast.File]) -> Result<Output, Failure> {
     var s: State = index(files);
-    try {
-        templates(borrow .s, .files);
-    } catch {
-        (error: parser.ParseError) {
-            throw new Failure { file: s.file, .error };
-        }
-    }
+    try templates(borrow .s, .files) match {
+        (error: parser.ParseError) => {
+            return err(new Failure { file: s.file, .error });
+        },
+    };
     return s.out;
 }

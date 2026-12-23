@@ -59,14 +59,12 @@ fn os_error(code: int64) -> FileError {
     };
 }
 
-fn prefix(buf: borrow Buffer, n: uint64) -> bytes throws FileError {
-    try {
-        return buffer_prefix(buffer: borrow buf, length: n);
-    } catch {
-        (e: BufferError) {
-            throw new FileError { missing: false, message: e.message };
-        }
-    }
+fn prefix(buf: borrow Buffer, n: uint64) -> Result<bytes, FileError> {
+    return try buffer_prefix(buffer: borrow buf, length: n) match {
+        (e: BufferError) => {
+            return err(new FileError { missing: false, message: e.message });
+        },
+    };
 }
 
 fn dispose_file(file: borrow File) -> void {
@@ -81,22 +79,22 @@ pub fn close(file: File) -> void {
     release(move file);
 }
 
-pub fn open_read(path: bytes) -> File throws FileError {
+pub fn open_read(path: bytes) -> Result<File, FileError> {
     if contains_byte(data: path, needle: 0) {
-        throw new FileError { missing: false, message: "zero byte in path" };
+        return err(new FileError { missing: false, message: "zero byte in path" });
     }
     let fd: int32 = sl_open(path);
     if fd < 0 {
-        throw os_error(int64(fd));
+        return err(os_error(int64(fd)));
     }
     return new File { fd: fd };
 }
 
 // A short successful system read does not imply EOF. Grow with actual
 // input even when the requested limit is the maximum value of uint64.
-pub fn read_chunk(file: borrow File, limit: uint64) -> ReadChunk throws FileError {
+pub fn read_chunk(file: borrow File, limit: uint64) -> Result<ReadChunk, FileError> {
     if limit == 0 {
-        throw new FileError { missing: false, message: "chunk size must be positive" };
+        return err(new FileError { missing: false, message: "chunk size must be positive" });
     }
     let output: Buffer = buffer(0);
     var remaining: uint64 = limit;
@@ -108,7 +106,7 @@ pub fn read_chunk(file: borrow File, limit: uint64) -> ReadChunk throws FileErro
         let buf: Buffer = buffer(capacity);
         let n: int64 = sl_read(fd: file.fd, data: borrow buf);
         if n < 0 {
-            throw os_error(n);
+            return err(os_error(n));
         }
         if n == 0 {
             release(move buf);
@@ -133,11 +131,11 @@ pub fn read_chunk(file: borrow File, limit: uint64) -> ReadChunk throws FileErro
     return new ReadChunk { data: data, eof: len(data) == 0 };
 }
 
-pub fn read_all(file: borrow File) -> bytes throws FileError {
+pub fn read_all(file: borrow File) -> Result<bytes, FileError> {
     return try read_chunk(file: borrow file, limit: 18446744073709551615).data;
 }
 
-pub fn read(path: bytes) -> bytes throws FileError {
+pub fn read(path: bytes) -> Result<bytes, FileError> {
     let file: File = try open_read(path);
     let data: bytes = try read_all(borrow file);
     close(move file);
@@ -145,23 +143,23 @@ pub fn read(path: bytes) -> bytes throws FileError {
 }
 
 // Create or truncate the file. A failure can leave a partial write.
-pub fn write(path: bytes, data: bytes) -> void throws FileError {
+pub fn write(path: bytes, data: bytes) -> Result<void, FileError> {
     if contains_byte(data: path, needle: 0) {
-        throw new FileError { missing: false, message: "zero byte in path" };
+        return err(new FileError { missing: false, message: "zero byte in path" });
     }
     let code: int32 = sl_write_file(path: path, data: data);
     if code < 0 {
-        throw os_error(int64(code));
+        return err(os_error(int64(code)));
     }
 }
 
-pub fn info(path: bytes) -> Info throws FileError {
+pub fn info(path: bytes) -> Result<Info, FileError> {
     if contains_byte(data: path, needle: 0) {
-        throw new FileError { missing: false, message: "zero byte in path" };
+        return err(new FileError { missing: false, message: "zero byte in path" });
     }
     let flags: int32 = sl_lstat(path);
     if flags < 0 {
-        throw os_error(int64(flags));
+        return err(os_error(int64(flags)));
     }
     return new Info {
         file: (flags & REGULAR) != 0,
@@ -182,13 +180,13 @@ fn before(a: bytes, b: bytes) -> bool {
     return len(a) < len(b);
 }
 
-pub fn list_dir(path: bytes) -> [bytes] throws FileError {
+pub fn list_dir(path: bytes) -> Result<[bytes], FileError> {
     if contains_byte(data: path, needle: 0) {
-        throw new FileError { missing: false, message: "zero byte in path" };
+        return err(new FileError { missing: false, message: "zero byte in path" });
     }
     let handle: int64 = sl_opendir(path);
     if handle < 0 {
-        throw os_error(handle);
+        return err(os_error(handle));
     }
     let dir: Dir = new Dir { handle: handle };
     let buf: Buffer = buffer(4096);
@@ -196,7 +194,7 @@ pub fn list_dir(path: bytes) -> [bytes] throws FileError {
     while true {
         let n: int64 = sl_readdir(handle: dir.handle, data: borrow buf);
         if n < 0 {
-            throw os_error(n);
+            return err(os_error(n));
         }
         if n == 0 {
             break;

@@ -7,7 +7,7 @@ test machine_diagnostics_and_interface {
                 "fn bad() -> int64 {return true;}",
                 "fn at(data:bytes,i:uint64) -> byte {return data[i];}",
                 "fn top() -> void { nested(); }",
-                "fn nested() -> void throws io.WriteError { try io.print(\"hello\"); }",
+                "fn nested() -> Result<void, io.WriteError> { try io.print(\"hello\"); }",
                 "fn unused(a: int64) -> int64 {return 0;}"
             ]
         )
@@ -75,7 +75,7 @@ test modules_visibility_cycles_and_named_evaluation_order {
         src: check.source(
             [
                 "module app; import lib; import std.io;",
-                "fn trace(label:str, value:int64)->int64{ try {io.print(bytes(label));} catch { (e:io.WriteError){panic(e.message);} } return value; }",
+                "fn trace(label:str, value:int64)->int64{ try io.print(bytes(label)) match {(e:io.WriteError)=>panic(e.message)}; return value; }",
                 "fn main()->int64{",
                 "    let data:lib.Data=lib.fetch();",
                 "    let id:lib.Id=data.id;",
@@ -107,14 +107,14 @@ test modules_visibility_cycles_and_named_evaluation_order {
     check.rejects(src: "module app; import lib;", message: "expected module");
 }
 
-test adjacent_tests_check_ranges_and_exceptions_across_modules {
+test adjacent_tests_check_ranges_and_errors_across_modules {
     check.put(
         name: "levels.sloppy",
         src: check.source(
             [
                 "module levels; import std.io;",
                 "pub fn next(n: uint8(1..=9)) -> uint8(2..=10) { return n + 1; }",
-                "pub fn write(s: str) -> void throws io.WriteError { try io.print(bytes(s)); }"
+                "pub fn write(s: str) -> Result<void, io.WriteError> { try io.print(bytes(s)); }"
             ]
         )
     );
@@ -125,7 +125,7 @@ test adjacent_tests_check_ranges_and_exceptions_across_modules {
                 "import levels; import std.io;",
                 "struct Label { name: str, count: uint8(1..=10) }",
                 "fn render(item: Label) -> str { return item.name + \" \" + text(item.count); }",
-                "fn show(n: uint8(1..=9)) -> void throws io.WriteError {",
+                "fn show(n: uint8(1..=9)) -> Result<void, io.WriteError> {",
                 "    try levels.write(render(new Label { name: \"level\", count: levels.next(n) }));",
                 "}"
             ]
@@ -150,7 +150,7 @@ test adjacent_tests_check_ranges_and_exceptions_across_modules {
         chain: "[\"missing\",\"show\"]"
     );
     invalid_test(
-        src: "test extra throws io.WriteError | io.ReadError { try show(1); }",
+        src: "test extra -> Result<void,io.WriteError | io.ReadError>{ try show(1); }",
         code: "E0202",
         message: "unused error 'std.io.ReadError' in 'extra'",
         chain: "[]"
@@ -165,7 +165,7 @@ test adjacent_tests_check_ranges_and_exceptions_across_modules {
         name: "app.test.sloppy",
         src: check.source(
             [
-                "test labels throws io.WriteError {",
+                "test labels -> Result<void,io.WriteError>{",
                 "    let item: Label = new Label { name: \"level\", count: levels.next(9) };",
                 "    assert(render(item) == \"level 10\");",
                 "    try show(1);",
@@ -186,7 +186,7 @@ test ownership_diagnostics_include_original_locations {
                 "    fs.close(move f);",
                 "}",
                 "fn leak(f:fs.File)->void {}",
-                "fn reader(f:borrow fs.File)->bytes throws fs.FileError {return try fs.read_all(borrow f);}",
+                "fn reader(f:borrow fs.File)->Result<bytes,fs.FileError> {return try fs.read_all(borrow f);}",
                 "fn top(f:borrow fs.File)->bytes{return reader(borrow f);}"
             ]
         )
@@ -310,8 +310,8 @@ test linear_interfaces_across_modules_and_adjacent_tests {
             [
                 "module files; import std.fs;",
                 "pub fn pass(f:fs.File)->fs.File{return move f;}",
-                "pub fn chunk(f:borrow fs.File,n:uint64)->fs.ReadChunk throws fs.FileError {return try fs.read_chunk(file: borrow f, limit: n);}",
-                "pub fn remaining(f:fs.File)->bytes throws fs.FileError {",
+                "pub fn chunk(f:borrow fs.File,n:uint64)->Result<fs.ReadChunk,fs.FileError> {return try fs.read_chunk(file: borrow f, limit: n);}",
+                "pub fn remaining(f:fs.File)->Result<bytes,fs.FileError> {",
                 "    let data:bytes=try fs.read_all(borrow f);",
                 "    fs.close(move f);",
                 "    return data;",
@@ -324,14 +324,14 @@ test linear_interfaces_across_modules_and_adjacent_tests {
         src: check.source(
             [
                 "import files; import std.fs;",
-                "fn open(path:bytes)->fs.File throws fs.FileError {",
+                "fn open(path:bytes)->Result<fs.File,fs.FileError> {",
                 "    let r:fs.File=try fs.open_read(path);",
                 "    return files.pass(move r);",
                 "}",
-                "fn next(f:borrow fs.File)->fs.ReadChunk throws fs.FileError {",
+                "fn next(f:borrow fs.File)->Result<fs.ReadChunk,fs.FileError> {",
                 "    return try files.chunk(n:2,f:borrow f);",
                 "}",
-                "fn finish(h:fs.File)->bytes throws fs.FileError {",
+                "fn finish(h:fs.File)->Result<bytes,fs.FileError> {",
                 "    let a:fs.ReadChunk=try next(borrow h);",
                 "    assert(a.data==\"ab\");",
                 "    let b:fs.ReadChunk=try next(borrow h);",
@@ -345,12 +345,12 @@ test linear_interfaces_across_modules_and_adjacent_tests {
         name: "app.test.sloppy",
         src: check.source(
             [
-                "test success throws fs.FileError {",
-                "    assert(try finish(try open(\"input\"))==\"efgh\");",
+                "test success -> Result<void,fs.FileError>{",
+                "    let file=try open(\"input\");assert(try finish(move file)==\"efgh\");",
                 "}",
                 "test failure{",
-                "    try {panic(finish(open(\"absent\")));}",
-                "    catch { (e:fs.FileError){assert(e.missing && len(e.message)>0);} }",
+                "    let file=try open(\"absent\") match {(e:fs.FileError)=>{assert(e.missing && len(e.message)>0);return;}};",
+                "    panic(try finish(move file) match {(e:fs.FileError)=>panic(e.message)});",
                 "}"
             ]
         )
@@ -369,7 +369,7 @@ test linear_interfaces_across_modules_and_adjacent_tests {
     includes(data: success(["test", "app.sloppy"]), parts: ["2 passed"]);
     check.put(
         name: "app.test.sloppy",
-        src: "test leak throws fs.FileError {let h:fs.File=try open(\"input\");}"
+        src: "test leak -> Result<void,fs.FileError>{let h:fs.File=try open(\"input\");}"
     );
     includes(
         data: invoke(argv: ["check", "app.test.sloppy", "--json"], code: 2, custom_std: false),
@@ -377,13 +377,13 @@ test linear_interfaces_across_modules_and_adjacent_tests {
     );
 }
 
-test formatting_is_stable_and_rejects_broken_source throws fs.FileError {
+test formatting_is_stable_and_rejects_broken_source -> Result<void, fs.FileError> {
     let unformatted: bytes = check.source(
         [
             "// adjacent comment",
             "struct R{a:int64} struct Failure{e:str}",
-            "fn f(success:bool)->R throws Failure{if success{return new R{a:-(1),};} // preserves // comment",
-            "throw new Failure{e:\"x//\\\"y\"};}"
+            "fn f(success:bool)->Result<R,Failure>{if success{return new R{a:-(1),};} // preserves // comment",
+            "return err(new Failure{e:\"x//\\\"y\"});}"
         ]
     );
     let file: bytes = check.path("app.sloppy");
@@ -401,7 +401,7 @@ test formatting_is_stable_and_rejects_broken_source throws fs.FileError {
     assert(after == "fn broken (");
 }
 
-test exception_identity_and_visibility_across_modules {
+test error_identity_and_visibility_across_modules {
     let modules: [bytes] = ["left", "right"];
     for name in modules {
         check.put(
@@ -410,19 +410,19 @@ test exception_identity_and_visibility_across_modules {
                 [
                     "module " + name + ";",
                     "pub struct Fault { origin:bytes, private secret:int32 }",
-                    "pub fn fail()->void throws Fault {",
-                    "    throw new Fault{origin:\"" + name + "\",secret:7};",
+                    "pub fn fail()->Result<void,Fault> {",
+                    "    return err(new Fault{origin:\"" + name + "\",secret:7});",
                     "}"
                 ]
             )
         );
     }
     check.rejects(
-        src: "import left; import right; fn f()->void throws left.Fault{try right.fail();}",
+        src: "import left; import right; fn f()->Result<void,left.Fault>{try right.fail();}",
         message: "unhandled error 'right.Fault'"
     );
     check.rejects(
-        src: "import left; fn f()->int32{try{left.fail();return 0;}catch { (e:left.Fault){return e.secret;} }}",
+        src: "import left; fn f()->int32{try left.fail() match {(e:left.Fault)=>return e.secret};return 0;}",
         message: "private field"
     );
     check.put(
@@ -430,21 +430,21 @@ test exception_identity_and_visibility_across_modules {
         src: check.source(
             [
                 "import left; import right;",
-                "fn choose(b:bool)->void throws left.Fault | right.Fault{",
+                "fn choose(b:bool)->Result<void,left.Fault | right.Fault>{",
                 "    if b{try left.fail();}else{try right.fail();}",
                 "}",
                 "fn main()->uint8{",
-                "    try {choose(false);return 1;}",
-                "    catch { (e:left.Fault){panic(e.origin);}",
-                "    (e:right.Fault){assert(e.origin==\"right\");return 0;} }",
+                "try choose(false) match {",
+                "(e:left.Fault)=>panic(e.origin),",
+                "(e:right.Fault)=>{assert(e.origin==\"right\");return 0;}};return 1;",
                 "}"
             ]
         )
     );
     includes(data: formatted("app.sloppy"), parts: [
-        "throws left.Fault | right.Fault",
-        "} catch {",
-        "(e: left.Fault) {",
+        "Result<void, left.Fault | right.Fault>",
+        "try choose(false) match {",
+        "(e: left.Fault) =>",
         "try right.fail();"
     ]);
     includes(
@@ -454,15 +454,15 @@ test exception_identity_and_visibility_across_modules {
     assert(success(["run", "app.sloppy"]) == "");
 }
 
-test unexpected_exception_fails_the_test {
+test unexpected_error_fails_the_test {
     check.put(name: "app.sloppy", src: "struct Unexpected {}");
     check.put(
         name: "app.test.sloppy",
         src: check.source(
             [
                 "import std.time;",
-                "test fails throws Unexpected {throw new Unexpected{};}",
-                "async test fails_after_wait throws Unexpected {await time.sleep(0);throw new Unexpected{};}"
+                "test fails -> Result<void,Unexpected>{return err(new Unexpected{});}",
+                "async test fails_after_wait -> Result<void,Unexpected>{await time.sleep(0);return err(new Unexpected{});}"
             ]
         )
     );
@@ -487,7 +487,7 @@ test lexer_reports_byte_columns_and_distinguishes_overflow {
     );
 }
 
-test checked_in_sources_are_formatted throws fs.FileError {
+test checked_in_sources_are_formatted -> Result<void, fs.FileError> {
     let directories: [bytes] = ["examples", "compiler", "libs/ebnf-generator", "std", "tests/check"];
     for dir in directories {
         for name in try fs.list_dir(dir) {

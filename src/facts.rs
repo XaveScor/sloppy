@@ -168,7 +168,7 @@ pub fn writes(block: &Block, visit: &mut impl FnMut(&Expr)) {
             | S::Bind(_, _, _, e)
             | S::Call(e)
             | S::Return(Some(e))
-            | S::Throw(e) => borrows(e, visit),
+            | S::ReturnError(e) => borrows(e, visit),
             S::Guard(_, _, value, failure) => {
                 borrows(value, visit);
                 writes(failure, visit);
@@ -179,22 +179,7 @@ pub fn writes(block: &Block, visit: &mut impl FnMut(&Expr)) {
                     writes(&case.action, visit);
                 }
             }
-            S::Try(body, catches) => {
-                writes(body, visit);
-                for c in catches {
-                    writes(&c.body, visit);
-                }
-            }
-            S::Match(expr, arms, fallback) => {
-                borrows(expr, visit);
-                if let Some(body) = fallback {
-                    writes(body, visit);
-                }
-                for arm in arms {
-                    writes(&arm.body, visit);
-                }
-            }
-            S::If(cond, yes, no) => {
+            S::IfLet(cond, Arm { body: yes, .. }, no) | S::If(cond, yes, no) => {
                 borrows(cond, visit);
                 writes(yes, visit);
                 writes(no, visit);
