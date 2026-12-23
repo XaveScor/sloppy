@@ -1,5 +1,6 @@
 module project;
 import git;
+import workspace;
 import std.sqlite;
 import std.zlib;
 import vault;
@@ -27,7 +28,7 @@ struct Options {
 }
 
 fn usage() -> vault.Error {
-    return store.error("usage: astik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
+    return store.error("usage: astik init | convert PATH | commit MESSAGE | status | diff [A B] | restore [PATH] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | pack | verify\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
 }
 
 fn options(argv: [bytes]) -> Result<Options, vault.Error> {
@@ -84,7 +85,7 @@ fn options(argv: [bytes]) -> Result<Options, vault.Error> {
         }
     }
     let n: uint64 = len(a.positional);
-    if len(a.root) == 0 || len(a.branch) == 0 || (a.op == "import" && len(a.message) == 0) {
+    if len(a.root) == 0 || len(a.branch) == 0 || a.op == "import" && len(a.message) == 0 {
         return err(usage());
     }
     if n == 0 && (a.op == "log" || a.op == "verify" || a.op == "pack") {
@@ -200,8 +201,30 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
 }
 
 fn command(argv: [bytes]) -> Result<void, Failure> {
-    let a = try options(argv);
+    if len(argv) == 0 {
+        return err(usage());
+    }
+    let op: bytes = argv[0];
+    let plumbing: bool = op == "project";
+    if !plumbing && op != "export" && op != "log" && op != "pack" && op != "verify" && op != "git-export" {
+        try workspace.run(argv);
+        return;
+    }
+    var tail: [bytes] = [];
+    for i, arg in argv {
+        if i > 0 || !plumbing {
+            push(tail, arg);
+        }
+    }
+    var a: Options = try options(tail);
     let db = try objects.open(root: a.root, create: a.op == "import" || a.op == "git-import");
+    let active = try objects.lookup(borrow .db, key: "HEAD");
+    if !plumbing {
+        a.branch = active;
+    }
+    if len(active) > 0 && (a.op == "import" || a.op == "git-import" || a.op == "merge" || a.op == "branch") {
+        return err(store.error("use working tree commands in an active repository"));
+    }
     try run(borrow .db, .a);
     if a.op != "status" {
         try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
@@ -214,30 +237,38 @@ fn command(argv: [bytes]) -> Result<void, Failure> {
 
 fn report(message: bytes) -> uint8 {
     try io.eprintln(b"astik: " + message) match {
-        (_: io.WriteError) => return 1,
+        (_: io.WriteError) => {
+            return 1;
+        },
     };
     return 1;
 }
 
 pub fn dispatch(argv: [bytes]) -> uint8 {
-    var tail: [bytes] = [];
-    for i, arg in argv {
-        if i > 0 {
-            push(tail, arg);
-        }
-    }
-    if len(tail) == 1 && (tail[0] == "--help" || tail[0] == "-h") {
+    if len(argv) == 0 || len(argv) == 1 && (argv[0] == "--help" || argv[0] == "-h") || len(argv) == 2 && argv[0] == "project" && argv[1] == "--help" {
         try io.println(usage().message) match {
-            (_: io.WriteError) => return 1,
+            (_: io.WriteError) => {
+                return 1;
+            },
         };
         return 0;
     }
-    try command(tail) match {
-        (e: fs.FileError) => return report(bytes(e.message)),
-        (e: io.WriteError) => return report(bytes(e.message)),
-        (e: vault.Error) => return report(e.message),
-        (e: sqlite.Error) => return report(e.message),
-        (e: zlib.Error) => return report(e.message),
+    try command(argv) match {
+        (e: fs.FileError) => {
+            return report(bytes(e.message));
+        },
+        (e: io.WriteError) => {
+            return report(bytes(e.message));
+        },
+        (e: vault.Error) => {
+            return report(e.message);
+        },
+        (e: sqlite.Error) => {
+            return report(e.message);
+        },
+        (e: zlib.Error) => {
+            return report(e.message);
+        },
     };
     return 0;
 }

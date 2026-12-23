@@ -1,0 +1,123 @@
+module rename;
+import std.map;
+import std.path;
+import std.byteops;
+import pack;
+import tree;
+import checkout;
+import parser;
+import store;
+import vault;
+import wire;
+
+fn rewrite(
+    file: checkout.File,
+    tests: bool,
+    local: bool,
+    declaration: bool,
+    key: bytes,
+    scope: bytes,
+    from: bytes,
+    to: bytes
+) -> Result<checkout.File, vault.Error> {
+    let parsed = try parser.parse(source: file.data, .tests, has_module: false, formatting: true) match {
+        (e: parser.ParseError) => {
+            return err(store.error(e.message));
+        },
+    };
+    var s: pack.State = new pack.State { calls: true, .scope, sites: map.empty<bytes>() };
+    let syntax: bytes = tree.node_file(borrow .s, item: parsed.file);
+    assert(len(syntax) == 0);
+    var out: checkout.File = file;
+    var parts: [bytes] = [];
+    var previous: bytes = "";
+    var start: uint64 = 0;
+    var pending: bool = false;
+    var found: bool = false;
+    for span in parsed.spelling {
+        let at: uint64 = span.start.offset;
+        assert(at <= span.end && span.end <= len(file.data));
+        let word: bytes = file.data[at..span.end];
+        if len(word) >= 2 && word[..2] == "//" {
+            continue;
+        }
+        let call: bytes = store.lookup(table: s.sites, key: bytes(text(at)));
+        if call == key && (local || word == "." || word == "try" || word == "await" || word == "(") {
+            pending = true;
+        }
+        if word == from && (pending || declaration && previous == "fn") {
+            if previous == "fn" {
+                found = true;
+            }
+            assert(start <= at);
+            push(parts, file.data[start..at]);
+            push(parts, to);
+            start = span.end;
+            pending = false;
+        }
+        previous = word;
+    }
+    if declaration && !found {
+        return err(store.error("function not found"));
+    }
+    assert(start <= len(file.data));
+    push(parts, file.data[start..]);
+    out.data = byteops.join(.parts, separator: "");
+    return out;
+}
+
+pub fn apply(files: [checkout.File], entries: wire.Table, key: bytes, to: bytes, meta: borrow wire.Table) -> Result<[checkout.File], vault.Error> {
+    let pieces: [bytes] = store.split(data: key, sep: '.');
+    if len(pieces) != 2 || !store.valid(to) || !store.valid(pieces[1]) || pieces[1] == to {
+        return err(store.error("expected MODULE.FUNCTION NEW_NAME"));
+    }
+    let scope: bytes = pieces[0];
+    var modules: wire.Table = wire.empty();
+    var target: bytes = "";
+    for id in wire.keys(entries) {
+        let e = try wire.decode(wire.get(t: entries, k: id));
+        let name: bytes = wire.get(t: e, k: "key");
+        let kind: bytes = wire.get(t: e, k: "kind");
+        if kind != "module" && kind != "tests" {
+            continue;
+        }
+        wire.set(t: borrow modules, k: name, v: kind);
+        if kind == "module" && path.filename(name) == scope + ".sloppy" {
+            if len(target) > 0 {
+                return err(store.error("ambiguous module"));
+            }
+            target = name;
+        }
+    }
+    if len(target) == 0 {
+        return err(store.error("module not found"));
+    }
+    wire.set(t: borrow meta, k: "rename_path", v: target);
+    wire.set(t: borrow meta, k: "from", v: pieces[1]);
+    wire.set(t: borrow meta, k: "to", v: to);
+    var out: [checkout.File] = [];
+    for f in files {
+        let kind: bytes = wire.get(t: modules, k: f.name);
+        if len(kind) == 0 {
+            push(out, f);
+            continue;
+        }
+        let local: bool = f.name == target || f.name == path.join(base: path.parent(target), name: scope + ".test.sloppy");
+        var owner: bytes = "";
+        if local {
+            owner = scope;
+        }
+        let changed = try rewrite(
+            file: f,
+            tests: kind == "tests",
+            .local,
+            declaration: f.name == target,
+            .key,
+            scope: owner,
+            from: pieces[1],
+            .to
+        );
+        push(out, changed);
+    }
+    return out;
+}

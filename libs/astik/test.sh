@@ -13,138 +13,136 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 
 fail() {
-    if "$a" "$@" > output 2>&1; then
+    if "$a" "$@" > "$tmp/output" 2>&1; then
         echo "unexpected success: $*" >&2
         exit 1
     fi
 }
 
-# Look up the declaration in the snapshot, independent of object ordering.
-entry() {
-    commit=$(cat ".astik/refs/$1")
-    snapshot=$(sed -n '4p' ".astik/objects/$commit")
-    awk -v scope="$2" -v name="$3" '$2 == scope && $3 == name {print}' ".astik/objects/$snapshot"
-}
-
+export GIT_AUTHOR_NAME=Astik GIT_AUTHOR_EMAIL=test@example.invalid
+export GIT_COMMITTER_NAME=Astik GIT_COMMITTER_EMAIL=test@example.invalid
+git init -q -b trunk repo
+cd repo
+mkdir fixtures ignored
+printf 'ignored/\n' >.gitignore
+printf 'fixtures/** text\n' >.astikattributes
+printf 'bad syntax\r\n' > fixtures/bad.sloppy
+printf 'not valid' >ignored/skip.sloppy
+printf 'module math;fn f()->byte{return ((0001));}' >part.sloppy
+printf 'module math;fn z()->byte{return f();}' >extra.sloppy
+printf 'test smoke {assert(f()==1);}' >part.test.sloppy
+printf 'import math;fn main()->byte{return math.f();}' >main.sloppy
+git add .
+git commit -qm original
+git branch old
+git update-ref refs/remotes/origin/archive HEAD
+printf 'binary\000\377' >bin
+git add bin
+git commit -qm binary
+old=$(git rev-parse HEAD)
+printf 'module math;fn f()->byte{return 2;}' >part.sloppy
+printf 'untracked' >note
+cd ..
+"$a" convert repo
+cd repo
+test "$old" = "$(git rev-parse HEAD)"
+"$a" branch | grep -Fx '* trunk'
+"$a" branch | grep -Fx '  origin/archive'
+git diff --cached --quiet
+test ! -e part.sloppy && test ! -e extra.sloppy
+grep 'return 2;' math.sloppy
+grep 'test smoke' math.test.sloppy
+printf 'bad syntax\r\n' | cmp - fixtures/bad.sloppy
+test "$(cat ignored/skip.sloppy)" = "not valid"
+"$a" status | grep -x math.sloppy
+"$a" status | grep -x note
+"$a" diff | grep -F '~ f'
+fail switch old
+"$a" commit -m first
+"$a" status | grep -x clean
+"$a" switch old
+test ! -f bin && test ! -f note
+grep 'return 1;' math.sloppy
+"$a" switch trunk
+printf 'binary\000\377' | cmp - bin
+test "$(cat note)" = untracked
+before=$("$a" log)
+printf 'module math;fn z()->byte{return f();}fn f()->byte{return (002);}' >math.sloppy
+cp math.sloppy "$tmp/dirty"
+"$a" status | grep -x clean
+cmp math.sloppy "$tmp/dirty"
+"$a" commit cosmetic | grep -x clean
+test "$before" = "$("$a" log)"
+grep 'return 2;' math.sloppy
+echo 'fn broken(' >main.sloppy
+printf 'module math;fn f()->byte{return 9;}' >math.sloppy
+fail commit broken
+test "$before" = "$("$a" log)"
+test "$(cat math.sloppy)" = 'module math;fn f()->byte{return 9;}'
+"$a" restore main.sloppy
+test "$(cat math.sloppy)" = 'module math;fn f()->byte{return 9;}'
+"$a" restore
+"$a" branch edit
+"$a" rename math.f renamed
+grep 'return renamed();' math.sloppy
+grep 'math.renamed()' main.sloppy
+grep 'renamed()' math.test.sloppy
+"$a" diff edit trunk | grep -F '> f -> renamed'
+"$a" switch edit
+sed 's/return 2;/return 3;/' math.sloppy >new
+mv new math.sloppy
+"$a" commit edit
+"$a" switch trunk
+"$a" merge edit
+grep 'fn renamed(' math.sloppy
+grep 'return 3;' math.sloppy
+printf 'fn impossible()->byte{return true;}' >invalid.sloppy
+"$a" commit syntax
+"$a" status | grep -x clean
+echo 'local*' >.astikignore
+echo 'broken' >local.sloppy
+echo 'ignored/' >>.astikignore
+"$a" commit ignore
+"$a" status | grep -x clean
+"$a" pack
+"$a" verify
+fail convert .
+cd ..
+mkdir plain
+cd plain
 "$a" init
 fail init
-fail branch ../escape
-mkdir work/main/main work/main/math work/main/independent
-echo 'pub fn flag() -> bool { return true; }' > work/main/independent/flag.sloppy
-echo 'import math;' > work/main/main/imports.sloppy
-cat > work/main/main/main.sloppy <<'SRC'
-// math.one() in a comment
-fn main() -> uint8 {
-    return math.one();
-}
-SRC
-echo 'pub fn one() -> uint8 { return 1; }' > work/main/math/one.sloppy
-echo 'pub struct Point { x: uint8, }' > work/main/math/Point.sloppy
-echo 'const LIMIT: uint8 = 9;' > work/main/math/LIMIT.sloppy
-echo 'test positive { assert(one() > 0); }' > work/main/math/positive.test.sloppy
-"$a" signatures
-grep -F '// pub fn one() -> uint8' work/main/math/signatures.sloppy
-if grep -F 'return 1' work/main/math/signatures.sloppy; then exit 1; fi
-"$a" status | grep 'add math.one'
-base=$("$a" commit first)
-original=$(entry main math one)
-caller=$(entry main main main)
-test -n "$caller" && test -n "$original"
-"$a" status | grep clean
-fail commit empty
-# The lock spans the whole check, including child processes. Failure releases it.
-cat >probe <<'SH'
-#!/bin/sh
-if "$ASTIK_PROBE" status >nested 2>&1; then exit 1; fi
-grep -F 'repository busy or missing' nested || exit 1
-exit 2
-SH
-chmod +x probe
-export ASTIK_PROBE="$a"
-fail check ./probe
-grep -F 'repository busy or missing' nested
-"$a" status | grep clean
-"$a" check "$sloppy" > checks
-grep 'checked main' checks
-"$a" check "$sloppy" > checks
-grep 'cached main' checks
-grep 'cached math' checks
-echo 'pub fn one() -> uint8 { return true; }' > work/main/math/one.sloppy
-fail check "$sloppy"
-grep 'check failed' output
-echo 'pub fn one() -> uint8 { return 1; }' > work/main/math/one.sloppy
-"$a" branch side
-"$a" rename math.one number
-test "$(entry main main main)" = "$caller"
-test "$(entry main math number | cut -d' ' -f1)" = "$(echo "$original" | cut -d' ' -f1)"
-grep -F 'return math.number();' work/main/main/main.sloppy
-grep -F '// math.one() in a comment' work/main/main/main.sloppy
-grep -F 'assert(number()' work/main/math/positive.test.sloppy
-"$a" show "$base" math.one | cmp - work/side/math/one.sloppy
-"$a" diff side main | grep 'rename math.one -> math.number'
-"$a" switch side
-echo 'pub fn one() -> uint8 { return 2; }' > work/side/math/one.sloppy
-"$a" diff | grep 'body math.one'
-"$a" check "$sloppy" > checks
-grep 'checked main' checks
-grep 'checked math' checks
-grep 'cached independent' checks
-"$a" commit changed
-"$a" switch main
-"$a" merge side
-grep -F 'fn number() -> uint8 { return 2; }' work/main/math/number.sloppy
-"$a" merge side | grep 'already merged'
-"$a" log | grep 'merge side'
-"$a" export units
-"$sloppy" check units/main.sloppy
-"$sloppy" test units/math.sloppy
-fail export units
-
-# Spelling is versioned independently of the Merkle tree.
-before=$(entry main math number | cut -d' ' -f7)
-echo 'pub fn number()->uint8{return 2;}' >work/main/math/number.sloppy
-"$a" commit compact
-test "$before" = "$(entry main math number | cut -d' ' -f7)"
-"$a" branch conflict
-echo 'pub fn number()->uint8{return 3;}' >work/main/math/number.sloppy
-tip=$("$a" commit three)
-"$a" switch conflict
-echo 'pub fn number()->uint8{return 4;}' >work/conflict/math/number.sloppy
-"$a" commit four
-"$a" switch main
-fail merge conflict
-grep 'merge conflict: math.number body' output
-test "$(cat .astik/refs/main)" = "$tip"
-grep 'return 3' work/main/math/number.sloppy
-
-mv work/main/math/number.sloppy backup
-fail commit dropped
-grep 'deleted function' output
-echo 'fn number(' > work/main/math/number.sloppy
-fail commit broken
-fail merge side
-"$a" switch side
-"$a" switch main
-grep 'fn number(' work/main/math/number.sloppy
-echo 'fn wrong() -> void {}' > work/main/math/number.sloppy
-fail commit mismatch
-echo 'fn number() -> void {} fn other() -> void {}' > work/main/math/number.sloppy
-fail commit multiple
-mv backup work/main/math/number.sloppy
-test "$(cat .astik/refs/main)" = "$tip"
-"$a" branch recovered "$base"
-cmp work/recovered/main/main.sloppy work/side/main/main.sloppy
-# Simulate termination after backing up the workspace and before promotion.
-token=$base
-mv work/recovered ".astik/stage_$token"
-mv work/main ".astik/previous_$token"
-printf 'main %s %s' "$base" "$token" > .astik/pending
-"$a" status | grep clean
-test "$(cat .astik/refs/main)" = "$base"
-test ! -s .astik/pending
-test -f ".astik/previous_$token/math/number.sloppy"
-echo corrupt > ".astik/objects/$base"
-fail log
-grep 'corrupt commit' output
-echo 'astik tests passed'
+echo 'module x;fn x()->void{}' >part.sloppy
+"$a" commit original
+test -f x.sloppy && test ! -e part.sloppy
+echo 'module x;fn another()->void{}' >other.sloppy
+echo 'module x;fn x()->void{}' >x.sloppy
+"$a" commit split
+test ! -e other.sloppy
+grep 'fn another' x.sloppy
+# Interrupted replacement rolls back before a new write.
+mkdir -p .astik/pending/old .astik/pending/new
+printf interrupted >.astik/pending/id
+printf '8:x.sloppy7:replace' >.astik/pending/plan
+mv x.sloppy .astik/pending/old/x.sloppy
+printf 'incomplete' >x.sloppy
+fail status
+test "$(cat x.sloppy)" = incomplete
+"$a" commit recovered | grep -x clean
+test ! -e .astik/pending
+grep 'fn another' x.sloppy
+# File boundaries are cosmetic even after normalization.
+before=$("$a" log)
+echo 'module x;fn x()->void{}' >x.sloppy
+echo 'module x;fn another()->void{}' >other.sloppy
+"$a" commit cosmetic | grep -x clean
+test "$before" = "$("$a" log)"
+test ! -f other.sloppy
+echo 'module blocked;fn a()->void{}' >tmp.sloppy
+echo 'blocked.sloppy' >.astikignore
+echo 'untouched' >blocked.sloppy
+fail commit collision
+test "$(cat blocked.sloppy)" = untouched
+test -f tmp.sloppy
+echo 'astik working tree tests passed'
 sh "$project_tests"

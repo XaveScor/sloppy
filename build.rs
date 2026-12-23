@@ -11,6 +11,7 @@ const IMPORTS: &[&str] = &[
     "lexer.sloppy",
     "ast.sloppy",
     "parser.sloppy",
+    "printer.sloppy",
     "fmt.sloppy",
     "diagnostic.sloppy",
     "inspect.sloppy",
@@ -29,7 +30,7 @@ const IMPORTS: &[&str] = &[
 
 const GENERATED: &[&str] = &["dfa.sloppy", "peg.sloppy", "generated.sloppy"];
 
-fn generate(root: &Path, compiler: &Path, out: &Path) {
+fn generate(root: &Path, compiler: &Path, out: &Path) -> Vec<Vec<u8>> {
     let generator = out.join("ebnf");
     let status = Command::new(compiler)
         .env("SLOPPY_STD", root.join("std"))
@@ -45,6 +46,11 @@ fn generate(root: &Path, compiler: &Path, out: &Path) {
         .status()
         .unwrap();
     assert!(status.success(), "invalid EBNF");
+    // Compare the generator output before applying version-specific formatting.
+    let raw = GENERATED
+        .iter()
+        .map(|name| fs::read(out.join(name)).unwrap())
+        .collect();
     for module in GENERATED {
         let path = out.join(module);
         assert!(
@@ -57,6 +63,7 @@ fn generate(root: &Path, compiler: &Path, out: &Path) {
             "cannot format {module}"
         );
     }
+    raw
 }
 
 fn frontend(root: &Path, compiler: &Path, out: &Path) {
@@ -107,7 +114,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let seed = out.join("seed");
     fs::create_dir_all(&seed).unwrap();
-    generate(&root, &previous, &seed);
+    let original = generate(&root, &previous, &seed);
     frontend(&root, &previous, &seed);
 
     let compiler = seed.join("sloppy");
@@ -120,10 +127,10 @@ fn main() {
     assert!(status.success(), "failed to build intermediate compiler");
 
     // Regenerate with the current backend even when stage 0 used a different ABI.
-    generate(&root, &compiler, &out);
-    for module in GENERATED {
+    let rebuilt = generate(&root, &compiler, &out);
+    for (i, module) in GENERATED.iter().enumerate() {
         assert!(
-            fs::read(seed.join(module)).unwrap() == fs::read(out.join(module)).unwrap(),
+            original[i] == rebuilt[i],
             "bootstrap produced different versions of {module}"
         );
     }

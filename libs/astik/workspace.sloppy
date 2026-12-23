@@ -1,257 +1,327 @@
 module workspace;
-import model;
-import store;
+import std.sqlite;
+import std.io;
 import std.fs;
-import vault;
-import std.map;
-import std.optional;
-import std.byteops;
+import std.set;
+import std.path;
+import git;
+import wire;
+import store;
+import objects;
+import snapshots;
+import checkout;
+import reconcile;
+import transaction;
+import rename;
 
-pub fn folder(path: bytes) -> Result<[bytes], store.Failure> {
-    let info = try fs.info(path);
-    if !info.dir {
-        return err(store.error("expected directory: " + path));
+pub type Failure = objects.Failure | io.WriteError;
+
+fn convert(db: borrow sqlite.Database, root: bytes) -> Result<bytes, objects.Failure> {
+    let current = try git.command(repo: root, argv: ["branch", "--show-current"]);
+    if len(current) == 0 {
+        return err(store.error("convert requires a checked-out Git branch"));
     }
-    return try fs.list_dir(path);
-}
-
-fn ends(name: bytes, suffix: bytes) -> bool {
-    if len(name) < len(suffix) {
-        return false;
-    }
-    let start: uint64 = len(name) - len(suffix);
-    assert(start <= len(name));
-    return name[start..] == suffix;
-}
-
-// A committed AST is reusable when both its spelling and the set of
-// visible declaration identities are unchanged.
-struct Cache {
-    files: map.Map<model.Entry>,
-    names: map.Map<bytes>,
-}
-
-fn declaration(scope: bytes, file: bytes, source: bytes, cache: Cache) -> Result<model.Entry, vault.Error> {
-    var id: bytes = "";
-    if let old: optional.Some<model.Entry> = map.get<model.Entry>(m: cache.files, key: scope + "/" + file) {
-        let previous = try model.render(data: old.value.head + old.value.body, table: cache.names);
-        if previous == source {
-            return old.value;
+    let refs = try git.command(
+        repo: root,
+        argv: [
+            "for-each-ref",
+            "--format=%(refname:strip=2) %(objectname) %(symref)",
+            "refs/heads",
+            "refs/remotes"
+        ]
+    );
+    for line in store.split(data: refs, sep: '\n') {
+        let fields: [bytes] = store.split(data: line, sep: ' ');
+        if len(fields) != 3 {
+            return err(store.error("invalid or empty Git history"));
         }
-        id = old.value.id;
-    }
-    var e: model.Entry = try model.describe(.scope, .file, .source);
-    if len(id) == 0 {
-        id = try vault.unique();
-    }
-    e.id = id;
-    return e;
-}
-
-pub fn scan(path: bytes, base: [model.Entry], save: bool) -> Result<[model.Entry], store.Failure> {
-    let names = try model.names(base);
-    var cache: Cache = new Cache { files: map.empty<model.Entry>(), .names };
-    for old in base {
-        if !map.put<model.Entry>(
-            m: borrow cache.files,
-            key: old.scope + "/" + model.filename(old),
-            value: old
-        ) {
-            return err(store.error("duplicate path"));
-        }
-    }
-    var entries: [model.Entry] = [];
-    let scopes = try folder(path);
-    for scope in scopes {
-        if scope == ".DS_Store" {
+        if len(fields[2]) > 0 {
             continue;
         }
-        if !store.valid(scope) {
-            return err(store.error("invalid module: " + scope));
+        if len(try objects.lookup(borrow .db, key: b"r" + fields[0])) > 0 {
+            return err(store.error(b"ambiguous Git ref " + fields[0]));
         }
-        let dir: bytes = path + "/" + scope;
-        let files = try folder(dir);
-        var imports: bytes = "";
-        for file in files {
-            if file == "signatures.sloppy" || file == ".DS_Store" {
+        let rev = try git.read(borrow .db, repo: root, ref: fields[1], archive: true, previous: "");
+        try objects.update(borrow .db, key: b"r" + fields[0], value: rev);
+    }
+    return current;
+}
+
+fn track(names: borrow set.Set, name: bytes) -> void {
+    var p: bytes = name;
+    while len(p) > 0 && set.insert(s: borrow names, key: p) {
+        p = path.parent(p);
+    }
+}
+
+fn revision(db: borrow sqlite.Database, name: bytes) -> Result<bytes, objects.Failure> {
+    let rev = try objects.lookup(borrow .db, key: b"r" + name);
+    if len(rev) > 0 {
+        return rev;
+    }
+    if store.hash(name) {
+        try objects.check(borrow .db, kind: "commit", id: name);
+        return name;
+    }
+    return err(store.error("unknown revision"));
+}
+
+fn changes(db: borrow sqlite.Database, a: bytes, b: bytes, detail: bool) -> Result<void, Failure> {
+    let left = try snapshots.snapshot(borrow .db, rev: a);
+    let right = try snapshots.snapshot(borrow .db, rev: b);
+    if wire.encode(left) == wire.encode(right) {
+        try io.println("clean");
+        return;
+    }
+    for id in reconcile.union_keys(a: left, b: right) {
+        let old: bytes = wire.get(t: left, k: id);
+        let fresh: bytes = wire.get(t: right, k: id);
+        if old == fresh {
+            continue;
+        }
+        let before = try wire.decode(old);
+        let after = try wire.decode(fresh);
+        var name: bytes = wire.get(t: after, k: "key");
+        if len(fresh) == 0 {
+            name = wire.get(t: before, k: "key");
+        }
+        try io.println(name);
+        if !detail {
+            continue;
+        }
+        var l: wire.Table = wire.empty();
+        var r: wire.Table = wire.empty();
+        if len(wire.get(t: before, k: "tree")) > 0 {
+            l = try snapshots.load(borrow .db, kind: "unit", id: wire.get(t: before, k: "content"));
+        }
+        if len(wire.get(t: after, k: "tree")) > 0 {
+            r = try snapshots.load(borrow .db, kind: "unit", id: wire.get(t: after, k: "content"));
+        }
+        for key in reconcile.union_keys(a: l, b: r) {
+            let x: bytes = wire.get(t: l, k: key);
+            let y: bytes = wire.get(t: r, k: key);
+            if x == y {
                 continue;
             }
-            if !ends(name: file, suffix: ".sloppy") {
-                return err(store.error("unexpected file: " + file));
-            }
-            let source = try store.read(dir + "/" + file);
-            if file == "imports.sloppy" {
-                imports = source;
+            if key == "4" {
+                try io.println("  ~ comments");
                 continue;
             }
-            let e = try declaration(.scope, .file, .source, .cache);
-            push(entries, e);
-        }
-        let item = try declaration(.scope, file: "imports.sloppy", source: imports, .cache);
-        push(entries, item);
-    }
-    let symbols = try model.index_symbols(.entries, calls: false);
-    var calls: map.Map<bytes> = try model.index_symbols(.entries, calls: true);
-    var stable: bool = len(base) == len(entries);
-    for old in base {
-        if store.lookup(table: symbols, key: model.key(old)) != old.id {
-            stable = false;
-        }
-        if old.kind == "fn" && !map.contains<bytes>(m: calls, key: model.key(old)) {
-            // Tombstones keep a deleted target from turning into an external.
-            assert(map.put<bytes>(m: borrow calls, key: model.key(old), value: "-"));
-            stable = false;
-        }
-    }
-    for current in entries {
-        if current.kind == "fn" {
-            if let prior: optional.Some<model.Entry> = map.get<model.Entry>(m: cache.files, key: current.scope + "/" + model.filename(current)) {
-                if prior.value.kind != "fn" {
-                    stable = false;
+            let first = try wire.decode(x);
+            let second = try wire.decode(y);
+            let from: bytes = wire.get(t: first, k: "key");
+            let to: bytes = wire.get(t: second, k: "key");
+            if len(from) == 0 && len(to) > 0 {
+                try io.println(b"  + " + to[1..]);
+            } else if len(to) == 0 && len(from) > 0 {
+                try io.println(b"  - " + from[1..]);
+            } else if len(from) > 0 && len(to) > 0 {
+                if from != to {
+                    try io.println(b"  > " + from[1..] + " -> " + to[1..]);
+                } else {
+                    try io.println(b"  ~ " + to[1..]);
                 }
             }
         }
     }
-    var computed: [model.Entry] = [];
-    for entry in entries {
-        if stable && len(entry.root) > 0 {
-            push(computed, entry);
-            continue;
-        }
-        var e: model.Entry = entry;
-        if len(e.root) > 0 {
-            e.head = try model.render(data: entry.head + entry.body, table: names);
-            e.body = "";
-        }
-        let p = try model.parse(source: e.head, tests: e.kind == "test", path: model.key(e));
-        let encoded = try model.encode(.e, .p, .symbols, .calls, .save);
-        push(computed, encoded);
-    }
-    return computed;
 }
 
-// Reparse merged projections before publishing. Recompute links in the
-// combined scope and reject changes that would silently rebind a caller.
-pub fn compile(entries: [model.Entry]) -> Result<[model.Entry], store.Failure> {
-    let symbols = try model.index_symbols(.entries, calls: false);
-    let calls = try model.index_symbols(.entries, calls: true);
-    let table = try model.names(entries);
-    var computed: [model.Entry] = [];
-    for original in entries {
-        if !map.contains<bytes>(m: symbols, key: original.scope + ".imports") {
-            return err(store.error("missing module " + original.scope));
+fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<void, Failure> {
+    assert(len(argv) > 0);
+    let op: bytes = argv[0];
+    let count: uint64 = len(argv);
+    let creating: bool = op == "init" || op == "convert";
+    var branch: bytes = try objects.lookup(borrow .db, key: "HEAD");
+    if creating {
+        if len(branch) > 0 || len(try sqlite.query(borrow .db, sql: "SELECT k FROM kv LIMIT 1", params: [])) > 0 {
+            return err(store.error("existing Astik database"));
         }
-        let source = try model.render(data: original.head + original.body, .table);
-        var e: model.Entry = try model.describe(scope: original.scope, file: model.filename(original), .source);
-        e.id = original.id;
-        let p = try model.parse(source: e.head, tests: e.kind == "test", path: model.key(e));
-        e = try model.encode(.e, .p, .symbols, .calls, save: true);
-        if e.head != original.head || e.body != original.body {
-            return err(store.error("reference conflict: " + model.key(e)));
+        if op == "convert" {
+            branch = try convert(borrow .db, .root);
+        } else {
+            branch = "main";
+            var initial: wire.Table = wire.empty();
+            wire.set(t: borrow initial, k: "message", v: "init");
+            let empty = try snapshots.ingest(borrow .db, files: [], meta: initial, archive: false);
+            try objects.update(borrow .db, key: "rmain", value: empty);
         }
-        push(computed, e);
+        try objects.update(borrow .db, key: "HEAD", value: branch);
     }
-    return computed;
-}
-
-pub fn signatures(path: bytes, entries: [model.Entry]) -> Result<void, store.Failure> {
-    let table = try model.names(entries);
-    for m in entries {
-        if m.kind != "module" {
-            continue;
-        }
-        var rows: [bytes] = [b"// module " + m.scope];
-        for e in entries {
-            if e.scope == m.scope && e.kind != "module" {
-                let header = try model.render(data: e.head, .table);
-                for line in store.split(data: header, sep: '\n') {
-                    if len(line) > 0 {
-                        push(rows, b"// " + line);
-                    }
-                }
-            }
-        }
-        let dst: bytes = path + "/" + m.scope + "/signatures.sloppy";
-        if try store.exists(dst) {
-            let old = try store.read(dst);
-            for line in store.split(data: old, sep: '\n') {
-                if len(line) > 0 && (len(line) < 2 || line[..2] != "//") {
-                    return err(store.error("refusing to replace source in " + dst));
-                }
-            }
-        }
-        try vault.write(path: dst, data: byteops.join(parts: rows, separator: "\n") + "\n");
+    if len(branch) == 0 {
+        return err(store.error("no active branch"));
     }
-}
-
-pub fn project(path: bytes, entries: [model.Entry]) -> Result<void, store.Failure> {
-    let table = try model.names(entries);
-    try vault.mkdir(path);
-    for m in entries {
-        if m.kind == "module" {
-            try vault.mkdir(path + "/" + m.scope);
-        }
+    let ref: bytes = b"r" + branch;
+    let tip = try objects.lookup(borrow .db, key: ref);
+    if len(tip) == 0 {
+        return err(store.error("missing branch tip"));
     }
-    for e in entries {
-        let source = try model.render(data: e.head + e.body, .table);
-        let dest: bytes = path + "/" + e.scope + "/" + model.filename(e);
-        if try store.exists(dest) {
-            return err(store.error("projection collision: " + dest));
-        }
-        try vault.write(path: dest, data: source);
+    if op == "diff" && count == 3 {
+        assert(len(argv) == 3);
+        let a = try revision(borrow .db, name: argv[1]);
+        let b = try revision(borrow .db, name: argv[2]);
+        try changes(borrow .db, .a, .b, detail: true);
+        return;
     }
-    try signatures(.path, .entries);
-}
-
-pub struct Unit {
-    name: bytes,
-    source: bytes,
-    tests: bytes,
-    imports: [bytes],
-}
-
-pub fn units(entries: [model.Entry]) -> Result<[Unit], vault.Error> {
-    let table = try model.names(entries);
-    var computed: [Unit] = [];
-    for m in entries {
-        if m.kind != "module" {
-            continue;
-        }
-        var source: bytes = "";
-        if m.scope != "main" {
-            source = b"module " + m.scope + ";\n";
-        }
-        source += m.head + "\n";
-        var tests: bytes = "";
-        for e in entries {
-            if e.scope != m.scope || e.kind == "module" {
-                continue;
-            }
-            let data = try model.render(data: e.head + e.body, .table);
-            if e.kind == "test" {
-                tests += data + "\n";
+    if op == "branch" && count == 1 {
+        let names = try sqlite.query(
+            borrow .db,
+            sql: "SELECT substr(k,2) FROM kv WHERE k>=x'72' AND k<x'73' ORDER BY k",
+            params: []
+        );
+        for name in names {
+            if name == branch {
+                try io.println(b"* " + name);
             } else {
-                source += data + "\n";
+                try io.println(b"  " + name);
             }
         }
-        let p = try model.parse(source: m.head, tests: false, path: model.key(m));
-        var imports: [bytes] = [];
-        for h in p.file.imports {
-            push(imports, h.name);
-        }
-        push(computed, new Unit { name: m.scope, .source, .tests, .imports });
+        return;
     }
-    return computed;
+    let entries = try snapshots.snapshot(borrow .db, rev: tip);
+    var tracked: set.Set = set.empty();
+    for id in wire.keys(entries) {
+        let entry = try wire.decode(wire.get(t: entries, k: id));
+        track(names: borrow tracked, name: wire.get(t: entry, k: "key"));
+    }
+    if op == "convert" {
+        let paths = try git.command(repo: root, argv: ["ls-files", "-z"]);
+        for name in store.split(data: paths, sep: 0) {
+            track(names: borrow tracked, .name);
+        }
+    }
+    let disk = try checkout.working(.root, .tracked);
+    var meta: wire.Table = wire.empty();
+    wire.set(t: borrow meta, k: "parents", v: tip);
+    if op == "commit" {
+        var message: bytes = "";
+        if len(argv) == 2 {
+            message = argv[1];
+        }
+        if len(argv) == 3 && argv[1] == "-m" {
+            message = argv[2];
+        }
+        if len(message) == 0 {
+            return err(store.error("expected commit MESSAGE"));
+        }
+        wire.set(t: borrow meta, k: "message", v: message);
+    }
+    if op == "restore" && (count == 1 || count == 2) {
+        let base = try snapshots.materialize(borrow .db, rev: tip);
+        var selected: set.Set = set.empty();
+        var files: [checkout.File] = [];
+        for item in base {
+            if len(argv) == 2 && argv[1] != item.name {
+                continue;
+            }
+            assert(set.insert(s: borrow selected, key: item.name));
+            push(files, item);
+        }
+        if count == 2 && len(files) == 0 {
+            return err(store.error("unknown tracked path"));
+        }
+        var managed: [checkout.File] = [];
+        for item in disk {
+            if set.contains(s: selected, key: item.name) {
+                push(managed, item);
+            }
+        }
+        try transaction.install(borrow .db, .root, old: managed, .files);
+        return;
+    }
+    try sqlite.execute(borrow .db, sql: "SAVEPOINT working", params: []);
+    let working = try snapshots.ingest(borrow .db, files: disk, .meta, archive: false);
+    let before = try snapshots.load(borrow .db, kind: "commit", id: tip);
+    let after = try snapshots.load(borrow .db, kind: "commit", id: working);
+    let dirty: bool = wire.get(t: before, k: "snapshot") != wire.get(t: after, k: "snapshot");
+    if (op == "status" || op == "diff") && count == 1 {
+        try changes(borrow .db, a: tip, b: working, detail: op == "diff");
+        return;
+    }
+    var rev: bytes = working;
+    var result: bytes = branch;
+    if !dirty || op == "switch" || op == "merge" || op == "rename" {
+        try sqlite.execute(borrow .db, sql: "ROLLBACK TO working", params: []);
+        rev = tip;
+    }
+    if op == "commit" {
+        if dirty {
+            try objects.update(borrow .db, key: ref, value: rev);
+            result = rev;
+        } else {
+            result = "clean";
+        }
+    } else if op == "branch" && (len(argv) == 2 || len(argv) == 3) {
+        assert(len(argv) >= 2);
+        let name: bytes = argv[1];
+        if len(name) == 0 || contains_byte(data: name, needle: '\n') || len(try objects.lookup(borrow .db, key: b"r" + name)) > 0 {
+            return err(store.error("invalid or existing branch"));
+        }
+        var start: bytes = tip;
+        if len(argv) == 3 {
+            start = try revision(borrow .db, name: argv[2]);
+        }
+        try objects.update(borrow .db, key: b"r" + name, value: start);
+        result = name;
+    } else if !creating {
+        if dirty {
+            return err(store.error("uncommitted changes"));
+        }
+        if op == "switch" && len(argv) == 2 {
+            rev = try objects.lookup(borrow .db, key: b"r" + argv[1]);
+            if len(rev) == 0 {
+                return err(store.error("unknown branch"));
+            }
+            try objects.update(borrow .db, key: "HEAD", value: argv[1]);
+            result = argv[1];
+        } else if op == "merge" && len(argv) == 2 {
+            let other = try revision(borrow .db, name: argv[1]);
+            rev = try snapshots.merge(borrow .db, left: tip, right: other);
+            try objects.update(borrow .db, key: ref, value: rev);
+            result = rev;
+        } else if op == "rename" && len(argv) == 3 {
+            let base = try snapshots.materialize(borrow .db, rev: tip);
+            let files = try rename.apply(files: base, .entries, key: argv[1], to: argv[2], borrow .meta);
+            wire.set(t: borrow meta, k: "message", v: b"rename " + argv[1] + " -> " + argv[2]);
+            rev = try snapshots.ingest(borrow .db, .files, .meta, archive: false);
+            try objects.update(borrow .db, key: ref, value: rev);
+            result = rev;
+        } else {
+            return err(store.error("invalid command or arguments"));
+        }
+    }
+    let files = try snapshots.materialize(borrow .db, .rev);
+    try transaction.install(borrow .db, .root, old: disk, .files);
+    try io.println(result);
 }
 
-// Materialize conventional compiler units in a new, caller-selected directory.
-pub fn export_units(path: bytes, files: [Unit]) -> Result<void, vault.Error> {
-    try vault.mkdir(path);
-    for f in files {
-        let base: bytes = path + "/" + f.name;
-        try vault.write(path: base + ".sloppy", data: f.source);
-        if len(f.tests) > 0 {
-            try vault.write(path: base + ".test.sloppy", data: f.tests);
+pub fn run(argv: [bytes]) -> Result<void, Failure> {
+    assert(len(argv) > 0);
+    var root: bytes = ".";
+    let creating: bool = argv[0] == "convert" || argv[0] == "init";
+    if argv[0] == "convert" {
+        if len(argv) != 2 {
+            return err(store.error("expected convert PATH"));
         }
+        root = argv[1];
+        if !try fs.info(root).dir {
+            return err(store.error("expected repository directory"));
+        }
+    } else if argv[0] == "init" && len(argv) != 1 {
+        return err(store.error("expected init"));
     }
+    if argv[0] == "convert" && !try store.exists(path.join(base: root, name: ".git")) {
+        return err(store.error("expected Git working tree root"));
+    }
+    let db = try objects.open(.root, create: creating);
+    let guard = try fs.lock(path.join(base: root, name: ".astik"));
+    if argv[0] == "status" || argv[0] == "diff" || argv[0] == "branch" && len(argv) == 1 {
+        if try store.exists(path.join(base: root, name: ".astik/pending")) {
+            return err(store.error("interrupted checkout, run a working tree write command to recover"));
+        }
+    } else {
+        try transaction.recover(borrow .db, .root);
+    }
+    try execute(borrow .db, .root, .argv);
+    sqlite.close(move db);
+    fs.unlock(move guard);
 }

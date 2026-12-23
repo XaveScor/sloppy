@@ -1,5 +1,7 @@
 module fmt;
 import parser;
+import printer;
+import ast;
 import std.ascii;
 
 struct Part {
@@ -16,6 +18,10 @@ fn comment(raw: bytes) -> bool {
 // which characters of >> and >= close type arguments.
 fn tokens(source: bytes, tests: bool) -> Result<[Part], parser.ParseError> {
     let parsed: parser.Parsed = try parser.parse(.source, .tests, has_module: false, formatting: true);
+    return spelling(.source, .parsed);
+}
+
+fn spelling(source: bytes, parsed: parser.Parsed) -> [Part] {
     var parts: [Part] = [];
     var angle: uint64 = 0;
     for i, span in parsed.spelling {
@@ -89,7 +95,7 @@ struct Group {
 }
 
 fn opens(part: Part) -> bool {
-    return part.raw == "(" || part.raw == "[" || part.raw == "{" || (part.angle && part.raw == "<");
+    return part.raw == "(" || part.raw == "[" || part.raw == "{" || part.angle && part.raw == "<";
 }
 
 fn has_comma(parts: [Part], start: uint64) -> bool {
@@ -195,7 +201,7 @@ fn ends_expression(word: bytes) -> bool {
 }
 
 fn spaced(prev: Part, word: bytes, prefix: bool) -> bool {
-    if prefix || (prev.angle && prev.raw == "<") {
+    if prefix || prev.angle && prev.raw == "<" {
         return false;
     }
     return match prev.raw {
@@ -320,7 +326,7 @@ fn render(parts: [Part]) -> bytes {
             }
             add(borrow .p, .word, .space);
         }
-        prefix = word == "!" || word == "~" || (word == "-" && !end);
+        prefix = word == "!" || word == "~" || word == "-" && !end;
         prev = part;
     }
     if len(p.out) > 0 {
@@ -353,12 +359,118 @@ fn verify(before: [Part], after: [Part]) -> Result<void, ChangedTokens> {
     }
 }
 
+// Match trivia to syntax boundaries. Parentheses, optional separators and
+// shorthand arguments can disappear when printing a parsed expression.
+fn attach(original: [Part], printed: [Part]) -> [Part] {
+    var out: [Part] = [];
+    var j: uint64 = 0;
+    var i: uint64 = 0;
+    while i < len(original) {
+        let part: Part = original[i];
+        if comment(part.raw) {
+            push(out, part);
+            i += 1;
+            continue;
+        }
+        if j >= len(printed) {
+            i += 1;
+            continue;
+        }
+        if printed[j].raw != part.raw {
+            // Resynchronise at the closest shared token after a rewrite.
+            var distance: uint64 = 1;
+            var found: bool = false;
+            while distance <= 16 && !found {
+                for skip in 0..=distance {
+                    let a: uint64 = i + skip;
+                    let b: uint64 = j + (distance - skip);
+                    if a < len(original) && b < len(printed) && original[a].raw == printed[b].raw {
+                        while i < a {
+                            assert(i < len(original));
+                            if comment(original[i].raw) {
+                                push(out, original[i]);
+                            }
+                            i += 1;
+                        }
+                        while j < b {
+                            assert(j < len(printed));
+                            push(out, printed[j]);
+                            j += 1;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                distance += 1;
+            }
+        }
+        assert(j < len(printed));
+        push(out, printed[j]);
+        j += 1;
+        i += 1;
+    }
+    while j < len(printed) {
+        push(out, printed[j]);
+        j += 1;
+    }
+    return out;
+}
+
 pub fn format(source: bytes, tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
-    let parts: [Part] = try tokens(.source, .tests);
+    let parsed = try parser.parse(.source, .tests, has_module: false, formatting: true);
+    let raw: bytes = printer.source(parsed.file);
+    let printed = try tokens(source: raw, .tests);
+    let parts: [Part] = attach(original: spelling(.source, .parsed), .printed);
     let formatted: bytes = render(parts);
-    if formatted != source {
-        let after = try tokens(source: formatted, .tests);
-        try verify(before: parts, .after);
+    let after = try parser.parse(source: formatted, .tests, has_module: false, formatting: true);
+    try verify(before: parts, after: spelling(source: formatted, parsed: after));
+    if printer.source(after.file) != raw {
+        return err(new ChangedTokens {});
     }
     return formatted;
+}
+
+// Anchors are gaps in the canonical token stream, never source byte offsets.
+pub struct Comment {
+    gap: uint64,
+    raw: bytes,
+    detached: bool,
+}
+
+pub fn comments(source: bytes, tests: bool) -> Result<[Comment], parser.ParseError> {
+    let parsed = try parser.parse(.source, .tests, has_module: false, formatting: true);
+    let printed = try tokens(source: printer.source(parsed.file), .tests);
+    let parts: [Part] = attach(original: spelling(.source, .parsed), .printed);
+    var out: [Comment] = [];
+    var gap: uint64 = 0;
+    for part in parts {
+        if comment(part.raw) {
+            push(out, new Comment { .gap, raw: part.raw, detached: part.detached });
+        } else {
+            gap += 1;
+        }
+    }
+    return out;
+}
+
+pub fn print_tree(file: ast.File, notes: [Comment], tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
+    let printed = try tokens(source: printer.source(file), .tests);
+    var parts: [Part] = [];
+    var i: uint64 = 0;
+    for note in notes {
+        if note.gap < i || note.gap > len(printed) || !comment(note.raw) {
+            return err(new ChangedTokens {});
+        }
+        while i < note.gap {
+            assert(i < len(printed));
+            push(parts, printed[i]);
+            i += 1;
+        }
+        push(parts, new Part { raw: note.raw, detached: note.detached, angle: false });
+    }
+    while i < len(printed) {
+        push(parts, printed[i]);
+        i += 1;
+    }
+    return render(parts);
 }

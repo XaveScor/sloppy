@@ -1,0 +1,130 @@
+module reader;
+import std.sqlite;
+import std.zlib;
+import std.byteops;
+import objects;
+import wire;
+import store;
+import vault;
+
+// Length-prefixed frames also hold arbitrary binary strings and comments.
+pub struct Node {
+    tag: bytes,
+    data: bytes,
+}
+
+pub fn node(raw: bytes) -> Result<Node, vault.Error> {
+    let at: uint64 satisfies at < len(raw) = find_byte(data: raw, needle: ':', start: 0) else {
+        return err(store.error("invalid AST node"));
+    }
+    return new Node { tag: raw[..at], data: raw[at + 1..] };
+}
+
+fn frames(data: bytes) -> Result<[bytes], vault.Error> {
+    var pos: uint64 = 0;
+    var out: [bytes] = [];
+    while pos < len(data) {
+        let end: uint64 satisfies end < len(data) = find_byte(.data, needle: ':', start: pos) else {
+            return err(store.error("invalid AST frame"));
+        }
+        if end < pos {
+            return err(store.error("invalid offset"));
+        }
+        let n = try wire.number(data[pos..end]);
+        pos = end + 1;
+        if pos > len(data) || n > len(data) - pos {
+            return err(store.error("short AST frame"));
+        }
+        let stop: uint64 = pos + n;
+        assert(pos <= stop && stop <= len(data));
+        push(out, data[pos..stop]);
+        pos = stop;
+    }
+    return out;
+}
+
+pub fn children(n: Node) -> Result<[Node], vault.Error> {
+    var out: [Node] = [];
+    for raw in try frames(n.data) {
+        push(out, try node(raw));
+    }
+    return out;
+}
+
+pub fn string(n: Node) -> Result<str, vault.Error> {
+    return try utf8(n.data) match {
+        (_: Utf8Error) => {
+            return err(store.error("invalid AST string"));
+        },
+    };
+}
+
+pub fn character(n: Node) -> Result<byte, vault.Error> {
+    let code = try wire.number(n.data);
+    if code > 255 {
+        return err(store.error("invalid AST byte"));
+    }
+    return byte(code);
+}
+
+// Keep small subtrees inline. Every declaration and large subtree has
+// its own content address, independent of its position in the module.
+fn scalar(tag: bytes) -> bool {
+    return tag == "bytes" || tag == "bool" || tag == "byte" || tag == "str";
+}
+
+fn intern(db: borrow sqlite.Database, raw: bytes, force: bool) -> Result<bytes, sqlite.Error | zlib.Error | vault.Error> {
+    if !force && len(raw) < 1024 {
+        return raw;
+    }
+    let n = try node(raw);
+    let key: bytes = b"n" + vault.digest(raw);
+    let cached = try objects.lookup(borrow .db, .key);
+    if len(cached) > 0 {
+        return b"@:" + cached;
+    }
+    var record: bytes = raw;
+    if !scalar(n.tag) {
+        var parts: [bytes] = [];
+        for child in try frames(n.data) {
+            let ref = try intern(
+                borrow .db,
+                raw: child,
+                force: n.tag == "File" || n.tag == "[Function]" || n.tag == "[Record]" || n.tag == "[Nominal]" || n.tag == "[Constant]" || n.tag == "[Header]"
+            );
+            push(parts, wire.frame(ref));
+        }
+        record = n.tag + ":" + byteops.join(.parts, separator: "");
+    }
+    let id = try objects.put(borrow .db, kind: "node", data: record, base: "");
+    try objects.update(borrow .db, .key, value: id);
+    return b"@:" + id;
+}
+
+pub fn save(db: borrow sqlite.Database, syntax: bytes) -> Result<bytes, sqlite.Error | zlib.Error | vault.Error> {
+    let roots = try frames(syntax);
+    if len(roots) != 1 {
+        return err(store.error("expected file node"));
+    }
+    let ref = try intern(borrow .db, raw: roots[0], force: true);
+    assert(len(ref) >= 2);
+    return ref[2..];
+}
+
+pub fn expand(db: borrow sqlite.Database, id: bytes) -> Result<bytes, objects.Failure> {
+    let raw = try objects.get(borrow .db, kind: "node", .id);
+    let n = try node(raw);
+    if scalar(n.tag) {
+        return raw;
+    }
+    var parts: [bytes] = [];
+    for child in try frames(n.data) {
+        if len(child) >= 2 && child[..2] == "@:" {
+            let data = try expand(borrow .db, id: child[2..]);
+            push(parts, wire.frame(data));
+        } else {
+            push(parts, wire.frame(child));
+        }
+    }
+    return n.tag + ":" + byteops.join(.parts, separator: "");
+}

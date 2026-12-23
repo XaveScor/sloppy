@@ -5,6 +5,7 @@ import std.fs;
 import std.set;
 import std.ascii;
 import vault;
+import rules;
 
 pub struct File {
     name: bytes,
@@ -25,6 +26,46 @@ pub fn validate(name: bytes) -> Result<void, vault.Error> {
 }
 
 pub fn scan(root: bytes, prefix: bytes, excluded: set.Set, files: borrow [File]) -> Result<void, store.Failure> {
+    try walk(
+        .root,
+        .prefix,
+        .excluded,
+        ignore: [],
+        tracked: set.empty(),
+        borrow .files
+    );
+}
+
+pub fn working(root: bytes, tracked: set.Set) -> Result<[File], store.Failure> {
+    var files: [File] = [];
+    var ignore: [rules.Rule] = [];
+    let names: [bytes] = [".astikignore", ".gitignore"];
+    for name in names {
+        let file: bytes = path.join(base: root, .name);
+        if try store.exists(file) {
+            ignore = rules.parse(data: try store.read(file), attributes: false);
+            break;
+        }
+    }
+    try walk(
+        .root,
+        prefix: "",
+        excluded: set.empty(),
+        .ignore,
+        .tracked,
+        borrow .files
+    );
+    return files;
+}
+
+fn walk(
+    root: bytes,
+    prefix: bytes,
+    excluded: set.Set,
+    ignore: [rules.Rule],
+    tracked: set.Set,
+    files: borrow [File]
+) -> Result<void, store.Failure> {
     let folder: bytes = path.join(base: root, name: prefix);
     if !try fs.info(folder).dir {
         return err(store.error(b"expected directory " + folder));
@@ -37,8 +78,11 @@ pub fn scan(root: bytes, prefix: bytes, excluded: set.Set, files: borrow [File])
         try validate(name);
         let full: bytes = path.join(base: root, .name);
         let info = try fs.info(full);
+        if !set.contains(s: tracked, key: name) && rules.matches(rules: ignore, .name, dir: info.dir) {
+            continue;
+        }
         if info.dir {
-            try scan(.root, prefix: name, .excluded, borrow .files);
+            try walk(.root, prefix: name, .excluded, .ignore, .tracked, borrow .files);
         } else if info.file {
             var mode: bytes = "100644";
             if try fs.executable(full) {
@@ -68,7 +112,7 @@ fn write_files(root: bytes, files: [File], destination: bytes) -> Result<void, s
     try fs.rename_new(source: root, target: destination);
 }
 
-fn discard(folder: bytes) -> Result<void, fs.FileError> {
+pub fn discard(folder: bytes) -> Result<void, fs.FileError> {
     for name in try fs.list_dir(folder) {
         let full: bytes = path.join(base: folder, .name);
         if try fs.info(full).dir {

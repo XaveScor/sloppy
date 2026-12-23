@@ -1,0 +1,565 @@
+module printer;
+import ast;
+import actions;
+import std.byteops;
+import std.list;
+
+fn when(flag: bool, value: bytes) -> bytes {
+    if flag {
+        return value;
+    }
+    return "";
+}
+
+fn comma(xs: [bytes]) -> bytes {
+    return byteops.join(parts: xs, separator: ", ");
+}
+
+fn non_utf8(data: bytes) -> bool {
+    let s = try utf8(data) match {
+        (_: Utf8Error) => {
+            return true;
+        },
+    };
+    return bytes(s) != data;
+}
+
+fn quote(data: bytes, delimiter: byte, binary: bool) -> bytes {
+    let hex: bytes = "0123456789abcdef";
+    let escape_high: bool = binary && non_utf8(data);
+    var out: bytes = [delimiter];
+    for c in data {
+        if c == delimiter || c == '\\' {
+            push(out, '\\');
+            push(out, c);
+        } else if c == '\n' {
+            out += "\\n";
+        } else if c == '\r' {
+            out += "\\r";
+        } else if c == '\t' {
+            out += "\\t";
+        } else if c < 32 || c == 127 || escape_high && c >= 128 {
+            let hi: uint64 = uint64(c) / 16;
+            let lo: uint64 = uint64(c) % 16;
+            assert(hi < len(hex) && lo < len(hex));
+            out += "\\x";
+            push(out, hex[hi]);
+            push(out, hex[lo]);
+        } else {
+            push(out, c);
+        }
+    }
+    push(out, delimiter);
+    return out;
+}
+
+fn literal(v: ast.Literal) -> bytes {
+    match v {
+        (i: ast.Integer) => {
+            return actions.decimal(i);
+        },
+        (b: bool) => {
+            if b {
+                return "true";
+            }
+            return "false";
+        },
+        (s: str) => {
+            return quote(data: bytes(s), delimiter: '"', binary: false);
+        },
+        (s: bytes) => {
+            return b"b" + quote(data: s, delimiter: '"', binary: true);
+        },
+        (c: byte) => {
+            return quote(data: [c], delimiter: '\'', binary: true);
+        },
+    }
+}
+
+fn restrictions(xs: [ast.Expr]) -> bytes {
+    var out: bytes = "";
+    for x in xs {
+        out += " satisfies " + expression(x);
+    }
+    return out;
+}
+
+fn label(name: bytes) -> bytes {
+    return when(flag: len(name) > 0, value: name + ": ");
+}
+
+fn types(xs: [ast.Type]) -> bytes {
+    var out: [bytes] = [];
+    for x in xs {
+        push(out, ty(x));
+    }
+    return comma(out);
+}
+
+fn parameters(xs: [ast.Type]) -> bytes {
+    if len(xs) == 0 {
+        return "";
+    }
+    return b"<" + types(xs) + ">";
+}
+
+fn ty(t: ast.Type) -> bytes {
+    match t {
+        (p: ast.Primitive) => {
+            return p.name;
+        },
+        (l: ast.Loan) => {
+            return b"borrow " + ty(l.target);
+        },
+        (l: ast.List) => {
+            return b"[" + label(l.binder) + ty(l.item) + restrictions(l.conditions) + "]";
+        },
+        (n: ast.Named) => {
+            if n.name == "$tuple" {
+                return b"(" + types(n.arguments_list) + ")";
+            }
+            return n.name + parameters(n.arguments_list);
+        },
+    }
+}
+
+fn binding(b: ast.Binding) -> bytes {
+    return when(flag: b.hidden, value: "private ") + label(b.name) + ty(b.ty);
+}
+
+fn bindings(xs: [ast.Binding]) -> bytes {
+    var out: [bytes] = [];
+    for x in xs {
+        push(out, binding(x));
+    }
+    return comma(out);
+}
+
+fn output(t: ast.Type, names: [bytes], failures: [ast.ErrorType]) -> bytes {
+    var value: bytes = ty(t);
+    if len(names) == 1 {
+        value = label(names[0]) + value;
+    }
+    if len(names) > 1 {
+        let tuple: ast.Named = t else {
+            panic("tuple output");
+        }
+        var parts: [bytes] = [];
+        for i, part in tuple.arguments_list {
+            assert(i < len(names));
+            push(parts, label(names[i]) + ty(part));
+        }
+        value = b"(" + comma(parts) + ")";
+    }
+    if len(failures) > 0 {
+        var errors: [bytes] = [];
+        for e in failures {
+            push(errors, ty(e.ty));
+        }
+        value = b"Result<" + value + ", " + byteops.join(parts: errors, separator: " | ") + ">";
+    }
+    return b" -> " + value;
+}
+
+fn generics(xs: [ast.Generic]) -> bytes {
+    if len(xs) == 0 {
+        return "";
+    }
+    var parts: [bytes] = [];
+    for x in xs {
+        var value: bytes = x.name;
+        if let p: ast.Prototype = x.callback {
+            value += ": fn(" + bindings(p.params) + ")" + output(t: p.output, names: [], failures: p.failures);
+        }
+        push(parts, value);
+    }
+    return b"<" + comma(parts) + ">";
+}
+
+fn args_text(xs: [ast.Arg], fields: bool) -> bytes {
+    var parts: [bytes] = [];
+    for x in xs {
+        var v: bytes = expression(x.value);
+        if len(x.label) > 0 && v == x.label {
+            v = b"." + x.label;
+        } else if !fields && len(x.label) > 0 && v == b"borrow " + x.label {
+            v = b"borrow ." + x.label;
+        } else if !fields && len(x.label) > 0 && v == b"move " + x.label {
+            v = b"move ." + x.label;
+        } else {
+            v = label(x.label) + v;
+        }
+        push(parts, v);
+    }
+    return comma(parts);
+}
+
+fn precedence(op: bytes) -> uint64 {
+    return match op {
+        "||" => 1,
+        "&&" => 2,
+        "satisfies" => 3,
+        "==", "!=" => 4,
+        "<", ">", "<=", ">=" => 5,
+        "|" => 6,
+        "^" => 7,
+        "&" => 8,
+        "<<", ">>" => 9,
+        "+", "-" => 10,
+        else => 11,
+    };
+}
+
+fn operand(x: ast.Expr, level: uint64) -> bytes {
+    let value: bytes = expression(x);
+    var rank: uint64 = 14;
+    if let b: ast.Binary = x.kind {
+        rank = precedence(b.op);
+    }
+    if let _: ast.Unary = x.kind {
+        rank = 12;
+    }
+    if let _: ast.Move = x.kind {
+        rank = 12;
+    }
+    if let _: ast.Borrow = x.kind {
+        rank = 12;
+    }
+    if let lit: ast.Literal = x.kind {
+        if let i: ast.Integer = lit {
+            if i.negative {
+                rank = 12;
+            }
+        }
+    }
+    if rank < level {
+        return b"(" + value + ")";
+    }
+    return value;
+}
+
+fn optional_expr(x: ast.OptionalExpr) -> bytes {
+    if let e: ast.Expr = x {
+        return expression(e);
+    }
+    return "";
+}
+
+fn bounds(end: ast.OptionalExpr, inclusive: bool) -> bytes {
+    if let e: ast.Expr = end {
+        return b".." + when(flag: inclusive, value: "=") + expression(e);
+    }
+    return "";
+}
+
+fn expression(x: ast.Expr) -> bytes {
+    match x.kind {
+        (v: ast.Literal) => {
+            return literal(v);
+        },
+        (v: ast.Variable) => {
+            return v.name;
+        },
+        (v: ast.Constant) => {
+            return v.name;
+        },
+        (v: ast.Move) => {
+            return b"move " + operand(x: v.value, level: 12);
+        },
+        (v: ast.Borrow) => {
+            return b"borrow " + operand(x: v.value, level: 12);
+        },
+        (v: ast.Unary) => {
+            if v.op == "-" {
+                if let lit: ast.Literal = v.value.kind {
+                    if let i: ast.Integer = lit {
+                        return b"-(" + actions.decimal(i) + ")";
+                    }
+                }
+            }
+            return v.op + operand(x: v.value, level: 12);
+        },
+        (v: ast.Binary) => {
+            let level: uint64 = precedence(v.op);
+            return operand(x: v.left, .level) + " " + v.op + " " + operand(x: v.right, level: level + 1);
+        },
+        (v: ast.Field) => {
+            return operand(x: v.base, level: 13) + "." + v.name;
+        },
+        (v: ast.Subscript) => {
+            return operand(x: v.base, level: 13) + "[" + expression(v.index) + "]";
+        },
+        (v: ast.Slice) => {
+            return operand(x: v.base, level: 13) + "[" + optional_expr(v.start) + ".." + when(flag: v.inclusive, value: "=") + optional_expr(v.end) + "]";
+        },
+        (v: ast.Choice) => {
+            return choice(v);
+        },
+        (v: [ast.Expr]) => {
+            var parts: [bytes] = [];
+            for item in v {
+                push(parts, expression(item));
+            }
+            return b"[" + comma(parts) + "]";
+        },
+        (v: ast.Construct) => {
+            return b"new " + ty(v.ty) + "{" + args_text(xs: v.fields, fields: true) + "}";
+        },
+        (v: ast.Call) => {
+            let parameters_text: bytes = b"(" + args_text(xs: v.arguments_list, fields: false) + ")";
+            if v.name == "$tuple" {
+                return parameters_text;
+            }
+            if v.name == "$try" {
+                if len(v.arguments_list) == 1 {
+                    return expression(v.arguments_list[0].value);
+                }
+                return b"try " + parameters_text;
+            }
+            return when(flag: v.propagate, value: "try ") + when(flag: v.awaited, value: "await ") + v.name + parameters(v.types) + parameters_text;
+        },
+    }
+}
+
+fn selector(s: ast.Selector) -> bytes {
+    var parts: [bytes] = [];
+    match s {
+        (b: ast.Binding) => {
+            return b"(" + binding(b) + ")";
+        },
+        (p: ast.Product) => {
+            for item in p.items {
+                push(parts, selector(item));
+            }
+            return b"(" + comma(parts) + ")";
+        },
+        (ps: [ast.Pattern]) => {
+            if len(ps) == 0 {
+                return "else";
+            }
+            for p in ps {
+                push(
+                    parts,
+                    expression(p.start) + bounds(end: p.end, inclusive: p.inclusive)
+                );
+            }
+            return comma(parts);
+        },
+    }
+}
+
+fn choice(c: ast.Choice) -> bytes {
+    var head: bytes = b"match " + expression(c.value);
+    if let call: ast.Call = c.value.kind {
+        if call.name == "$try" {
+            if len(c.cases) == 0 {
+                return expression(c.value);
+            }
+            head = expression(c.value) + " match";
+        }
+    }
+    var parts: [bytes] = [];
+    for arm in c.cases {
+        let action: bytes = match arm.action {
+            (v: ast.Expr) => expression(v),
+            (body: [ast.Stmt]) => block(body),
+        };
+        push(parts, selector(arm.selector) + " => " + action);
+    }
+    return head + " {" + comma(parts) + "}";
+}
+
+fn block(xs: [ast.Stmt]) -> bytes {
+    var parts: [bytes] = [];
+    for x in xs {
+        push(parts, statement(x.kind));
+    }
+    return b"{" + byteops.join(.parts, separator: " ") + "}";
+}
+
+fn alternative(xs: [ast.Stmt]) -> bytes {
+    if len(xs) == 0 {
+        return "";
+    }
+    if len(xs) == 1 {
+        if let _: ast.If = xs[0].kind {
+            return b"else " + statement(xs[0].kind);
+        }
+        if let _: ast.IfLet = xs[0].kind {
+            return b"else " + statement(xs[0].kind);
+        }
+    }
+    return b"else " + block(xs);
+}
+
+fn statement(s: ast.Statement) -> bytes {
+    match s {
+        (_: ast.Break) => {
+            return "break;";
+        },
+        (_: ast.Continue) => {
+            return "continue;";
+        },
+        (r: ast.Return) => {
+            return b"return " + optional_expr(r.value) + ";";
+        },
+        (r: ast.ReturnError) => {
+            return b"return err(" + expression(r.value) + ");";
+        },
+        (a: ast.Assign) => {
+            return expression(a.target) + a.op + expression(a.value) + ";";
+        },
+        (p: ast.Push) => {
+            return b"push(" + expression(p.target) + "," + expression(p.item) + ");";
+        },
+        (i: ast.Invoke) => {
+            return expression(i.value) + ";";
+        },
+        (b: ast.Bind) => {
+            var prefix: bytes = "let ";
+            if b.mutable {
+                prefix = "var ";
+            }
+            return prefix + label(b.name) + ty(b.ty) + restrictions(b.conditions) + " = " + expression(b.value) + ";";
+        },
+        (g: ast.Guard) => {
+            return b"let " + binding(g.binding) + restrictions(g.conditions) + " = " + expression(g.value) + " else " + block(g.failure);
+        },
+        (u: ast.Unpack) => {
+            var names: bytes = comma(u.names);
+            if len(u.names) > 1 {
+                names = b"(" + names + ")";
+            }
+            return b"let " + names + " = " + expression(u.value) + ";";
+        },
+        (c: ast.If) => {
+            return b"if " + expression(c.condition) + block(c.yes) + alternative(c.no);
+        },
+        (c: ast.IfLet) => {
+            return b"if let " + label(c.yes.name) + ty(c.yes.ty) + " = " + expression(c.value) + block(c.yes.body) + alternative(c.no);
+        },
+        (w: ast.While) => {
+            return b"while " + expression(w.condition) + block(w.body);
+        },
+        (f: ast.For) => {
+            return b"for " + when(flag: len(f.index) > 0, value: f.index + ", ") + f.name + " in " + expression(f.value) + bounds(end: f.end, inclusive: f.inclusive) + block(f.body);
+        },
+        (c: ast.Choice) => {
+            return choice(c);
+        },
+    }
+}
+
+fn function(f: ast.Function) -> bytes {
+    var head: bytes = when(flag: f.public, value: "pub ") + when(flag: f.external, value: "extern \"C\" ") + when(flag: f.is_pure, value: "pure ") + when(flag: f.asynchronous, value: "async ");
+    if f.testing {
+        head += "test " + f.name;
+    } else {
+        head += "fn " + f.name + generics(f.generics) + "(" + bindings(f.params) + ")";
+    }
+    if !f.testing || len(f.failures) > 0 {
+        head += output(t: f.output, names: f.outputs, failures: f.failures);
+    }
+    head += restrictions(f.pre);
+    if f.external {
+        return head + ";";
+    }
+    return head + block(f.body);
+}
+
+struct Item {
+    key: bytes,
+    at: uint64,
+    data: bytes,
+}
+
+fn earlier(a: Item, b: Item) -> bool {
+    if a.at != b.at {
+        return a.at < b.at;
+    }
+    // Stored trees have no cursor offsets. Recover the module's canonical order.
+    for i, c in a.key {
+        if i >= len(b.key) {
+            return false;
+        }
+        if c != b.key[i] {
+            return c < b.key[i];
+        }
+    }
+    return len(a.key) < len(b.key);
+}
+
+pub fn source(file: ast.File) -> bytes {
+    var items: [Item] = [];
+    if let h: ast.Header = file.header {
+        push(
+            items,
+            new Item { key: "0", at: h.at.offset, data: b"module " + h.name + ";" }
+        );
+    }
+    for h in file.imports {
+        push(
+            items,
+            new Item {
+                key: b"1" + h.name,
+                at: h.at.offset,
+                data: b"import " + h.name + ";",
+            }
+        );
+    }
+    for c in file.constants {
+        push(
+            items,
+            new Item {
+                key: b"2" + c.name,
+                at: c.at.offset,
+                data: when(flag: c.public, value: "pub ") + "const " + label(c.name) + c.base + " = " + actions.decimal(c.value) + ";",
+            }
+        );
+    }
+    for n in file.nominal {
+        var parts: [bytes] = [];
+        for v in n.variants {
+            push(parts, ty(v));
+        }
+        push(
+            items,
+            new Item {
+                key: b"2" + n.name,
+                at: n.at.offset,
+                data: when(flag: n.public, value: "pub ") + "type " + n.name + generics(n.generics) + " = " + label(n.binder) + byteops.join(.parts, separator: " | ") + restrictions(n.conditions) + ";",
+            }
+        );
+    }
+    for r in file.records {
+        var head: bytes = "struct ";
+        if r.linear {
+            head = "resource ";
+        }
+        head += r.name + generics(r.generics) + when(flag: len(r.cleanup_fn) > 0, value: b" cleanup " + r.cleanup_fn);
+        push(
+            items,
+            new Item {
+                key: b"2" + r.name,
+                at: r.at.offset,
+                data: when(flag: r.public, value: "pub ") + head + "{" + bindings(r.fields) + "}",
+            }
+        );
+    }
+    for f in file.functions {
+        push(
+            items,
+            new Item {
+                key: when(flag: !f.testing, value: "2") + when(flag: f.testing, value: "3") + f.name,
+                at: f.at.offset,
+                data: function(f),
+            }
+        );
+    }
+    list.sort<Item, earlier>(xs: borrow items);
+    var parts: [bytes] = [];
+    for item in items {
+        push(parts, item.data);
+    }
+    return byteops.join(.parts, separator: "\n");
+}

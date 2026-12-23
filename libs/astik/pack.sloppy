@@ -1,58 +1,24 @@
 module pack;
-import vault;
 import std.byteops;
 import std.map;
-import store;
+import wire;
 
-// Postorder pack. Each record is length-prefixed, including arbitrary binary literals.
+// The generated visitor either serializes syntax or indexes call sites for rename.
 pub struct State {
-    nested: bool,
-    owner: bytes,
+    calls: bool,
     scope: bytes,
-    symbols: map.Map<bytes>,
     sites: map.Map<bytes>,
-    locals: map.Map<bytes>,
-    records: [bytes],
 }
 
 pub fn scalar(s: borrow State, tag: bytes, data: bytes) -> bytes {
-    let raw: bytes = tag + ":" + data;
-    if s.nested {
-        return bytes(text(len(raw))) + ":" + raw;
+    if s.calls {
+        return "";
     }
-    let id: bytes = vault.digest(raw);
-    push(s.records, bytes(text(len(raw))) + ":" + raw);
-    return id;
+    return wire.frame(tag + ":" + data);
 }
 
 pub fn node(s: borrow State, tag: bytes, parts: [bytes]) -> bytes {
     return scalar(borrow .s, .tag, data: byteops.join(.parts, separator: ""));
-}
-
-pub fn symbol(s: borrow State, tag: bytes, value: bytes) -> bytes {
-    if s.nested {
-        return scalar(borrow .s, tag: "bytes", data: value);
-    }
-    if tag == "Binding" || tag == "Bind" || tag == "Generic" || tag == "Arm" || tag == "For" {
-        let id: bytes = vault.digest(s.owner + "/" + value);
-        if !map.contains<bytes>(m: s.locals, key: value) {
-            assert(map.put<bytes>(m: borrow s.locals, key: value, value: id));
-        }
-        return scalar(borrow .s, tag: "def", data: id + value);
-    }
-    let local: bytes = store.lookup(table: s.locals, key: value);
-    if len(local) > 0 {
-        return scalar(borrow .s, tag: "ref", data: local);
-    }
-    var key: bytes = s.scope + "." + value;
-    if contains_byte(data: value, needle: '.') {
-        key = value;
-    }
-    let target: bytes = store.lookup(table: s.symbols, .key);
-    if len(target) > 0 {
-        return scalar(borrow .s, tag: "ref", data: target);
-    }
-    return scalar(borrow .s, tag: "external", data: value);
 }
 
 pub fn boolean(value: bool) -> bytes {
@@ -63,14 +29,15 @@ pub fn boolean(value: bool) -> bytes {
 }
 
 pub fn site(s: borrow State, offset: uint64, value: bytes) -> void {
+    if !s.calls {
+        return;
+    }
     var key: bytes = s.scope + "." + value;
     if contains_byte(data: value, needle: '.') {
         key = value;
     }
-    if !map.contains<bytes>(m: s.locals, .key) && !map.contains<bytes>(m: s.locals, key: value) {
-        let pos: bytes = bytes(text(offset));
-        if !map.contains<bytes>(m: s.sites, key: pos) {
-            assert(map.put<bytes>(m: borrow s.sites, key: pos, value: key));
-        }
+    let pos: bytes = bytes(text(offset));
+    if !map.contains<bytes>(m: s.sites, key: pos) {
+        assert(map.put<bytes>(m: borrow s.sites, key: pos, value: key));
     }
 }

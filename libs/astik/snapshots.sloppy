@@ -8,10 +8,12 @@ import objects;
 import wire;
 import store;
 import projection;
+import reader;
 import parser;
 import checkout;
 import reconcile;
 import version;
+import rules;
 
 pub fn load(db: borrow sqlite.Database, kind: bytes, id: bytes) -> Result<wire.Table, objects.Failure> {
     if len(id) == 0 {
@@ -60,9 +62,7 @@ fn validate(entries: wire.Table) -> Result<void, vault.Error> {
         let e = try wire.decode(wire.get(t: entries, k: id));
         let name: bytes = wire.get(t: e, k: "key");
         try checkout.validate(name);
-        if !set.insert(s: borrow paths, key: name) || (
-            wire.get(t: e, k: "mode") != "100644" && wire.get(t: e, k: "mode") != "100755"
-        ) {
+        if !set.insert(s: borrow paths, key: name) || wire.get(t: e, k: "mode") != "100644" && wire.get(t: e, k: "mode") != "100755" {
             return err(store.error(b"duplicate or invalid entry " + name));
         }
     }
@@ -88,10 +88,17 @@ fn commit(db: borrow sqlite.Database, entries: wire.Table, meta: wire.Table) -> 
         var e: wire.Table = try wire.decode(wire.get(t: entries, k: id));
         let kind: bytes = wire.get(t: e, k: "kind");
         let content: bytes = wire.get(t: e, k: "content");
+        if is_module(kind) && len(wire.get(t: e, k: "tree")) > 0 {
+            wire.set(t: borrow saved, k: id, v: wire.get(t: entries, k: id));
+            continue;
+        }
         if is_module(kind) {
             let unit = try load(borrow .db, kind: "unit", id: content);
             let rendered = try projection.render(items: unit, tests: kind == "tests");
-            let tree = try objects.put(borrow .db, kind: "tree", data: rendered.syntax, base: "");
+            let tree = try reader.save(borrow .db, syntax: rendered.syntax);
+            let notes = try projection.annotations(source: rendered.source, tests: kind == "tests");
+            let comments = try objects.put(borrow .db, kind: "comments", data: notes, base: "");
+            wire.set(t: borrow e, k: "comments", v: comments);
             let text_id = try objects.put(borrow .db, kind: "source", data: rendered.source, base: "");
             wire.set(t: borrow e, k: "tree", v: tree);
             wire.set(t: borrow e, k: "source", v: text_id);
@@ -107,19 +114,31 @@ fn commit(db: borrow sqlite.Database, entries: wire.Table, meta: wire.Table) -> 
     return try objects.put(borrow .db, kind: "commit", data: wire.encode(c), base: "");
 }
 
+fn materialize_entry(db: borrow sqlite.Database, e: wire.Table, revision: wire.Table) -> Result<bytes, objects.Failure> {
+    let kind: bytes = wire.get(t: e, k: "kind");
+    if is_module(kind) && wire.get(t: revision, k: "schema") == version.schema() {
+        let raw = try reader.expand(borrow .db, id: wire.get(t: e, k: "tree"));
+        let comments = try objects.get(borrow .db, kind: "comments", id: wire.get(t: e, k: "comments"));
+        let data = try projection.restore(.raw, .comments, tests: kind == "tests");
+        if vault.digest(b"source\x00" + data) != wire.get(t: e, k: "source") {
+            return err(store.error(b"inconsistent AST projection: " + wire.get(t: e, k: "key")));
+        }
+        return data;
+    } else if is_module(kind) {
+        return try objects.get(borrow .db, kind: "source", id: wire.get(t: e, k: "source"));
+    } else {
+        return try objects.get(borrow .db, .kind, id: wire.get(t: e, k: "content"));
+    }
+}
+
 pub fn materialize(db: borrow sqlite.Database, rev: bytes) -> Result<[checkout.File], objects.Failure> {
+    let revision = try load(borrow .db, kind: "commit", id: rev);
     let entries = try snapshot(borrow .db, .rev);
     try validate(entries);
     var files: [checkout.File] = [];
     for id in wire.keys(entries) {
         let e = try wire.decode(wire.get(t: entries, k: id));
-        var kind: bytes = wire.get(t: e, k: "kind");
-        var key: bytes = wire.get(t: e, k: "content");
-        if is_module(kind) {
-            kind = "source";
-            key = wire.get(t: e, k: "source");
-        }
-        let data = try objects.get(borrow .db, .kind, id: key);
+        let data = try materialize_entry(borrow .db, .e, .revision);
         push(
             files,
             new checkout.File {
@@ -189,16 +208,44 @@ pub fn ingest(
     var aliases: wire.Table = wire.empty();
     var fresh: wire.Table = wire.empty();
     var fragments: [Fragment] = [];
+    var text_rules: [rules.Rule] = [];
+    for file in files {
+        if file.name == ".astikattributes" {
+            text_rules = rules.parse(data: file.data, attributes: true);
+        }
+    }
     for file in files {
         try checkout.validate(file.name);
         var kind: bytes = "blob";
-        if suffix(name: file.name, tail: ".sloppy") {
+        if suffix(name: file.name, tail: ".sloppy") && !rules.matches(rules: text_rules, name: file.name, dir: false) {
             let tests: bool = suffix(name: file.name, tail: ".test.sloppy");
             kind = "module";
             if tests {
                 kind = "tests";
             }
+            let prior_file = try wire.decode(wire.get(t: prior, k: file.name));
+            if wire.get(t: prior_file, k: "kind") == kind && wire.get(t: prior_file, k: "source") == vault.digest(b"source\x00" + file.data) {
+                let saved = try load(borrow .db, kind: "unit", id: wire.get(t: prior_file, k: "content"));
+                var items: wire.Table = wire.empty();
+                for id in wire.keys(saved) {
+                    let value: bytes = wire.get(t: saved, k: id);
+                    if id == "4" {
+                        wire.set(t: borrow items, k: id, v: value);
+                    } else {
+                        let item = try wire.decode(value);
+                        wire.set(t: borrow items, k: wire.get(t: item, k: "key"), v: value);
+                    }
+                }
+                push(
+                    fragments,
+                    new Fragment { target: file.name, .kind, mode: file.mode, .items }
+                );
+                continue;
+            }
             let unit = try projection.parse(source: file.data, .tests) match {
+                (e: vault.Error) => {
+                    return err(store.error(file.name + ": " + e.message));
+                },
                 (e: parser.ParseError) => {
                     if !archive {
                         return err(store.error(file.name + ":" + bytes(text(e.at.line)) + ": " + e.message));
@@ -244,10 +291,11 @@ pub fn ingest(
         if f.kind == "tests" && len(wire.get(t: aliases, k: target)) > 0 {
             target = wire.get(t: aliases, k: target);
         }
-        if len(wire.get(t: fresh, k: target)) > 0 || (
-            len(wire.get(t: modes, k: target)) > 0 && (
-                wire.get(t: modes, k: target) != f.mode || wire.get(t: kinds, k: target) != f.kind
-            )
+        if rules.matches(rules: text_rules, name: target, dir: false) {
+            return err(store.error(b"module would overwrite a text path: " + target));
+        }
+        if len(wire.get(t: fresh, k: target)) > 0 || len(wire.get(t: modes, k: target)) > 0 && (
+            wire.get(t: modes, k: target) != f.mode || wire.get(t: kinds, k: target) != f.kind
         ) {
             return err(store.error(b"conflicting output " + target));
         }
@@ -266,7 +314,24 @@ pub fn ingest(
         }
         let prior_items = try load(borrow .db, kind: "unit", id: base);
         let items = try wire.decode(wire.get(t: groups, k: name));
-        let stable = try reconcile.assign(old: prior_items, fresh: items, seed: base, files: false);
+        var from: bytes = "";
+        var to: bytes = "";
+        if wire.get(t: meta, k: "rename_path") == name {
+            from = b"2" + wire.get(t: meta, k: "from");
+            to = b"2" + wire.get(t: meta, k: "to");
+        }
+        let stable = try reconcile.assign(
+            old: prior_items,
+            fresh: items,
+            seed: wire.frame(parent) + name,
+            files: false,
+            .from,
+            .to
+        );
+        if len(base) > 0 && wire.encode(stable) == wire.encode(prior_items) && wire.get(t: before, k: "mode") == wire.get(t: modes, k: name) {
+            wire.set(t: borrow fresh, k: name, v: wire.get(t: prior, k: name));
+            continue;
+        }
         let content = try objects.put(borrow .db, kind: "unit", data: wire.encode(stable), .base);
         wire.set(
             t: borrow fresh,
@@ -274,7 +339,14 @@ pub fn ingest(
             v: entry(.name, mode: wire.get(t: modes, k: name), .kind, .content)
         );
     }
-    let entries = try reconcile.assign(.old, .fresh, seed: wire.get(t: meta, k: "parents"), files: true);
+    let entries = try reconcile.assign(
+        .old,
+        .fresh,
+        seed: wire.get(t: meta, k: "parents"),
+        files: true,
+        from: "",
+        to: ""
+    );
     return try commit(borrow .db, .entries, .meta);
 }
 

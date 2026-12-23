@@ -62,10 +62,6 @@ fn finish(tag: bytes) -> bytes {
     return b"return pack.node(borrow .s, tag: \"" + tag + "\", .parts);\n}\n";
 }
 
-fn symbol(owner: bytes) -> bool {
-    return owner == "Call" || owner == "Named" || owner == "Variable" || owner == "Binding" || owner == "Bind" || owner == "Generic" || owner == "Arm" || owner == "For";
-}
-
 fn emit_field(lists: borrow set.Set, ty: ast.Type, expr: bytes) -> bytes {
     if let l: ast.List = ty {
         let name: bytes = base(l.item);
@@ -77,8 +73,79 @@ fn emit_field(lists: borrow set.Set, ty: ast.Type, expr: bytes) -> bytes {
     return encode(name: base(ty), value: expr);
 }
 
+fn read_value(name: bytes, value: bytes) -> bytes {
+    if name == "bytes" {
+        return value + ".data";
+    }
+    if name == "bool" {
+        return value + ".data == \"1\"";
+    }
+    if name == "str" {
+        return b"try reader.string(" + value + ")";
+    }
+    if name == "byte" {
+        return b"try reader.character(" + value + ")";
+    }
+    return b"try read_" + snake(name) + "(" + value + ")";
+}
+
+fn decode_field(ty: ast.Type, value: bytes) -> bytes {
+    if let l: ast.List = ty {
+        return b"try read_many_" + snake(base(l.item)) + "(" + value + ")";
+    }
+    return read_value(name: base(ty), .value);
+}
+
+fn decoder(file: ast.File, lists: set.Set) -> bytes {
+    var code: bytes = "";
+    for r in file.records {
+        code += b"pub fn read_" + snake(r.name) + "(n: reader.Node) -> Result<ast." + r.name + ", vault.Error> {\n";
+        code += "let fields = try reader.children(n);\n";
+        var values: [bytes] = [];
+        var count: uint64 = 0;
+        for f in r.fields {
+            if let ty: ast.Named = f.ty {
+                if ty.name == "lexer.Cursor" {
+                    push(values, f.name + ": new lexer.Cursor { offset: 0, line: 0, column: 0 }");
+                    continue;
+                }
+            }
+            push(
+                values,
+                f.name + ": " + decode_field(ty: f.ty, value: b"fields[" + bytes(text(count)) + "]")
+            );
+            count += 1;
+        }
+        code += "if n.tag != \"" + r.name + "\" || len(fields) != " + bytes(text(count)) + " { return err(store.error(\"invalid " + r.name + "\")); }\n";
+        code += "return new ast." + r.name + " {" + byteops.join(parts: values, separator: ", ") + "};\n}\n";
+    }
+    for t in file.nominal {
+        code += b"fn read_" + snake(t.name) + "(n: reader.Node) -> Result<ast." + t.name + ", vault.Error> {\n";
+        for variant in t.variants {
+            let tag: bytes = match variant {
+                (l: ast.List) => b"[" + base(l.item) + "]",
+                (_: ast.Primitive) => base(variant),
+                (_: ast.Named) => base(variant),
+                (_: ast.Loan) => base(variant),
+            };
+            var condition: bytes = b"n.tag == \"" + tag + "\"";
+            if tag == "Literal" {
+                condition = "n.tag == \"Integer\" || n.tag == \"bool\" || n.tag == \"byte\" || n.tag == \"bytes\" || n.tag == \"str\"";
+            }
+            code += "if " + condition + " { return ast." + t.name + "(" + decode_field(ty: variant, value: "n") + "); }\n";
+        }
+        code += "return err(store.error(\"invalid " + t.name + "\"));\n}\n";
+    }
+    for name in set.values(lists) {
+        let ty: bytes = b"[" + native(name) + "]";
+        code += b"fn read_many_" + snake(name) + "(n: reader.Node) -> Result<" + ty + ", vault.Error> {\n";
+        code += "var out: " + ty + " = [];\nfor child in try reader.children(n) { push(out, " + read_value(.name, value: "child") + "); }\nreturn out;\n}\n";
+    }
+    return code;
+}
+
 fn generate(file: ast.File) -> bytes {
-    var code: bytes = "module tree;\nimport ast;\nimport pack;\n";
+    var code: bytes = "module tree;\nimport ast;\nimport pack;\nimport lexer;\nimport vault;\nimport store;\nimport reader;\n";
     var lists: set.Set = set.empty();
     var empty: set.Set = set.empty();
     for r in file.records {
@@ -97,11 +164,7 @@ fn generate(file: ast.File) -> bytes {
                     continue;
                 }
             }
-            if f.name == "name" && symbol(r.name) {
-                push(parts, b"pack.symbol(borrow .s, tag: \"" + r.name + "\", value: item.name)");
-            } else {
-                push(parts, emit_field(borrow .lists, ty: f.ty, expr: b"item." + f.name));
-            }
+            push(parts, emit_field(borrow .lists, ty: f.ty, expr: b"item." + f.name));
         }
         code += b"let parts: [bytes] = [" + byteops.join(.parts, separator: ", ") + "];\n" + finish(r.name);
     }
@@ -128,7 +191,7 @@ fn generate(file: ast.File) -> bytes {
         code += b"var parts: [bytes] = [];\nfor part in item { push(parts, " + encode(.name, value: "part") + "); }\n";
         code += finish(b"[" + name + "]");
     }
-    return code;
+    return code + decoder(.file, .lists);
 }
 
 fn run() -> Result<void, fs.FileError | parser.ParseError | io.WriteError> {
@@ -136,7 +199,7 @@ fn run() -> Result<void, fs.FileError | parser.ParseError | io.WriteError> {
     let p = try parser.parse(.source, tests: false, has_module: false, formatting: false);
     let code: bytes = generate(p.file);
     if len(args()) > 0 {
-        let id: bytes = sha256.hex(b"astik-project-v3" + code);
+        let id: bytes = sha256.hex(b"astik-project-v4" + code);
         try io.println(b"module version; pub fn schema() -> bytes { return \"" + id + "\"; }");
         return;
     }
@@ -145,9 +208,15 @@ fn run() -> Result<void, fs.FileError | parser.ParseError | io.WriteError> {
 
 fn main() -> uint8 {
     try run() match {
-        (_: fs.FileError) => return 1,
-        (_: parser.ParseError) => return 1,
-        (_: io.WriteError) => return 1,
+        (_: fs.FileError) => {
+            return 1;
+        },
+        (_: parser.ParseError) => {
+            return 1;
+        },
+        (_: io.WriteError) => {
+            return 1;
+        },
     };
     return 0;
 }

@@ -150,7 +150,7 @@ fail project -C archive -b bad git-import legacy_repo HEAD~1 --archive-legacy
 project -C archive export fixed
 grep -F 'fn fixed' fixed/lib.sloppy
 fail project -C archive git-export legacy_repo "$(git -C legacy_repo branch --show-current)"
-# Renaming a function on one branch preserves a body edit on another.
+# Manual renames are delete/add, so a concurrent body edit conflicts.
 project branch rename
 project branch change
 sed 's/fn one/fn another/' merged/compiler/math.sloppy >out/compiler/math.sloppy
@@ -158,11 +158,8 @@ project -b rename import out -m rename
 sed 's/return 2/return 3/' merged/compiler/math.sloppy >merged/compiler/new
 mv merged/compiler/new merged/compiler/math.sloppy
 project -b change import merged -m edit
-project -b rename merge change
-project -b rename export renamed
-grep -F 'fn another' renamed/compiler/math.sloppy
-grep -F 'return 3;' renamed/compiler/math.sloppy
-project -b rename status renamed | grep clean
+fail project -b rename merge change
+grep -F 'merge conflict' error
 # A one-letter name is distinct from a keyword prefix.
 mkdir short
 echo 'pub fn f() -> byte { return 1; }' >short/m.sloppy
@@ -172,10 +169,8 @@ echo 'pub fn renamed() -> byte { return 1; }' >short/m.sloppy
 project -C small import short -m rename
 echo 'pub fn f() -> byte { return 2; }' >short/m.sloppy
 project -C small -b edit import short -m edit
-project -C small merge edit
-project -C small export short_out
-grep -F 'fn renamed(' short_out/m.sloppy
-grep -F 'return 2;' short_out/m.sloppy
+fail project -C small merge edit
+grep -F 'merge conflict' error
 # Comments participate in status and survive sorting, combining and packing.
 mkdir notes
 cat >notes/first.sloppy <<'SRC'
@@ -248,13 +243,13 @@ pub fn schema() -> bytes {
     return value;
 }
 EOF
-sed -e 's/^module fmt;/module fmt; import std.process;/' -e 's/^pub fn format(/fn original(/' next/fmt.sloppy >next/fmt.tmp
+sed -e 's/^module fmt;/module fmt; import std.process;/' -e 's/^pub fn format(/fn baseline_format(/' next/fmt.sloppy >next/fmt.tmp
 mv next/fmt.tmp next/fmt.sloppy
 cat >>next/fmt.sloppy <<'EOF'
 
 pub fn format(source: bytes, tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
     let value = try process.env("ASTIK_TEST_PRINTER") match {
-        (_: process.ProcessError) => { return try original(.source, .tests); },
+        (_: process.ProcessError) => { return try baseline_format(.source, .tests); },
     };
     return value;
 }

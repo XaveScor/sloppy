@@ -8,7 +8,7 @@ cp std/*.sloppy std/*.c std/*.h libs/sqlite/* libs/zlib/* "$out/std/"
 export SLOPPY_STD="$out/std"
 "$sloppy" build libs/ebnf-generator/main.sloppy -o "$out/ebnf"
 "$out/ebnf" spec/lexical.ebnf spec/grammar.ebnf -o "$out" --runtime libs/ebnf-generator/runtime
-for name in ast syntax actions token lexer parser fmt; do cp "compiler/$name.sloppy" "$out/"; done
+for name in ast syntax actions token lexer parser printer fmt; do cp "compiler/$name.sloppy" "$out/"; done
 cp libs/astik/*.sloppy libs/sha256/sha256.sloppy "$out/"
 "$sloppy" build "$out/schema.sloppy" -o "$out/schema"
 "$out/schema" > "$out/tree.sloppy"
