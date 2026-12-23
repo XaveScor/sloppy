@@ -1293,6 +1293,17 @@ impl Checker<'_> {
             code = format!("{{ {} {code} }}", temporaries.join(" "));
         }
         let mut result = Value::new(code, sig.result.clone());
+        // A numeric result can carry unconditional bounds even when a call
+        // has side effects and cannot itself be used as a stable key.
+        if let (Some(bounds), [name]) = (result.range, sig.outputs.as_slice()) {
+            let mut post = Facts::default();
+            for condition in &sig.ensures {
+                post.assume(condition, true);
+            }
+            result.range = bounds
+                .intersect(post.bounds(&Key::Path(name.clone())))
+                .or(Some(bounds));
+        }
         if let Type::Index(kind, source) = &sig.result {
             let collection = len_arg(source);
             let stable = !nested && !facts::snapshot(collection, args);
