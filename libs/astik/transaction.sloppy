@@ -4,6 +4,7 @@ import objects;
 import std.fs;
 import std.path;
 import std.sqlite;
+import std.zlib;
 import store;
 import vault;
 import wire;
@@ -47,7 +48,7 @@ pub fn install(
     root: bytes,
     old: [checkout.File],
     files: [checkout.File]
-) -> Result<void, store.Failure | sqlite.Error> {
+) -> Result<void, objects.Failure> {
     let before: wire.Table = index(old);
     let after: wire.Table = index(files);
     var plan: wire.Table = wire.empty();
@@ -74,14 +75,14 @@ pub fn install(
         push(changed, f);
     }
     if len(wire.keys(plan)) == 0 {
-        try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+        try objects.finish(borrow db);
         return;
     }
     let id = try vault.unique();
-    let dir: bytes = path.join(base: root, name: ".astik/pending");
+    let dir: bytes = path.join(base: root, name: ".astik/local/pending");
     let stage: bytes = dir + "-" + id;
     try fs.mkdir(stage);
-    try checkout.export_files(destination: stage + "/new", files: changed);
+    try checkout.stage(destination: stage + "/new", files: changed);
     try vault.write(path: stage + "/id", data: id);
     try vault.write(path: stage + "/plan", data: wire.encode(plan));
     try objects.update(borrow .db, key: "checkout", value: id);
@@ -95,11 +96,16 @@ pub fn install(
             try undo(.root, .dir, .plan);
             return err(e);
         },
+        (e: zlib.Error) => {
+            try undo(.root, .dir, .plan);
+            return err(e);
+        },
         (e: sqlite.Error) => {
             try undo(.root, .dir, .plan);
             return err(e);
         },
     };
+    try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
     try finish(dir);
 }
 
@@ -109,7 +115,7 @@ fn publish(
     dir: bytes,
     plan: wire.Table,
     before: wire.Table
-) -> Result<void, store.Failure | sqlite.Error> {
+) -> Result<void, objects.Failure> {
     for name in wire.keys(plan) {
         if wire.get(t: plan, k: name) == "add" {
             continue;
@@ -134,11 +140,11 @@ fn publish(
         try fs.mkdir_all(path.parent(dst));
         try fs.rename_new(source: dir + "/new/" + name, target: dst);
     }
-    try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+    try objects.publish(borrow db);
 }
 
 pub fn recover(db: borrow sqlite.Database, root: bytes) -> Result<void, store.Failure | sqlite.Error> {
-    let dir: bytes = path.join(base: root, name: ".astik/pending");
+    let dir: bytes = path.join(base: root, name: ".astik/local/pending");
     if !try store.exists(dir) {
         return;
     }
@@ -157,7 +163,7 @@ pub fn recover(db: borrow sqlite.Database, root: bytes) -> Result<void, store.Fa
 
 fn undo(root: bytes, dir: bytes, plan: wire.Table) -> Result<void, store.Failure> {
     for name in wire.keys(plan) {
-        try checkout.validate(name);
+        try checkout.validate_stage(name);
         let dst: bytes = path.join(base: root, .name);
         let old: bytes = dir + "/old/" + name;
         let fresh: bytes = dir + "/new/" + name;

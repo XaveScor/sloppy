@@ -1,0 +1,523 @@
+module portable;
+import checkout;
+import objects;
+import projection;
+import reader;
+import snapshots;
+import std.byteops;
+import std.fs;
+import std.path;
+import std.set;
+import std.sqlite;
+import std.zlib;
+import store;
+import vault;
+import version;
+import wire;
+
+// Validate a published tree independently of the current workspace and refs.
+pub fn check_tree(files: [checkout.File]) -> Result<void, vault.Error> {
+    var sources: [checkout.File] = [];
+    var semantic: [checkout.File] = [];
+    var revision: bytes = "";
+    var data: bytes = "";
+    for f in files {
+        if f.name == ".astik/meta" {
+            data = f.data;
+        } else if f.name == ".astik/revision" {
+            revision = f.data;
+        } else if managed(name: f.name) {
+            push(semantic, f);
+        } else {
+            try checkout.validate(f.name);
+            push(sources, f);
+        }
+    }
+    let lines: [bytes] = store.split(data: revision, sep: '\n');
+    if len(lines) < 2 {
+        return err(store.error("missing published revision"));
+    }
+    let raw = try unescape(lines[0]);
+    let c = try wire.decode(raw);
+    let expected: bytes = meta(
+        schema: wire.get(t: c, k: "schema"),
+        sources: digest(files: sources),
+        semantic: digest(files: semantic),
+        .revision
+    );
+    if expected != data {
+        return err(store.error("stale or corrupt published snapshot"));
+    }
+}
+
+fn declaration_key(n: reader.Node, header: bool) -> Result<bytes, vault.Error> {
+    if header {
+        return "0";
+    }
+    let fields = try reader.children(n);
+    if n.tag == "Header" && len(fields) >= 2 {
+        return b"1" + fields[1].data;
+    }
+    if (n.tag == "Constant" || n.tag == "Record") && len(fields) >= 3 {
+        return b"2" + fields[2].data;
+    }
+    if n.tag == "Nominal" && len(fields) >= 5 {
+        return b"2" + fields[4].data;
+    }
+    if n.tag == "Function" && len(fields) >= 9 {
+        if fields[8].data == "1" {
+            return b"3" + fields[4].data;
+        }
+        return b"2" + fields[4].data;
+    }
+    return err(store.error("unsupported declaration"));
+}
+
+pub fn digest(files: [checkout.File]) -> bytes {
+    var entries: wire.Table = wire.empty();
+    for f in files {
+        wire.set(t: borrow entries, k: f.name, v: f.mode + " " + vault.digest(f.data));
+    }
+    return tree(.entries);
+}
+
+pub fn disk(root: bytes) -> Result<[checkout.File], store.Failure> {
+    var out: [checkout.File] = [];
+    let dir: bytes = path.join(base: root, name: ".astik/snapshot");
+    if try store.exists(dir) {
+        var files: [checkout.File] = [];
+        try checkout.scan(root: dir, prefix: "", excluded: set.empty(), borrow .files);
+        for f in files {
+            push(
+                out,
+                new checkout.File {
+                    name: b".astik/snapshot/" + f.name,
+                    mode: f.mode,
+                    data: f.data,
+                }
+            );
+        }
+    }
+    let names: [bytes] = [".astik/meta", ".astik/revision"];
+    for name in names {
+        let full: bytes = path.join(base: root, .name);
+        if try store.exists(full) {
+            if try fs.executable(full) {
+                return err(store.error("executable snapshot metadata"));
+            }
+            push(out, file(.name, data: try store.read(full)));
+        }
+    }
+    return out;
+}
+
+// A portable checkout contains no database offsets, zlib streams or Git IDs.
+// Escape arbitrary scalar bytes without changing the underlying wire frames.
+fn escape(data: bytes) -> bytes {
+    var out: bytes = "";
+    for c in data {
+        if c < 32 || c >= 127 || c == '%' {
+            push(out, '%');
+            for digit in bytes(text(uint64(c))) {
+                push(out, digit);
+            }
+            push(out, ';');
+        } else {
+            push(out, c);
+        }
+    }
+    return out;
+}
+
+fn file(name: bytes, data: bytes) -> checkout.File {
+    return new checkout.File { .name, mode: "100644", .data };
+}
+
+// Source slices preserve the exact unit including comments, without copying
+// the function bodies into the manifest. Gaps are relative to the prior field.
+fn layout(items: wire.Table, source: bytes, names: borrow wire.Table) -> Result<bytes, vault.Error> {
+    for id in wire.keys(items) {
+        if id != "4" {
+            let item = try wire.decode(wire.get(t: items, k: id));
+            if !store.hash(id) {
+                return err(store.error("invalid declaration identity"));
+            }
+            wire.set(t: borrow names, k: wire.get(t: item, k: "key"), v: id);
+        }
+    }
+    var rows: [bytes] = [];
+    var pos: uint64 = 0;
+    for name in wire.keys(names) {
+        let id: bytes = wire.get(t: names, k: name);
+        let item = try wire.decode(wire.get(t: items, k: id));
+        var row: bytes = id + " " + name;
+        let fields: [bytes] = ["docs", "head", "body"];
+        for field in fields {
+            let value: bytes = wire.get(t: item, k: field);
+            assert(pos <= len(source));
+            let at: uint64 satisfies at <= len(source) = byteops.find(data: source, pattern: value, start: pos) else {
+                return err(store.error("unit does not match source"));
+            }
+            assert(at >= pos);
+            row = row + " " + bytes(text(at - pos)) + " " + bytes(text(len(value)));
+            pos = at + len(value);
+        }
+        push(rows, row);
+    }
+    return byteops.join(parts: rows, separator: "\n");
+}
+
+pub fn managed(name: bytes) -> bool {
+    return name == ".astik/meta" || name == ".astik/revision" || len(name) > 16 && name[..16] == ".astik/snapshot/";
+}
+
+fn meta(schema: bytes, sources: bytes, semantic: bytes, revision: bytes) -> bytes {
+    let body: bytes = b"format 1\nschema " + schema + "\nsources " + sources + "\nsemantic " + semantic + "\n";
+    return body + "root " + vault.digest(body) + "\nrevision " + vault.digest(revision) + "\n";
+}
+
+fn module_files(
+    db: borrow sqlite.Database,
+    e: wire.Table,
+    id: bytes,
+    prefix: bytes,
+    out: borrow [checkout.File]
+) -> Result<void, objects.Failure> {
+    let source = try objects.get(borrow .db, kind: "source", id: wire.get(t: e, k: "source"));
+    let items = try snapshots.load(borrow .db, kind: "unit", id: wire.get(t: e, k: "content"));
+    var names: wire.Table = wire.empty();
+    let rows = try layout(.items, .source, borrow .names);
+    let raw = try reader.expand(borrow .db, id: wire.get(t: e, k: "tree"));
+    let top = try reader.node(raw);
+    let groups = try reader.children(top);
+    var order: [bytes] = [];
+    for i, group in groups {
+        var nodes: [reader.Node] = [];
+        var tag: bytes = group.tag;
+        if i == 0 {
+            tag = "header";
+            if group.tag != "Absent" {
+                push(nodes, group);
+            }
+        } else {
+            nodes = try reader.children(group);
+        }
+        var ids: [bytes] = [tag];
+        for n in nodes {
+            let name = try declaration_key(.n, header: i == 0);
+            let decl: bytes = wire.get(t: names, k: name);
+            if !store.hash(decl) {
+                return err(store.error(b"missing declaration " + name));
+            }
+            push(ids, decl);
+            push(
+                out,
+                file(name: prefix + "ast/" + decl, data: escape(n.tag + ":" + n.data) + "\n")
+            );
+        }
+        push(order, byteops.join(parts: ids, separator: " "));
+    }
+    let notes = try objects.get(borrow .db, kind: "comments", id: wire.get(t: e, k: "comments"));
+    let manifest: bytes = id + "\n" + escape(notes) + "\n" + escape(wire.get(t: items, k: "4")) + "\n" + byteops.join(parts: order, separator: "\n") + "\n" + rows + "\n";
+    push(out, file(name: prefix + "manifest", data: manifest));
+}
+
+pub fn render(db: borrow sqlite.Database, rev: bytes, sources: [checkout.File]) -> Result<[checkout.File], objects.Failure> {
+    let commit = try objects.get(borrow .db, kind: "commit", id: rev);
+    let c = try wire.decode(commit);
+    let entries = try snapshots.snapshot(borrow .db, .rev);
+    var out: [checkout.File] = [];
+    var lines: [bytes] = [escape(commit)];
+    for id in wire.keys(entries) {
+        let e = try wire.decode(wire.get(t: entries, k: id));
+        let name: bytes = wire.get(t: e, k: "key");
+        let kind: bytes = wire.get(t: e, k: "kind");
+        push(lines, id + " " + kind + " " + escape(name));
+        if kind == "module" || kind == "tests" {
+            try module_files(borrow .db, .e, .id, prefix: b".astik/snapshot/" + name + "/", borrow .out);
+        }
+    }
+    let revision: bytes = byteops.join(parts: lines, separator: "\n") + "\n";
+    let data: bytes = meta(
+        schema: wire.get(t: c, k: "schema"),
+        sources: digest(files: sources),
+        semantic: digest(files: out),
+        .revision
+    );
+    push(out, file(name: ".astik/meta", .data));
+    push(out, file(name: ".astik/revision", data: revision));
+    return out;
+}
+
+pub fn restore(db: borrow sqlite.Database, files: [checkout.File]) -> Result<bytes, objects.Failure> {
+    var sources: [checkout.File] = [];
+    var index: wire.Table = wire.empty();
+    for f in files {
+        if !managed(name: f.name) {
+            try checkout.validate(f.name);
+            push(sources, f);
+        }
+        wire.set(t: borrow index, k: f.name, v: f.data);
+    }
+    let revision: bytes = wire.get(t: index, k: ".astik/revision");
+    let lines: [bytes] = store.split(data: revision, sep: '\n');
+    if len(lines) < 2 {
+        return err(store.error("missing snapshot revision"));
+    }
+    let commit = try unescape(lines[0]);
+    let c = try wire.decode(commit);
+    var records: wire.Table = wire.empty();
+    for i, line in lines {
+        if i == 0 || len(line) == 0 {
+            continue;
+        }
+        if len(line) < 67 || line[64] != ' ' || !store.hash(line[..64]) {
+            return err(store.error("invalid source record"));
+        }
+        let end: uint64 satisfies end < len(line) = find_byte(data: line, needle: ' ', start: 65) else {
+            return err(store.error("missing source path"));
+        }
+        assert(end + 1 <= len(line));
+        wire.set(t: borrow records, k: try unescape(line[end + 1..]), v: line[..end]);
+    }
+    var entries: wire.Table = wire.empty();
+    for f in sources {
+        let record: bytes = wire.get(t: records, k: f.name);
+        if len(record) < 66 {
+            return err(store.error(b"stale snapshot: " + f.name));
+        }
+        let id: bytes = record[..64];
+        let kind: bytes = record[65..];
+        var entry: wire.Table = wire.empty();
+        wire.set(t: borrow entry, k: "key", v: f.name);
+        wire.set(t: borrow entry, k: "kind", v: kind);
+        wire.set(t: borrow entry, k: "mode", v: f.mode);
+        if kind == "module" || kind == "tests" {
+            try restore_module(
+                borrow .db,
+                files: index,
+                prefix: b".astik/snapshot/" + f.name + "/",
+                source: f.data,
+                .id,
+                borrow .entry
+            );
+        } else if kind == "blob" || kind == "archive" {
+            wire.set(
+                t: borrow entry,
+                k: "content",
+                v: try objects.put(borrow .db, .kind, data: f.data, base: "")
+            );
+        } else {
+            return err(store.error("unknown source kind"));
+        }
+        wire.set(t: borrow entries, k: id, v: wire.encode(entry));
+    }
+    let snap = try objects.put(borrow .db, kind: "snapshot", data: wire.encode(entries), base: "");
+    if snap != wire.get(t: c, k: "snapshot") {
+        return err(store.error("stale or corrupt snapshot"));
+    }
+    let rev = try objects.put(borrow .db, kind: "commit", data: commit, base: "");
+    var expected: [checkout.File] = sources;
+    for item in try render(borrow .db, .rev, .sources) {
+        push(expected, item);
+    }
+    if digest(files: expected) != digest(files) {
+        return err(store.error("invalid portable metadata"));
+    }
+    return rev;
+}
+
+fn restore_module(
+    db: borrow sqlite.Database,
+    files: wire.Table,
+    prefix: bytes,
+    source: bytes,
+    id: bytes,
+    entry: borrow wire.Table
+) -> Result<void, sqlite.Error | zlib.Error | vault.Error> {
+    let lines: [bytes] = store.split(data: wire.get(t: files, k: prefix + "manifest"), sep: '\n');
+    if len(lines) < 10 || lines[0] != id {
+        return err(store.error("invalid module manifest"));
+    }
+    var groups: [bytes] = [];
+    var rows: [bytes] = [];
+    for i, line in lines {
+        if i < 3 {
+            continue;
+        }
+        if i >= 9 {
+            push(rows, line);
+            continue;
+        }
+        let parts: [bytes] = store.split(data: line, sep: ' ');
+        assert(len(parts) > 0);
+        var nodes: [bytes] = [];
+        for j, decl in parts {
+            if j == 0 {
+                continue;
+            }
+            let data: bytes = wire.get(t: files, k: prefix + "ast/" + decl);
+            if !store.hash(decl) || len(data) < 2 || data[len(data) - 1] != '\n' {
+                return err(store.error("missing AST declaration"));
+            }
+            push(nodes, wire.frame(try unescape(data[..len(data) - 1])));
+        }
+        if i == 3 {
+            if len(nodes) == 0 {
+                push(nodes, wire.frame("Absent:"));
+            }
+            push(groups, byteops.join(parts: nodes, separator: ""));
+        } else {
+            push(
+                groups,
+                wire.frame(parts[0] + ":" + byteops.join(parts: nodes, separator: ""))
+            );
+        }
+    }
+    let syntax: bytes = wire.frame(b"File:" + byteops.join(parts: groups, separator: ""));
+    let tail = try unescape(lines[2]);
+    let notes = try unescape(lines[1]);
+    let content = try unit(rows: byteops.join(parts: rows, separator: "\n"), .source, .tail);
+    wire.set(
+        t: borrow entry,
+        k: "content",
+        v: try objects.put(borrow .db, kind: "unit", data: content, base: "")
+    );
+    wire.set(t: borrow entry, k: "tree", v: try reader.save(borrow .db, .syntax));
+    wire.set(
+        t: borrow entry,
+        k: "comments",
+        v: try objects.put(borrow .db, kind: "comments", data: notes, base: "")
+    );
+    wire.set(
+        t: borrow entry,
+        k: "source",
+        v: try objects.put(borrow .db, kind: "source", data: source, base: "")
+    );
+}
+
+fn tree(entries: wire.Table) -> bytes {
+    var children: wire.Table = wire.empty();
+    var folders: set.Set = set.empty();
+    for name in wire.keys(entries) {
+        let slash: int64 = find_byte(data: name, needle: '/', start: 0);
+        if slash < 0 {
+            wire.set(t: borrow children, k: name, v: wire.get(t: entries, k: name));
+            continue;
+        }
+        let at: uint64 = uint64(slash);
+        assert(at < len(name));
+        let folder: bytes = name[..at];
+        if !set.insert(s: borrow folders, key: folder) {
+            continue;
+        }
+        var sub: wire.Table = wire.empty();
+        for key in wire.keys(entries) {
+            if len(key) > at && key[..at] == folder && key[at] == '/' {
+                assert(at + 1 <= len(key));
+                wire.set(t: borrow sub, k: key[at + 1..], v: wire.get(t: entries, k: key));
+            }
+        }
+        wire.set(t: borrow children, k: folder, v: b"tree " + tree(entries: sub));
+    }
+    return vault.digest(b"tree\x00" + wire.encode(children));
+}
+
+fn unescape(data: bytes) -> Result<bytes, vault.Error> {
+    var out: bytes = "";
+    var i: uint64 = 0;
+    while i < len(data) {
+        let c: byte = data[i];
+        i += 1;
+        if c != '%' {
+            push(out, c);
+            continue;
+        }
+        assert(i <= len(data));
+        let end: uint64 satisfies end < len(data) = find_byte(.data, needle: ';', start: i) else {
+            return err(store.error("bad snapshot escape"));
+        }
+        assert(i <= end);
+        let n = try wire.number(data[i..end]);
+        if n > 255 {
+            return err(store.error("invalid escaped byte"));
+        }
+        push(out, byte(n));
+        i = end + 1;
+    }
+    return out;
+}
+
+fn unit(rows: bytes, source: bytes, tail: bytes) -> Result<bytes, vault.Error> {
+    var items: wire.Table = wire.empty();
+    var pos: uint64 = 0;
+    for row in store.split(data: rows, sep: '\n') {
+        if len(row) == 0 {
+            continue;
+        }
+        let parts: [bytes] = store.split(data: row, sep: ' ');
+        if len(parts) != 8 || !store.hash(parts[0]) {
+            return err(store.error("invalid declaration layout"));
+        }
+        var item: wire.Table = wire.empty();
+        wire.set(t: borrow item, k: "key", v: parts[1]);
+        let fields: [bytes] = ["docs", "head", "body"];
+        var i: uint64 = 2;
+        for field in fields {
+            assert(i < len(parts) && i + 1 < len(parts));
+            let gap = try wire.number(parts[i]);
+            let size = try wire.number(parts[i + 1]);
+            i += 2;
+            if pos > len(source) || gap > len(source) - pos {
+                return err(store.error("invalid declaration offset"));
+            }
+            pos += gap;
+            if pos > len(source) || size > len(source) - pos {
+                return err(store.error("invalid declaration length"));
+            }
+            let end: uint64 = pos + size;
+            assert(pos <= end && end <= len(source));
+            wire.set(t: borrow item, k: field, v: source[pos..end]);
+            pos = end;
+        }
+        wire.set(t: borrow items, k: parts[0], v: wire.encode(item));
+    }
+    if len(tail) > 0 {
+        wire.set(t: borrow items, k: "4", v: tail);
+    }
+    return wire.encode(items);
+}
+
+pub fn verify(db: borrow sqlite.Database, root: bytes, rev: bytes, deep: bool) -> Result<bool, objects.Failure> {
+    let sources = try snapshots.materialize(borrow .db, .rev);
+    let expected = try render(borrow .db, .rev, .sources);
+    if digest(files: expected) != digest(files: try disk(root)) {
+        return err(store.error("corrupt snapshot metadata"));
+    }
+    var tracked: set.Set = set.empty();
+    for f in sources {
+        var name: bytes = f.name;
+        while len(name) > 0 && set.insert(s: borrow tracked, key: name) {
+            name = path.parent(name);
+        }
+    }
+    let working = try checkout.working(.root, .tracked);
+    if deep {
+        let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
+        if wire.get(t: c, k: "schema") != version.schema() {
+            return err(store.error("incompatible AST schema for deep verification"));
+        }
+        let entries = try snapshots.snapshot(borrow .db, .rev);
+        for id in wire.keys(entries) {
+            let e = try wire.decode(wire.get(t: entries, k: id));
+            if len(wire.get(t: e, k: "tree")) > 0 {
+                let items = try snapshots.load(borrow .db, kind: "unit", id: wire.get(t: e, k: "content"));
+                let rendered = try projection.render(.items, tests: wire.get(t: e, k: "kind") == "tests");
+                if rendered.syntax != wire.frame(try reader.expand(borrow .db, id: wire.get(t: e, k: "tree"))) {
+                    return err(store.error("AST differs from declarations"));
+                }
+            }
+        }
+    }
+    return digest(files: sources) == digest(files: working);
+}

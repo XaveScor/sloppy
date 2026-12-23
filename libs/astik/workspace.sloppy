@@ -2,6 +2,7 @@ module workspace;
 import checkout;
 import git;
 import objects;
+import portable;
 import reconcile;
 import rename;
 import snapshots;
@@ -13,6 +14,7 @@ import std.set;
 import std.sqlite;
 import store;
 import transaction;
+import version;
 import wire;
 
 pub type Failure = objects.Failure | io.WriteError;
@@ -24,6 +26,9 @@ fn changes(db: borrow sqlite.Database, a: bytes, b: bytes) -> Result<void, Failu
         try io.println("clean");
         return;
     }
+    let first_commit = try snapshots.load(borrow .db, kind: "commit", id: a);
+    let second_commit = try snapshots.load(borrow .db, kind: "commit", id: b);
+    let compatible: bool = wire.get(t: first_commit, k: "schema") == version.schema() && wire.get(t: second_commit, k: "schema") == version.schema();
     for id in reconcile.union_keys(a: left, b: right) {
         let old: bytes = wire.get(t: left, k: id);
         let fresh: bytes = wire.get(t: right, k: id);
@@ -37,6 +42,24 @@ fn changes(db: borrow sqlite.Database, a: bytes, b: bytes) -> Result<void, Failu
             name = wire.get(t: before, k: "key");
         }
         try io.println(name);
+        if !compatible {
+            let sides: [wire.Table] = [before, after];
+            for i, side in sides {
+                let source: bytes = wire.get(t: side, k: "source");
+                if len(source) == 0 {
+                    continue;
+                }
+                let data = try objects.get(borrow .db, kind: "source", id: source);
+                var prefix: bytes = "-";
+                if i == 1 {
+                    prefix = "+";
+                }
+                for line in store.split(.data, sep: '\n') {
+                    try io.println(prefix + line);
+                }
+            }
+            continue;
+        }
         var l: wire.Table = wire.empty();
         var r: wire.Table = wire.empty();
         if len(wire.get(t: before, k: "tree")) > 0 {
@@ -134,6 +157,13 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     if len(tip) == 0 {
         return err(store.error("missing branch tip"));
     }
+    if op == "repair" && count == 1 {
+        let base = try snapshots.materialize(borrow .db, rev: tip);
+        let repaired = try portable.render(borrow .db, rev: tip, sources: base);
+        let old = try portable.disk(root);
+        try transaction.install(borrow .db, .root, .old, files: repaired);
+        return;
+    }
     if op == "diff" && count == 3 {
         assert(len(argv) == 3);
         let a = try revision(borrow .db, name: argv[1]);
@@ -223,7 +253,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         return;
     }
     var rev: bytes = working;
-    var result: bytes = branch;
+    var outcome: bytes = branch;
     if !dirty || op == "switch" || op == "merge" || op == "rename" {
         try sqlite.execute(borrow .db, sql: "ROLLBACK TO working", params: []);
         rev = tip;
@@ -231,9 +261,9 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     if op == "commit" {
         if dirty {
             try objects.update(borrow .db, key: ref, value: rev);
-            result = rev;
+            outcome = rev;
         } else {
-            result = "clean";
+            outcome = "clean";
         }
     } else if op == "branch" && (len(argv) == 2 || len(argv) == 3) {
         assert(len(argv) >= 2);
@@ -246,7 +276,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
             start = try revision(borrow .db, name: argv[2]);
         }
         try objects.update(borrow .db, key: b"r" + name, value: start);
-        result = name;
+        outcome = name;
     } else if !creating {
         if dirty {
             return err(store.error("uncommitted changes"));
@@ -257,26 +287,53 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
                 return err(store.error("unknown branch"));
             }
             try objects.update(borrow .db, key: "HEAD", value: argv[1]);
-            result = argv[1];
+            outcome = argv[1];
         } else if op == "merge" && len(argv) == 2 {
             let other = try revision(borrow .db, name: argv[1]);
             rev = try snapshots.merge(borrow .db, left: tip, right: other);
             try objects.update(borrow .db, key: ref, value: rev);
-            result = rev;
+            outcome = rev;
         } else if op == "rename" && len(argv) == 3 {
             let base = try snapshots.materialize(borrow .db, rev: tip);
             let files = try rename.apply(files: base, .entries, key: argv[1], to: argv[2], borrow .meta);
             wire.set(t: borrow meta, k: "message", v: b"rename " + argv[1] + " -> " + argv[2]);
             rev = try snapshots.ingest(borrow .db, .files, .meta, archive: false);
             try objects.update(borrow .db, key: ref, value: rev);
-            result = rev;
+            outcome = rev;
         } else {
             return err(store.error("invalid command or arguments"));
         }
     }
-    let files = try snapshots.materialize(borrow .db, .rev);
-    try transaction.install(borrow .db, .root, old: disk, .files);
-    try io.println(result);
+    var files: [checkout.File] = try snapshots.materialize(borrow .db, .rev);
+    var old: [checkout.File] = disk;
+    let prior = try portable.disk(root);
+    if !creating {
+        let original = try snapshots.materialize(borrow .db, rev: tip);
+        let expected = try portable.render(borrow .db, rev: tip, sources: original);
+        if portable.digest(files: prior) != portable.digest(files: expected) {
+            return err(store.error("stale or corrupt snapshot, verify before repair"));
+        }
+    }
+    for f in prior {
+        push(old, f);
+    }
+    var snapshot: bytes = rev;
+    if creating || op == "branch" {
+        snapshot = tip;
+    }
+    var sources: [checkout.File] = files;
+    if snapshot != rev {
+        sources = try snapshots.materialize(borrow .db, rev: snapshot);
+    }
+    let metadata = try portable.render(borrow .db, rev: snapshot, .sources);
+    if creating && len(prior) > 0 && (op == "init" || portable.digest(files: prior) != portable.digest(files: metadata) && portable.digest(files: prior) != try objects.lookup(borrow .db, key: b"v" + tip)) {
+        return err(store.error("existing snapshot metadata does not match history"));
+    }
+    for f in metadata {
+        push(files, f);
+    }
+    try transaction.install(borrow .db, .root, .old, .files);
+    try io.println(outcome);
 }
 
 fn revision(db: borrow sqlite.Database, name: bytes) -> Result<bytes, objects.Failure> {
@@ -312,7 +369,7 @@ pub fn run(argv: [bytes]) -> Result<void, Failure> {
     let db = try objects.open(.root, create: creating);
     let guard = try fs.lock(path.join(base: root, name: ".astik"));
     if argv[0] == "status" || argv[0] == "diff" || argv[0] == "branch" && len(argv) == 1 {
-        if try store.exists(path.join(base: root, name: ".astik/pending")) {
+        if try store.exists(path.join(base: root, name: ".astik/local/pending")) {
             return err(store.error("interrupted checkout, run a working tree write command to recover"));
         }
     } else {

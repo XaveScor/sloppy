@@ -1,4 +1,5 @@
 module objects;
+import delta;
 import std.fs;
 import std.path;
 import std.sqlite;
@@ -28,8 +29,16 @@ pub fn compact(db: borrow sqlite.Database) -> Result<uint64, Failure> {
     try fs.truncate(borrow .file, size: int64(offset));
     try fs.seek(borrow .file, offset: int64(offset));
     var packed: uint64 = 0;
-    for id in try ids(borrow db) {
-        let key: bytes = b"o" + id;
+    let changed = try sqlite.query(
+        borrow .db,
+        sql: "SELECT k FROM changes WHERE k>=x'6f' AND k<x'70' ORDER BY k",
+        params: []
+    );
+    for key in changed {
+        if len(key) != 65 {
+            return err(store.error("invalid object key"));
+        }
+        let id: bytes = key[1..];
         let entry_bytes = try lookup(borrow .db, .key);
         let entry = try wire.decode(entry_bytes);
         var data: bytes = wire.get(t: entry, k: "data");
@@ -43,11 +52,20 @@ pub fn compact(db: borrow sqlite.Database) -> Result<uint64, Failure> {
             let prior_bytes = try lookup(borrow .db, key: b"o" + base);
             let prior = try wire.decode(prior_bytes);
             if len(wire.get(t: prior, k: "base")) == 0 && len(wire.get(t: prior, k: "candidate")) == 0 {
-                let dict: bytes = dictionary(try raw(borrow .db, id: base, child: true));
-                let delta = try zlib.compress(data: payload, dictionary: dict);
-                if len(delta) + 64 < len(data) {
-                    data = delta;
+                let original = try raw(borrow .db, id: base, child: true);
+                let compressed = try zlib.compress(data: payload, dictionary: dictionary(original));
+                if len(compressed) + 80 < len(data) {
+                    data = compressed;
                     wire.set(borrow .t, k: "base", v: base);
+                }
+                if len(payload) >= 256 && contains_byte(data: payload, needle: '\n') {
+                    let patch: bytes = delta.encode(base: original, data: payload);
+                    let encoded = try zlib.compress(data: patch, dictionary: "");
+                    if len(encoded) + 96 < len(data) {
+                        data = encoded;
+                        wire.set(borrow .t, k: "base", v: base);
+                        wire.set(borrow .t, k: "patch", v: bytes(text(len(patch))));
+                    }
                 }
             }
         }
@@ -61,7 +79,9 @@ pub fn compact(db: borrow sqlite.Database) -> Result<uint64, Failure> {
     }
     try fs.sync(borrow file);
     fs.close(move file);
-    try update(borrow .db, key: "end", value: bytes(text(offset)));
+    if len(end) == 0 || offset != try wire.number(end) {
+        try update(borrow .db, key: "end", value: bytes(text(offset)));
+    }
     return packed;
 }
 
@@ -70,6 +90,13 @@ fn dictionary(data: bytes) -> bytes {
         return data[len(data) - 32768..];
     }
     return data;
+}
+
+// The pack is synced before publishing the segment. SQLite is disposable:
+// a crash after publication is resolved from state on the next open.
+pub fn finish(db: borrow sqlite.Database) -> Result<void, Failure> {
+    try publish(borrow db);
+    try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
 }
 
 pub fn get(db: borrow sqlite.Database, kind: bytes, id: bytes) -> Result<bytes, Failure> {
@@ -96,19 +123,29 @@ pub fn lookup(db: borrow sqlite.Database, key: bytes) -> Result<bytes, sqlite.Er
 }
 
 pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error | store.Failure> {
-    let dir: bytes = path.join(base: root, name: ".astik");
+    let parent: bytes = path.join(base: root, name: ".astik");
+    if try store.exists(parent + "/index.sqlite") {
+        return err(store.error("unsupported project database, migrate into .astik/local first"));
+    }
+    if try store.exists(parent) && !try fs.info(parent).dir {
+        return err(store.error("invalid .astik directory"));
+    }
+    let dir: bytes = parent + "/local";
     let file: bytes = dir + "/index.sqlite";
     if !try store.exists(file) {
-        if !create {
+        if !create && !try store.exists(dir + "/state") {
             return err(store.error("no project store"));
         }
-        try fs.mkdir_all(root);
+        try fs.mkdir_all(parent);
         if !try store.exists(dir) {
             try fs.mkdir(dir);
         }
     }
     if !try fs.info(dir).dir {
         return err(store.error("expected project directory"));
+    }
+    if !try store.exists(dir + "/.gitignore") {
+        try fs.write_atomic(path: dir + "/.gitignore", data: "*\n");
     }
     let db = try sqlite.open(file);
     try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: []);
@@ -125,6 +162,28 @@ pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error |
         sql: "CREATE TABLE IF NOT EXISTS kv(k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID",
         params: []
     );
+    let state: bytes = dir + "/state";
+    let indexed = try lookup(borrow .db, key: "generation");
+    if try store.exists(state) {
+        let head = try store.read(state);
+        if indexed != head {
+            try sqlite.execute(borrow .db, sql: "DELETE FROM kv", params: []);
+            try replay(borrow .db, .dir, .head, rebuild: true);
+            try sqlite.execute(borrow .db, sql: "INSERT INTO kv VALUES (?,?)", params: ["generation", head]);
+            try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+            try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: []);
+        }
+    } else if len(indexed) > 0 {
+        return err(store.error("missing pack state"));
+    }
+    try sqlite.execute(
+        borrow .db,
+        sql: "CREATE TEMP TABLE changes(k BLOB PRIMARY KEY) WITHOUT ROWID",
+        params: []
+    );
+    if !try store.exists(state) {
+        try sqlite.execute(borrow .db, sql: "INSERT INTO changes SELECT k FROM kv", params: []);
+    }
     return move db;
 }
 
@@ -138,6 +197,32 @@ fn pack_path(db: borrow sqlite.Database) -> Result<bytes, sqlite.Error | vault.E
         return err(store.error("missing database"));
     }
     return path.join(base: path.parent(rows[0]), name: "objects.pack");
+}
+
+pub fn publish(db: borrow sqlite.Database) -> Result<void, Failure> {
+    if len(
+        try sqlite.query(borrow .db, sql: "SELECT k FROM changes LIMIT 1", params: [])
+    ) > 0 {
+        let count = try compact(borrow db);
+        let name = try pack_path(borrow db);
+        let dir: bytes = path.parent(name);
+        var segment: wire.Table = wire.empty();
+        wire.set(t: borrow segment, k: "packed", v: bytes(text(count)));
+        wire.set(
+            t: borrow segment,
+            k: "previous",
+            v: try lookup(borrow .db, key: "generation")
+        );
+        for key in try sqlite.query(borrow .db, sql: "SELECT k FROM changes ORDER BY k", params: []) {
+            wire.set(t: borrow segment, k: key, v: try lookup(borrow .db, .key));
+        }
+        let data: bytes = wire.encode(segment);
+        let id: bytes = vault.digest(data);
+        try fs.mkdir_all(dir + "/segments");
+        try fs.write_atomic(path: dir + "/segments/" + id, .data);
+        try update(borrow .db, key: "generation", value: id);
+        try fs.write_atomic(path: dir + "/state", data: id);
+    }
 }
 
 pub fn put(db: borrow sqlite.Database, kind: bytes, data: bytes, base: bytes) -> Result<bytes, sqlite.Error | zlib.Error> {
@@ -159,11 +244,11 @@ pub fn put(db: borrow sqlite.Database, kind: bytes, data: bytes, base: bytes) ->
 
 // Object metadata contains a loose stream or a range in the append-only pack.
 // The candidate base becomes a dependency only when a delta is published.
-fn raw(db: borrow sqlite.Database, id: bytes, child: bool) -> Result<bytes, Failure> {
+pub fn raw(db: borrow sqlite.Database, id: bytes, child: bool) -> Result<bytes, Failure> {
     let record_bytes = try lookup(borrow .db, key: b"o" + id);
     let record = try wire.decode(record_bytes);
     var data: bytes = wire.get(t: record, k: "data");
-    var dict: bytes = "";
+    var original: bytes = "";
     if len(data) == 0 {
         let offset = try wire.number(wire.get(t: record, k: "offset"));
         let count = try wire.number(wire.get(t: record, k: "count"));
@@ -180,18 +265,62 @@ fn raw(db: borrow sqlite.Database, id: bytes, child: bool) -> Result<bytes, Fail
             if child {
                 return err(store.error("invalid delta chain"));
             }
-            dict = dictionary(try raw(borrow .db, id: base, child: true));
+            original = try raw(borrow .db, id: base, child: true);
         }
     }
     let limit = try wire.number(wire.get(t: record, k: "size"));
-    let decoded = try zlib.decompress(.data, dictionary: dict, .limit);
+    let decoded = try unpack(.record, .data, .original, .limit);
     if len(decoded) != limit || vault.digest(decoded) != id {
         return err(store.error(b"corrupt object " + id));
     }
     return decoded;
 }
 
+// Each immutable segment describes just the new ranges of the append-only
+// pack and changed refs. The single state pointer publishes the transaction.
+// Replay newest first, so a later ref update always wins.
+fn replay(db: borrow sqlite.Database, dir: bytes, head: bytes, rebuild: bool) -> Result<void, store.Failure | sqlite.Error> {
+    var id: bytes = head;
+    if !store.hash(id) {
+        return err(store.error("invalid pack state"));
+    }
+    while len(id) > 0 {
+        if !store.hash(id) {
+            return err(store.error("invalid segment ID"));
+        }
+        let data = try store.read(dir + "/segments/" + id);
+        if vault.digest(data) != id {
+            return err(store.error("corrupt index segment"));
+        }
+        let segment = try wire.decode(data);
+        if rebuild {
+            for key in wire.keys(segment) {
+                if key != "previous" && key != "packed" {
+                    try sqlite.execute(
+                        borrow .db,
+                        sql: "INSERT OR IGNORE INTO kv VALUES (?,?)",
+                        params: [key, wire.get(t: segment, k: key)]
+                    );
+                }
+            }
+        }
+        id = wire.get(t: segment, k: "previous");
+    }
+}
+
+fn unpack(record: wire.Table, data: bytes, original: bytes, limit: uint64) -> Result<bytes, vault.Error | zlib.Error> {
+    let patch: bytes = wire.get(t: record, k: "patch");
+    if len(patch) == 0 {
+        return try zlib.decompress(.data, dictionary: dictionary(original), .limit);
+    } else {
+        let size = try wire.number(patch);
+        let instructions = try zlib.decompress(.data, dictionary: "", limit: size);
+        return try delta.apply(base: original, patch: instructions, .limit);
+    }
+}
+
 pub fn update(db: borrow sqlite.Database, key: bytes, value: bytes) -> Result<void, sqlite.Error> {
+    try sqlite.execute(borrow .db, sql: "INSERT OR IGNORE INTO changes VALUES (?)", params: [key]);
     try sqlite.execute(
         borrow .db,
         sql: "INSERT OR REPLACE INTO kv VALUES (?,?)",
@@ -207,6 +336,11 @@ fn validate_type(data: bytes, kind: bytes) -> Result<void, vault.Error> {
 }
 
 pub fn verify(db: borrow sqlite.Database) -> Result<uint64, Failure> {
+    let head = try lookup(borrow .db, key: "generation");
+    if len(head) > 0 {
+        let name = try pack_path(borrow db);
+        try replay(borrow .db, dir: path.parent(name), .head, rebuild: false);
+    }
     let all = try ids(borrow db);
     for id in all {
         if len(try raw(borrow .db, .id, child: false)) == 0 {

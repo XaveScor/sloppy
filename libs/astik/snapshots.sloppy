@@ -11,6 +11,7 @@ import std.path;
 import std.set;
 import std.sqlite;
 import store;
+import textmerge;
 import vault;
 import version;
 import wire;
@@ -24,6 +25,11 @@ struct Fragment {
 
 fn commit(db: borrow sqlite.Database, entries: wire.Table, meta: wire.Table) -> Result<bytes, objects.Failure> {
     try validate(entries);
+    var previous: wire.Table = wire.empty();
+    let ancestors: [bytes] = parents(c: meta);
+    if len(ancestors) > 0 {
+        previous = try snapshot(borrow .db, rev: ancestors[0]);
+    }
     var saved: wire.Table = wire.empty();
     for id in wire.keys(entries) {
         var e: wire.Table = try wire.decode(wire.get(t: entries, k: id));
@@ -40,7 +46,13 @@ fn commit(db: borrow sqlite.Database, entries: wire.Table, meta: wire.Table) -> 
             let notes = try projection.annotations(source: rendered.source, tests: kind == "tests");
             let comments = try objects.put(borrow .db, kind: "comments", data: notes, base: "");
             wire.set(t: borrow e, k: "comments", v: comments);
-            let text_id = try objects.put(borrow .db, kind: "source", data: rendered.source, base: "");
+            let old = try wire.decode(wire.get(t: previous, k: id));
+            let text_id = try objects.put(
+                borrow .db,
+                kind: "source",
+                data: rendered.source,
+                base: wire.get(t: old, k: "source")
+            );
             wire.set(t: borrow e, k: "tree", v: tree);
             wire.set(t: borrow e, k: "source", v: text_id);
         } else {
@@ -321,11 +333,22 @@ pub fn merge(db: borrow sqlite.Database, left: bytes, right: bytes) -> Result<by
     if common == right {
         return left;
     }
+    var meta: wire.Table = wire.empty();
+    wire.set(
+        t: borrow meta,
+        k: "parents",
+        v: byteops.join(parts: [left, right], separator: " ")
+    );
+    wire.set(t: borrow meta, k: "message", v: b"merge " + right);
     let revisions: [bytes] = [common, left, right];
     for rev in revisions {
         let c = try load(borrow .db, kind: "commit", id: rev);
         if len(rev) > 0 && wire.get(t: c, k: "schema") != version.schema() {
-            return err(store.error("incompatible AST schema for merge"));
+            let ancestor = try materialize(borrow .db, rev: common);
+            let first = try materialize(borrow .db, rev: left);
+            let second = try materialize(borrow .db, rev: right);
+            let files = try textmerge.merge(base: ancestor, left: first, right: second);
+            return try ingest(borrow .db, .files, .meta, archive: false);
         }
     }
     let base = try snapshot(borrow .db, rev: common);
@@ -343,13 +366,6 @@ pub fn merge(db: borrow sqlite.Database, left: bytes, right: bytes) -> Result<by
             wire.set(t: borrow entries, k: id, v: value);
         }
     }
-    var meta: wire.Table = wire.empty();
-    wire.set(
-        t: borrow meta,
-        k: "parents",
-        v: byteops.join(parts: [left, right], separator: " ")
-    );
-    wire.set(t: borrow meta, k: "message", v: b"merge " + right);
     return try commit(borrow .db, .entries, .meta);
 }
 

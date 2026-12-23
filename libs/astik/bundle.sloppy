@@ -1,0 +1,181 @@
+module bundle;
+import checkout;
+import objects;
+import portable;
+import snapshots;
+import std.fs;
+import std.path;
+import std.sqlite;
+import std.zlib;
+import store;
+import vault;
+import wire;
+
+fn create(name: bytes, base: bytes) -> Result<void, objects.Failure> {
+    let db = try objects.open(root: ".", create: false);
+    var prior: wire.Table = wire.empty();
+    var records: wire.Table = wire.empty();
+    if len(base) > 0 {
+        prior = try unpack(name: base);
+        wire.set(t: borrow records, k: "base", v: vault.digest(wire.encode(prior)));
+    }
+    for key in try sqlite.query(borrow .db, sql: "SELECT k FROM kv ORDER BY k", params: []) {
+        if key == "HEAD" || len(key) > 1 && key[0] == 'r' {
+            wire.set(t: borrow records, k: key, v: try objects.lookup(borrow .db, .key));
+        } else if len(key) == 65 && key[0] == 'o' {
+            if len(wire.get(t: prior, k: key)) > 0 {
+                wire.set(t: borrow records, k: key, v: "=");
+            } else {
+                let data = try objects.raw(borrow .db, id: key[1..], child: false);
+                let compressed = try zlib.compress(.data, dictionary: "");
+                wire.set(t: borrow records, k: key, v: bytes(text(len(data))) + ":" + compressed);
+            }
+        }
+    }
+    sqlite.close(move db);
+    let payload: bytes = wire.encode(records);
+    let file = try fs.open_write(path: name, exclusive: true);
+    try fs.write_all(borrow .file, data: b"ASTIK1\n\n" + vault.digest(payload) + payload);
+    try fs.sync(borrow file);
+    fs.close(move file);
+}
+
+fn extract(root: bytes, names: [bytes]) -> Result<void, objects.Failure> {
+    let db = try objects.open(.root, create: true);
+    var previous: bytes = "";
+    var records: wire.Table = wire.empty();
+    for name in names {
+        records = try unpack(.name);
+        try load(borrow .db, .records, .previous);
+        previous = vault.digest(wire.encode(records));
+    }
+    let head: bytes = wire.get(t: records, k: "HEAD");
+    let tip: bytes = wire.get(t: records, k: b"r" + head);
+    if len(head) == 0 || !store.hash(tip) {
+        return err(store.error("missing bundle HEAD"));
+    }
+    for key in wire.keys(records) {
+        if len(key) > 1 && key[0] == 'r' {
+            let history = try snapshots.history(borrow .db, rev: wire.get(t: records, k: key));
+            for rev in history {
+                let entries = try snapshots.snapshot(borrow .db, .rev);
+                for id in wire.keys(entries) {
+                    let e = try wire.decode(wire.get(t: entries, k: id));
+                    let fields: [bytes] = ["content", "source", "tree", "comments"];
+                    for field in fields {
+                        let object: bytes = wire.get(t: e, k: field);
+                        if len(object) > 0 && len(try objects.lookup(borrow .db, key: b"o" + object)) == 0 {
+                            return err(store.error("incomplete snapshot"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sources = try snapshots.materialize(borrow .db, rev: tip);
+    let metadata = try portable.render(borrow .db, rev: tip, .sources);
+    try checkout.populate(.root, files: sources);
+    try checkout.populate(.root, files: metadata);
+    try objects.finish(borrow db);
+    sqlite.close(move db);
+}
+
+fn load(db: borrow sqlite.Database, records: wire.Table, previous: bytes) -> Result<void, sqlite.Error | zlib.Error | vault.Error> {
+    if wire.get(t: records, k: "base") != previous {
+        return err(store.error("missing or mismatched base bundle"));
+    }
+    for key in wire.keys(records) {
+        let value: bytes = wire.get(t: records, k: key);
+        if len(key) == 65 && key[0] == 'o' {
+            if value == "=" {
+                if len(try objects.lookup(borrow .db, .key)) == 0 {
+                    return err(store.error("missing base object"));
+                }
+                continue;
+            }
+            let end: uint64 satisfies end < len(value) = find_byte(data: value, needle: ':', start: 0) else {
+                return err(store.error("invalid bundle record"));
+            }
+            let limit = try wire.number(value[..end]);
+            assert(end + 1 <= len(value));
+            let data = try zlib.decompress(data: value[end + 1..], dictionary: "", .limit);
+            let at: uint64 satisfies at < len(data) = find_byte(.data, needle: 0, start: 0) else {
+                return err(store.error("missing object kind"));
+            }
+            assert(at + 1 <= len(data));
+            let id = try objects.put(borrow .db, kind: data[..at], data: data[at + 1..], base: "");
+            if len(data) != limit || id != key[1..] {
+                return err(store.error("corrupt bundle object"));
+            }
+        } else if key == "HEAD" || len(key) > 1 && key[0] == 'r' {
+            try objects.update(borrow .db, .key, .value);
+        } else if key != "base" {
+            return err(store.error("unknown bundle record"));
+        }
+    }
+}
+
+pub fn run(argv: [bytes]) -> Result<void, objects.Failure> {
+    if len(argv) >= 3 && argv[0] == "bundle" && argv[1] == "create" {
+        if len(argv) == 3 {
+            try create(name: argv[2], base: "");
+            return;
+        }
+        if len(argv) == 5 && argv[3] == "--since" {
+            try create(name: argv[2], base: argv[4]);
+            return;
+        }
+    }
+    if len(argv) < 3 || argv[0] != "clone" && argv[1] != "verify" {
+        return err(store.error("expected bundle create FILE [--since BASE], bundle verify FILE... or clone FILE... DIR"));
+    }
+    let clone: bool = argv[0] == "clone";
+    var destination: bytes = ".";
+    var names: [bytes] = [];
+    for i, arg in argv {
+        if clone && i + 1 == len(argv) {
+            destination = arg;
+        } else if i >= 2 || clone && i == 1 {
+            push(names, arg);
+        }
+    }
+    if clone && try store.exists(destination) {
+        return err(store.error("destination exists"));
+    }
+    let token = try vault.unique();
+    let root: bytes = path.join(base: path.parent(destination), name: b".astik_" + token);
+    try fs.mkdir(root);
+    try extract(.root, .names) match {
+        (e: vault.Error) => {
+            try checkout.discard(root);
+            return err(e);
+        },
+        (e: fs.FileError) => {
+            try checkout.discard(root);
+            return err(e);
+        },
+        (e: sqlite.Error) => {
+            try checkout.discard(root);
+            return err(e);
+        },
+        (e: zlib.Error) => {
+            try checkout.discard(root);
+            return err(e);
+        },
+    };
+    if clone {
+        try fs.rename_new(source: root, target: destination);
+    } else {
+        try checkout.discard(root);
+    }
+}
+
+// Offline transport of all local branches. A delta bundle names the digest
+// of its predecessor and carries only objects absent from that inventory.
+fn unpack(name: bytes) -> Result<wire.Table, store.Failure> {
+    let data = try store.read(name);
+    if len(data) < 72 || data[..8] != "ASTIK1\n\n" || data[8..72] != vault.digest(data[72..]) {
+        return err(store.error("bad bundle checksum"));
+    }
+    return try wire.decode(data[72..]);
+}

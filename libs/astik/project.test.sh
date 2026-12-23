@@ -29,10 +29,10 @@ project -C nested/state status plain | grep -x file
 test "$before" = "$(project -C nested/state verify)"
 project -C nested/state status plain --exclude file | grep -x file
 project -C nested/state pack
-cp nested/state/.astik/objects.pack committed.pack
-printf 'uncommitted bytes' >>nested/state/.astik/objects.pack
+cp nested/state/.astik/local/objects.pack committed.pack
+printf 'uncommitted bytes' >>nested/state/.astik/local/objects.pack
 project -C nested/state pack
-cmp nested/state/.astik/objects.pack committed.pack
+cmp nested/state/.astik/local/objects.pack committed.pack
 project -C nested/state verify
 if command -v sqlite3 >/dev/null 2>&1; then
     mkdir -p legacy/.astik
@@ -294,6 +294,6 @@ next/astik project -C records export recovered --rev "$initial"
 diff -r saved recovered
 next/astik project -C records git-export repo recovered
 git --git-dir=repo show recovered:notes.sloppy | cmp - updated/notes.sloppy
-printf 'bad' >.astik/objects.pack
+printf 'bad' >.astik/local/objects.pack
 fail project verify
 echo 'mixed project tests passed'

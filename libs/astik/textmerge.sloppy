@@ -1,0 +1,116 @@
+module textmerge;
+import checkout;
+import reconcile;
+import std.byteops;
+import store;
+import vault;
+import wire;
+
+struct Edit {
+    start: uint64,
+    end: uint64,
+    lines: [bytes],
+}
+
+fn combine(lines: [bytes], first: Edit, second: Edit) -> Result<bytes, vault.Error> {
+    if first.end > second.start || first.start == second.start {
+        return err(store.error("incompatible AST schema: overlapping text edits"));
+    }
+    var out: [bytes] = [];
+    for i, line in lines {
+        if i == first.start {
+            for x in first.lines {
+                push(out, x);
+            }
+        }
+        if i == second.start {
+            for x in second.lines {
+                push(out, x);
+            }
+        }
+        if i < first.start || i >= first.end && i < second.start || i >= second.end {
+            push(out, line);
+        }
+    }
+    if second.start == len(lines) {
+        for x in second.lines {
+            push(out, x);
+        }
+    }
+    return byteops.join(parts: out, separator: "\n");
+}
+
+// Conservative diff3: one contiguous changed range per side. Never try
+// to order concurrent insertions or silently pick a side on overlap.
+fn edit(base: [bytes], fresh: [bytes]) -> Edit {
+    var start: uint64 = 0;
+    while start < len(base) && start < len(fresh) && base[start] == fresh[start] {
+        start += 1;
+    }
+    var end: uint64 = len(base);
+    var stop: uint64 = len(fresh);
+    while end > start && stop > start {
+        assert(end <= len(base) && stop <= len(fresh));
+        if base[end - 1] != fresh[stop - 1] {
+            break;
+        }
+        end -= 1;
+        stop -= 1;
+    }
+    var lines: [bytes] = [];
+    for i, line in fresh {
+        if i >= start && i < stop {
+            push(lines, line);
+        }
+    }
+    return new Edit { .start, .end, .lines };
+}
+
+fn index(files: [checkout.File]) -> wire.Table {
+    var out: wire.Table = wire.empty();
+    for f in files {
+        wire.set(t: borrow out, k: f.name, v: f.mode + f.data);
+    }
+    return out;
+}
+
+pub fn merge(base: [checkout.File], left: [checkout.File], right: [checkout.File]) -> Result<[checkout.File], vault.Error> {
+    let old: wire.Table = index(base);
+    let one: wire.Table = index(left);
+    let two: wire.Table = index(right);
+    var files: [checkout.File] = [];
+    for name in reconcile.union_keys(a: one, b: two) {
+        let value = try merge_file(
+            a: wire.get(t: old, k: name),
+            b: wire.get(t: one, k: name),
+            c: wire.get(t: two, k: name)
+        );
+        if len(value) >= 6 {
+            push(
+                files,
+                new checkout.File { .name, mode: value[..6], data: value[6..] }
+            );
+        }
+    }
+    return files;
+}
+
+fn merge_file(a: bytes, b: bytes, c: bytes) -> Result<bytes, vault.Error> {
+    if len(a) < 6 || len(b) < 6 || len(c) < 6 || a == b || a == c || b == c {
+        return try reconcile.choose(base: a, left: b, right: c);
+    }
+    let mode = try reconcile.choose(base: a[..6], left: b[..6], right: c[..6]);
+    if a[6..] == b[6..] || a[6..] == c[6..] || b[6..] == c[6..] {
+        return mode + try reconcile.choose(base: a[6..], left: b[6..], right: c[6..]);
+    }
+    if contains_byte(data: a, needle: 0) || contains_byte(data: b, needle: 0) || contains_byte(data: c, needle: 0) {
+        return err(store.error("binary merge conflict"));
+    }
+    let lines: [bytes] = store.split(data: a[6..], sep: '\n');
+    let one: Edit = edit(base: lines, fresh: store.split(data: b[6..], sep: '\n'));
+    let two: Edit = edit(base: lines, fresh: store.split(data: c[6..], sep: '\n'));
+    if one.start <= two.start {
+        return mode + try combine(.lines, first: one, second: two);
+    }
+    return mode + try combine(.lines, first: two, second: one);
+}

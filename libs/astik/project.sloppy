@@ -1,7 +1,9 @@
 module project;
+import bundle;
 import checkout;
 import git;
 import objects;
+import portable;
 import reconcile;
 import snapshots;
 import std.fs;
@@ -24,6 +26,8 @@ struct Options {
     message: bytes,
     rev: bytes,
     archive: bool,
+    deep: bool,
+    native: bool,
     excluded: set.Set,
 }
 
@@ -32,6 +36,10 @@ fn command(argv: [bytes]) -> Result<void, Failure> {
         return err(usage());
     }
     let op: bytes = argv[0];
+    if op == "bundle" || op == "clone" {
+        try bundle.run(argv);
+        return;
+    }
     let plumbing: bool = op == "project";
     if !plumbing && op != "export" && op != "log" && op != "pack" && op != "verify" && op != "git-export" {
         try workspace.run(argv);
@@ -54,7 +62,7 @@ fn command(argv: [bytes]) -> Result<void, Failure> {
     }
     try run(borrow .db, .a);
     if a.op != "status" {
-        try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+        try objects.finish(borrow db);
     }
     if a.op == "pack" {
         try sqlite.execute(borrow .db, sql: "VACUUM", params: []);
@@ -100,6 +108,8 @@ fn options(argv: [bytes]) -> Result<Options, vault.Error> {
         message: "",
         rev: "",
         archive: false,
+        deep: false,
+        native: false,
         excluded: set.empty(),
     };
     var i: uint64 = 0;
@@ -117,6 +127,14 @@ fn options(argv: [bytes]) -> Result<Options, vault.Error> {
         }
         if arg == "--" {
             literal = true;
+            continue;
+        }
+        if arg == "--deep" && a.op == "verify" {
+            a.deep = true;
+            continue;
+        }
+        if arg == "--native" && a.op == "git-export" {
+            a.native = true;
             continue;
         }
         if arg == "--archive-legacy" && a.op == "git-import" {
@@ -179,6 +197,15 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
     }
     if a.op == "verify" {
         let count = try objects.verify(borrow db);
+        if len(try objects.lookup(borrow .db, key: "HEAD")) > 0 {
+            let clean = try portable.verify(borrow .db, root: a.root, rev: tip, deep: a.deep);
+            if try store.exists(a.root + "/.git") {
+                try git.verify_head(repo: a.root);
+            }
+            if !clean {
+                try io.println("dirty working tree");
+            }
+        }
         try io.println(bytes(text(count)) + " objects verified");
         return;
     }
@@ -237,7 +264,13 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
         rev = try git.read(borrow .db, repo: name, ref: target, archive: a.archive, previous: tip);
     } else if a.op == "git-export" {
         assert(len(a.positional) == 2);
-        let published = try git.publish(borrow .db, repo: name, rev: tip, branch: a.positional[1]);
+        let published = try git.publish(
+            borrow .db,
+            repo: name,
+            rev: tip,
+            branch: a.positional[1],
+            native: a.native
+        );
         try io.println(published);
         return;
     } else if a.op == "branch" {
@@ -270,5 +303,5 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
 }
 
 fn usage() -> vault.Error {
-    return store.error("usage: astik init | convert PATH | commit MESSAGE | status [-s | --short | --porcelain] [-b | --branch] | diff [A B] | restore [PATH] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | pack | verify\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
+    return store.error("usage: astik init | convert PATH | commit MESSAGE | status [-s | --short | --porcelain] [-b | --branch] | diff [A B] | restore [PATH] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | bundle create FILE [--since BASE] | bundle verify FILE... | clone FILE... DIR | pack | verify [--deep] | repair | git-export REPO BRANCH [--native]\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
 }

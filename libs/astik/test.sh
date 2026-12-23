@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 a="$PWD/target/astik/astik"
 project_tests="$PWD/libs/astik/project.test.sh"
+portable_tests="$PWD/libs/astik/portable.test.sh"
 sloppy=${SLOPPY:-"$PWD/target/release/sloppy"}
 SLOPPY_STD="$PWD/std" "$sloppy" test "$PWD/libs/sha256/sha256.test.sloppy"
 for lib in sqlite zlib; do
@@ -146,15 +147,15 @@ echo 'module x;fn x()->void{}' >x.sloppy
 test ! -e other.sloppy
 grep 'fn another' x.sloppy
 # Interrupted replacement rolls back before a new write.
-mkdir -p .astik/pending/old .astik/pending/new
-printf interrupted >.astik/pending/id
-printf '8:x.sloppy7:replace' >.astik/pending/plan
-mv x.sloppy .astik/pending/old/x.sloppy
+mkdir -p .astik/local/pending/old .astik/local/pending/new
+printf interrupted >.astik/local/pending/id
+printf '8:x.sloppy7:replace' >.astik/local/pending/plan
+mv x.sloppy .astik/local/pending/old/x.sloppy
 printf 'incomplete' >x.sloppy
 fail status
 test "$(cat x.sloppy)" = incomplete
 "$a" commit recovered | grep -x clean
-test ! -e .astik/pending
+test ! -e .astik/local/pending
 grep 'fn another' x.sloppy
 # File boundaries are cosmetic even after normalization.
 before=$("$a" log)
@@ -171,3 +172,4 @@ test "$(cat blocked.sloppy)" = untouched
 test -f tmp.sloppy
 echo 'astik working tree tests passed'
 sh "$project_tests"
+sh "$portable_tests"

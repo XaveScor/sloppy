@@ -26,6 +26,40 @@ pub fn discard(folder: bytes) -> Result<void, fs.FileError> {
 }
 
 pub fn export_files(destination: bytes, files: [File]) -> Result<void, store.Failure> {
+    for f in files {
+        try validate(f.name);
+    }
+    try stage(.destination, .files);
+}
+
+pub fn populate(root: bytes, files: [File]) -> Result<void, store.Failure> {
+    for item in files {
+        try validate_stage(item.name);
+        let full: bytes = path.join(base: root, name: item.name);
+        try fs.mkdir_all(path.parent(full));
+        let file = try fs.open_write(path: full, exclusive: true);
+        try fs.write_all(borrow .file, data: item.data);
+        if item.mode == "100755" {
+            try fs.chmod(borrow .file, mode: 493);
+        } else {
+            try fs.chmod(borrow .file, mode: 420);
+        }
+        fs.close(move file);
+    }
+}
+
+pub fn scan(root: bytes, prefix: bytes, excluded: set.Set, files: borrow [File]) -> Result<void, store.Failure> {
+    try walk(
+        .root,
+        .prefix,
+        .excluded,
+        ignore: [],
+        tracked: set.empty(),
+        borrow .files
+    );
+}
+
+pub fn stage(destination: bytes, files: [File]) -> Result<void, store.Failure> {
     if try store.exists(destination) {
         return err(store.error("destination exists"));
     }
@@ -44,17 +78,6 @@ pub fn export_files(destination: bytes, files: [File]) -> Result<void, store.Fai
     };
 }
 
-pub fn scan(root: bytes, prefix: bytes, excluded: set.Set, files: borrow [File]) -> Result<void, store.Failure> {
-    try walk(
-        .root,
-        .prefix,
-        .excluded,
-        ignore: [],
-        tracked: set.empty(),
-        borrow .files
-    );
-}
-
 pub fn validate(name: bytes) -> Result<void, vault.Error> {
     for part in store.split(data: name, sep: '/') {
         var folded: bytes = "";
@@ -65,6 +88,17 @@ pub fn validate(name: bytes) -> Result<void, vault.Error> {
             return err(store.error(b"invalid project path " + name));
         }
     }
+}
+
+pub fn validate_stage(name: bytes) -> Result<void, vault.Error> {
+    if name == ".astik/meta" || name == ".astik/revision" {
+        return;
+    }
+    if len(name) > 16 && name[..16] == ".astik/snapshot/" {
+        try validate(name[16..]);
+        return;
+    }
+    try validate(name);
 }
 
 fn walk(
@@ -127,18 +161,6 @@ pub fn working(root: bytes, tracked: set.Set) -> Result<[File], store.Failure> {
 }
 
 fn write_files(root: bytes, files: [File], destination: bytes) -> Result<void, store.Failure> {
-    for item in files {
-        try validate(item.name);
-        let full: bytes = path.join(base: root, name: item.name);
-        try fs.mkdir_all(path.parent(full));
-        let file = try fs.open_write(path: full, exclusive: true);
-        try fs.write_all(borrow .file, data: item.data);
-        if item.mode == "100755" {
-            try fs.chmod(borrow .file, mode: 493);
-        } else {
-            try fs.chmod(borrow .file, mode: 420);
-        }
-        fs.close(move file);
-    }
+    try populate(.root, .files);
     try fs.rename_new(source: root, target: destination);
 }

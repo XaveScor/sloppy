@@ -1,0 +1,134 @@
+module delta;
+import store;
+import vault;
+import wire;
+
+pub fn apply(base: bytes, patch: bytes, limit: uint64) -> Result<bytes, vault.Error> {
+    let out: Buffer = buffer(0);
+    var written: uint64 = 0;
+    var i: uint64 = 0;
+    while i < len(patch) {
+        let op: byte = patch[i];
+        i += 1;
+        var at: uint64 = 0;
+        var size: uint64 = 0;
+        var count: uint64 = 1;
+        if op == 'C' {
+            count = 2;
+        } else if op != 'I' {
+            return err(store.error("invalid delta opcode"));
+        }
+        while count > 0 {
+            if i >= len(patch) {
+                return err(store.error("short delta"));
+            }
+            let end: uint64 satisfies end < len(patch) = find_byte(data: patch, needle: ':', start: i) else {
+                return err(store.error("missing delta length"));
+            }
+            assert(i <= end);
+            size = try wire.number(patch[i..end]);
+            i = end + 1;
+            if i > len(patch) || size > len(patch) - i {
+                return err(store.error("truncated delta"));
+            }
+            if op == 'C' {
+                let stop: uint64 = i + size;
+                assert(i <= stop && stop <= len(patch));
+                let n = try wire.number(patch[i..stop]);
+                i = stop;
+                if count == 2 {
+                    at = n;
+                } else {
+                    size = n;
+                }
+            }
+            count -= 1;
+        }
+        if written > limit || size > limit - written {
+            return err(store.error("oversized delta"));
+        }
+        written += size;
+        if op == 'C' {
+            if at > len(base) || size > len(base) - at {
+                return err(store.error("invalid delta copy"));
+            }
+            let stop: uint64 = at + size;
+            assert(at <= stop && stop <= len(base));
+            buffer_append(output: borrow out, data: base[at..stop]);
+        } else {
+            let stop: uint64 = i + size;
+            assert(i <= stop && stop <= len(patch));
+            buffer_append(output: borrow out, data: patch[i..stop]);
+            i = stop;
+        }
+    }
+    return freeze(move out);
+}
+
+// A literal or a byte range from the base. Lines are only a matching
+// heuristic. Neither decoding nor object identity depends on the parser.
+fn emit(out: borrow Buffer, at: uint64, size: uint64) -> void {
+    if size > 0 {
+        buffer_append(
+            output: borrow out,
+            data: b"C" + wire.frame(bytes(text(at))) + wire.frame(bytes(text(size)))
+        );
+    }
+}
+
+pub fn encode(base: bytes, data: bytes) -> bytes {
+    var lines: wire.Table = wire.empty();
+    var start: uint64 = 0;
+    for i, c in base {
+        if c == '\n' || i + 1 == len(base) {
+            assert(start <= i + 1 && i + 1 <= len(base));
+            wire.set(t: borrow lines, k: base[start..i + 1], v: bytes(text(start)));
+            start = i + 1;
+        }
+    }
+    let out: Buffer = buffer(0);
+    start = 0;
+    var literal: uint64 = 0;
+    var at: uint64 = 0;
+    var size: uint64 = 0;
+    for i, c in data {
+        if c != '\n' && i + 1 < len(data) {
+            continue;
+        }
+        let end: uint64 = i + 1;
+        assert(start <= end && end <= len(data));
+        let line: bytes = data[start..end];
+        let next: uint64 = at + size;
+        if size > 0 && next <= len(base) && len(line) <= len(base) - next {
+            let stop: uint64 = next + len(line);
+            assert(next <= stop && stop <= len(base));
+            if base[next..stop] == line {
+                size += len(line);
+                start = end;
+                literal = end;
+                continue;
+            }
+        }
+        emit(borrow .out, .at, .size);
+        size = 0;
+        let offset: bytes = wire.get(t: lines, k: line);
+        if len(offset) > 0 {
+            if literal < start {
+                assert(start <= len(data));
+                buffer_append(output: borrow out, data: b"I" + wire.frame(data[literal..start]));
+            }
+            at = 0;
+            for digit in offset {
+                at = at * 10 + uint64(digit - '0');
+            }
+            size = len(line);
+            literal = end;
+        }
+        start = end;
+    }
+    emit(borrow .out, .at, .size);
+    if literal < len(data) {
+        buffer_append(output: borrow out, data: b"I" + wire.frame(data[literal..]));
+    }
+    return freeze(move out);
+}

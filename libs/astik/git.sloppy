@@ -1,6 +1,7 @@
 module git;
 import checkout;
 import objects;
+import portable;
 import snapshots;
 import std.byteops;
 import std.process;
@@ -80,7 +81,13 @@ fn files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<[checkout.
     return out;
 }
 
-pub fn publish(db: borrow sqlite.Database, repo: bytes, rev: bytes, branch: bytes) -> Result<bytes, objects.Failure> {
+pub fn publish(
+    db: borrow sqlite.Database,
+    repo: bytes,
+    rev: bytes,
+    branch: bytes,
+    native: bool
+) -> Result<bytes, objects.Failure> {
     let ref: bytes = b"refs/heads/" + branch;
     if len(try command(.repo, argv: ["check-ref-format", ref])) > 0 {
         return err(store.error("bad ref"));
@@ -100,7 +107,7 @@ pub fn publish(db: borrow sqlite.Database, repo: bytes, rev: bytes, branch: byte
         }
     }
     var written: wire.Table = wire.empty();
-    let key = try write(borrow .db, .repo, .rev, borrow .written);
+    let key = try write(borrow .db, .repo, .rev, .native, borrow .written);
     if len(previous) > 0 && len(try command(.repo, argv: ["merge-base", "--is-ancestor", previous, key])) > 0 {
         return err(store.error("not a fast-forward"));
     }
@@ -153,8 +160,49 @@ pub fn read(
             v: byteops.join(parts: parents, separator: " ")
         );
         let items = try files(.repo, .key, borrow .blobs);
-        let rev = try snapshots.ingest(borrow .db, files: items, .meta, archive: archive && key != tip);
-        try remember(borrow .db, .key, .rev);
+        var native: bool = false;
+        for f in items {
+            if portable.managed(name: f.name) {
+                native = true;
+            }
+        }
+        if native {
+            let original = try portable.restore(borrow .db, files: items);
+            var record: wire.Table = try snapshots.load(borrow .db, kind: "commit", id: original);
+            let declared: [bytes] = snapshots.parents(c: record);
+            var rev: bytes = original;
+            if wire.get(t: record, k: "parents") != wire.get(t: meta, k: "parents") {
+                // A plain Git prefix has no native IDs. Bind this boundary
+                // to the imported parents, but never accept a substituted
+                // parent inside an already native history.
+                if len(declared) != len(parents) {
+                    return err(store.error("snapshot parent count differs from Git"));
+                }
+                for i, parent in declared {
+                    assert(i + 1 < len(ids) && i < len(parents));
+                    let expected = try objects.lookup(borrow .db, key: b"u" + ids[i + 1]);
+                    if !store.hash(parent) || len(expected) > 0 && parent != expected && parent != parents[i] {
+                        return err(store.error("snapshot parents do not match Git history"));
+                    }
+                }
+                wire.set(t: borrow record, k: "parents", v: wire.get(t: meta, k: "parents"));
+                rev = try objects.put(borrow .db, kind: "commit", data: wire.encode(record), base: "");
+                var published: [checkout.File] = [];
+                for f in items {
+                    if portable.managed(name: f.name) {
+                        push(published, f);
+                    }
+                }
+                try objects.update(borrow .db, key: b"v" + rev, value: portable.digest(files: published));
+            } else {
+                try objects.update(borrow .db, key: b"p" + rev, value: key);
+            }
+            try objects.update(borrow .db, key: b"u" + key, value: original);
+            try objects.update(borrow .db, key: b"g" + key, value: rev);
+        } else {
+            let rev = try snapshots.ingest(borrow .db, files: items, .meta, archive: archive && key != tip);
+            try remember(borrow .db, .key, .rev);
+        }
     }
     let rev = try objects.lookup(borrow .db, key: b"g" + tip);
     let entries = try snapshots.snapshot(borrow .db, .rev);
@@ -246,13 +294,28 @@ fn tree(repo: bytes, entries: [checkout.File], written: borrow wire.Table) -> Re
     );
 }
 
+pub fn verify_head(repo: bytes) -> Result<void, vault.Error> {
+    let head = try command(.repo, argv: ["rev-parse", "--revs-only", "HEAD"]);
+    if len(head) == 0 || len(try command(.repo, argv: ["ls-tree", head, "--", ".astik"])) == 0 {
+        return;
+    }
+    var blobs: wire.Table = wire.empty();
+    let entries = try files(.repo, key: head, borrow .blobs);
+    try portable.check_tree(files: entries);
+}
+
 fn write(
     db: borrow sqlite.Database,
     repo: bytes,
     rev: bytes,
+    native: bool,
     written: borrow wire.Table
 ) -> Result<bytes, objects.Failure> {
-    let existing = try objects.lookup(borrow .db, key: b"h" + rev);
+    var prefix: bytes = "h";
+    if native {
+        prefix = "p";
+    }
+    let existing = try objects.lookup(borrow .db, key: prefix + rev);
     if len(existing) > 0 {
         let info = try run(
             .repo,
@@ -266,11 +329,16 @@ fn write(
         }
     }
     let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
-    let entries = try snapshots.materialize(borrow .db, .rev);
+    var entries: [checkout.File] = try snapshots.materialize(borrow .db, .rev);
+    if native {
+        for f in try portable.render(borrow .db, .rev, sources: entries) {
+            push(entries, f);
+        }
+    }
     let root = try tree(.repo, .entries, borrow .written);
     var argv: [bytes] = ["commit-tree", root];
     for parent in snapshots.parents(c) {
-        let id = try write(borrow .db, .repo, rev: parent, borrow .written);
+        let id = try write(borrow .db, .repo, rev: parent, .native, borrow .written);
         push(argv, "-p");
         push(argv, id);
     }
@@ -281,6 +349,12 @@ fn write(
         push(env, b"GIT_AUTHOR_DATE=" + wire.get(t: c, k: "date"));
     }
     let key = try run(.repo, .argv, input: wire.get(t: c, k: "message"), .env);
-    try remember(borrow .db, .key, .rev);
+    if native {
+        try objects.update(borrow .db, key: b"p" + rev, value: key);
+        try objects.update(borrow .db, key: b"g" + key, value: rev);
+        try objects.update(borrow .db, key: b"u" + key, value: rev);
+    } else {
+        try remember(borrow .db, .key, .rev);
+    }
     return key;
 }
