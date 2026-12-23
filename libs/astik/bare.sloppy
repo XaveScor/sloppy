@@ -1,0 +1,401 @@
+module bare;
+import checkout;
+import git;
+import gitwork;
+import objects;
+import portable;
+import snapshots;
+import std.fs;
+import std.sqlite;
+import store;
+import vault;
+import wire;
+
+pub struct Change {
+    ref: bytes,
+    old: bytes,
+    fresh: bytes,
+}
+
+pub fn adopt(db: borrow sqlite.Database, root: bytes, branch: bytes, tip: bytes) -> Result<void, objects.Failure> {
+    let dir: bytes = root + "/.astik/local";
+    let original: bytes = root + "/.git";
+    let backup: bytes = dir + "/backup/pre-bare";
+    if try enabled(borrow .db, .root) || try store.exists(backup) {
+        return err(store.error("already adopted or existing pre-bare backup"));
+    }
+    let sources = try snapshots.materialize(borrow .db, rev: tip);
+    let expected = try portable.render(borrow .db, rev: tip, .sources);
+    if portable.digest(files: expected) != portable.digest(files: try portable.disk(root)) {
+        return err(store.error("corrupt snapshot before adoption"));
+    }
+    let stage: bytes = dir + "/adopt-" + try vault.unique();
+    let repo: bytes = stage + "/git";
+    try fs.mkdir(stage);
+    let existing = try store.exists(original);
+    if existing {
+        if !try fs.info(original).dir || try git.command(repo: root, argv: ["branch", "--show-current"]) != branch {
+            return err(store.error("adopt requires a matching checked-out Git branch and standalone .git"));
+        }
+        let unsafe: [bytes] = [
+            "worktrees",
+            "modules",
+            "objects/info/alternates",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-apply",
+            "rebase-merge",
+            "BISECT_START"
+        ];
+        for name in unsafe {
+            if try store.exists(original + "/" + name) {
+                return err(store.error(b"cannot adopt Git repository with " + name));
+            }
+        }
+        if len(
+            try git.command(repo: root, argv: ["diff", "--cached", "--name-only", "-z"])
+        ) > 0 {
+            return err(store.error("commit or unstage the Git index before adoption"));
+        }
+        try copy_git(source: original, destination: repo, top: true);
+        try quiet(
+            repo: root,
+            argv: ["config", "--file", repo + "/config", "core.bare", "true"]
+        );
+        try check(repo);
+        let refs = try git.command(repo: root, argv: ["show-ref", "--head"]);
+        if refs != try git.command(.repo, argv: ["show-ref", "--head"]) {
+            return err(store.error("Git refs changed during adoption"));
+        }
+        let sha = try git.command(.repo, argv: ["rev-parse", "HEAD"]);
+        if try objects.lookup(borrow .db, key: b"g" + sha) != tip {
+            var blobs: wire.Table = wire.empty();
+            let actual = try git.read_files(.repo, key: sha, borrow .blobs);
+            var all: [checkout.File] = sources;
+            for f in expected {
+                push(all, f);
+            }
+            if portable.digest(files: actual) != portable.digest(files: all) {
+                return err(store.error("Git HEAD and Astik tip differ, refusing adoption"));
+            }
+        }
+        try quiet(.repo, argv: ["fsck", "--full", "--no-dangling"]);
+    } else {
+        try quiet(repo: root, argv: ["init", "--bare", "-q", "-b", branch, repo]);
+    }
+    let names = try sqlite.query(
+        borrow .db,
+        sql: "SELECT substr(k,2) FROM kv WHERE k>=x'72' AND k<x'73' ORDER BY k",
+        params: []
+    );
+    for name in names {
+        let rev = try objects.lookup(borrow .db, key: b"r" + name);
+        var sha: bytes = try gitwork.pointer(.repo, ref: b"refs/heads/" + name);
+        if !existing {
+            sha = try git.publish(borrow .db, .repo, .rev, branch: name, native: true);
+        }
+        if len(sha) > 0 {
+            if name != branch && existing && try objects.lookup(borrow .db, key: b"g" + sha) != rev {
+                return err(store.error(b"branch mismatch: " + name));
+            }
+            try bind(borrow .db, branch: name, .rev, .sha);
+        }
+    }
+    if !existing {
+        try copy_git(source: repo, destination: stage + "/original", top: true);
+    }
+    try objects.update(borrow .db, key: "bare", value: "1");
+    let generation = try objects.prepare(borrow db);
+    try fs.mkdir_all(dir + "/backup");
+    try fs.write_atomic(path: stage + "/generation", data: generation);
+    try fs.rename_new(source: stage, target: dir + "/adopting");
+    if existing {
+        try fs.rename_new(source: original, target: dir + "/adopting/original") match {
+            (e: fs.FileError) => {
+                try fs.rename_new(source: dir + "/adopting", target: stage);
+                return err(e);
+            },
+        };
+    }
+    try gitwork.finish_adopt(.dir);
+    try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+}
+
+fn bind(db: borrow sqlite.Database, branch: bytes, rev: bytes, sha: bytes) -> Result<void, sqlite.Error> {
+    try objects.update(borrow .db, key: b"R" + branch, value: sha);
+    try objects.update(borrow .db, key: b"B" + rev, value: sha);
+}
+
+fn check(repo: bytes) -> Result<void, store.Failure> {
+    if !try fs.info(repo).dir || try git.command(.repo, argv: ["rev-parse", "--is-bare-repository"]) != "true" {
+        return err(store.error("expected bare repository in .astik/local/git"));
+    }
+}
+
+// Preserve configuration, hooks, reflogs, packed refs and unreachable objects.
+// The original directory, including its index, remains available for rollback.
+fn copy_git(source: bytes, destination: bytes, top: bool) -> Result<void, store.Failure> {
+    try fs.mkdir(destination);
+    for name in try fs.list_dir(source) {
+        if top && (name == "index" || name == "COMMIT_EDITMSG") {
+            continue;
+        }
+        if len(name) >= 5 && name[len(name) - 5..] == ".lock" {
+            return err(store.error("Git repository is locked"));
+        }
+        let from: bytes = source + "/" + name;
+        let to: bytes = destination + "/" + name;
+        let info = try fs.info(from);
+        if info.dir {
+            try copy_git(source: from, destination: to, top: false);
+        } else if info.file {
+            let input = try fs.open_read(from);
+            let output = try fs.open_write(path: to, exclusive: true);
+            while true {
+                let chunk = try fs.read_chunk(file: borrow input, limit: 1048576);
+                if len(chunk.data) == 0 {
+                    break;
+                }
+                try fs.write_all(file: borrow output, data: chunk.data);
+            }
+            if try fs.executable(from) {
+                try fs.chmod(file: borrow output, mode: 448);
+            }
+            try fs.sync(borrow output);
+            fs.close(move input);
+            fs.close(move output);
+        } else {
+            return err(store.error("unsupported entry in Git directory"));
+        }
+    }
+}
+
+pub fn enabled(db: borrow sqlite.Database, root: bytes) -> Result<bool, store.Failure | sqlite.Error> {
+    let repo: bytes = root + "/.astik/local/git";
+    let active: bool = try objects.lookup(borrow .db, key: "bare") == "1";
+    if active != try store.exists(repo) {
+        return err(store.error("missing or unregistered bare Git repository"));
+    }
+    if active {
+        try check(repo);
+    }
+    return active;
+}
+
+pub fn none() -> Change {
+    return new Change { ref: "", old: "", fresh: "" };
+}
+
+// Refs move only after the native pack, the checkout and the journal are ready.
+pub fn plan(
+    db: borrow sqlite.Database,
+    root: bytes,
+    branch: bytes,
+    op: bytes,
+    target: bytes,
+    rev: bytes,
+    sources: [checkout.File]
+) -> Result<Change, objects.Failure> {
+    let repo: bytes = root + "/.astik/local/git";
+    let ref: bytes = b"refs/heads/" + branch;
+    let current = try gitwork.pointer(.repo, ref: "HEAD");
+    if current != ref {
+        return err(store.error("bare HEAD differs from the active Astik branch"));
+    }
+    let old = try gitwork.pointer(.repo, .ref);
+    if old != try objects.lookup(borrow .db, key: b"R" + branch) {
+        return err(store.error("bare branch moved outside Astik"));
+    }
+    if op == "branch" || op == "switch" {
+        let next: bytes = b"refs/heads/" + target;
+        try quiet(.repo, argv: ["check-ref-format", next]);
+        let existing = try gitwork.pointer(.repo, ref: next);
+        let sha = try objects.lookup(borrow .db, key: b"B" + rev);
+        if len(sha) == 0 {
+            return err(store.error("no Git commit for branch target"));
+        }
+        if op == "switch" {
+            if existing != sha {
+                return err(store.error("bare target branch differs from Astik"));
+            }
+            if current == next {
+                return none();
+            }
+            return new Change { ref: "HEAD", old: current, fresh: next };
+        }
+        if len(existing) > 0 {
+            return err(store.error("Git branch already exists"));
+        }
+        try bind(borrow .db, branch: target, .rev, .sha);
+        return new Change { ref: next, old: "", fresh: sha };
+    }
+    let known = try objects.lookup(borrow .db, key: b"B" + rev);
+    if len(known) > 0 {
+        try quiet(.repo, argv: ["merge-base", "--is-ancestor", old, known]);
+        try bind(borrow .db, .branch, .rev, sha: known);
+        return new Change { .ref, .old, fresh: known };
+    }
+    let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
+    var entries: [checkout.File] = sources;
+    for f in try portable.render(borrow .db, .rev, .sources) {
+        push(entries, f);
+    }
+    let tree = try write_tree(.repo, previous: old, files: entries);
+    var argv: [bytes] = ["commit-tree", tree];
+    for i, parent in snapshots.parents(c) {
+        let sha = try objects.lookup(borrow .db, key: b"B" + parent);
+        if len(sha) == 0 || i == 0 && sha != old {
+            return err(store.error("missing or mismatched Git parent"));
+        }
+        push(argv, "-p");
+        push(argv, sha);
+    }
+    let fresh = try gitwork.run(.repo, .argv, input: wire.get(t: c, k: "message") + "\n", env: []);
+    try bind(borrow .db, .branch, .rev, sha: fresh);
+    let raw = try git.command(.repo, argv: ["cat-file", "commit", fresh]);
+    try objects.update(borrow .db, key: b"G" + fresh, value: raw + "\n");
+    return new Change { .ref, .old, .fresh };
+}
+
+pub fn publish(dir: bytes, generation: bytes, change: Change) -> Result<void, vault.Error> {
+    var journal: wire.Table = wire.empty();
+    wire.set(t: borrow journal, k: "generation", v: generation);
+    wire.set(t: borrow journal, k: "ref", v: change.ref);
+    wire.set(t: borrow journal, k: "old", v: change.old);
+    wire.set(t: borrow journal, k: "new", v: change.fresh);
+    try vault.write(path: dir + "/pending/git", data: wire.encode(journal));
+    let repo: bytes = dir + "/git";
+    if change.ref == "HEAD" {
+        try quiet(.repo, argv: ["symbolic-ref", "HEAD", change.fresh]);
+    } else {
+        try quiet(.repo, argv: ["update-ref", change.ref, change.fresh, change.old]);
+    }
+}
+
+fn quiet(repo: bytes, argv: [bytes]) -> Result<void, vault.Error> {
+    let output = try git.command(.repo, .argv);
+    if len(output) > 0 {
+        return err(store.error(output));
+    }
+}
+
+// Recover pre-adoption Git-only history and config from the frozen original.
+// Later commit headers live in native segments alongside their Astik IDs.
+// Recreate blobs and trees from snapshots, and check every resulting Git ID.
+pub fn rebuild(db: borrow sqlite.Database, root: bytes, branch: bytes) -> Result<void, objects.Failure> {
+    let dir: bytes = root + "/.astik/local";
+    if try objects.lookup(borrow .db, key: "bare") != "1" || try store.exists(dir + "/git") || try store.exists(root + "/.git") {
+        return err(store.error("rebuild-git requires a missing internal Git repository"));
+    }
+    let original: bytes = dir + "/backup/pre-bare/original";
+    let repo: bytes = dir + "/restore-" + try vault.unique();
+    try copy_git(source: original, destination: repo, top: true);
+    try quiet(
+        repo: root,
+        argv: ["config", "--file", repo + "/config", "core.bare", "true"]
+    );
+    try check(repo);
+    let previous = try git.command(.repo, argv: ["rev-parse", "HEAD"]);
+    var written: wire.Table = wire.empty();
+    try seed(.repo, .previous, borrow .written);
+    let revisions = try sqlite.query(
+        borrow .db,
+        sql: "SELECT substr(k,2) FROM kv WHERE k>=x'42' AND k<x'43' ORDER BY k",
+        params: []
+    );
+    for rev in revisions {
+        let sha = try objects.lookup(borrow .db, key: b"B" + rev);
+        let raw = try objects.lookup(borrow .db, key: b"G" + sha);
+        if len(raw) == 0 {
+            continue;
+        }
+        let sources = try snapshots.materialize(borrow .db, .rev);
+        var entries: [checkout.File] = sources;
+        for f in try portable.render(borrow .db, .rev, .sources) {
+            push(entries, f);
+        }
+        let tree = try git.tree(.repo, .entries, borrow .written);
+        let header: bytes = b"tree " + tree + "\n";
+        if len(raw) < len(header) || raw[..len(header)] != header {
+            return err(store.error("reconstructed Git tree differs"));
+        }
+        let actual = try gitwork.run(
+            .repo,
+            argv: ["hash-object", "-w", "-t", "commit", "--stdin"],
+            input: raw,
+            env: []
+        );
+        if actual != sha {
+            return err(store.error("reconstructed Git commit differs"));
+        }
+    }
+    let branches = try sqlite.query(
+        borrow .db,
+        sql: "SELECT substr(k,2) FROM kv WHERE k>=x'52' AND k<x'53' ORDER BY k",
+        params: []
+    );
+    for name in branches {
+        let sha = try objects.lookup(borrow .db, key: b"R" + name);
+        try quiet(.repo, argv: ["update-ref", b"refs/heads/" + name, sha]);
+    }
+    try quiet(.repo, argv: ["symbolic-ref", "HEAD", b"refs/heads/" + branch]);
+    try quiet(.repo, argv: ["fsck", "--full", "--no-dangling"]);
+    try fs.rename_new(source: repo, target: dir + "/git");
+}
+
+fn seed(repo: bytes, previous: bytes, written: borrow wire.Table) -> Result<void, vault.Error> {
+    if len(previous) > 0 {
+        var blobs: wire.Table = wire.empty();
+        let old = try git.read_files(.repo, key: previous, borrow .blobs);
+        if len(old) > 0 {
+            for key in wire.keys(blobs) {
+                let data: bytes = wire.get(t: blobs, k: key);
+                if len(data) > 0 {
+                    wire.set(t: borrow written, k: vault.digest(data[1..]), v: key);
+                }
+            }
+        }
+    }
+}
+
+pub fn verify(db: borrow sqlite.Database, root: bytes, branch: bytes, rev: bytes) -> Result<void, objects.Failure> {
+    let repo: bytes = root + "/.astik/local/git";
+    let ref: bytes = b"refs/heads/" + branch;
+    let sha = try gitwork.pointer(.repo, .ref);
+    if len(sha) == 0 || try gitwork.pointer(.repo, ref: "HEAD") != ref || try objects.lookup(borrow .db, key: b"B" + rev) != sha {
+        return err(store.error("bare HEAD differs from Astik"));
+    }
+    var blobs: wire.Table = wire.empty();
+    let files = try git.read_files(.repo, key: sha, borrow .blobs);
+    for f in files {
+        if f.name == ".astik/meta" {
+            try portable.check_tree(files);
+            let sources = try snapshots.materialize(borrow .db, .rev);
+            var expected: [checkout.File] = sources;
+            for item in try portable.render(borrow .db, .rev, .sources) {
+                push(expected, item);
+            }
+            if portable.digest(files: expected) != portable.digest(files) {
+                var published: [checkout.File] = [];
+                for item in files {
+                    if portable.managed(name: item.name) {
+                        push(published, item);
+                    }
+                }
+                if portable.digest(files: published) != try objects.lookup(borrow .db, key: b"v" + rev) {
+                    return err(store.error("Git snapshot differs from Astik"));
+                }
+            }
+            return;
+        }
+    }
+}
+
+// Hash only new blobs. The previous tree supplies the content-to-Git-ID map
+// without consulting a worktree, filters, the user's index or Git ignore rules.
+fn write_tree(repo: bytes, previous: bytes, files: [checkout.File]) -> Result<bytes, vault.Error> {
+    var written: wire.Table = wire.empty();
+    try seed(.repo, .previous, borrow .written);
+    return try git.tree(.repo, entries: files, borrow .written);
+}

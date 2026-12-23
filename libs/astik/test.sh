@@ -4,6 +4,8 @@ cd "$(dirname "$0")/../.."
 a="$PWD/target/astik/astik"
 project_tests="$PWD/libs/astik/project.test.sh"
 portable_tests="$PWD/libs/astik/portable.test.sh"
+commit_tests="$PWD/libs/astik/commit.test.sh"
+bare_tests="$PWD/libs/astik/bare.test.sh"
 sloppy=${SLOPPY:-"$PWD/target/release/sloppy"}
 SLOPPY_STD="$PWD/std" "$sloppy" test "$PWD/libs/sha256/sha256.test.sloppy"
 for lib in sqlite zlib; do
@@ -173,3 +175,5 @@ test -f tmp.sloppy
 echo 'astik working tree tests passed'
 sh "$project_tests"
 sh "$portable_tests"
+sh "$commit_tests"
+sh "$bare_tests"

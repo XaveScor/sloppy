@@ -1,4 +1,5 @@
 module workspace;
+import bare;
 import checkout;
 import git;
 import objects;
@@ -157,11 +158,30 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     if len(tip) == 0 {
         return err(store.error("missing branch tip"));
     }
+    if op == "rebuild-git" && count == 1 {
+        try bare.rebuild(borrow .db, .root, .branch);
+        return;
+    }
+    if op == "adopt" && count == 1 {
+        try bare.adopt(borrow .db, .root, .branch, .tip);
+        return;
+    }
+    let internal = try bare.enabled(borrow .db, .root);
     if op == "repair" && count == 1 {
+        if internal {
+            return err(store.error("bare snapshots are immutable, run verify --deep"));
+        }
         let base = try snapshots.materialize(borrow .db, rev: tip);
         let repaired = try portable.render(borrow .db, rev: tip, sources: base);
         let old = try portable.disk(root);
-        try transaction.install(borrow .db, .root, .old, files: repaired);
+        try transaction.install(
+            borrow .db,
+            .root,
+            .old,
+            files: repaired,
+            message: "",
+            change: bare.none()
+        );
         return;
     }
     if op == "diff" && count == 3 {
@@ -234,7 +254,14 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
                 push(managed, item);
             }
         }
-        try transaction.install(borrow .db, .root, old: managed, .files);
+        try transaction.install(
+            borrow .db,
+            .root,
+            old: managed,
+            .files,
+            message: "",
+            change: bare.none()
+        );
         return;
     }
     try sqlite.execute(borrow .db, sql: "SAVEPOINT working", params: []);
@@ -252,6 +279,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         try changes(borrow .db, a: tip, b: working);
         return;
     }
+    var start_rev: bytes = tip;
     var rev: bytes = working;
     var outcome: bytes = branch;
     if !dirty || op == "switch" || op == "merge" || op == "rename" {
@@ -275,6 +303,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         if len(argv) == 3 {
             start = try revision(borrow .db, name: argv[2]);
         }
+        start_rev = start;
         try objects.update(borrow .db, key: b"r" + name, value: start);
         outcome = name;
     } else if !creating {
@@ -306,6 +335,25 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     }
     var files: [checkout.File] = try snapshots.materialize(borrow .db, .rev);
     var old: [checkout.File] = disk;
+    if internal {
+        var change: bare.Change = bare.none();
+        if op == "branch" {
+            change = try bare.plan(
+                borrow .db,
+                .root,
+                .branch,
+                .op,
+                target: outcome,
+                rev: start_rev,
+                sources: []
+            );
+        } else if rev != tip || op == "switch" {
+            change = try bare.plan(borrow .db, .root, .branch, .op, target: outcome, .rev, sources: files);
+        }
+        try transaction.install(borrow .db, .root, .old, .files, message: "", .change);
+        try io.println(outcome);
+        return;
+    }
     let prior = try portable.disk(root);
     if !creating {
         let original = try snapshots.materialize(borrow .db, rev: tip);
@@ -332,7 +380,18 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     for f in metadata {
         push(files, f);
     }
-    try transaction.install(borrow .db, .root, .old, .files);
+    var git_message: bytes = "";
+    if op == "commit" && dirty && try store.exists(path.join(base: root, name: ".git")) {
+        git_message = wire.get(t: meta, k: "message");
+    }
+    try transaction.install(
+        borrow .db,
+        .root,
+        .old,
+        .files,
+        message: git_message,
+        change: bare.none()
+    );
     try io.println(outcome);
 }
 

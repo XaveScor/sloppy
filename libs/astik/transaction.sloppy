@@ -1,5 +1,8 @@
 module transaction;
+import bare;
 import checkout;
+import git;
+import gitwork;
 import objects;
 import std.fs;
 import std.path;
@@ -47,7 +50,9 @@ pub fn install(
     db: borrow sqlite.Database,
     root: bytes,
     old: [checkout.File],
-    files: [checkout.File]
+    files: [checkout.File],
+    message: bytes,
+    change: bare.Change
 ) -> Result<void, objects.Failure> {
     let before: wire.Table = index(old);
     let after: wire.Table = index(files);
@@ -74,7 +79,7 @@ pub fn install(
         wire.set(t: borrow plan, k: f.name, v: op);
         push(changed, f);
     }
-    if len(wire.keys(plan)) == 0 {
+    if len(wire.keys(plan)) == 0 && len(message) == 0 && len(change.ref) == 0 {
         try objects.finish(borrow db);
         return;
     }
@@ -87,7 +92,7 @@ pub fn install(
     try vault.write(path: stage + "/plan", data: wire.encode(plan));
     try objects.update(borrow .db, key: "checkout", value: id);
     try fs.rename_new(source: stage, target: dir);
-    try publish(borrow .db, .root, .dir, .plan, .before) match {
+    try publish(borrow .db, .root, .dir, .plan, .before, .files, .message, .change) match {
         (e: fs.FileError) => {
             try undo(.root, .dir, .plan);
             return err(e);
@@ -105,6 +110,10 @@ pub fn install(
             return err(e);
         },
     };
+    // After Git advances, a failure must leave the journal for recovery.
+    if len(message) > 0 || len(change.ref) > 0 {
+        try gitwork.complete(repo: root, dir: path.parent(dir));
+    }
     try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
     try finish(dir);
 }
@@ -114,7 +123,10 @@ fn publish(
     root: bytes,
     dir: bytes,
     plan: wire.Table,
-    before: wire.Table
+    before: wire.Table,
+    files: [checkout.File],
+    message: bytes,
+    change: bare.Change
 ) -> Result<void, objects.Failure> {
     for name in wire.keys(plan) {
         if wire.get(t: plan, k: name) == "add" {
@@ -140,7 +152,15 @@ fn publish(
         try fs.mkdir_all(path.parent(dst));
         try fs.rename_new(source: dir + "/new/" + name, target: dst);
     }
-    try objects.publish(borrow db);
+    if len(change.ref) > 0 {
+        let generation = try objects.prepare(borrow db);
+        try bare.publish(dir: path.parent(dir), .generation, .change);
+    } else if len(message) == 0 {
+        try objects.publish(borrow db);
+    } else {
+        let generation = try objects.prepare(borrow db);
+        try git.commit(repo: root, .files, .message, .generation);
+    }
 }
 
 pub fn recover(db: borrow sqlite.Database, root: bytes) -> Result<void, store.Failure | sqlite.Error> {

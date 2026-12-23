@@ -1,5 +1,6 @@
 module objects;
 import delta;
+import gitwork;
 import std.fs;
 import std.path;
 import std.sqlite;
@@ -131,6 +132,9 @@ pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error |
         return err(store.error("invalid .astik directory"));
     }
     let dir: bytes = parent + "/local";
+    if try store.exists(dir + "/git") && try store.exists(root + "/.git") {
+        return err(store.error("ambiguous Git repositories: both .git and .astik/local/git exist"));
+    }
     let file: bytes = dir + "/index.sqlite";
     if !try store.exists(file) {
         if !create && !try store.exists(dir + "/state") {
@@ -163,6 +167,12 @@ pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error |
         params: []
     );
     let state: bytes = dir + "/state";
+    if try store.exists(dir + "/adopting") && !try store.exists(root + "/.git") {
+        try gitwork.finish_adopt(.dir);
+    }
+    if try store.exists(dir + "/pending/git") {
+        try gitwork.complete(repo: root, .dir);
+    }
     let indexed = try lookup(borrow .db, key: "generation");
     if try store.exists(state) {
         let head = try store.read(state);
@@ -199,7 +209,7 @@ fn pack_path(db: borrow sqlite.Database) -> Result<bytes, sqlite.Error | vault.E
     return path.join(base: path.parent(rows[0]), name: "objects.pack");
 }
 
-pub fn publish(db: borrow sqlite.Database) -> Result<void, Failure> {
+pub fn prepare(db: borrow sqlite.Database) -> Result<bytes, Failure> {
     if len(
         try sqlite.query(borrow .db, sql: "SELECT k FROM changes LIMIT 1", params: [])
     ) > 0 {
@@ -221,7 +231,16 @@ pub fn publish(db: borrow sqlite.Database) -> Result<void, Failure> {
         try fs.mkdir_all(dir + "/segments");
         try fs.write_atomic(path: dir + "/segments/" + id, .data);
         try update(borrow .db, key: "generation", value: id);
-        try fs.write_atomic(path: dir + "/state", data: id);
+        return id;
+    }
+    return "";
+}
+
+pub fn publish(db: borrow sqlite.Database) -> Result<void, Failure> {
+    let id = try prepare(borrow db);
+    if len(id) > 0 {
+        let name = try pack_path(borrow db);
+        try fs.write_atomic(path: path.parent(name) + "/state", data: id);
     }
 }
 

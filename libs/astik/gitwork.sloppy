@@ -1,0 +1,114 @@
+module gitwork;
+import std.fs;
+import std.process;
+import store;
+import vault;
+import wire;
+
+pub fn command(repo: bytes, argv: [bytes]) -> Result<bytes, vault.Error> {
+    return try run(.repo, .argv, input: "", env: []);
+}
+
+// Git HEAD is the commit point. After a crash, publish the prepared Astik
+// segment only if Git really installed its tree. Never replace a newer index.
+pub fn complete(repo: bytes, dir: bytes) -> Result<void, store.Failure> {
+    let data = try store.read(dir + "/pending/git");
+    let journal = try wire.decode(data);
+    let generation: bytes = wire.get(t: journal, k: "generation");
+    let state: bytes = dir + "/state";
+    if !store.hash(generation) {
+        return err(store.error("invalid pending generation"));
+    }
+    if try store.read(state) == generation {
+        return;
+    }
+    let ref: bytes = wire.get(t: journal, k: "ref");
+    if len(ref) > 0 {
+        let current = try pointer(repo: dir + "/git", .ref);
+        if current == wire.get(t: journal, k: "old") {
+            return;
+        }
+        if current != wire.get(t: journal, k: "new") {
+            return err(store.error("Git ref differs from pending Astik transaction"));
+        }
+        try fs.write_atomic(path: state, data: generation);
+        return;
+    }
+    let head = try command(.repo, argv: ["rev-parse", "--revs-only", "HEAD"]);
+    let previous: bytes = wire.get(t: journal, k: "head");
+    if head == previous {
+        return;
+    }
+    let expected: bytes = wire.get(t: journal, k: "tree");
+    if try command(.repo, argv: ["rev-parse", "HEAD^{tree}"]) != expected || try command(.repo, argv: ["show", "-s", "--format=%P", "HEAD"]) != previous {
+        return err(store.error("Git HEAD differs from pending Astik snapshot"));
+    }
+    let index = try command(.repo, argv: ["write-tree"]);
+    if index == wire.get(t: journal, k: "index") && index != expected {
+        if len(try command(.repo, argv: ["read-tree", expected])) > 0 {
+            return err(store.error("unexpected read-tree output"));
+        }
+    }
+    try fs.write_atomic(path: state, data: generation);
+}
+
+// After the original .git has moved, all remaining renames are replayable.
+pub fn finish_adopt(dir: bytes) -> Result<void, store.Failure> {
+    let stage: bytes = dir + "/adopting";
+    let id = try store.read(stage + "/generation");
+    if !store.hash(id) || !try store.exists(dir + "/segments/" + id) {
+        return err(store.error("invalid adoption journal"));
+    }
+    let names: [bytes] = ["meta", "revision", "snapshot"];
+    for name in names {
+        let source: bytes = dir + "/../" + name;
+        if try store.exists(source) {
+            try fs.rename_new(.source, target: stage + "/" + name);
+        }
+    }
+    if try store.exists(stage + "/git") {
+        try fs.rename_new(source: stage + "/git", target: dir + "/git");
+    }
+    try fs.write_atomic(path: dir + "/state", data: id);
+    try fs.rename_new(source: stage, target: dir + "/backup/pre-bare");
+}
+
+pub fn pointer(repo: bytes, ref: bytes) -> Result<bytes, vault.Error> {
+    if ref == "HEAD" {
+        return try command(.repo, argv: ["symbolic-ref", "HEAD"]);
+    }
+    let rows = try command(.repo, argv: ["for-each-ref", "--format=%(refname) %(objectname)", ref]);
+    for line in store.split(data: rows, sep: '\n') {
+        let fields: [bytes] = store.split(data: line, sep: ' ');
+        if len(fields) == 2 && fields[0] == ref {
+            return fields[1];
+        }
+    }
+    return "";
+}
+
+pub fn run(repo: bytes, argv: [bytes], input: bytes, env: [bytes]) -> Result<bytes, vault.Error> {
+    var arguments: [bytes] = ["-C", repo];
+    if len(repo) >= 17 && repo[len(repo) - 17..] == "/.astik/local/git" {
+        push(arguments, "--git-dir=.");
+    }
+    for arg in argv {
+        push(arguments, arg);
+    }
+    let out = try process.execute(program: "git", .arguments, .input, environment: env) match {
+        (e: process.ProcessError) => {
+            return err(store.error(bytes(e.message)));
+        },
+    };
+    // check-ignore returns one when no path matched an exclusion.
+    if len(argv) > 0 && argv[0] == "check-ignore" && out.status.code == 1 {
+        return "";
+    }
+    if out.status.code != 0 {
+        return err(store.error(b"git failed: " + out.stderr + out.stdout));
+    }
+    if len(out.stdout) > 0 && out.stdout[len(out.stdout) - 1] == '\n' {
+        return out.stdout[..len(out.stdout) - 1];
+    }
+    return out.stdout;
+}
