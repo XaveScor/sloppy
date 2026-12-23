@@ -66,6 +66,13 @@ pub fn spelling(item: ast.Type, key: bool) -> bytes {
             return b"borrow " + spelling(item: l.target, .key);
         }
         (n: ast.Named) {
+            if n.name == "$tuple" {
+                var parts: [bytes] = [];
+                for arg in n.args {
+                    push(parts, spelling(item: arg, .key));
+                }
+                return b"(" + byteops.join(.parts, separator: ", ") + ")";
+            }
             if key && n.parameter {
                 return b"@{}" + n.name;
             }
@@ -83,16 +90,15 @@ pub fn signature(p: ast.Prototype) -> bytes {
         }
         push(parts, part);
     }
-    var out: bytes = b"fn(" + byteops.join(.parts, separator: ", ") + ") -> " + spelling(item: p.output, key: false);
-    for i, e in p.exceptions {
-        if i == 0 {
-            out += " throws ";
-        } else {
-            out += " | ";
+    var output: bytes = spelling(item: p.output, key: false);
+    if len(p.exceptions) > 0 {
+        var errors: [bytes] = [];
+        for e in p.exceptions {
+            push(errors, spelling(item: e.ty, key: false));
         }
-        out += spelling(item: e.ty, key: false);
+        output = b"Result<" + output + ", " + byteops.join(parts: errors, separator: " | ") + ">";
     }
-    return out;
+    return b"fn(" + byteops.join(.parts, separator: ", ") + ") -> " + output;
 }
 
 struct Bindings {
@@ -228,6 +234,12 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> void throws parser.
         return;
     }
     if let n: ast.Named = item {
+        if n.name == "$tuple" {
+            for arg in n.args {
+                try value_type(.s, .at, item: arg);
+            }
+            return;
+        }
         if n.parameter || contains_byte(data: n.name, needle: '<') {
             return;
         }
@@ -236,7 +248,7 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> void throws parser.
                 return;
             }
         } else {
-            if map.contains<Located<ast.Nominal>>(m: s.nominal, key: n.name) || n.name == "BufferError" || n.name == "Utf8Error" {
+            if map.contains<Located<ast.Nominal>>(m: s.nominal, key: n.name) || n.name == "BufferError" || n.name == "Utf8Error" || n.name == "Success" {
                 return;
             }
             throw issue(.at, message: b"unknown type argument '" + n.name + "'");
@@ -269,6 +281,14 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> ast.Type throws pars
     }
     let n: ast.Named = item else {
         return item;
+    }
+    if n.name == "$tuple" {
+        var args: [ast.Type] = [];
+        for arg in n.args {
+            let resolved: ast.Type = try ty(borrow .s, .at, item: arg);
+            push(args, resolved);
+        }
+        return ast.Type(new ast.Named { name: n.name, parameter: false, .args });
     }
     if n.parameter {
         let hit: optional.Some<ast.Type> = map.get<ast.Type>(m: s.env.types, key: n.name) else {

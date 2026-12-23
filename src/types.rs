@@ -110,6 +110,10 @@ impl Type {
             Self::List(item) => format!("Rc<Vec<{}>>", item.rust()),
             Self::Record(n) => rust_id("s", n),
             Self::Param(_) => "_".into(), // Only used while checking a template.
+            Self::Tuple(items) => format!(
+                "({})",
+                items.iter().map(Type::rust).collect::<Vec<_>>().join(",")
+            ),
             Self::Applied(..) => unreachable!("unexpanded generic type"),
         }
     }
@@ -267,7 +271,31 @@ impl Types {
                 },
             );
         }
+        types.records.insert("Success".into(), vec![]);
+        for sig in types.signatures.values().filter(|s| !s.throws.is_empty()) {
+            for group in [false, true] {
+                let name = Self::status_name(&sig.throws, group);
+                types.nominal.entry(name).or_insert_with(|| {
+                    let mut alternatives = sig.throws.clone();
+                    if group {
+                        alternatives.insert(0, "Success".into());
+                    }
+                    alternatives
+                        .into_iter()
+                        .map(|n| Variant {
+                            ty: Type::Record(n),
+                            indirect: false,
+                        })
+                        .collect()
+                });
+            }
+        }
         types
+    }
+
+    pub fn status_name(errors: &[String], group: bool) -> String {
+        let success = if group { "Success | " } else { "" };
+        format!("$status<{success}{}>", errors.join(" | "))
     }
 
     pub fn scalar_base(&self, name: &str) -> Option<&Type> {
@@ -298,6 +326,18 @@ impl Types {
 
     pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
         match ty {
+            Type::Tuple(items) => {
+                for t in items {
+                    self.validate(pos, t)?;
+                    if self.resource(t) || t.index_source().is_some() {
+                        return Err(pos.issue(
+                            "E0705",
+                            "cannot store linear or dependent values in a tuple",
+                        ));
+                    }
+                }
+                Ok(())
+            }
             Type::List(inner) if inner.index_source().is_some() => {
                 Err(pos.error("collection-dependent indices cannot be list elements"))
             }

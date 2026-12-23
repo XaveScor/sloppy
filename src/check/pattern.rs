@@ -2,112 +2,6 @@
 //! integers whose native storage admits additional values.
 use super::*;
 
-#[derive(Default)]
-struct Coverage {
-    intervals: BTreeMap<i128, i128>,
-    strings: BTreeSet<Vec<u8>>,
-    variants: BTreeSet<usize>,
-    fallback: bool,
-}
-
-impl Coverage {
-    fn insert(&mut self, pos: &Pos, lo: i128, hi: i128) -> Result<()> {
-        if lo > hi {
-            return Err(pos.issue("E0101", "empty match range"));
-        }
-        if self
-            .intervals
-            .range(..=hi)
-            .next_back()
-            .is_some_and(|(_, end)| *end >= lo)
-        {
-            return Err(pos.error("duplicate or overlapping match pattern"));
-        }
-        self.intervals.insert(lo, hi);
-        Ok(())
-    }
-
-    fn complete(&self, ty: &Type, types: &Types) -> bool {
-        if self.fallback {
-            return true;
-        }
-        let domain = match ty {
-            Type::Record(n) => {
-                return types
-                    .nominal
-                    .get(n)
-                    .is_some_and(|v| self.variants.len() == v.len())
-            }
-            Type::Bool => Interval { lo: 0, hi: 1 },
-            _ => match ty.bounds() {
-                Some(bounds) => bounds,
-                None => return false,
-            },
-        };
-        let mut next = domain.lo;
-        for (&start, &end) in &self.intervals {
-            if start > next {
-                return false;
-            }
-            next = end + 1;
-        }
-        next > domain.hi
-    }
-
-    fn literal(&mut self, ty: &Type, pattern: &Pattern) -> Result<String> {
-        let pos = &pattern.start.pos;
-        let invalid = || pos.error(format!("expected a literal pattern for {ty}"));
-        if ty.string() {
-            let s = match &pattern.start.kind {
-                E::Str(s) => s,
-                E::Bytes(s) if ty.is_bytes() => s,
-                _ => return Err(invalid()),
-            };
-            if pattern.end.is_some() {
-                return Err(invalid());
-            }
-            if !self.strings.insert(s.clone()) {
-                return Err(pos.error("duplicate match pattern"));
-            }
-            return Ok(format!("{s:?}"));
-        }
-        if ty == &Type::Bool {
-            let E::Bool(b) = pattern.start.kind else {
-                return Err(invalid());
-            };
-            if pattern.end.is_some() {
-                return Err(invalid());
-            }
-            self.insert(pos, b as i128, b as i128)?;
-            return Ok(b.to_string());
-        }
-        let domain = ty.bounds().ok_or_else(invalid)?;
-        let endpoint = |e: &Expr| match e.kind {
-            E::Int(n) => Ok(n),
-            E::Byte(b) if ty.base() == Type::BYTE => Ok(i128::from(b)),
-            E::Constant(kind, n) if ty.base() == kind.ty() => Ok(n),
-            _ => Err(e
-                .pos
-                .error(format!("expected an integer literal of type {ty}"))),
-        };
-        let lo = endpoint(&pattern.start)?;
-        let hi = if let Some(end) = &pattern.end {
-            endpoint(end)? - i128::from(!pattern.inclusive)
-        } else {
-            lo
-        };
-        if lo < domain.lo || hi > domain.hi {
-            return Err(pos.issue("E0101", format!("match pattern out of range for {ty}")));
-        }
-        self.insert(pos, lo, hi)?;
-        Ok(if lo == hi {
-            lo.to_string()
-        } else {
-            format!("{lo}..={hi}")
-        })
-    }
-}
-
 impl Checker<'_> {
     // Match on the original value once. Widen for the comparison before
     // converting, so even i64::MIN and u64::MAX take the correct branch.
@@ -161,85 +55,33 @@ impl Checker<'_> {
         ))
     }
 
-    fn case_headers<T>(
-        &self,
+    fn prepare_match<T>(
+        &mut self,
+        env: &Env,
         pos: &Pos,
-        subject: &Value,
+        subject: &Expr,
         cases: &[Case<T>],
-    ) -> Result<Vec<String>> {
-        let ty = &subject.ty;
-        let variants = if let Type::Record(name) = ty {
-            self.types.nominal.get(name)
-        } else {
-            None
-        };
-        if variants.is_none() && !ty.numeric() && !ty.string() && *ty != Type::Bool {
-            return Err(pos.error(format!("cannot match on {ty}")));
+    ) -> Result<(String, &'static str, Vec<super::product::Header>)> {
+        let value = self.expr(env, subject, None)?;
+        if self.types.resource(&value.ty)
+            || matches!(&value.ty,Type::Tuple(items) if items.iter().any(|t|self.types.resource(t)))
+        {
+            return Err(pos.error("cannot match on a resource"));
         }
-        let mut seen = Coverage::default();
-        let mut headers = vec![];
-        for case in cases {
-            let pos = &case.pos;
-            if seen.fallback {
-                return Err(pos.issue("E0402", "unreachable match arm after else"));
-            }
-            let header = match &case.selector {
-                Selector::Else => {
-                    if variants.is_some() {
-                        return Err(pos.error("nominal match requires explicit alternatives"));
-                    }
-                    if seen.complete(ty, self.types) {
-                        return Err(pos.issue("E0402", "unreachable else arm"));
-                    }
-                    seen.fallback = true;
-                    "_ => {".to_string()
-                }
-                Selector::Values(patterns) => {
-                    let values = patterns
-                        .iter()
-                        .map(|p| seen.literal(ty, p))
-                        .collect::<Result<Vec<_>>>()?;
-                    format!("{} => {{", values.join(" | "))
-                }
-                Selector::Variant(name, target) => {
-                    let (i, variant) = variants
-                        .and_then(|vs| vs.iter().enumerate().find(|(_, v)| v.ty == *target))
-                        .ok_or_else(|| {
-                            pos.error(format!("'{target}' is not an alternative of '{ty}'"))
-                        })?;
-                    if !seen.variants.insert(i) {
-                        return Err(pos.error(format!("duplicate match arm for '{target}'")));
-                    }
-                    let payload = if variant.indirect {
-                        "Rc::unwrap_or_clone(payload)"
-                    } else {
-                        "payload"
-                    };
-                    format!(
-                        "{}::V{i}(payload) => {{ let v_{name} = {payload};",
-                        ty.rust()
-                    )
-                }
-            };
-            headers.push(header);
-        }
-        if !seen.complete(ty, self.types) {
-            return Err(pos.error(format!("non-exhaustive match on '{ty}'")));
-        }
-        Ok(headers)
-    }
-
-    fn match_code<T>(value: Value, cases: &[Case<T>]) -> (String, &'static str) {
-        let view = if value.ty.string() { ".bytes()" } else { "" };
-        // Only refined domains may leave native storage values uncovered.
-        let tail = if value.ty.bounds() != value.ty.base().bounds()
-            && !cases.iter().any(|c| matches!(c.selector, Selector::Else))
+        let (headers, _) = self.product_headers(pos, &value.ty, cases, false, false)?;
+        // A refined integer can inhabit only part of its native storage.
+        // Guards on string elements are also opaque to the backend.
+        let tail = if (value.ty.bounds() != value.ty.base().bounds()
+            || matches!(value.ty, Type::Tuple(_)))
+            && !cases
+                .iter()
+                .any(|c| matches!(c.selector, Selector::Else | Selector::Capture(_)))
         {
             "_ => unreachable!(), }"
         } else {
             "}"
         };
-        (format!("match ({}){view} {{", value.code), tail)
+        Ok((format!("match ({}) {{", value.code), tail, headers))
     }
 
     pub(super) fn choice(
@@ -251,9 +93,12 @@ impl Checker<'_> {
         expected: Option<&Type>,
         destination: bool,
     ) -> Result<Value> {
-        let value = self.expr(env, subject, None)?;
-        let headers = self.case_headers(pos, &value, cases)?;
-        let (mut code, tail) = Self::match_code(value, cases);
+        if let E::Call(n, args, _) = &subject.kind {
+            if n == "$try" {
+                return self.attempt(env, pos, args, cases);
+            }
+        }
+        let (mut code, tail, headers) = self.prepare_match(env, pos, subject, cases)?;
         let initial = self.facts.clone();
         let mut after = None;
         let mut result: Option<Type> = None;
@@ -262,8 +107,16 @@ impl Checker<'_> {
         for (case, header) in cases.iter().zip(headers) {
             self.facts.clone_from(&initial);
             let mut inner = env.clone();
-            if let Selector::Variant(name, ty) = &case.selector {
+            for (name, ty) in &header.bindings {
                 self.bind_pattern(&mut inner, &case.pos, name, ty)?;
+            }
+            if let E::Block(body) = &case.action.kind {
+                let (body, falls) = self.block(&mut inner, body, self.depth)?;
+                if falls {
+                    return Err(case.pos.error("match expression block must exit"));
+                }
+                writeln!(code, "{} {body} }},", header.code).unwrap();
+                continue;
             }
             let branch = match expected {
                 Some(ty) if destination => self.typed(&inner, &case.action, ty)?,
@@ -287,14 +140,14 @@ impl Checker<'_> {
                     None => bounds,
                 });
             }
-            if let Selector::Variant(name, _) = &case.selector {
+            for (name, _) in &header.bindings {
                 self.facts.forget(name);
             }
             self.join_facts(&mut after);
-            writeln!(code, "{header} {} }},", branch.code).unwrap();
+            writeln!(code, "{} {} }},", header.code, branch.code).unwrap();
         }
         code.push_str(tail);
-        self.facts = after.unwrap();
+        self.facts = after.ok_or_else(|| pos.error("match expression has no value"))?;
         Ok(Value {
             code,
             ty: result.unwrap(),
@@ -311,18 +164,20 @@ impl Checker<'_> {
         cases: &[Case<Block>],
         depth: usize,
     ) -> Result<(String, bool)> {
-        let value = self.expr(env, subject, None)?;
-        let headers = self.case_headers(pos, &value, cases)?;
-        let (mut code, tail) = Self::match_code(value, cases);
+        let (mut code, tail, headers) = self.prepare_match(env, pos, subject, cases)?;
         let initial = self.facts.clone();
         let mut after = None;
         for (case, header) in cases.iter().zip(headers) {
             self.facts.clone_from(&initial);
-            if matches!(case.selector, Selector::Variant(..)) {
-                return Err(case.pos.error("expected a literal match pattern"));
+            let mut inner = env.clone();
+            for (name, ty) in &header.bindings {
+                self.bind_pattern(&mut inner, &case.pos, name, ty)?;
             }
-            let (body, continues) = self.block(env, &case.action, depth)?;
-            writeln!(code, "{header} {body} }},").unwrap();
+            let (body, continues) = self.block(&mut inner, &case.action, depth)?;
+            for (name, _) in &header.bindings {
+                self.facts.forget(name);
+            }
+            writeln!(code, "{} {body} }},", header.code).unwrap();
             if continues {
                 self.join_facts(&mut after);
             }

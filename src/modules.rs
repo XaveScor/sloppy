@@ -13,6 +13,14 @@ fn standard_root() -> Option<PathBuf> {
         .ok()
 }
 
+pub fn in_standard_library(file: &str) -> bool {
+    standard_root().is_some_and(|base| {
+        Path::new(file)
+            .canonicalize()
+            .is_ok_and(|p| p.starts_with(base))
+    })
+}
+
 // Tests run in the source module and therefore get access to its private
 // functions. A symlink must not grant this access to an unrelated suite.
 pub fn check_suite(source: &Path, suite: &Path) -> Result<()> {

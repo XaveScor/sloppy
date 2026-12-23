@@ -48,6 +48,7 @@ pub enum Type {
     Borrow(Box<Type>),
     List(Box<Type>),
     Record(String),
+    Tuple(Vec<Type>),
     Applied(String, Vec<Type>),
     Param(String),
 }
@@ -71,8 +72,21 @@ impl fmt::Display for Type {
             Self::Buffer => write!(f, "Buffer"),
             Self::Borrow(t) => write!(f, "borrow {t}"),
             Self::List(t) => write!(f, "[{t}]"),
-            Self::Record(name) => write!(f, "{name}"),
+            Self::Record(name) => f.write_str(
+                name.strip_prefix("$status<")
+                    .and_then(|n| n.strip_suffix('>'))
+                    .unwrap_or(name),
+            ),
             Self::Param(name) => f.write_str(name),
+            Self::Tuple(parts) => write!(
+                f,
+                "({})",
+                parts
+                    .iter()
+                    .map(Type::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Self::Applied(name, args) => {
                 write!(f, "{name}<")?;
                 for (i, arg) in args.iter().enumerate() {
@@ -153,6 +167,7 @@ pub struct Binding {
 
 #[derive(Clone)]
 pub struct Function {
+    pub bootstrap: bool,
     pub generics: Vec<Generic>,
     pub asynchronous: bool,
     pub external: bool,
@@ -193,6 +208,8 @@ pub struct Pattern {
 
 #[derive(Clone)]
 pub enum Selector {
+    Product(Vec<Selector>),
+    Capture(String),
     Variant(String, Type),
     Values(Vec<Pattern>),
     Else,
@@ -219,6 +236,7 @@ pub enum Statement {
     Try(Block, Vec<Arm>),
     // Only if let has a fallback, including the implicit empty else.
     Match(Expr, Vec<Arm>, Option<Block>),
+    Unpack(Vec<String>, Expr),
     Bind(bool, String, Type, Expr),
     Guard(String, Type, Expr, Block),
     Select(Expr, Vec<Case<Block>>),
@@ -259,6 +277,7 @@ impl CallMode {
 
 #[derive(Clone)]
 pub enum Expression {
+    Block(Block),
     Int(i128),
     Constant(IntKind, i128),
     Bool(bool),

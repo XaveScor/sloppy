@@ -16,6 +16,7 @@ fn repository_sources() {
         "std",
         "examples",
         "tests/check",
+        "tests/results",
         "libs/ebnf-generator",
     ] {
         for file in std::fs::read_dir(root).unwrap() {
@@ -31,7 +32,15 @@ fn repository_sources() {
             };
             let source = std::fs::read_to_string(&path).unwrap();
             eprintln!("{name}");
-            check(entry, &source, true);
+            let mut unit = parser::Unit::default();
+            parser::read_mode(
+                &mut unit,
+                name,
+                &source,
+                entry == "test_file",
+                !matches!(root, "examples" | "tests/results"),
+            )
+            .unwrap();
         }
     }
 }
@@ -88,7 +97,10 @@ fn file_modes() {
         ("module m; import a.b.c;", [true, false, false]),
         (r#"extern "C" async fn f()->void;"#, [true, true, false]),
         (r#"extern "\x43" fn f()->void;"#, [true, true, false]),
-        ("async test t throws E | m.F {}", [false, false, true]),
+        (
+            "async test t -> Result<void,E | m.F> {}",
+            [false, false, true],
+        ),
         ("pub fn cleanup()->void{}", [true, true, true]),
         ("pub test t {}", [false; 3]),
         ("test t() {}", [false; 3]),
@@ -109,7 +121,7 @@ fn declarations_and_lexical_boundaries() {
         "pub const min:int8=-128; const max:uint64=18446744073709551615;",
         "type T<A,B,>=m.Pair<A,B,>|[byte(0..256)]|int8(-128..=-1);",
         "resource File cleanup close {private fd:int32,} struct Box<T,>{x:T,}",
-        "fn f<T,op:fn(borrow T,)->T throws E,cb:fn(a:A,b:B)->B,>(x:borrow T,)->T requires(true) ensures(false) requires(true){}",
+        "fn f<T,op:fn(borrow T,)->Result<T,E>,cb:fn(a:A,b:B)->B,>(x:borrow T,)->T requires(true) ensures(false) requires(true){}",
         "fn f(a:$Index<x>,b:$Offset<x>,c:$LastIndex<x>)->void{}",
         "fn f()->void{let x:A<B<C>>=id<A<B<C>>>(a); let y:A<B>=x;}",
         "fn\x0c_0\t()// λ\r\n->void{}",
@@ -160,9 +172,13 @@ fn statements_and_expressions() {
     for body in [
         "if let a:T=x{} else if y{} else{} let a:T=x else{return;}",
         "for i,x in xs{continue;} for x in 0..=5{break;} while a{a-=1;}",
-        "try{throw e;}catch{(_:E){return;}(f:F){throw f;}}",
-        "match v{(a:A){}(_:B){}} match x{(1),2..4=>{},else=>{},}",
+        "try f() match {(_:E)=>return, (f:F)=>return err(f)};",
+        "match v{(a:A)=>{},(_:B)=>{}} match x{(1),2..4=>{},else=>{},}",
         "return match v{(x:T)=>x,1,2..=4=>3,else=>0,};",
+        "match x{(a:A)=>{}}",
+        "match x{1=>1}",
+        "return match x{1=>{}};",
+        "match x{1=>{},(a:A)=>{}}",
         "var a:[T]=[x,y,]; push(a,x); a[0]+=1; a=a[..];",
         "a[..=x][y..][i..j][n].field; -1; ~!(-2).x;",
         "try await m.f<T>(.a,borrow .b,move .c,x:new S{.y,z:1,},);",
@@ -195,10 +211,6 @@ fn statements_and_expressions() {
         "try{}catch{}",
         "try{}catch{(_:E){}}",
         "match x{}",
-        "match x{(a:A)=>{}}",
-        "match x{1=>1}",
-        "return match x{1=>{}};",
-        "match x{1=>{},(a:A)=>{}}",
         "match x{()=>{}}",
         "match x{a,=>{}}",
         "a.b.c();",

@@ -29,7 +29,7 @@ struct ArgumentError {
     message: bytes,
 }
 
-fn parse_args(argv: [bytes]) -> Options throws ArgumentError {
+fn parse_args(argv: [bytes]) -> Result<Options, ArgumentError> {
     var opts: Options = new Options {
         pattern: "",
         paths: [],
@@ -98,7 +98,7 @@ fn parse_args(argv: [bytes]) -> Options throws ArgumentError {
                 } else if c == 'I' {
                     opts.filename = -1;
                 } else {
-                    throw new ArgumentError { message: "unknown option: " + arg };
+                    return err(new ArgumentError { message: "unknown option: " + arg });
                 }
             }
         } else if !have_pattern {
@@ -109,7 +109,7 @@ fn parse_args(argv: [bytes]) -> Options throws ArgumentError {
         }
     }
     if !have_pattern {
-        throw new ArgumentError { message: "expected PATTERN [PATH ...]" };
+        return err(new ArgumentError { message: "expected PATTERN [PATH ...]" });
     }
     return opts;
 }
@@ -123,7 +123,7 @@ fn outcome(matched: bool, failed: bool) -> Outcome {
     return new Outcome { matched: matched, failed: failed };
 }
 
-fn failure(path: bytes, message: bytes) -> Outcome throws io.WriteError {
+fn failure(path: bytes, message: bytes) -> Result<Outcome, io.WriteError> {
     try io.eprintln("srg: " + path + ": " + message);
     return outcome(matched: false, failed: true);
 }
@@ -148,7 +148,7 @@ struct Progress {
     number: int64,
 }
 
-fn scan_lines(scratch: borrow regex.Scratch, job: Search, previous: Progress, data: bytes) -> Progress throws io.WriteError {
+fn scan_lines(scratch: borrow regex.Scratch, job: Search, previous: Progress, data: bytes) -> Result<Progress, io.WriteError> {
     let opts: Options = job.opts;
     let re: regex.Regex = job.re;
     let prefix: bytes = job.prefix;
@@ -178,7 +178,7 @@ fn scan_lines(scratch: borrow regex.Scratch, job: Search, previous: Progress, da
     return new Progress { count: count, number: number };
 }
 
-fn finish(job: Search, progress: Progress) -> Outcome throws io.WriteError {
+fn finish(job: Search, progress: Progress) -> Result<Outcome, io.WriteError> {
     if progress.count > 0 {
         if job.opts.files {
             try io.println(job.path);
@@ -189,12 +189,10 @@ fn finish(job: Search, progress: Progress) -> Outcome throws io.WriteError {
     return outcome(matched: progress.count > 0, failed: false);
 }
 
-fn scan_buffer(scratch: borrow regex.Scratch, job: Search, data: bytes) -> Outcome throws io.WriteError {
+fn scan_buffer(scratch: borrow regex.Scratch, job: Search, data: bytes) -> Result<Outcome, io.WriteError> {
     let initial: Progress = new Progress { count: 0, number: 1 };
-    return try finish(
-        job: job,
-        progress: try scan_lines(borrow .scratch, .job, previous: initial, .data)
-    );
+    let progress: Progress = try scan_lines(borrow .scratch, .job, previous: initial, .data);
+    return try finish(.job, .progress);
 }
 
 fn scan_stdin(
@@ -202,19 +200,15 @@ fn scan_stdin(
     opts: Options,
     re: regex.Regex,
     multiple: bool
-) -> Outcome throws io.WriteError {
-    try {
-        let input: bytes = io.stdin();
-        if !opts.text_mode && contains_byte(data: input, needle: 0) {
-            return outcome(matched: false, failed: false);
-        }
-        let job: Search = search(opts: opts, re: re, path: "<stdin>", multiple: multiple);
-        return try scan_buffer(scratch: borrow scratch, job: job, data: input);
-    } catch {
-        (e: io.ReadError) {
-            return try failure(path: "<stdin>", message: bytes(e.message));
-        }
+) -> Result<Outcome, io.WriteError> {
+    let input: bytes = try io.stdin() match {
+        (e: io.ReadError) => return try failure(path: "<stdin>", message: bytes(e.message)),
+    };
+    if !opts.text_mode && contains_byte(data: input, needle: 0) {
+        return outcome(matched: false, failed: false);
     }
+    let job: Search = search(opts: opts, re: re, path: "<stdin>", multiple: multiple);
+    return try scan_buffer(scratch: borrow scratch, job: job, data: input);
 }
 
 // When printing lines, even a NUL in the final block must suppress all
@@ -225,7 +219,7 @@ struct Probe {
     binary: bool,
 }
 
-fn probe(file: borrow fs.File) -> Probe throws fs.FileError {
+fn probe(file: borrow fs.File) -> Result<Probe, fs.FileError> {
     var first: bytes = "";
     var more: bool = false;
     while true {
@@ -245,7 +239,7 @@ fn probe(file: borrow fs.File) -> Probe throws fs.FileError {
     return new Probe { first: first, more: more, binary: false };
 }
 
-fn scan_chunks(scratch: borrow regex.Scratch, job: Search, file: borrow fs.File) -> Outcome throws io.WriteError | fs.FileError {
+fn scan_chunks(scratch: borrow regex.Scratch, job: Search, file: borrow fs.File) -> Result<Outcome, io.WriteError | fs.FileError> {
     var tail: bytes = "";
     var progress: Progress = new Progress { count: 0, number: 1 };
     var stop: byte = 0;
@@ -284,29 +278,35 @@ fn scan_file(
     re: regex.Regex,
     path: bytes,
     multiple: bool
-) -> Outcome throws io.WriteError {
-    try {
-        let job: Search = search(opts: opts, re: re, path: path, multiple: multiple);
-        if !opts.text_mode && !opts.count && !opts.files {
-            let input: fs.File = fs.open_read(path);
-            let checked: Probe = probe(borrow input);
-            fs.close(move input);
-            if checked.binary {
-                return outcome(matched: false, failed: false);
-            }
-            if !checked.more {
-                return try scan_buffer(scratch: borrow scratch, job: job, data: checked.first);
-            }
+) -> Result<Outcome, io.WriteError> {
+    return try scan_path(borrow .scratch, .opts, .re, .path, .multiple) match {
+        (e: fs.FileError) => return try failure(.path, message: bytes(e.message)),
+    };
+}
+
+fn scan_path(
+    scratch: borrow regex.Scratch,
+    opts: Options,
+    re: regex.Regex,
+    path: bytes,
+    multiple: bool
+) -> Result<Outcome, io.WriteError | fs.FileError> {
+    let job: Search = search(opts: opts, re: re, path: path, multiple: multiple);
+    if !opts.text_mode && !opts.count && !opts.files {
+        let input: fs.File = try fs.open_read(path);
+        let checked: Probe = try probe(borrow input);
+        fs.close(move input);
+        if checked.binary {
+            return outcome(matched: false, failed: false);
         }
-        let opened: fs.File = fs.open_read(path);
-        let found: Outcome = try scan_chunks(scratch: borrow scratch, job: job, file: borrow opened);
-        fs.close(move opened);
-        return found;
-    } catch {
-        (e: fs.FileError) {
-            return try failure(path: path, message: bytes(e.message));
+        if !checked.more {
+            return try scan_buffer(scratch: borrow scratch, job: job, data: checked.first);
         }
     }
+    let opened: fs.File = try fs.open_read(path);
+    let found: Outcome = try scan_chunks(scratch: borrow scratch, job: job, file: borrow opened);
+    fs.close(move opened);
+    return found;
 }
 
 struct Rule {
@@ -362,7 +362,7 @@ fn add_rules(parent: [Rule], data: bytes, offset: uint64) -> [Rule] {
     return rules;
 }
 
-fn read_rules(file: borrow fs.File, parent: [Rule], offset: uint64) -> [Rule] throws fs.FileError {
+fn read_rules(file: borrow fs.File, parent: [Rule], offset: uint64) -> Result<[Rule], fs.FileError> {
     var rules: [Rule] = parent;
     var tail: bytes = "";
     while true {
@@ -398,6 +398,17 @@ fn combine(a: Outcome, b: Outcome) -> Outcome {
     return outcome(matched: a.matched || b.matched, failed: a.failed || b.failed);
 }
 
+fn config_rules(file: bytes, parent: [Rule], offset: uint64) -> Result<[Rule], fs.FileError> {
+    let stat: fs.Info = try fs.info(file);
+    if !stat.file {
+        return parent;
+    }
+    let input: fs.File = try fs.open_read(file);
+    let rules: [Rule] = try read_rules(file: borrow input, .parent, .offset);
+    fs.close(move input);
+    return rules;
+}
+
 fn walk(
     scratch: borrow regex.Scratch,
     opts: Options,
@@ -405,90 +416,81 @@ fn walk(
     path: bytes,
     inherited: [Rule],
     multiple: bool
-) -> Outcome throws io.WriteError {
+) -> Result<Outcome, io.WriteError> {
     var root: bytes = path;
     if root == "" {
         root = ".";
     }
-    try {
-        let meta: fs.Info = fs.info(root);
-        if meta.file {
-            return try scan_file(scratch: borrow scratch, opts: opts, re: re, path: root, multiple: multiple);
-        }
-        if !meta.dir {
-            return outcome(matched: false, failed: false);
-        }
-        let dir: [bytes] = fs.list_dir(root);
-        var prefix: bytes = path;
-        if len(path) > 0 && path[len(path) - 1] != '/' {
-            prefix = path + "/";
-        }
-        var result: Outcome = outcome(matched: false, failed: false);
-        var rules: [Rule] = inherited;
-        if !opts.no_ignore {
-            let ignore_files: [bytes] = [".gitignore", ".ignore", ".rgignore"];
-            for config in ignore_files {
-                let file: bytes = prefix + config;
-                try {
-                    let stat: fs.Info = fs.info(file);
-                    if stat.file {
-                        let input: fs.File = fs.open_read(file);
-                        rules = read_rules(file: borrow input, parent: rules, offset: len(prefix));
-                        fs.close(move input);
+    let meta: fs.Info = try fs.info(root) match {
+        (e: fs.FileError) => return try failure(path: root, message: bytes(e.message)),
+    };
+    if meta.file {
+        return try scan_file(scratch: borrow scratch, opts: opts, re: re, path: root, multiple: multiple);
+    }
+    if !meta.dir {
+        return outcome(matched: false, failed: false);
+    }
+    let dir: [bytes] = try fs.list_dir(root) match {
+        (e: fs.FileError) => return try failure(path: root, message: bytes(e.message)),
+    };
+    var prefix: bytes = path;
+    if len(path) > 0 && path[len(path) - 1] != '/' {
+        prefix = path + "/";
+    }
+    var result: Outcome = outcome(matched: false, failed: false);
+    var rules: [Rule] = inherited;
+    if !opts.no_ignore {
+        let ignore_files: [bytes] = [".gitignore", ".ignore", ".rgignore"];
+        for config in ignore_files {
+            let file: bytes = prefix + config;
+            rules = try config_rules(.file, parent: rules, offset: len(prefix)) match {
+                (e: fs.FileError) => {
+                    if !e.missing {
+                        result = combine(a: result, b: try failure(path: file, message: bytes(e.message)));
                     }
-                } catch {
-                    (e: fs.FileError) {
-                        if !e.missing {
-                            result = combine(a: result, b: try failure(path: file, message: bytes(e.message)));
-                        }
-                    }
-                }
-            }
-        }
-        for name in dir {
-            if !opts.hidden && len(name) > 0 && name[0] == '.' {
-                continue;
-            }
-            let child: bytes = prefix + name;
-            try {
-                let entry: fs.Info = fs.info(child);
-                if entry.link || ignored(rules: rules, path: child, name: name, directory: entry.dir) {
                     continue;
-                }
-                if entry.dir {
-                    result = combine(
-                        a: result,
-                        b: try walk(
-                            scratch: borrow scratch,
-                            opts: opts,
-                            re: re,
-                            path: child,
-                            inherited: rules,
-                            multiple: true
-                        )
-                    );
-                }
-                if entry.file {
-                    result = combine(
-                        a: result,
-                        b: try scan_file(scratch: borrow scratch, opts: opts, re: re, path: child, multiple: true)
-                    );
-                }
-            } catch {
-                (e: fs.FileError) {
-                    result = combine(a: result, b: try failure(path: child, message: bytes(e.message)));
-                }
-            }
-        }
-        return result;
-    } catch {
-        (e: fs.FileError) {
-            return try failure(path: root, message: bytes(e.message));
+                },
+            };
         }
     }
+    for name in dir {
+        if !opts.hidden && len(name) > 0 && name[0] == '.' {
+            continue;
+        }
+        let child: bytes = prefix + name;
+        let entry: fs.Info = try fs.info(child) match {
+            (e: fs.FileError) => {
+                result = combine(a: result, b: try failure(path: child, message: bytes(e.message)));
+                continue;
+            },
+        };
+        if entry.link || ignored(rules: rules, path: child, name: name, directory: entry.dir) {
+            continue;
+        }
+        if entry.dir {
+            result = combine(
+                a: result,
+                b: try walk(
+                    scratch: borrow scratch,
+                    opts: opts,
+                    re: re,
+                    path: child,
+                    inherited: rules,
+                    multiple: true
+                )
+            );
+        }
+        if entry.file {
+            result = combine(
+                a: result,
+                b: try scan_file(scratch: borrow scratch, opts: opts, re: re, path: child, multiple: true)
+            );
+        }
+    }
+    return result;
 }
 
-fn run(opts: Options) -> uint8 throws io.WriteError | regex.RegexError {
+fn run(opts: Options) -> Result<uint8, io.WriteError | regex.RegexError> {
     if opts.help {
         try io.println("Usage: srg [OPTIONS] PATTERN [PATH ...]");
         try io.println("Search directories recursively. Use - as a path to read stdin.");
@@ -547,22 +549,23 @@ fn run(opts: Options) -> uint8 throws io.WriteError | regex.RegexError {
     return 1;
 }
 
-fn main() -> uint8 {
-    try {
-        try {
-            return run(parse_args(args()));
-        } catch {
-            (e: ArgumentError) {
-                io.eprintln("srg: " + e.message);
-            }
-            (e: regex.RegexError) {
-                io.eprintln("srg: " + bytes(e.message));
-            }
-        }
-    } catch {
-        (_: io.WriteError) {
+fn execute() -> Result<uint8, io.WriteError> {
+    let opts: Options = try parse_args(args()) match {
+        (e: ArgumentError) => {
+            try io.eprintln("srg: " + e.message);
             return 2;
-        }
-    }
-    return 2;
+        },
+    };
+    return try run(opts) match {
+        (e: regex.RegexError) => {
+            try io.eprintln("srg: " + bytes(e.message));
+            return 2;
+        },
+    };
+}
+
+fn main() -> uint8 {
+    return try execute() match {
+        (_: io.WriteError) => 2,
+    };
 }

@@ -1,4 +1,6 @@
 mod pattern;
+mod product;
+mod result;
 
 use crate::ast::*;
 use crate::facts::{self, key, length, number, Facts, IndexFact, Key};
@@ -157,6 +159,9 @@ struct Checker<'a> {
     types: &'a Types,
     f: &'a Function,
     exceptions: Exceptions,
+    in_attempt: bool,
+    in_group: bool,
+    depth: usize,
     // Only names visible outside the try block can survive a jump to catch.
     handlers: BTreeMap<Pos, (usize, Option<Facts>)>,
     facts: Facts,
@@ -199,6 +204,36 @@ impl Checker<'_> {
         len_arg: Option<Bound>,
     ) -> Result<Value> {
         let pos = &expr.pos;
+        // An anonymous status can be consumed by a helper with the same
+        // closed set of alternatives. Named sums remain nominal.
+        if let (Type::Record(from), Type::Record(to)) = (&value.ty, ty) {
+            if from.starts_with("$status<") && from != to {
+                if let Some(target) = self.types.nominal.get(to) {
+                    let variants = &self.types.nominal[from];
+                    if variants.len() == target.len() {
+                        let mut code = format!("match {} {{", value.code);
+                        for (i, v) in variants.iter().enumerate() {
+                            let j =
+                                target
+                                    .iter()
+                                    .position(|alt| alt.ty == v.ty)
+                                    .ok_or_else(|| {
+                                        pos.error(format!("incompatible status type {ty}"))
+                                    })?;
+                            write!(
+                                code,
+                                "{}::V{i}(v)=>{}::V{j}(v),",
+                                value.ty.rust(),
+                                ty.rust()
+                            )
+                            .unwrap();
+                        }
+                        code.push('}');
+                        value = Value::new(code, ty.clone());
+                    }
+                }
+            }
+        }
         value.expect_base(pos, ty)?;
         if let Type::Index(kind, name) = ty {
             let limit = len_arg.unwrap_or_else(|| self.length_bound(Some(Key::Len(name.clone()))));
@@ -417,6 +452,10 @@ impl Checker<'_> {
         use Type::*;
         let pos = &expr.pos;
         let mut value = match &expr.kind {
+            E::Block(_) => return Err(pos.error("block outside match")),
+            E::Call(name, args, _) if name == "$tuple" => {
+                self.tuple(env, pos, args, expected, false)?
+            }
             E::Int(n) => {
                 let ty = expected
                     .filter(|t| t.numeric())
@@ -682,7 +721,11 @@ impl Checker<'_> {
                         pos.issue("E0301", format!("async call to '{name}' requires await"))
                     );
                 }
-                let mut v = self.call(env, pos, name, args)?;
+                let mut v = if mode.propagate {
+                    self.result_call(env, pos, name, args)?
+                } else {
+                    self.call(env, pos, name, args)?
+                };
                 if mode.awaited && !asynchronous {
                     return Err(pos.issue(
                         "E0301",
@@ -1440,15 +1483,28 @@ impl Checker<'_> {
     }
 
     fn block(&mut self, env: &mut Env, block: &Block, depth: usize) -> Result<(String, bool)> {
+        let previous = std::mem::replace(&mut self.depth, depth);
         let size = env.len();
         let mut code = String::from("{\n");
         let mut falls = true;
         for stmt in block {
             let pos = &stmt.pos;
+            if self.in_group
+                && matches!(
+                    stmt.kind,
+                    S::Return(_) | S::Throw(_) | S::Break | S::Continue
+                )
+            {
+                return Err(pos.issue(
+                    "E0202",
+                    "cannot exit during grouped try argument evaluation",
+                ));
+            }
             if !falls {
                 return Err(pos.issue("E0402", "unreachable statement"));
             }
             match &stmt.kind {
+                S::Unpack(names, expr) => code.push_str(&self.unpack(env, pos, names, expr)?),
                 S::Bind(mutable, name, ty, init) => {
                     self.types.validate(pos, ty)?;
                     ty.validate_index(pos, env.iter().map(|l| (l.name.as_str(), &l.ty)))?;
@@ -1481,6 +1537,13 @@ impl Checker<'_> {
                 }
                 S::Assign(lhs, op, rhs) => {
                     writeln!(code, "{}", self.assign(env, lhs, rhs, *op)?).unwrap()
+                }
+                S::Call(expr) if matches!(expr.kind, E::Choice(..)) => {
+                    let v = self.expr(env, expr, None)?;
+                    if v.ty != Type::Void {
+                        return Err(pos.error("expected void"));
+                    }
+                    writeln!(code, "{};", v.code).unwrap();
                 }
                 S::Call(expr) => {
                     let E::Call(name, args, _) = &expr.kind else {
@@ -1690,17 +1753,37 @@ impl Checker<'_> {
                     writeln!(code, "if ({condition}) {yes} else {no}").unwrap();
                 }
                 S::While(cond, body) => {
+                    fn exits_expr(e: &Expr) -> bool {
+                        let mut exits = false;
+                        facts::visit_expr(e, &mut |v| {
+                            if let E::Block(b) = &v.kind {
+                                exits |= exits_early(b);
+                            }
+                        });
+                        exits
+                    }
                     fn exits_early(block: &Block) -> bool {
                         block.iter().any(|stmt| match &stmt.kind {
                             S::Break => true,
                             S::Try(body, catches) => {
                                 exits_early(body) || catches.iter().any(|c| exits_early(&c.body))
                             }
-                            S::Guard(_, _, _, failure) => exits_early(failure),
-                            S::Select(_, cases) => cases.iter().any(|c| exits_early(&c.action)),
-                            S::If(_, yes, no) => exits_early(yes) || exits_early(no),
-                            S::Match(_, arms, fallback) => {
-                                arms.iter().any(|a| exits_early(&a.body))
+                            S::Bind(_, _, _, e)
+                            | S::Unpack(_, e)
+                            | S::Call(e)
+                            | S::Throw(e)
+                            | S::Return(Some(e)) => exits_expr(e),
+                            S::Assign(a, _, b) => exits_expr(a) || exits_expr(b),
+                            S::Guard(_, _, e, failure) => exits_expr(e) || exits_early(failure),
+                            S::Select(e, cases) => {
+                                exits_expr(e) || cases.iter().any(|c| exits_early(&c.action))
+                            }
+                            S::If(e, yes, no) => {
+                                exits_expr(e) || exits_early(yes) || exits_early(no)
+                            }
+                            S::Match(e, arms, fallback) => {
+                                exits_expr(e)
+                                    || arms.iter().any(|a| exits_early(&a.body))
                                     || fallback.as_ref().is_some_and(exits_early)
                             }
                             _ => false, // A nested loop owns its own breaks.
@@ -1829,6 +1912,7 @@ impl Checker<'_> {
             self.facts.forget(&local.name);
         }
         code.push_str("}\n");
+        self.depth = previous;
         Ok((code, falls))
     }
 
@@ -2059,6 +2143,9 @@ fn check_instances(
             types: &types,
             f,
             exceptions: Exceptions::new(context, f),
+            in_attempt: false,
+            in_group: false,
+            depth: 0,
             handlers: BTreeMap::new(),
             facts: Facts::default(),
         };

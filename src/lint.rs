@@ -41,6 +41,7 @@ struct Analysis<'a> {
     types: &'a Types,
     routes: &'a Routes,
     outputs: Live,
+    loops: Vec<(Live, Live)>,
     handlers: BTreeMap<Pos, Live>,
     errors: Vec<Errors>,
     index_sources: BTreeMap<String, String>,
@@ -66,22 +67,16 @@ impl Analysis<'_> {
                     self.expr(live, bound);
                 }
             }
+            Block(body) => *live = self.block(body, live.clone()),
             Choice(value, cases) => {
                 for case in cases {
-                    let mut branch = Live::default();
+                    let mut branch = if matches!(case.action.kind, Expression::Block(_)) {
+                        live.clone()
+                    } else {
+                        Live::default()
+                    };
                     self.expr(&mut branch, &case.action);
-                    if let Selector::Variant(name, ty) = &case.selector {
-                        if name != "_" {
-                            self.binding(
-                                &mut branch,
-                                &case.pos,
-                                name,
-                                "match binding",
-                                false,
-                                Some(ty),
-                            );
-                        }
-                    }
+                    self.pattern(&mut branch, &case.pos, &case.selector);
                     live.branch(&branch);
                 }
                 self.expr(live, value);
@@ -113,6 +108,20 @@ impl Analysis<'_> {
             Binary(_, x, y) | Index(x, y) => {
                 self.expr(live, x);
                 self.expr(live, y);
+            }
+            _ => {}
+        }
+    }
+
+    fn pattern(&mut self, live: &mut Live, pos: &Pos, pattern: &Selector) {
+        match pattern {
+            Selector::Product(items) => {
+                for p in items {
+                    self.pattern(live, pos, p);
+                }
+            }
+            Selector::Variant(n, _) | Selector::Capture(n) if n != "_" => {
+                self.binding(live, pos, n, "match binding", false, None)
             }
             _ => {}
         }
@@ -152,7 +161,7 @@ impl Analysis<'_> {
         live.kill(name);
     }
 
-    fn block(&mut self, block: &Block, mut live: Live, edges: Option<(&Live, &Live)>) -> Live {
+    fn block(&mut self, block: &Block, mut live: Live) -> Live {
         use Statement::*;
         // A reassignment to a dependent index reads the current collection
         // length, even when the right hand side never names the collection.
@@ -164,6 +173,14 @@ impl Analysis<'_> {
         for stmt in block.iter().rev() {
             let pos = &stmt.pos;
             match &stmt.kind {
+                Unpack(names, e) => {
+                    for (name, ty) in names.iter().zip(&self.routes.unpacked[pos]) {
+                        if name != "_" {
+                            self.binding(&mut live, pos, name, "binding", false, Some(ty));
+                        }
+                    }
+                    self.expr(&mut live, e);
+                }
                 Bind(mutable, name, ty, e) => {
                     self.index_sources.remove(name);
                     self.binding(&mut live, pos, name, "binding", *mutable, Some(ty));
@@ -210,13 +227,13 @@ impl Analysis<'_> {
                 }
                 Try(body, catches) => {
                     for c in catches {
-                        let mut handler = self.block(&c.body, live.clone(), edges);
+                        let mut handler = self.block(&c.body, live.clone());
                         if c.name != "_" {
                             handler.kill(&c.name);
                         }
                         self.handlers.insert(c.pos.clone(), handler);
                     }
-                    live = self.block(body, live, edges);
+                    live = self.block(body, live);
                     for c in catches {
                         self.handlers.remove(&c.pos);
                     }
@@ -232,13 +249,15 @@ impl Analysis<'_> {
                         self.binding(&mut live, pos, name, "guard binding", false, Some(ty));
                     }
                     live.read_bound(ty);
-                    live.branch(&self.block(failure, Live::default(), edges));
+                    live.branch(&self.block(failure, Live::default()));
                     self.expr(&mut live, value);
                 }
                 Select(value, cases) => {
                     let mut before = Live::default();
                     for case in cases {
-                        before.branch(&self.block(&case.action, live.clone(), edges));
+                        let mut branch = self.block(&case.action, live.clone());
+                        self.pattern(&mut branch, &case.pos, &case.selector);
+                        before.branch(&branch);
                     }
                     self.expr(&mut before, value);
                     live = before;
@@ -246,10 +265,10 @@ impl Analysis<'_> {
                 Match(expr, arms, fallback) => {
                     let mut before = fallback
                         .as_ref()
-                        .map(|b| self.block(b, live.clone(), edges))
+                        .map(|b| self.block(b, live.clone()))
                         .unwrap_or_default();
                     for a in arms {
-                        let mut branch = self.block(&a.body, live.clone(), edges);
+                        let mut branch = self.block(&a.body, live.clone());
                         branch.read_bound(&a.ty);
                         if a.name != "_" {
                             self.binding(
@@ -271,8 +290,8 @@ impl Analysis<'_> {
                     self.expr(&mut live, expr);
                 }
                 If(cond, yes, no) => {
-                    let other = self.block(no, live.clone(), edges);
-                    live = self.block(yes, live, edges);
+                    let other = self.block(no, live.clone());
+                    live = self.block(yes, live);
                     live.branch(&other);
                     self.expr(&mut live, cond);
                 }
@@ -280,7 +299,9 @@ impl Analysis<'_> {
                     let after = live.clone();
                     loop {
                         let mark = self.errors.len();
-                        let mut before = self.block(body, live.clone(), Some((&after, &live)));
+                        self.loops.push((after.clone(), live.clone()));
+                        let mut before = self.block(body, live.clone());
+                        self.loops.pop();
                         if let For(index, item, _, _, _, _) = &stmt.kind {
                             self.binding(&mut before, pos, item, "loop binding", false, None);
                             if let Some(i) = index {
@@ -304,8 +325,8 @@ impl Analysis<'_> {
                         }
                     }
                 }
-                Break => live = edges.unwrap().0.clone(),
-                Continue => live = edges.unwrap().1.clone(),
+                Break => live = self.loops.last().unwrap().0.clone(),
+                Continue => live = self.loops.last().unwrap().1.clone(),
             }
         }
         live
@@ -331,11 +352,12 @@ pub fn check(f: &Function, types: &Types, routes: &Routes) -> Vec<Errors> {
         types,
         routes,
         outputs: outputs.clone(),
+        loops: vec![],
         handlers: BTreeMap::new(),
         errors: vec![],
         index_sources: BTreeMap::new(),
     };
-    let mut live = analysis.block(&f.body, outputs, None);
+    let mut live = analysis.block(&f.body, outputs);
     live.read_bound(&f.result);
     for p in &f.params {
         live.read_bound(&p.ty);

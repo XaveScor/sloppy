@@ -23,14 +23,15 @@ struct Flow<'a> {
     types: &'a Types,
     post: &'a [Expr],
     slots: State,
+    loops: Vec<Edges>,
     routes: &'a Routes,
     // Number of outer bindings and incoming ownership at each active catch.
     handlers: BTreeMap<Pos, (usize, Option<State>)>,
 }
 
-struct Edges<'a> {
-    next: &'a [Slot],
-    done: &'a [Slot],
+struct Edges {
+    next: State,
+    done: State,
 }
 
 impl Slot {
@@ -123,6 +124,9 @@ impl Flow<'_> {
 
     fn expr(&mut self, e: &Expr) -> Result<()> {
         match &e.kind {
+            E::Block(body) => {
+                self.block(body)?;
+            }
             E::Var(name) => {
                 if let Some(s) = self.slots.iter().find(|s| &s.name == name) {
                     s.available(&e.pos)?;
@@ -166,10 +170,17 @@ impl Flow<'_> {
             E::Choice(value, cases) => {
                 self.expr(value)?;
                 let before = self.slots.clone();
-                let mut after = None;
+                let mut after =
+                    matches!(&value.kind,E::Call(n,..) if n=="$try").then(|| before.clone());
                 for case in cases {
                     self.slots.clone_from(&before);
-                    self.expr(&case.action)?;
+                    if let E::Block(body) = &case.action.kind {
+                        if !self.block(body)? {
+                            continue;
+                        }
+                    } else {
+                        self.expr(&case.action)?;
+                    }
                     self.join(&mut after, &case.pos)?;
                 }
                 self.slots = after.unwrap();
@@ -219,11 +230,19 @@ impl Flow<'_> {
         Ok(())
     }
 
-    fn block(&mut self, block: &Block, edges: Option<&Edges<'_>>) -> Result<bool> {
+    fn block(&mut self, block: &Block) -> Result<bool> {
         let outer = self.slots.len();
         for stmt in block {
             let pos = &stmt.pos;
             match &stmt.kind {
+                S::Unpack(names, e) => {
+                    self.expr(e)?;
+                    for (name, ty) in names.iter().zip(&self.routes.unpacked[pos]) {
+                        if name != "_" {
+                            self.bind(pos, name, ty);
+                        }
+                    }
+                }
                 S::Bind(_, name, ty, init) => {
                     self.expr(init)?;
                     self.bind(pos, name, ty);
@@ -256,13 +275,13 @@ impl Flow<'_> {
                             .insert(c.pos.clone(), (self.slots.len(), None));
                     }
                     let mut after = None;
-                    if self.block(body, edges)? {
+                    if self.block(body)? {
                         self.join(&mut after, pos)?;
                     }
                     for c in catches {
                         let (_, incoming) = self.handlers.remove(&c.pos).unwrap();
                         self.slots = incoming.expect("reachable catch");
-                        if self.block(&c.body, edges)? {
+                        if self.block(&c.body)? {
                             self.join(&mut after, pos)?;
                         }
                     }
@@ -272,7 +291,7 @@ impl Flow<'_> {
                 S::Guard(name, ty, value, failure) => {
                     self.expr(value)?;
                     let success = self.slots.clone();
-                    self.block(failure, edges)?;
+                    self.block(failure)?;
                     self.slots = success;
                     self.bind(pos, name, ty);
                 }
@@ -282,7 +301,7 @@ impl Flow<'_> {
                     let mut after = None;
                     for case in cases {
                         self.slots.clone_from(&before);
-                        if self.block(&case.action, edges)? {
+                        if self.block(&case.action)? {
                             self.join(&mut after, pos)?;
                         }
                     }
@@ -295,7 +314,7 @@ impl Flow<'_> {
                     let mut after = None;
                     for branch in arms.iter().map(|a| &a.body).chain(fallback) {
                         self.slots.clone_from(&before);
-                        if self.block(branch, edges)? {
+                        if self.block(branch)? {
                             self.join(&mut after, pos)?;
                         }
                     }
@@ -306,11 +325,11 @@ impl Flow<'_> {
                     self.expr(cond)?;
                     let before = self.slots.clone();
                     let mut after = None;
-                    if self.block(yes, edges)? {
+                    if self.block(yes)? {
                         self.join(&mut after, pos)?;
                     }
                     self.slots = before;
-                    if self.block(no, edges)? {
+                    if self.block(no)? {
                         self.join(&mut after, pos)?;
                     }
                     let Some(state) = after else { return Ok(false) };
@@ -329,11 +348,11 @@ impl Flow<'_> {
                     self.loop_body(body, pos, &self.slots.clone())?;
                 }
                 S::Break | S::Continue => {
-                    let edges = edges.unwrap();
+                    let edges = self.loops.last().unwrap();
                     let expected = if matches!(stmt.kind, S::Break) {
-                        edges.done
+                        &edges.done
                     } else {
-                        edges.next
+                        &edges.next
                     };
                     self.loop_edge(expected, pos)?;
                     return Ok(false);
@@ -348,9 +367,14 @@ impl Flow<'_> {
 
     fn loop_body(&mut self, body: &Block, pos: &Pos, next: &[Slot]) -> Result<()> {
         let done = self.slots.clone();
-        if self.block(body, Some(&Edges { next, done: &done }))? {
+        self.loops.push(Edges {
+            next: next.to_vec(),
+            done: done.clone(),
+        });
+        if self.block(body)? {
             self.loop_edge(next, pos)?;
         }
+        self.loops.pop();
         self.slots = done;
         Ok(())
     }
@@ -362,12 +386,13 @@ pub fn check(f: &Function, types: &Types, routes: &Routes) -> Result<()> {
         routes,
         post: &f.ensures,
         slots: vec![],
+        loops: vec![],
         handlers: BTreeMap::new(),
     };
     for p in &f.params {
         flow.bind(&p.pos, &p.name, &p.ty);
     }
-    if flow.block(&f.body, None)? {
+    if flow.block(&f.body)? {
         flow.finish(&f.pos)?;
     }
     Ok(())

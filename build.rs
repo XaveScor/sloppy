@@ -29,6 +29,7 @@ const GENERATED: &[&str] = &["dfa.sloppy", "peg.sloppy", "generated.sloppy"];
 fn generate(root: &Path, compiler: &Path, out: &Path) {
     let generator = out.join("ebnf");
     let status = Command::new(compiler)
+        .env("SLOPPY_BOOTSTRAP", "1")
         .env("SLOPPY_STD", root.join("std"))
         .args(["build", "libs/ebnf-generator/main.sloppy", "-o"])
         .arg(&generator)
@@ -46,6 +47,7 @@ fn generate(root: &Path, compiler: &Path, out: &Path) {
         let path = out.join(module);
         assert!(
             Command::new(compiler)
+                .env("SLOPPY_BOOTSTRAP", "1")
                 .arg("fmt")
                 .arg(&path)
                 .status()
@@ -61,6 +63,7 @@ fn frontend(root: &Path, compiler: &Path, out: &Path) {
         fs::copy(root.join("compiler").join(file), out.join(file)).unwrap();
     }
     let status = Command::new(compiler)
+        .env("SLOPPY_BOOTSTRAP", "1")
         .current_dir(out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))

@@ -11,23 +11,28 @@ fn files_are_a_library_and_paths_preserve_byte_order_and_links() {
     std::os::unix::fs::symlink("A", p.0.join("items/link")).unwrap();
     p.put("app.sloppy",r#"import std.fs;
 fn main()->uint8 {
-    try {
-        let names:[bytes]=fs.list_dir("items");
+    return try run() match {(e:fs.FileError)=>{panic(e.message);}};
+}
+fn broken()->bool {
+    panic(try fs.read("items/broken") match {(e:fs.FileError)=>return e.missing && len(e.message)>0});
+}
+fn not_dir()->bool {
+    panic(text(len(try fs.list_dir("items/A") match {(e:fs.FileError)=>return len(e.message)>0})));
+}
+fn run()->Result<uint8,fs.FileError> {
+        let names:[bytes]=try fs.list_dir("items");
         assert(len(names)==5);
         assert(names[0]=="A" && names[1]=="a0" && names[2]=="broken" && names[3]=="link" && names[4]=="sub");
-        let meta:fs.Info=fs.info("items/broken");
+        let meta:fs.Info=try fs.info("items/broken");
         assert(meta.link && !meta.file && !meta.dir);
-        let data:bytes=fs.read("items/link");
+        let data:bytes=try fs.read("items/link");
         assert(len(data)==131073 && data[131072]==255);
-        assert(fs.read("items/a0")=="");
-        try { panic(fs.read("items/broken")); }
-        catch { (e:fs.FileError) { assert(e.missing && len(e.message)>0); } }
-        try { panic(text(len(fs.list_dir("items/A")))); }
-        catch { (e:fs.FileError) { assert(len(e.message)>0); } }
-        let file:fs.Info=fs.info("items/A");
+        assert(try fs.read("items/a0")=="");
+        assert(broken() && not_dir());
+        let file:fs.Info=try fs.info("items/A");
         assert(file.file && !file.link && !file.dir);
         return 0;
-    } catch { (e:fs.FileError) { panic(e.message); } }
+
 }"#);
     let out = p.cmd(&["run", "app.sloppy"]);
     assert!(out.status.success(), "{out:?}");
@@ -52,15 +57,22 @@ fn process_run_inherits_stdio_cwd_and_environment_without_implicit_shell() {
         "app.sloppy",
         r#"import std.process;
 fn main()->uint8{
-    try { panic(text(process.run(program:"./plain",args:[]).code)); }
-    catch { (e:process.ProcessError) {assert(len(e.message)>0);} }
-    try { panic(process.output(program:"plain",args:[]).stdout); }
-    catch { (e:process.ProcessError) {assert(len(e.message)>0);} }
-    try {
-        let done:process.Status=process.run(program:"command",args:[]);
-        assert(done.code==23 && done.signal==0);
-        return 0;
-    } catch { (e:process.ProcessError) {panic(e.message);} }
+    assert(run_fails() && output_fails());
+    let done:process.Status=try process.run(program:"command",args:[]) match {
+        (e:process.ProcessError)=>{panic(e.message);},
+    };
+    assert(done.code==23 && done.signal==0);
+    return 0;
+}
+fn run_fails()->bool {
+    panic(text((try process.run(program:"./plain",args:[]) match {
+        (e:process.ProcessError)=>return len(e.message)>0,
+    }).code));
+}
+fn output_fails()->bool {
+    panic((try process.output(program:"plain",args:[]) match {
+        (e:process.ProcessError)=>return len(e.message)>0,
+    }).stdout);
 }"#,
     );
     let out = p.cmd(&["build", "app.sloppy", "-o", "app"]);
@@ -89,14 +101,12 @@ fn async_http_get_preserves_binary_data_and_error_status() {
         "app.sloppy",
         r#"import std.http;
 async fn main()->uint8 {
-    try {
-        let argv:[bytes]=args();
-        assert(len(argv)==1);
-        let res:http.Response=await http.get(utf8(argv[0]));
-        assert(res.status==404 && res.body==b"a\0\xff200");
-        return 0;
-    } catch { (e:http.Error){panic(e.message);}
-      (e:Utf8Error){panic(e.message);} }
+    let argv:[bytes]=args();
+    assert(len(argv)==1);
+    let url:str=try utf8(argv[0]) match {(e:Utf8Error)=>{panic(e.message);}};
+    let res:http.Response=try await http.get(url) match {(e:http.Error)=>{panic(e.message);}};
+    assert(res.status==404 && res.body==b"a\0\xff200");
+    return 0;
 }"#,
     );
     let out = p.cmd(&["build", "app.sloppy", "-o", "app"]);

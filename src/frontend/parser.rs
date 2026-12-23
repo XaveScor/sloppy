@@ -13,7 +13,9 @@ fn integer(n: &sM3_ast_Integer) -> i128 {
 
 fn named(n: &sM3_ast_Named) -> Type {
     let name = n.m_name.text().to_owned();
-    if n.m_parameter {
+    if name == "$tuple" {
+        Type::Tuple(n.m_args.iter().map(ty).collect())
+    } else if n.m_parameter {
         Type::Param(name)
     } else if n.m_args.is_empty() {
         Type::Record(name)
@@ -66,7 +68,7 @@ fn literal(lit: &sM3_ast_Literal) -> Expression {
     }
 }
 
-struct Source(Rc<str>);
+struct Source(Rc<str>, bool);
 
 impl Source {
     fn pos(&self, at: &sM5_lexer_Cursor) -> Pos {
@@ -172,11 +174,26 @@ impl Source {
             ),
             V12(c) => E::Choice(
                 boxed(&c.m_value),
-                self.cases(&c.m_cases, |action| {
-                    let sM3_ast_Consequence::V0(e) = action else {
-                        unreachable!()
-                    };
-                    self.expr(e)
+                self.cases(&c.m_cases, |case| match &case.m_action {
+                    sM3_ast_Consequence::V0(e) => {
+                        let action = self.expr(e);
+                        if matches!(&action.kind,E::Call(name,..) if name=="panic") {
+                            let pos = action.pos.clone();
+                            Expr {
+                                pos: pos.clone(),
+                                kind: E::Block(vec![Stmt {
+                                    pos,
+                                    kind: Statement::Call(action),
+                                }]),
+                            }
+                        } else {
+                            action
+                        }
+                    }
+                    sM3_ast_Consequence::V1(body) => Expr {
+                        pos: self.pos(&case.m_at),
+                        kind: E::Block(self.block(body)),
+                    },
                 }),
             ),
         };
@@ -193,32 +210,46 @@ impl Source {
         }
     }
 
+    fn selector(&self, selector: &sM3_ast_Selector) -> Selector {
+        match selector {
+            sM3_ast_Selector::V2(p) => {
+                Selector::Product(p.m_items.iter().map(|e| self.selector(e)).collect())
+            }
+            sM3_ast_Selector::V1(items)
+                if items.len() == 1
+                    && matches!(items[0].m_end, sM3_ast_OptionalExpr::V0(_))
+                    && matches!(items[0].m_start.m_kind, sM3_ast_Expression::V1(_)) =>
+            {
+                let sM3_ast_Expression::V1(v) = &items[0].m_start.m_kind else {
+                    unreachable!()
+                };
+                Selector::Capture(v.m_name.text().into())
+            }
+            sM3_ast_Selector::V0(b) => Selector::Variant(b.m_name.text().into(), ty(&b.m_ty)),
+            sM3_ast_Selector::V1(items) if items.is_empty() => Selector::Else,
+            sM3_ast_Selector::V1(items) => Selector::Values(
+                items
+                    .iter()
+                    .map(|p| Pattern {
+                        start: self.expr(&p.m_start),
+                        end: self.optional_expr(&p.m_end),
+                        inclusive: p.m_inclusive,
+                    })
+                    .collect(),
+            ),
+        }
+    }
     fn cases<T>(
         &self,
         cases: &[sM3_ast_Case],
-        action: impl Fn(&sM3_ast_Consequence) -> T,
+        action: impl Fn(&sM3_ast_Case) -> T,
     ) -> Vec<Case<T>> {
         cases
             .iter()
             .map(|case| Case {
                 pos: self.pos(&case.m_at),
-                selector: match &case.m_selector {
-                    sM3_ast_Selector::V0(b) => {
-                        Selector::Variant(b.m_name.text().into(), ty(&b.m_ty))
-                    }
-                    sM3_ast_Selector::V1(items) if items.is_empty() => Selector::Else,
-                    sM3_ast_Selector::V1(items) => Selector::Values(
-                        items
-                            .iter()
-                            .map(|p| Pattern {
-                                start: self.expr(&p.m_start),
-                                end: self.optional_expr(&p.m_end),
-                                inclusive: p.m_inclusive,
-                            })
-                            .collect(),
-                    ),
-                },
-                action: action(&case.m_action),
+                selector: self.selector(&case.m_selector),
+                action: action(case),
             })
             .collect()
     }
@@ -244,6 +275,10 @@ impl Source {
                     V0(t) => S::Throw(self.expr(&t.m_value)),
                     V1(t) => S::Try(self.block(&t.m_body), self.arms(&t.m_arms)),
                     V2(m) => S::Match(self.expr(&m.m_value), self.arms(&m.m_arms), None),
+                    V16(b) => S::Unpack(
+                        b.m_names.iter().map(|s| s.text().into()).collect(),
+                        self.expr(&b.m_value),
+                    ),
                     V3(b) => S::Bind(
                         b.m_mutable,
                         b.m_name.text().into(),
@@ -296,11 +331,12 @@ impl Source {
                     ),
                     V15(c) => S::Select(
                         self.expr(&c.m_value),
-                        self.cases(&c.m_cases, |action| {
-                            let sM3_ast_Consequence::V1(body) = action else {
-                                unreachable!()
-                            };
-                            self.block(body)
+                        self.cases(&c.m_cases, |case| match &case.m_action {
+                            sM3_ast_Consequence::V1(body) => self.block(body),
+                            sM3_ast_Consequence::V0(e) => vec![Stmt {
+                                pos: self.pos(&e.m_at),
+                                kind: S::Call(self.expr(e)),
+                            }],
                         }),
                     ),
                 };
@@ -341,6 +377,7 @@ impl Source {
 
     fn function(&self, f: &sM3_ast_Function) -> Function {
         Function {
+            bootstrap: self.1,
             pos: self.pos(&f.m_at),
             public: f.m_public,
             name: f.m_name.text().into(),
@@ -389,12 +426,21 @@ pub struct Unit {
     files: Vec<(Source, sM3_ast_File)>,
 }
 
+// Only the compiler and its build dependencies still target stage 0.
+fn bootstrap(file: &str) -> bool {
+    std::env::var_os("SLOPPY_BOOTSTRAP").is_some() || crate::modules::in_standard_library(file)
+}
+
 pub fn read(unit: &mut Unit, file: &str, text: &str, tests: bool) -> Result<()> {
-    let source = Source(file.into());
+    read_mode(unit, file, text, tests, bootstrap(file))
+}
+
+pub fn read_mode(unit: &mut Unit, file: &str, text: &str, tests: bool, stage0: bool) -> Result<()> {
+    let source = Source(file.into(), stage0);
     let input = Str::owned(text.as_bytes().to_vec());
-    let tree = match fM6_parser_parse(input, tests, unit.module.is_some(), false) {
-        outM6_parser_parse::Done(parsed) => parsed.m_file,
-        outM6_parser_parse::errM6_parser_ParseError(e) => return Err(source.error(e)),
+    let tree = match fM6_parser_parse_unit(input, tests, unit.module.is_some(), false, stage0) {
+        outM6_parser_parse_unit::Done(parsed) => parsed.m_file,
+        outM6_parser_parse_unit::errM6_parser_ParseError(e) => return Err(source.error(e)),
     };
     let header = |h: &sM3_ast_Header| (source.pos(&h.m_at), h.m_name.text().into());
     if let sM3_ast_Module::V1(h) = &tree.m_header {
@@ -544,9 +590,14 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
 }
 
 pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
+    if !bootstrap(file) {
+        read(&mut Unit::default(), file, text, tests)?;
+    }
     match f_format(Str::owned(text.as_bytes().to_vec()), tests) {
         out_format::Done(formatted) => Ok(formatted.text().to_owned()),
-        out_format::errM6_parser_ParseError(e) => Err(Source(file.into()).error(e)),
+        out_format::errM6_parser_ParseError(e) => {
+            Err(Source(file.into(), bootstrap(file)).error(e))
+        }
         out_format::errM3_fmt_ChangedTokens(_) => {
             Err(format!("{file}: formatting changed tokens").into())
         }

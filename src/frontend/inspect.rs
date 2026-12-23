@@ -67,8 +67,20 @@ fn signature(
 ) -> sM7_inspect_Signature {
     sM7_inspect_Signature {
         m_params: bindings(params, env),
-        m_output: result.to_string().as_str().into(),
-        m_exceptions: list(throws.iter().map(|(_, ty)| ty.to_string().as_str().into())),
+        m_output: if throws.is_empty() {
+            result.to_string()
+        } else {
+            format!(
+                "Result<{result}, {}>",
+                throws
+                    .iter()
+                    .map(|(_, ty)| ty.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            )
+        }
+        .as_str()
+        .into(),
     }
 }
 

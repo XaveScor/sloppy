@@ -81,7 +81,7 @@ pub fn length(e: &Expr) -> Option<Key> {
     }
 }
 
-fn visit_expr(e: &Expr, visit: &mut impl FnMut(&Expr)) {
+pub fn visit_expr(e: &Expr, visit: &mut impl FnMut(&Expr)) {
     visit(e);
     match &e.kind {
         E::Field(a, _) | E::Unary(_, a) | E::Move(a) | E::Borrow(a) => visit_expr(a, visit),
@@ -114,6 +114,9 @@ fn visit_expr(e: &Expr, visit: &mut impl FnMut(&Expr)) {
 // nested argument. Its projections may themselves contain calls.
 fn borrows(e: &Expr, visit: &mut impl FnMut(&Expr)) {
     visit_expr(e, &mut |expr| {
+        if let E::Block(body) = &expr.kind {
+            writes(body, visit);
+        }
         if let E::Borrow(place) = &expr.kind {
             visit(place);
         }
@@ -161,9 +164,11 @@ pub fn writes(block: &Block, visit: &mut impl FnMut(&Expr)) {
                 borrows(e, visit);
                 visit(place);
             }
-            S::Bind(_, _, _, e) | S::Call(e) | S::Return(Some(e)) | S::Throw(e) => {
-                borrows(e, visit)
-            }
+            S::Unpack(_, e)
+            | S::Bind(_, _, _, e)
+            | S::Call(e)
+            | S::Return(Some(e))
+            | S::Throw(e) => borrows(e, visit),
             S::Guard(_, _, value, failure) => {
                 borrows(value, visit);
                 writes(failure, visit);

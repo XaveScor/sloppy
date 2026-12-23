@@ -19,25 +19,31 @@ fn redirected_files_preserve_bytes_offsets_and_eof() {
         &p,
         r#"import std.io;
 fn main()->uint8 {
-    try {
+    return try run() match {
+        (e:io.ReadError)=>{panic(e.message);},
+        (e:io.WriteError)=>{panic(e.message);},
+    };
+}
+fn reject_empty_chunk()->bool {
+    panic((try io.read_chunk(0) match { (e:io.ReadError)=>return len(e.message)>0 }).data);
+}
+fn run()->Result<uint8,io.ReadError|io.WriteError> {
     if io.piped() {
-        try { panic(io.read_chunk(0).data); }
-        catch { (e:io.ReadError) { assert(len(e.message)>0); } }
-        let first:io.ReadChunk = io.read_chunk(2);
+        assert(reject_empty_chunk());
+        let first:io.ReadChunk = try io.read_chunk(2);
         assert(!first.eof && first.data == b"\0\xff");
-        io.print(first.data);
-        io.stdout(io.stdin());
-        io.println("ёж");
-        io.stderr(b"\xff\0");
-        io.eprint("err");
-        io.eprintln("");
+        try io.print(first.data);
+        let rest:bytes=try io.stdin();
+        try io.stdout(rest);
+        try io.println("ёж");
+        try io.stderr(b"\xff\0");
+        try io.eprint("err");
+        try io.eprintln("");
     }
-    let end:io.ReadChunk = io.read_chunk(18446744073709551615);
+    let end:io.ReadChunk = try io.read_chunk(18446744073709551615);
     assert(end.eof && end.data == "");
-    assert(io.stdin() == "");
+    assert(try io.stdin() == "");
     return 0;
-    } catch { (e:io.ReadError) {panic(e.message);}
-      (e:io.WriteError) {panic(e.message);} }
 }"#,
     );
     let empty = app.stdin(Stdio::null()).output().unwrap();
@@ -62,15 +68,18 @@ fn a_short_read_and_an_unterminated_write_do_not_wait_for_eof() {
         &p,
         r#"import std.io;
 fn main()->uint8 {
-    try {
+    return try run() match {
+        (e:io.ReadError)=>{panic(e.message);},
+        (e:io.WriteError)=>{panic(e.message);},
+    };
+}
+fn run()->Result<uint8,io.ReadError|io.WriteError> {
     assert(io.piped());
-    let part:io.ReadChunk = io.read_chunk(65536);
+    let part:io.ReadChunk = try io.read_chunk(65536);
     assert(!part.eof);
-    io.print(part.data);
-    assert(io.stdin() == "tail");
+    try io.print(part.data);
+    assert(try io.stdin() == "tail");
     return 0;
-    } catch { (e:io.ReadError) {panic(e.message);}
-      (e:io.WriteError) {panic(e.message);} }
 }"#,
     );
     // The parent sends the tail only after the child answers on stdout.
@@ -100,18 +109,25 @@ fn broken_pipe_and_wrong_descriptor_modes_return_errors_or_panic_as_requested() 
         &p,
         r#"import std.io;
 fn main()->uint8 {
-    if len(args()) > 0 {
-        try { io.print("x"); }
-        catch { (e:io.WriteError) { panic("stdout: " + e.message); } }
+    if len(args())>0 {
+        try io.print("x") match { (e:io.WriteError)=>{panic("stdout: " + e.message);} };
         return 1;
     }
-    try { panic(io.stdin()); }
-    catch { (e:io.ReadError) {assert(len(e.message)>0);} }
-    try { io.stdout("x"); return 2; }
-    catch { (e:io.WriteError) {assert(len(e.message)>0);} }
-    try { io.stderr("x"); return 3; }
-    catch { (e:io.WriteError) {assert(len(e.message)>0);} }
+    assert(read_fails());
+    if !stdout_fails() {return 2;}
+    if !stderr_fails() {return 3;}
     return 0;
+}
+fn read_fails()->bool {
+    panic(try io.stdin() match {(e:io.ReadError)=>return len(e.message)>0});
+}
+fn stdout_fails()->bool {
+    try io.stdout("x") match {(e:io.WriteError)=>return len(e.message)>0};
+    return false;
+}
+fn stderr_fails()->bool {
+    try io.stderr("x") match {(e:io.WriteError)=>return len(e.message)>0};
+    return false;
 }"#,
     );
     let path = p.0.join("file");

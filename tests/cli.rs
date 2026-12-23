@@ -35,6 +35,8 @@ impl Drop for Project {
 #[test]
 fn type_system_and_validation() {
     let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        // These fixtures also exercise the stage-0 parser and diagnostic ABI.
+        .env("SLOPPY_BOOTSTRAP", "1")
         .args(["test", "tests/check"])
         .status()
         .unwrap();
@@ -48,6 +50,7 @@ fn compiler_reproduces_its_bootstrapped_frontend() {
     let project = Project::new();
     let rebuilt = project.0.join("rebuilt.rs");
     let result = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .env("SLOPPY_BOOTSTRAP", "1")
         .current_dir(&out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
@@ -110,13 +113,19 @@ test changed_operator throws ParseError {
     }
 }
 "#);
-    let result = project.cmd(&["test", "parser.sloppy"]);
+    let result = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .current_dir(&project.0)
+        .env("SLOPPY_BOOTSTRAP", "1")
+        .args(["test", "parser.sloppy"])
+        .output()
+        .unwrap();
     assert!(result.status.success(), "{result:?}");
 }
 
 #[test]
 fn independent_ebnf_generator() {
     let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .env("SLOPPY_BOOTSTRAP", "1")
         .current_dir("libs/ebnf-generator")
         .env(
             "SLOPPY_STD",
@@ -127,3 +136,29 @@ fn independent_ebnf_generator() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn bootstrap_frontend_suites() {
+    let project = Project::new();
+    for file in fs::read_dir("compiler").unwrap() {
+        let file = file.unwrap();
+        fs::copy(file.path(), project.0.join(file.file_name())).unwrap();
+    }
+    for module in ["dfa.sloppy", "peg.sloppy", "generated.sloppy"] {
+        fs::copy(
+            PathBuf::from(env!("OUT_DIR")).join(module),
+            project.0.join(module),
+        )
+        .unwrap();
+    }
+    let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .env("SLOPPY_BOOTSTRAP", "1")
+        .arg("test")
+        .arg(&project.0)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[path = "cli/results.rs"]
+mod results;

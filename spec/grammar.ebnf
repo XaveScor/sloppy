@@ -78,11 +78,11 @@ external : ast.Function = 'extern' ?c_abi? {{ var asynchronous: bool = false; }}
     [ 'async' {{ asynchronous = true; }} ] 'fn' @id name @sig signature ';'
     {{ var f: ast.Function = sig; f.at = peg.location(borrow .s, pos: m.pos); f.name = id; f.external = true; f.asynchronous = asynchronous; }} {{ = f }} ;
 test : ast.Function = {{ var f: ast.Function = actions.signature(); }}
-    [ 'async' {{ f.asynchronous = true; }} ] 'test' @id name [ @errors throws {{ f.exceptions = errors; }} ] @body block
+    [ 'async' {{ f.asynchronous = true; }} ] 'test' @id name [ ( @errors throws {{ f.exceptions = errors; }}
+    | '->' 'Result' {{ actions.bracket(borrow s); }} '<' 'void' ',' @items errors close {{ f.exceptions = items; }} ) ] @body block
     {{ f.at = peg.location(borrow .s, pos: m.pos); f.name = id; f.testing = true; f.body = body; }} {{ = f }} ;
 signature : ast.Function = '(' {{ var f: ast.Function = actions.signature(); }}
-    [ @params parameters {{ f.params = params; }} ] ')' '->' @output type {{ f.output = output; }}
-    [ @errors throws {{ f.exceptions = errors; }} ]
+    [ @params parameters {{ f.params = params; }} ] ')' '->' @out output {{ f.output = out.output; f.exceptions = out.exceptions; }}
     { @key contract '(' @e expr ')' {{ if key == "requires" { push(f.pre, e); } else { push(f.post, e); } }} } {{ = f }} ;
 contract = 'requires' | 'ensures' ;
 parameters : [ast.Binding] = @head parameter {{ var result: [ast.Binding] = [head]; }}
@@ -91,15 +91,19 @@ parameter : ast.Binding = @id name ':' @ty parameter_type
     {{ = new ast.Binding { at: peg.location(borrow .s, pos: m.pos), name: id, .ty, hidden: false } }} ;
 parameter_type : ast.Type = {{ var loan: bool = false; }} [ 'borrow' {{ loan = true; }} ] @ty type
     {{ = actions.parameter(ty: ty, .loan) }} ;
-throws : [ast.Exception] = 'throws' @head exception {{ var result: [ast.Exception] = [head]; }}
+output : ast.Function = {{ var f: ast.Function = actions.signature(); }}
+    ( 'Result' {{ actions.bracket(borrow s); }} '<' @ok type ',' @errors errors close {{ f.output = ok; f.exceptions = errors; }}
+    | @plain type {{ f.output = plain; }} [ @legacy throws {{ f.exceptions = legacy; }} ] ) {{ = f }} ;
+throws : [ast.Exception] = 'throws' @items errors {{ = items }} ;
+errors : [ast.Exception] = @head exception {{ var result: [ast.Exception] = [head]; }}
     { '|' @e exception {{ push(result, e); }} } {{ = result }} ;
 exception : ast.Exception = @ty named {{ = new ast.Exception { at: peg.location(borrow .s, pos: m.pos), ty: ast.Type(ty) } }} ;
 generics : [ast.Generic] = {{ actions.bracket(borrow s); }} '<' @head generic {{ var result: [ast.Generic] = [head]; }}
     { ',' @item generic {{ push(result, item); }} } [ ',' ] close {{ = result }} ;
 generic : ast.Generic = @id name {{ var callback: ast.Callback = ast.Callback(new ast.Absent {}); }}
-    [ ':' 'fn' '(' {{ var params: [ast.Binding] = []; var exceptions: [ast.Exception] = []; }}
+    [ ':' 'fn' '(' {{ var params: [ast.Binding] = []; }}
       [ ( @ps parameters {{ params = ps; }} | @p anonymous [ ',' ] {{ push(params, p); }} ) ]
-      ')' '->' @output type [ @errors throws {{ exceptions = errors; }} ]
+      ')' '->' @out output {{ let output: ast.Type = out.output; let exceptions: [ast.Exception] = out.exceptions; }}
       {{ callback = ast.Callback(new ast.Prototype { .params, .output, .exceptions }); }} ]
     {{ = new ast.Generic { at: peg.location(borrow .s, pos: m.pos), name: id, .callback } }} ;
 anonymous : ast.Binding = @ty parameter_type
@@ -118,6 +122,9 @@ type : ast.Type =
     | @word builtin {{ = actions.primitive(word) }}
     | @key index_type {{ actions.bracket(borrow s); }} '<' @id name close {{ = ast.Type(new ast.Index { kind: key, source: id }) }}
     | '[' @item type ']' {{ = ast.Type(new ast.List { .item }) }}
+    | '(' @head type {{ var args: [ast.Type] = [head]; }} ',' @next type {{ push(args, next); }}
+      { ',' @part type {{ push(args, part); }} } [ ',' ] ')'
+      {{ = ast.Type(new ast.Named { name: "$tuple", .args, parameter: false }) }}
     | @ty named {{ = ast.Type(ty) }} ;
 builtin = 'Buffer' | 'bytes' | 'str' | 'bool' | 'void' ;
 index_type = '$Index' | '$LastIndex' | '$Offset' ;
@@ -140,9 +147,15 @@ statement_kind : ast.Statement =
     | 'try' @body block 'catch' '{' @head handler {{ var arms: [ast.Arm] = [head]; }}
       { @arm handler {{ push(arms, arm); }} } '}' {{ = ast.Statement(new ast.Try { .body, .arms }) }}
     | @choice match_statement {{ = choice }}
+    | 'let' @id name '=' @value attempt ';'
+      {{ let names: [bytes] = [id]; }} {{ = ast.Statement(new ast.Unpack { .names, .value }) }}
+    | 'let' @names unpack '=' @value expr ';'
+      {{ = ast.Statement(new ast.Unpack { .names, .value }) }}
     | 'let' @b binding '=' @value expr {{ var result: ast.Statement = actions.bind(.b, .value, mutable: false); }}
       ( 'else' @failure block {{ result = ast.Statement(new ast.Guard { binding: b, .value, .failure }); }} | ';' ) {{ = result }}
     | @item simple ';' {{ = item }} ;
+unpack : [bytes] = '(' @a name ',' @b name {{ var ids: [bytes] = [a, b]; }}
+    { ',' @id name {{ push(ids, id); }} } [ ',' ] ')' {{ = ids }} ;
 conditional : ast.Statement = 'if' {{ var bindings: [ast.Binding] = []; var no: [ast.Stmt] = []; }}
     [ 'let' @b binding '=' {{ push(bindings, b); }} ] @value expr @yes block
     [ 'else' ( @nested else_if {{ push(no, nested); }} | @other block {{ no = other; }} ) ]
@@ -153,28 +166,36 @@ handler : ast.Arm = @b typed '{' @head statement {{ var body: [ast.Stmt] = [head
 simple : ast.Statement =
       'var' @b binding '=' @value expr {{ = actions.bind(.b, .value, mutable: true) }}
     | 'throw' @value expr {{ = ast.Statement(new ast.Throw { .value }) }}
-    | 'return' {{ var value: ast.OptionalExpr = ast.OptionalExpr(new ast.Absent {}); }}
-      [ @v expr {{ value = ast.OptionalExpr(v); }} ] {{ = ast.Statement(new ast.Return { .value }) }}
+    | @ret returning {{ = ret }}
     | 'break' {{ = ast.Statement(new ast.Break {}) }}
     | 'continue' {{ = ast.Statement(new ast.Continue {}) }}
     | 'push' '(' @target expr ',' @item expr ')' {{ = ast.Statement(new ast.Push { .target, .item }) }}
     | ! 'match' @target expr {{ var result: ast.Statement = ast.Statement(new ast.Invoke { value: target }); }}
       [ @op assign @value expr {{ result = ast.Statement(new ast.Assign { .op, .target, .value }); }} ] {{ = result }} ;
+returning : ast.Statement = 'return' 'err' '(' @error expr ')' {{ = ast.Statement(new ast.Throw { value: error }) }}
+    | 'return' {{ var value: ast.OptionalExpr = ast.OptionalExpr(new ast.Absent {}); }}
+      [ @v expr {{ value = ast.OptionalExpr(v); }} ] {{ = ast.Statement(new ast.Return { .value }) }} ;
 assign = '=' | '+=' | '-=' ;
 
 match_statement : ast.Statement = 'match' @value expr '{'
     {{ var arms: [ast.Arm] = []; var cases: [ast.Case] = []; }}
-    ( @head match_arm {{ push(arms, head); }} { @a match_arm {{ push(arms, a); }} }
-    | @first branch {{ push(cases, first); }} { ',' @c branch {{ push(cases, c); }} } [ ',' ] ) '}'
+    ( @head match_arm {{ actions.bootstrap_arm(borrow .s, pos: m.pos); push(arms, head); }} { @a match_arm {{ push(arms, a); }} }
+    | @first case {{ push(cases, first); }} { ',' @c case {{ push(cases, c); }} } [ ',' ] ) '}'
     {{ = actions.selection(.value, .arms, .cases) }} ;
 match_arm : ast.Arm = @b typed @body block {{ = actions.arm(at: peg.location(borrow .s, pos: m.pos), .b, .body) }} ;
-branch : ast.Case = @key selector '=>' @body block
-    {{ = new ast.Case { at: peg.location(borrow .s, pos: m.pos), selector: key, action: ast.Consequence(body) } }} ;
-match_expr : ast.Choice = 'match' @value expr '{' @head case {{ var cases: [ast.Case] = [head]; }}
-    { ',' @c case {{ push(cases, c); }} } [ ',' ] '}' {{ = new ast.Choice { .value, .cases } }} ;
-case : ast.Case = @key case_key '=>' @value expr
-    {{ = new ast.Case { at: peg.location(borrow .s, pos: m.pos), selector: key, action: ast.Consequence(value) } }} ;
-case_key : ast.Selector = @b typed {{ = ast.Selector(b) }} | @key selector {{ = key }} ;
+match_expr : ast.Choice = 'match' @value expr @cases branches {{ = new ast.Choice { .value, .cases } }} ;
+branches : [ast.Case] = '{' @head case {{ var cases: [ast.Case] = [head]; }}
+    { ',' @c case {{ push(cases, c); }} } [ ',' ] '}' {{ = cases }} ;
+case : ast.Case = @key case_key '=>' @action consequence
+    {{ = new ast.Case { at: peg.location(borrow .s, pos: m.pos), selector: key, .action } }} ;
+consequence : ast.Consequence = @body block {{ = ast.Consequence(body) }}
+    | @ret returning {{ let body: [ast.Stmt] = [new ast.Stmt { at: peg.location(borrow .s, pos: m.pos), kind: ret }]; }} {{ = ast.Consequence(body) }}
+    | @value expr {{ = ast.Consequence(value) }} ;
+case_key : ast.Selector = @p product {{ = p }} | @b typed {{ = ast.Selector(b) }} | @key selector {{ = key }} ;
+product : ast.Selector = '(' @a element ',' @b element {{ var items: [ast.Selector] = [a, b]; }}
+    { ',' @p element {{ push(items, p); }} } [ ',' ] ')' {{ = ast.Selector(new ast.Product { .items }) }} ;
+element : ast.Selector = @p product {{ = p }} | @b typed {{ = ast.Selector(b) }}
+    | @p pattern {{ let items: [ast.Pattern] = [p]; }} {{ = ast.Selector(items) }} ;
 selector : ast.Selector = 'else' {{ let empty: [ast.Pattern] = []; }} {{ = ast.Selector(empty) }}
     | @head pattern {{ var patterns: [ast.Pattern] = [head]; }} { ',' @p pattern {{ push(patterns, p); }} } {{ = ast.Selector(patterns) }} ;
 typed : ast.Binding = '(' @b binding ')' {{ = b }} ;
@@ -216,9 +237,9 @@ slice : actions.Slice =
     | '..=' @e expr {{ = new actions.Slice { end: ast.OptionalExpr(e), inclusive: true } }} ;
 primary : ast.Expr =
       @choice match_expr {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(choice) } }}
-    | {{ var propagate: bool = false; var awaited: bool = false; }}
-      ( 'try' [ 'await' {{ awaited = true; }} ] {{ propagate = true; }} | 'await' {{ awaited = true; }} )
-      @id qualified @suffix call {{ = actions.invoke(at: peg.location(borrow .s, pos: m.pos), .id, call: suffix, .propagate, .awaited) }}
+    | @result attempt {{ = result }}
+    | 'await' @id qualified @suffix call {{ = actions.invoke(at: peg.location(borrow .s, pos: m.pos), .id, call: suffix, propagate: false, awaited: true) }}
+    | @args tuple {{ = actions.product(at: peg.location(borrow .s, pos: m.pos), name: "$tuple", .args) }}
     | @flag boolean {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(ast.Literal(flag == "true")) } }}
     | ( ?integer? | ?string? | ?binary? | ?character? ) {{ = actions.literal(borrow .s, pos: m.pos) }}
     | '[' {{ var items: [ast.Expr] = []; }}
@@ -237,6 +258,13 @@ primary : ast.Expr =
     | '(' @base module_base ')' {{ let at: lexer.Cursor = peg.here(borrow s); }} '.' @id name @suffix call
       {{ = actions.invoke(.at, id: base + "." + id, call: suffix, propagate: false, awaited: false) }}
     | '(' @value expr ')' {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: value.kind } }} ;
+attempt : ast.Expr = 'try' @args attempts {{ let at: lexer.Cursor = peg.location(borrow .s, pos: m.pos); var cases: [ast.Case] = []; }}
+      [ 'match' @arms branches {{ cases = arms; }} ] {{ = actions.attempt(.at, .args, .cases) }} ;
+attempts : [ast.Arg] = @items tuple {{ = items }}
+    | {{ var awaited: bool = false; }} [ 'await' {{ awaited = true; }} ] @id qualified @suffix call
+      {{ let value: ast.Expr = actions.invoke(at: peg.location(borrow .s, pos: m.pos), .id, call: suffix, propagate: true, .awaited); let items: [ast.Arg] = [new ast.Arg { label: "", .value }]; }} {{ = items }} ;
+tuple : [ast.Arg] = '(' @a expr ',' @b expr {{ var args: [ast.Arg] = [new ast.Arg { label: "", value: a }, new ast.Arg { label: "", value: b }]; }}
+    { ',' @value expr {{ push(args, new ast.Arg { label: "", .value }); }} } [ ',' ] ')' {{ = args }} ;
 boolean = 'true' | 'false' ;
 module_base : bytes = @id name {{ = id }} | '(' @base module_base ')' {{ = base }} ;
 call_start = [ type_args ] '(' ;

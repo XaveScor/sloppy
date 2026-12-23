@@ -11,6 +11,7 @@ use std::fmt::Write;
 #[derive(Default)]
 pub struct Routes {
     local: BTreeMap<Pos, BTreeSet<Pos>>,
+    pub unpacked: BTreeMap<Pos, Vec<Type>>,
     pub escapes: BTreeSet<Pos>,
 }
 
@@ -188,6 +189,26 @@ impl Exceptions {
         }
         code.push('}');
         code
+    }
+
+    pub fn forward(
+        &mut self,
+        types: &Types,
+        f: &Function,
+        pos: &Pos,
+        name: &str,
+        error: &str,
+    ) -> Result<String> {
+        let targets = match fM7_effects_call(
+            &mut self.flow,
+            name.into(),
+            true,
+            list(std::iter::once(error.into())),
+        ) {
+            outM7_effects_call::Done(t) => t,
+            outM7_effects_call::errM7_effects_Problem(e) => return Err(problem(pos, e)),
+        };
+        Ok(self.jump(types, f, pos, error, "error", &targets[0]))
     }
 
     pub fn call(
