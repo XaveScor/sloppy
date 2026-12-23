@@ -9,6 +9,7 @@ import reconcile;
 import snapshots;
 import std.fs;
 import std.io;
+import std.process;
 import std.set;
 import std.sqlite;
 import std.zlib;
@@ -79,6 +80,16 @@ pub fn dispatch(argv: [bytes]) -> uint8 {
             },
         };
         return 0;
+    }
+    if argv[0] == "test" {
+        return try run_tests(argv) match {
+            (e: fs.FileError) => {
+                return report(bytes(e.message));
+            },
+            (e: vault.Error) => {
+                return report(e.message);
+            },
+        };
     }
     try command(argv) match {
         (e: fs.FileError) => {
@@ -307,6 +318,35 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
     try io.println(rev);
 }
 
+// Sloppy owns dependency analysis and the local cache. Forward the original
+// arguments and exit code without holding a repository lock while tests run.
+fn run_tests(argv: [bytes]) -> Result<uint8, store.Failure> {
+    if !try store.exists(".astik/local") {
+        return err(store.error("expected Astik working tree"));
+    }
+    if try store.exists(".astik/local/pending") {
+        return err(store.error("interrupted checkout, run a working tree write command to recover"));
+    }
+    var program: bytes = try process.env("SLOPPY") match {
+        (_: process.ProcessError) => b"",
+    };
+    if len(program) == 0 {
+        program = "sloppy";
+        if try store.exists("target/release/sloppy") {
+            program = "target/release/sloppy";
+        }
+    }
+    let out = try process.run(.program, arguments: argv) match {
+        (e: process.ProcessError) => {
+            return err(store.error(program + ": " + bytes(e.message)));
+        },
+    };
+    if out.code < 0 {
+        return err(store.error("sloppy terminated by signal " + bytes(text(out.signal))));
+    }
+    return uint8(out.code);
+}
+
 fn usage() -> vault.Error {
-    return store.error("usage: astik init | convert PATH | adopt | remote [add NAME URL] | push [REMOTE] | pull [REMOTE] | rebuild-git | commit MESSAGE | status [-s | --short | --porcelain] [-b | --branch] | diff [A B] | restore [PATH] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | bundle create FILE [--since BASE] | bundle verify FILE... | clone FILE... DIR | pack | verify [--deep] | repair | git-export REPO BRANCH [--native]\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
+    return store.error("usage: astik init | convert PATH | adopt | remote [add NAME URL] | push [REMOTE] | pull [REMOTE] | rebuild-git | commit MESSAGE | status [-s | --short | --porcelain] [-b | --branch] | diff [A B] | restore [PATH] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | bundle create FILE [--since BASE] | bundle verify FILE... | clone FILE... DIR | pack | verify [--deep] | repair | git-export REPO BRANCH [--native]\nastik test [FILE | DIRECTORY] [--no-cache] [--cache-stats]\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
 }

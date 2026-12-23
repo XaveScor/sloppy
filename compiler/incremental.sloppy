@@ -24,7 +24,7 @@ struct Key {
 
 pub struct Plan {
     private items: [Item],
-    // A nonempty entry holds the error sources of a successful local check.
+    // A nonempty entry holds a local check summary or a passing test marker.
     reuse: [bytes],
 }
 
@@ -32,6 +32,12 @@ struct Previous {
     key: Key,
     summary: bytes,
     present: bool,
+}
+
+pub struct Tests {
+    private state: Plan,
+    cached: [bool],
+    record: [bool],
 }
 
 fn affected(changed: set.Set, names: [bytes]) -> bool {
@@ -43,72 +49,9 @@ fn affected(changed: set.Set, names: [bytes]) -> bool {
     return false;
 }
 
-fn declaration(name: bytes, head: cache.Writer, body: cache.Writer) -> Item {
-    return new Item {
-        key: new Key { .name, head: head.data, body: body.data },
-        exposed: head.references,
-        internal: body.references,
-    };
-}
-
-fn describe(program: generics.Output, bodies: [trees.Body]) -> [Item] {
-    var items: [Item] = [];
-    var cleanups: set.Set = set.empty();
-    for record in program.records {
-        let name: bytes = record.item.cleanup_fn;
-        if len(name) > 0 {
-            assert(set.insert(s: borrow cleanups, key: name));
-        }
-    }
-    // Functions come first, in the same order as the checker's loop.
-    for i, def in program.functions {
-        var f: ast.Function = def.item;
-        var head: cache.Writer = cache.writer(true);
-        var body: cache.Writer = cache.writer(true);
-        push(head.data, 1);
-        cache.write_bool(w: borrow head, v: set.contains(s: cleanups, key: f.name));
-        // Proofs can inline a pure body, including the pure calls it makes.
-        if !f.is_pure {
-            assert(i < len(bodies));
-            body.data = bodies[i].key;
-            body.references = bodies[i].references;
-            f.body = [];
-        }
-        codec.write_function(w: borrow head, v: f);
-        push(items, declaration(name: f.name, .head, .body));
-    }
-    for record in program.records {
-        var head: cache.Writer = cache.writer(true);
-        push(head.data, 2);
-        codec.write_record(w: borrow head, v: record.item);
-        push(
-            items,
-            declaration(name: record.item.name, .head, body: cache.writer(true))
-        );
-    }
-    for nominal in program.nominal {
-        var head: cache.Writer = cache.writer(true);
-        push(head.data, 3);
-        codec.write_nominal(w: borrow head, v: nominal.item);
-        push(
-            items,
-            declaration(name: nominal.item.name, .head, body: cache.writer(true))
-        );
-    }
-    for cb in program.callbacks {
-        var head: cache.Writer = cache.writer(true);
-        push(head.data, 4);
-        codec.write_prototype(w: borrow head, v: cb.proto.item);
-        push(items, declaration(name: cb.name, .head, body: cache.writer(true)));
-    }
-    return items;
-}
-
-pub fn plan(program: generics.Output, bodies: [trees.Body], data: bytes) -> Plan {
-    assert(len(bodies) == len(program.functions));
-    let items: [Item] = describe(.program, .bodies);
+fn compare(items: [Item], count: uint64, data: bytes) -> Plan {
     var reuse: [bytes] = [];
-    while len(reuse) < len(program.functions) {
+    while len(reuse) < count {
         push(reuse, b"");
     }
     var old: [Previous] = try previous(data) match {
@@ -149,18 +92,8 @@ pub fn plan(program: generics.Output, bodies: [trees.Body], data: bytes) -> Plan
             assert(set.insert(s: borrow changed, key: entry.key.name));
         }
     }
-    // Propagate through interfaces to a fixed point, including recursive
-    // types. An ordinary body dependency stops at the containing function.
-    var again: bool = set.count(changed) > 0;
-    while again {
-        again = false;
-        for item in items {
-            if affected(.changed, names: item.exposed) && set.insert(s: borrow changed, key: item.key.name) {
-                again = true;
-            }
-        }
-    }
     if set.count(changed) > 0 {
+        propagate(.items, borrow .changed);
         for i, item in items {
             if i < len(reuse) && (
                 set.contains(s: changed, key: item.key.name) || affected(.changed, names: item.internal)
@@ -170,6 +103,77 @@ pub fn plan(program: generics.Output, bodies: [trees.Body], data: bytes) -> Plan
         }
     }
     return new Plan { .items, .reuse };
+}
+
+fn declaration(name: bytes, head: cache.Writer, body: cache.Writer) -> Item {
+    return new Item {
+        key: new Key { .name, head: head.data, body: body.data },
+        exposed: head.references,
+        internal: body.references,
+    };
+}
+
+fn describe(program: generics.Output, bodies: [trees.Body], runtime: bool) -> [Item] {
+    var items: [Item] = [];
+    var cleanups: set.Set = set.empty();
+    for record in program.records {
+        let name: bytes = record.item.cleanup_fn;
+        if len(name) > 0 {
+            assert(set.insert(s: borrow cleanups, key: name));
+        }
+    }
+    // Functions come first, in the same order as the checker's loop.
+    for i, def in program.functions {
+        var f: ast.Function = def.item;
+        var head: cache.Writer = cache.writer(true);
+        var body: cache.Writer = cache.writer(true);
+        push(head.data, 1);
+        cache.write_bool(w: borrow head, v: set.contains(s: cleanups, key: f.name));
+        // Proofs can inline pure bodies. At runtime every body and all its
+        // outgoing calls are observable by transitive callers.
+        if !runtime && !f.is_pure {
+            assert(i < len(bodies));
+            body.data = bodies[i].key;
+            body.references = bodies[i].references;
+            f.body = [];
+        }
+        codec.write_function(w: borrow head, v: f);
+        push(items, declaration(name: f.name, .head, .body));
+    }
+    for record in program.records {
+        var head: cache.Writer = cache.writer(true);
+        push(head.data, 2);
+        codec.write_record(w: borrow head, v: record.item);
+        if runtime && len(record.item.cleanup_fn) > 0 {
+            push(head.references, record.item.cleanup_fn);
+        }
+        push(
+            items,
+            declaration(name: record.item.name, .head, body: cache.writer(true))
+        );
+    }
+    for nominal in program.nominal {
+        var head: cache.Writer = cache.writer(true);
+        push(head.data, 3);
+        codec.write_nominal(w: borrow head, v: nominal.item);
+        push(
+            items,
+            declaration(name: nominal.item.name, .head, body: cache.writer(true))
+        );
+    }
+    for cb in program.callbacks {
+        var head: cache.Writer = cache.writer(true);
+        push(head.data, 4);
+        codec.write_prototype(w: borrow head, v: cb.proto.item);
+        push(items, declaration(name: cb.name, .head, body: cache.writer(true)));
+    }
+    return items;
+}
+
+pub fn plan(program: generics.Output, bodies: [trees.Body], data: bytes) -> Plan {
+    assert(len(bodies) == len(program.functions));
+    let items: [Item] = describe(.program, .bodies, runtime: false);
+    return compare(.items, count: len(program.functions), .data);
 }
 
 fn previous(data: bytes) -> Result<[Previous], cache.Invalid> {
@@ -186,6 +190,20 @@ fn previous(data: bytes) -> Result<[Previous], cache.Invalid> {
     return entries;
 }
 
+// Propagate through interfaces to a fixed point, including recursive
+// types. For test execution the interface also contains the entire body.
+fn propagate(items: [Item], changed: borrow set.Set) -> void {
+    var again: bool = true;
+    while again {
+        again = false;
+        for item in items {
+            if affected(.changed, names: item.exposed) && set.insert(s: borrow changed, key: item.key.name) {
+                again = true;
+            }
+        }
+    }
+}
+
 // Only publish complete programs after local flow and global effects pass.
 pub fn save(state: Plan, summaries: [bytes]) -> bytes {
     var w: cache.Writer = cache.writer(false);
@@ -200,4 +218,50 @@ pub fn save(state: Plan, summaries: [bytes]) -> bytes {
         }
     }
     return w.data;
+}
+
+// Work on the resolved, specialized program so callbacks and constants
+// reflect the bindings actually used by each test.
+pub fn test_plan(program: generics.Output, data: bytes) -> Tests {
+    let items: [Item] = describe(.program, bodies: [], runtime: true);
+    let state: Plan = compare(.items, count: len(program.functions), .data);
+    var external: set.Set = set.empty();
+    assert(set.insert(s: borrow external, key: "args"));
+    for def in program.functions {
+        if def.item.external {
+            assert(set.insert(s: borrow external, key: def.item.name));
+        }
+    }
+    propagate(.items, changed: borrow external);
+    var cached: [bool] = [];
+    var record: [bool] = [];
+    for i, def in program.functions {
+        let eligible: bool = def.item.testing && !set.contains(s: external, key: def.item.name);
+        assert(i < len(state.reuse));
+        let hit: bool = eligible && state.reuse[i] == "ok";
+        push(cached, hit);
+        push(record, eligible && !hit);
+    }
+    return new Tests { .state, .cached, .record };
+}
+
+// Keep earlier hits and only mark tests that actually returned successfully.
+// A failing sibling must not lose the other results or acquire a hit itself.
+pub fn test_results(tests: Tests, passed: [bool]) -> bytes {
+    var summaries: [bytes] = [];
+    var publish: bool = false;
+    for i, hit in tests.cached {
+        assert(i < len(tests.record) && i < len(passed));
+        let fresh: bool = tests.record[i] && passed[i];
+        if hit || fresh {
+            push(summaries, b"ok");
+            publish = publish || fresh;
+        } else {
+            push(summaries, b"");
+        }
+    }
+    if publish {
+        return save(state: tests.state, .summaries);
+    }
+    return "";
 }

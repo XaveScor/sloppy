@@ -14,7 +14,7 @@ use Expression as E;
 use Statement as S;
 
 use crate::effects::{self, Effects};
-use crate::frontend::cache::{Cache, Plan};
+use crate::frontend::cache::{Cache, Plan, TestPlan};
 
 struct Value {
     refinement: Option<Type>,
@@ -1824,21 +1824,16 @@ impl Checker<'_> {
         }
     }
 
-    fn function(&mut self) -> Result<String> {
+    fn function(&mut self, marker: Option<String>) -> Result<String> {
         let f = self.f;
         let mut env = vec![];
         let mut code = String::new();
         if f.test {
-            code.push_str("#[test]\n");
+            writeln!(code, "#[test]\nfn test_{}() {{", f.name).unwrap();
             let entry = entry_call(&f.name, f.asynchronous);
             if !f.failures.is_empty() {
                 let out = rust_id("out", &f.name);
-                writeln!(
-                    code,
-                    "fn test_{}() {{ match {entry} {{ {out}::Done(()) => (),",
-                    f.name,
-                )
-                .unwrap();
+                writeln!(code, "match {entry} {{ {out}::Done(()) => (),").unwrap();
                 for (_, ty) in &f.failures {
                     writeln!(
                         code,
@@ -1847,10 +1842,20 @@ impl Checker<'_> {
                     )
                     .unwrap();
                 }
-                code.push_str("} }\n");
-            } else if f.asynchronous {
-                writeln!(code, "fn test_{}() {{ {entry} }}", f.name).unwrap();
+                code.push_str("}\n");
+            } else {
+                writeln!(code, "{entry};").unwrap();
             }
+            if let Some(name) = marker {
+                writeln!(
+                    code,
+                    "if let Ok(exe) = std::env::current_exe() {{
+                    let _ = std::fs::File::create_new(exe.with_file_name({name:?}));
+                }}"
+                )
+                .unwrap();
+            }
+            code.push_str("}\n");
         }
         if f.asynchronous {
             code.push_str("async ");
@@ -1973,7 +1978,21 @@ pub fn checked(program: &crate::parser::Resolved, executable: bool) -> Result<(S
     program
         .expand(None, false)
         .and_then(|(expanded, context, plan)| {
-            check_instances(&expanded, &context, executable, plan)
+            check_instances(&expanded, &context, executable, plan, None)
+        })
+        .map_err(Errors::source_names)
+}
+
+pub fn compile_tests<'a>(
+    program: &crate::parser::Resolved,
+    cache: Option<&'a Cache>,
+) -> Result<(String, Option<TestPlan<'a>>)> {
+    program
+        .expand(None, true)
+        .and_then(|(expanded, context, _)| {
+            let tests = cache.map(|c| c.tests(&context));
+            let (code, _) = check_instances(&expanded, &context, false, None, tests.as_ref())?;
+            Ok((code, tests))
         })
         .map_err(Errors::source_names)
 }
@@ -1987,7 +2006,7 @@ pub fn validate(
     program
         .expand(cache, tests)
         .and_then(|(expanded, context, plan)| {
-            check_instances(&expanded, &context, false, plan).map(|_| ())
+            check_instances(&expanded, &context, false, plan, None).map(|_| ())
         })
         .map_err(Errors::source_names)
 }
@@ -1997,6 +2016,7 @@ fn check_instances(
     context: &effects::Context,
     executable: bool,
     mut plan: Option<Plan<'_>>,
+    tests: Option<&TestPlan<'_>>,
 ) -> Result<(String, Types)> {
     let mut types = Types::collect(program);
     constraints::prepare(&mut types, program)?;
@@ -2050,7 +2070,10 @@ fn check_instances(
             checker.validate_refinement(&vec![], &binding.ty)?;
         }
         checker.validate_refinement(&vec![], &f.result)?;
-        match checker.function() {
+        match checker.function(tests.and_then(|t| t.marker(index))) {
+            // Test declarations cannot be called. Omit only the harness
+            // entry, retaining all type, effect and ownership checks.
+            Ok(_) if f.test && tests.is_some_and(|t| t.cached(index)) => (),
             Ok(body) if !crate::frontend::symbolic(&f.name) => code.push_str(&body),
             Ok(_) => (),
             Err(e) => {

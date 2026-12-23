@@ -21,7 +21,7 @@ const HELP: &str = "Usage:
   sloppy fmt FILE.sloppy [--check]
   sloppy build FILE.sloppy [-o OUTPUT]
   sloppy run FILE.sloppy [-- ARGS...]
-  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY]";
+  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--no-cache] [--cache-stats]";
 
 struct Scratch(PathBuf);
 
@@ -94,10 +94,10 @@ struct Translation {
     adapters: Vec<PathBuf>,
 }
 
-fn translate(path: &Path, tests: bool, binary: bool) -> Result<Translation> {
-    let program = program(path, tests, None)?;
+fn translate(path: &Path) -> Result<Translation> {
+    let program = program(path, false, None)?;
     Ok(Translation {
-        code: check::compile(&program, binary)?,
+        code: check::compile(&program, true)?,
         adapters: program.adapters,
     })
 }
@@ -149,7 +149,7 @@ fn discover(dir: &Path, suites: &mut Vec<PathBuf>) -> std::io::Result<()> {
         let entry = entry?;
         let kind = entry.file_type()?;
         let name = entry.file_name();
-        if kind.is_dir() && name != ".git" && name != "target" {
+        if kind.is_dir() && name != ".git" && name != ".astik" && name != "target" {
             discover(&entry.path(), suites)?;
         } else if kind.is_file() && name.to_string_lossy().ends_with(".test.sloppy") {
             suites.push(entry.path());
@@ -158,7 +158,7 @@ fn discover(dir: &Path, suites: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn test(path: &Path) -> Result<u8> {
+fn test(path: &Path, use_cache: bool, stats: bool) -> Result<u8> {
     let mut suites = vec![];
     if path.is_dir() {
         discover(path, &mut suites).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -172,9 +172,38 @@ fn test(path: &Path) -> Result<u8> {
     let mut failed = false;
     for suite in suites {
         println!("{}", suite.display());
+        let cache = if use_cache {
+            Cache::for_tests(&suite)
+        } else {
+            None
+        };
+        let program = program(&suite, true, None)?;
+        let (code, plan) = check::compile_tests(&program, cache.as_ref())?;
+        if let Some(tests) = &plan {
+            for name in &tests.hits {
+                println!("test {name} ... cached");
+            }
+            if stats {
+                eprintln!(
+                    "cache: running {}/{} tests, {} cached",
+                    tests.pending,
+                    tests.pending + tests.hits.len(),
+                    tests.hits.len()
+                );
+            }
+            if tests.pending == 0 {
+                continue;
+            }
+        } else if stats {
+            eprintln!("cache: disabled");
+        }
+        let unit = Translation {
+            code,
+            adapters: program.adapters,
+        };
         let scratch = Scratch::new()?;
         let output = scratch.0.join("tests");
-        native(&translate(&suite, true, false)?, true, &output, &scratch)?;
+        native(&unit, true, &output, &scratch)?;
         // A suite can run this exact compiler and create fixtures outside the source tree.
         let fixtures = scratch.0.join("fixtures");
         fs::create_dir(&fixtures).map_err(|e| format!("{}: {e}", fixtures.display()))?;
@@ -185,6 +214,9 @@ fn test(path: &Path) -> Result<u8> {
             .status()
             .map_err(|e| e.to_string())?;
         failed |= !status.success();
+        if let Some(tests) = plan {
+            tests.publish(&scratch.0);
+        }
     }
     Ok(u8::from(failed))
 }
@@ -197,11 +229,19 @@ fn cli() -> Result<u8> {
         return Ok(0);
     }
     if cmd == "test" {
-        let path = args.next().unwrap_or_else(|| ".".into());
-        if args.next().is_some() {
-            return Err(HELP.into());
+        let mut path = None;
+        let mut use_cache = true;
+        let mut stats = false;
+        for arg in args {
+            match arg.to_str() {
+                Some("--no-cache") if use_cache => use_cache = false,
+                Some("--cache-stats") if !stats => stats = true,
+                Some(flag) if flag.starts_with('-') => return Err(HELP.into()),
+                _ if path.is_none() => path = Some(PathBuf::from(arg)),
+                _ => return Err(HELP.into()),
+            }
         }
-        return test(Path::new(&path));
+        return test(path.as_deref().unwrap_or(Path::new(".")), use_cache, stats);
     }
     if cmd == "explain" {
         let code = args.next().ok_or(HELP)?.into_string().map_err(|_| HELP)?;
@@ -306,7 +346,7 @@ fn cli() -> Result<u8> {
         if output.extension().is_some_and(|s| s == "sloppy") {
             return Err("refusing to overwrite Sloppy source".into());
         }
-        native(&translate(&input, false, true)?, false, &output, &scratch)?;
+        native(&translate(&input)?, false, &output, &scratch)?;
         return Ok(0);
     }
     if cmd == "run" {
@@ -314,7 +354,7 @@ fn cli() -> Result<u8> {
         if args.next().is_some_and(|s| s != "--") {
             return Err(HELP.into());
         }
-        native(&translate(&input, false, true)?, false, &output, &scratch)?;
+        native(&translate(&input)?, false, &output, &scratch)?;
         let status = Command::new(output)
             .args(args)
             .status()
@@ -342,8 +382,8 @@ mod tests {
 
     #[test]
     fn examples_with_adjacent_suites() {
-        assert_eq!(test(Path::new("examples")).unwrap(), 0);
-        assert_eq!(test(Path::new("std")).unwrap(), 0);
+        assert_eq!(test(Path::new("examples"), false, false).unwrap(), 0);
+        assert_eq!(test(Path::new("std"), false, false).unwrap(), 0);
         assert!(source_pair(Path::new("unit.txt")).is_err());
         let (source, suite) = source_pair(Path::new("a/b.test.sloppy")).unwrap();
         assert_eq!(source, Path::new("a/b.sloppy"));
@@ -476,7 +516,7 @@ fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
     fn native_search() {
         let scratch = Scratch::new().unwrap();
         let tool = scratch.0.join("srg");
-        let code = translate(Path::new("examples/srg.sloppy"), false, true).unwrap();
+        let code = translate(Path::new("examples/srg.sloppy")).unwrap();
         native(&code, false, &tool, &scratch).unwrap();
 
         let root = scratch.0.join("tree");

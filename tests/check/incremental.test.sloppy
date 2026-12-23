@@ -1,5 +1,24 @@
 import std.fs;
 
+fn run_suite(dir: bytes, code: int32, parts: [bytes]) -> void {
+    let out: check.Output = check.run(
+        program: "env",
+        argv: [
+            "-u",
+            "SLOPPY_CACHE_DIR",
+            "-C",
+            check.path(dir),
+            check.compiler(),
+            "test",
+            "--cache-stats"
+        ]
+    );
+    if out.code != code {
+        panic(out.stderr + out.stdout);
+    }
+    cli.includes(data: out.stderr + out.stdout, .parts);
+}
+
 test cached_callback_contract_depends_on_the_actual_error_set {
     let file: bytes = "callbacks.sloppy";
     let lib: bytes = "module ops;pub struct Failure{}pub struct Other{}pub fn read(x:byte)->Result<byte,Failure>{if x==0{return x;}return err(new Failure{});}";
@@ -324,4 +343,157 @@ test suite_keeps_the_separate_source_check {
     valid(.file, stats: "checked 1/4 functions, resolved 1/2 modules, expanded 2/3 files");
     check.put(name: "suite.sloppy", src: "fn usable()->bool{return helper();}");
     invalid(.file, stats: "checked 1/1 functions", message: "helper");
+}
+
+test test_cache_follows_calls_specializations_and_cleanups -> Result<void, fs.FileError> {
+    let dir: bytes = "dependencies";
+    try fs.mkdir_all(check.path(dir + "/.astik/local"));
+    let lib: bytes = "module dep;pub fn value()->byte{return 1;}";
+    check.put(name: dir + "/dep.sloppy", src: lib);
+    let src: bytes = check.source(
+        [
+            "import dep;",
+            "fn apply<op:fn()->byte>()->byte{return op();}",
+            "fn outer()->byte{return apply<dep.value>();}",
+            "resource Token cleanup finish {id:byte}",
+            "fn finish(t:borrow Token)->void{assert(t.id==1);}",
+            "fn unused()->bool{return true;}"
+        ]
+    );
+    check.put(name: dir + "/app.sloppy", .src);
+    let suite: bytes = "test call {assert(outer()>0);} test drop {let t:Token=new Token{id:1};release(move t);} async test steady {assert(true);}";
+    check.put(name: dir + "/app.test.sloppy", src: suite);
+    run_suite(.dir, code: 0, parts: ["running 3/3 tests", "3 passed"]);
+    check.put(
+        name: dir + "/app.sloppy",
+        src: b"// moved\n" + check.replace(.src, old: "true", value: "false")
+    );
+    run_suite(.dir, code: 0, parts: ["running 0/3 tests", "3 cached"]);
+    check.put(
+        name: dir + "/dep.sloppy",
+        src: check.replace(src: lib, old: "1", value: "2")
+    );
+    run_suite(
+        .dir,
+        code: 0,
+        parts: ["running 1/3 tests", "test drop ... cached", "test steady ... cached", "1 passed"]
+    );
+    check.put(
+        name: dir + "/app.sloppy",
+        src: check.replace(.src, old: "id==1", value: "id==2")
+    );
+    run_suite(
+        .dir,
+        code: 1,
+        parts: ["running 1/3 tests", "test call ... cached", "1 failed"]
+    );
+    run_suite(.dir, code: 1, parts: ["running 1/3 tests", "1 failed"]);
+    check.put(name: dir + "/app.sloppy", .src);
+    check.put(
+        name: dir + "/app.test.sloppy",
+        src: check.replace(src: suite, old: "true", value: "1==1")
+    );
+    run_suite(
+        .dir,
+        code: 0,
+        parts: ["running 1/3 tests", "test call ... cached", "test drop ... cached", "1 passed"]
+    );
+    check.put(name: dir + "/app.sloppy", src: src + "fn invalid()->bool{return 42;}");
+    run_suite(.dir, code: 2, parts: ["expected bool"]);
+}
+
+test test_cache_keeps_individual_successes_from_a_failed_run -> Result<void, fs.FileError> {
+    let dir: bytes = "partial";
+    try fs.mkdir_all(check.path(dir + "/.astik/local"));
+    check.put(name: dir + "/app.sloppy", src: "struct Fault {}");
+    let suite: bytes = check.source(
+        [
+            "test first {return;}",
+            "test broken -> Result<void,Fault>{return err(new Fault{});}",
+            "async test last {assert(true);}"
+        ]
+    );
+    check.put(name: dir + "/app.test.sloppy", src: suite);
+    run_suite(.dir, code: 1, parts: ["running 3/3 tests", "2 passed", "1 failed"]);
+    run_suite(
+        .dir,
+        code: 1,
+        parts: [
+            "running 1/3 tests",
+            "test first ... cached",
+            "test last ... cached",
+            "uncaught Fault"
+        ]
+    );
+    check.put(
+        name: dir + "/app.test.sloppy",
+        src: "test last {assert(true);} test first {return;}"
+    );
+    run_suite(
+        .dir,
+        code: 0,
+        parts: ["running 1/2 tests", "test first ... cached", "1 passed"]
+    );
+    run_suite(.dir, code: 0, parts: ["running 0/2 tests", "2 cached"]);
+}
+
+test test_cache_never_reuses_external_inputs -> Result<void, fs.FileError> {
+    let dir: bytes = "external";
+    try fs.mkdir_all(check.path(dir + "/.astik/local"));
+    check.put(name: dir + "/value", src: "yes");
+    check.put(
+        name: dir + "/app.sloppy",
+        src: check.source(
+            [
+                "import std.fs;import std.process;",
+                "fn read()->Result<bytes,fs.FileError>{return try fs.read(\"value\");}",
+                "fn call<op:fn()->int32>()->int32{return op();}",
+                "resource Token cleanup dispose {id:int32}",
+                "fn dispose(t:borrow Token)->void{assert(process.current_pid()>t.id);}"
+            ]
+        )
+    );
+    check.put(
+        name: dir + "/app.test.sloppy",
+        src: check.source(
+            [
+                "import std.time;",
+                "test stable {assert(true);}",
+                "test input -> Result<void,fs.FileError>{assert(try read()==\"yes\");}",
+                "test child {assert(call<process.current_pid>()>0);}",
+                "test drop {let t:Token=new Token{id:0};release(move t);}",
+                "test arguments {assert(len(args())>0);}",
+                "async test timer {await time.sleep(0);}"
+            ]
+        )
+    );
+    run_suite(.dir, code: 0, parts: ["running 6/6 tests", "6 passed"]);
+    check.put(name: dir + "/value", src: "no");
+    run_suite(
+        .dir,
+        code: 1,
+        parts: ["running 5/6 tests", "test stable ... cached", "4 passed", "1 failed"]
+    );
+}
+
+test test_cache_requires_local_storage_and_recovers_from_damage -> Result<void, fs.FileError> {
+    let dir: bytes = "storage";
+    try fs.mkdir(check.path(dir));
+    check.put(name: dir + "/app.sloppy", src: "");
+    check.put(name: dir + "/app.test.sloppy", src: "test ok {assert(true);}");
+    run_suite(.dir, code: 0, parts: ["cache: disabled", "1 passed"]);
+    let local: bytes = dir + "/.astik/local";
+    try fs.mkdir_all(check.path(local));
+    check.put(name: local + "/hidden.test.sloppy", src: "invalid");
+    check.put(name: local + "/cache", src: "blocked");
+    run_suite(.dir, code: 0, parts: ["cache: disabled", "1 passed"]);
+    try fs.remove(check.path(local + "/cache"));
+    run_suite(.dir, code: 0, parts: ["running 1/1 tests", "1 passed"]);
+    run_suite(.dir, code: 0, parts: ["running 0/1 tests", "test ok ... cached"]);
+    let cache_dir: bytes = local + "/cache/sloppy";
+    let entries = try fs.list_dir(check.path(cache_dir));
+    assert(len(entries) == 1);
+    check.put(name: cache_dir + "/" + entries[0], src: "truncated");
+    run_suite(.dir, code: 0, parts: ["running 1/1 tests", "1 passed"]);
+    run_suite(.dir, code: 0, parts: ["running 0/1 tests", "1 cached"]);
 }

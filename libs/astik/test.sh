@@ -23,6 +23,37 @@ fail() {
     fi
 }
 
+(
+    unset SLOPPY_CACHE_DIR
+    export SLOPPY="$sloppy"
+    mkdir cached
+    cd cached
+    "$a" init
+    printf 'fn answer()->byte{return 1;}' >app.sloppy
+    printf 'test first {assert(answer()==1);} test other {assert(true);}' >app.test.sloppy
+    "$a" commit original
+    before=$("$a" log)
+    "$a" test app.sloppy | grep -F '2 passed'
+    # A complete hit needs neither the Astik executable nor a native compiler.
+    PATH=/nonexistent "$sloppy" test --cache-stats >"$tmp/run" 2>&1
+    grep -Fx 'cache: running 0/2 tests, 2 cached' "$tmp/run"
+    test -z "$("$a" status --porcelain)"
+    test "$before" = "$("$a" log)"
+    printf 'fn answer()->byte{return 2;}' >app.sloppy
+    code=0
+    "$a" test app.test.sloppy >"$tmp/run" 2>&1 || code=$?
+    test "$code" = 1
+    grep -Fx 'test other ... cached' "$tmp/run"
+    grep -F '1 failed' "$tmp/run"
+    printf 'fn answer()->byte{return 1;}' >app.sloppy
+    "$a" test --no-cache | grep -F '2 passed'
+    printf 'test first {assert(answer()>0);} test other {assert(true);}' >app.test.sloppy
+    "$sloppy" test app.sloppy | grep -F '1 passed'
+    PATH=/nonexistent "$a" test --cache-stats app.test.sloppy >"$tmp/run" 2>&1
+    grep -Fx 'cache: running 0/2 tests, 2 cached' "$tmp/run"
+    fail test --unknown
+)
+
 export GIT_AUTHOR_NAME=Astik GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Astik GIT_COMMITTER_EMAIL=test@example.invalid
 git init -q -b trunk repo

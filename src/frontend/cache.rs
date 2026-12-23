@@ -1,5 +1,5 @@
-//! Disk boundary for check only. Each slot holds the last complete value.
-//! Slots are replaceable hints, never inputs to native code generation.
+//! Each slot holds the last complete value. Test results only select tests,
+//! never supply code or bypass validation of the current sources.
 use super::*;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -12,7 +12,7 @@ fn checksum(value: impl Hash) -> u64 {
     state.finish()
 }
 
-fn directory(root: &Path) -> Option<PathBuf> {
+fn directory(root: &Path, local_only: bool) -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("SLOPPY_CACHE_DIR") {
         return (!dir.is_empty()).then(|| PathBuf::from(dir));
     }
@@ -21,6 +21,9 @@ fn directory(root: &Path) -> Option<PathBuf> {
         if local.is_dir() {
             return Some(local.join("cache/sloppy"));
         }
+    }
+    if local_only {
+        return None;
     }
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -49,11 +52,21 @@ pub struct Cache {
 
 impl Cache {
     pub fn open(input: &Path, stats: bool) -> Option<Self> {
+        Self::open_in(input, stats, false)
+    }
+
+    pub fn for_tests(suite: &Path) -> Option<Self> {
+        let path = std::env::current_dir().ok()?.join(suite);
+        let root = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
+        Self::open_in(&root, false, true)
+    }
+
+    fn open_in(input: &Path, stats: bool, local_only: bool) -> Option<Self> {
         // The intermediate bootstrap compiler is built without a cache ID.
         let compiler = option_env!("SLOPPY_CACHE_VERSION")?;
         let cwd = std::env::current_dir().ok()?;
         let root = cwd.join(input);
-        let dir = directory(&root)?;
+        let dir = directory(&root, local_only)?;
         fs::create_dir_all(&dir).ok()?;
         Some(Self {
             dir,
@@ -116,6 +129,31 @@ impl Cache {
             let _ = fs::remove_file(tmp);
         }
         result
+    }
+
+    pub fn tests(&self, context: &effects::Context) -> TestPlan<'_> {
+        let slot = self.slot("tests", &self.root);
+        let input = self.root.as_os_str().as_encoded_bytes();
+        let prior = self.read(&slot, input).unwrap_or_else(|| "".into());
+        let state = fM11_incremental_test_plan(context.1.clone(), prior);
+        let mut hits = Vec::new();
+        let mut pending = 0;
+        for (index, f) in context.1.m_functions.iter().enumerate() {
+            if f.m_item.m_testing {
+                if state.m_cached[index] {
+                    hits.push(f.m_item.m_name.text().to_owned());
+                } else {
+                    pending += 1;
+                }
+            }
+        }
+        TestPlan {
+            cache: self,
+            slot,
+            state,
+            hits,
+            pending,
+        }
     }
 
     pub(super) fn parse(
@@ -209,6 +247,38 @@ impl Cache {
             summaries,
             restored: vec![],
             changed: false,
+        }
+    }
+}
+
+pub struct TestPlan<'a> {
+    cache: &'a Cache,
+    slot: PathBuf,
+    state: sM11_incremental_Tests,
+    pub hits: Vec<String>,
+    pub pending: usize,
+}
+
+impl TestPlan<'_> {
+    pub fn cached(&self, index: usize) -> bool {
+        self.state.m_cached[index]
+    }
+
+    // Markers live beside the fresh test binary, outside the fixture tree.
+    // Never infer success from test output or a sibling's exit status.
+    pub fn marker(&self, index: usize) -> Option<String> {
+        self.state.m_record[index].then(|| format!("passed-{index}"))
+    }
+
+    pub fn publish(self, scratch: &Path) {
+        let passed = list((0..self.state.m_record.len()).map(|i| {
+            self.marker(i)
+                .is_some_and(|name| scratch.join(name).is_file())
+        }));
+        let data = fM11_incremental_test_results(self.state, passed);
+        if data.len() > 0 {
+            let input = self.cache.root.as_os_str().as_encoded_bytes();
+            let _ = self.cache.write(&self.slot, input, &data);
         }
     }
 }
