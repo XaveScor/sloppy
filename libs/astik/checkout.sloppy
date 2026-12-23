@@ -1,0 +1,100 @@
+module checkout;
+import store;
+import std.path;
+import std.fs;
+import std.set;
+import std.ascii;
+import vault;
+
+pub struct File {
+    name: bytes,
+    mode: bytes,
+    data: bytes,
+}
+
+pub fn validate(name: bytes) -> Result<void, vault.Error> {
+    for part in store.split(data: name, sep: '/') {
+        var folded: bytes = "";
+        for c in part {
+            push(folded, ascii.to_lower(c));
+        }
+        if folded == "" || folded == "." || folded == ".." || folded == ".git" || folded == ".astik" || contains_byte(data: part, needle: 0) {
+            return err(store.error(b"invalid project path " + name));
+        }
+    }
+}
+
+pub fn scan(root: bytes, prefix: bytes, excluded: set.Set, files: borrow [File]) -> Result<void, store.Failure> {
+    let folder: bytes = path.join(base: root, name: prefix);
+    if !try fs.info(folder).dir {
+        return err(store.error(b"expected directory " + folder));
+    }
+    for item in try fs.list_dir(folder) {
+        let name: bytes = path.join(base: prefix, name: item);
+        if item == ".git" || item == ".astik" || set.contains(s: excluded, key: name) {
+            continue;
+        }
+        try validate(name);
+        let full: bytes = path.join(base: root, .name);
+        let info = try fs.info(full);
+        if info.dir {
+            try scan(.root, prefix: name, .excluded, borrow .files);
+        } else if info.file {
+            var mode: bytes = "100644";
+            if try fs.executable(full) {
+                mode = "100755";
+            }
+            push(files, new File { .name, .mode, data: try store.read(full) });
+        } else {
+            return err(store.error(b"unsupported file " + full));
+        }
+    }
+}
+
+fn write_files(root: bytes, files: [File], destination: bytes) -> Result<void, store.Failure> {
+    for item in files {
+        try validate(item.name);
+        let full: bytes = path.join(base: root, name: item.name);
+        try fs.mkdir_all(path.parent(full));
+        let file = try fs.open_write(path: full, exclusive: true);
+        try fs.write_all(borrow .file, data: item.data);
+        if item.mode == "100755" {
+            try fs.chmod(borrow .file, mode: 493);
+        } else {
+            try fs.chmod(borrow .file, mode: 420);
+        }
+        fs.close(move file);
+    }
+    try fs.rename_new(source: root, target: destination);
+}
+
+fn discard(folder: bytes) -> Result<void, fs.FileError> {
+    for name in try fs.list_dir(folder) {
+        let full: bytes = path.join(base: folder, .name);
+        if try fs.info(full).dir {
+            try discard(full);
+        } else {
+            try fs.remove(full);
+        }
+    }
+    try fs.remove(folder);
+}
+
+pub fn export_files(destination: bytes, files: [File]) -> Result<void, store.Failure> {
+    if try store.exists(destination) {
+        return err(store.error("destination exists"));
+    }
+    let token = try vault.unique();
+    let root: bytes = path.join(base: path.parent(destination), name: b".astik_" + token);
+    try fs.mkdir(root);
+    try write_files(.root, .files, .destination) match {
+        (e: fs.FileError) => {
+            try discard(root);
+            return err(e);
+        },
+        (e: vault.Error) => {
+            try discard(root);
+            return err(e);
+        },
+    };
+}

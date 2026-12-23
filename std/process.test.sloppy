@@ -172,3 +172,99 @@ async test async_launch_errors_are_checked {
         }.stdout
     );
 }
+
+test execute_binary_input_and_child_environment -> Result<void, ProcessError> {
+    let original = try env("SLOPPY_EXE");
+    var data: bytes = b"abc\0def";
+    for i in 0..16 {
+        assert(i < 16);
+        data = data + data;
+    }
+    let captured = try execute(
+        program: "/bin/sh",
+        arguments: ["-c", "printf %s \"$SLOPPY_EXE\" >&2; cat"],
+        input: data,
+        environment: ["SLOPPY_EXE=x", "SLOPPY_EXE=a=b"]
+    );
+    assert(captured.status.code == 0 && captured.stdout == data && captured.stderr == "a=b");
+    assert(try env("SLOPPY_EXE") == original);
+    let invalid: [bytes] = ["=bad", "missing", b"X=a\0b"];
+    for bad in invalid {
+        panic(
+            try execute(program: "true", arguments: [], input: "", environment: [bad]) match {
+                (_: ProcessError) => {
+                    continue;
+                },
+            }.stdout
+        );
+    }
+}
+
+test child_path_and_input_survive_search -> Result<void, ProcessError> {
+    let dir = try env("SLOPPY_TEST_DIR");
+    let out = try execute(
+        program: "sh",
+        arguments: ["-c", "printf '%s' \"$EMPTY:$SLOPPY_TEST_DIR:\"; /bin/cat"],
+        input: b"abc\0def",
+        environment: ["PATH=/absent", "EMPTY=", "PATH=/dev/null:/absent:/bin"]
+    );
+    assert(out.status.code == 0 && out.stdout == b":" + dir + b":abc\0def");
+    let direct = try execute(
+        program: "/bin/sh",
+        arguments: ["-c", "printf '%s' \"$PATH\""],
+        input: "",
+        environment: ["PATH="]
+    );
+    assert(direct.stdout == "" && direct.status.code == 0);
+    panic(
+        try execute(
+            program: "sh",
+            arguments: ["-c", "exit 0"],
+            input: "unused",
+            environment: ["PATH=/absent"]
+        ) match {
+            (_: ProcessError) => {
+                return;
+            },
+        }.stdout
+    );
+}
+
+test denied_path_and_no_shell_fallback -> Result<void, ProcessError> {
+    let dir = try env("SLOPPY_TEST_DIR");
+    let prepared = try output(
+        program: "/bin/sh",
+        arguments: [
+            "-c",
+            "cd \"$SLOPPY_TEST_DIR\" && printf 'exit 0' > denied && chmod 600 denied && cp denied script && chmod 700 script"
+        ]
+    );
+    assert(prepared.status.code == 0);
+    let candidates: [bytes] = ["denied", "script"];
+    for name in candidates {
+        var message: str = "";
+        while true {
+            panic(
+                try output(program: dir + "/" + name, arguments: []) match {
+                    (e: ProcessError) => {
+                        message = e.message;
+                        break;
+                    },
+                }.stdout
+            );
+        }
+        panic(
+            try execute(
+                program: name,
+                arguments: [],
+                input: "",
+                environment: [b"PATH=" + dir + ":/absent"]
+            ) match {
+                (e: ProcessError) => {
+                    assert(e.message == message);
+                    continue;
+                },
+            }.stdout
+        );
+    }
+}

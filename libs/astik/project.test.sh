@@ -2,6 +2,8 @@
 set -eu
 cd "$(dirname "$0")/../.."
 a="$PWD/target/astik/astik"
+sloppy=${SLOPPY:-"$PWD/target/release/sloppy"}
+export SLOPPY_STD="$PWD/target/astik/std"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
@@ -12,6 +14,34 @@ fail() {
         exit 1
     fi
 }
+
+# Exercise the binary without the build tree, a Python interpreter or Git.
+mkdir isolated
+cp "$a" isolated/astik
+mkdir plain
+printf 'hello' > plain/file
+PATH=/nonexistent isolated/astik project -C nested/state import plain -m first
+PATH=/nonexistent isolated/astik project -C nested/state export standalone
+diff -r plain standalone
+before=$(project -C nested/state verify)
+printf 'changed' > plain/file
+project -C nested/state status plain | grep -x file
+test "$before" = "$(project -C nested/state verify)"
+project -C nested/state status plain --exclude file | grep -x file
+project -C nested/state pack
+cp nested/state/.astik/objects.pack committed.pack
+printf 'uncommitted bytes' >>nested/state/.astik/objects.pack
+project -C nested/state pack
+cmp nested/state/.astik/objects.pack committed.pack
+project -C nested/state verify
+if command -v sqlite3 >/dev/null 2>&1; then
+    mkdir -p legacy/.astik
+    sqlite3 legacy/.astik/index.sqlite 'CREATE TABLE refs(name TEXT PRIMARY KEY, tip TEXT);'
+    cp legacy/.astik/index.sqlite original.sqlite
+    fail project -C legacy import plain -m rejected
+    grep 'unsupported project database' error
+    cmp original.sqlite legacy/.astik/index.sqlite
+fi
 
 mkdir -p src/compiler src/native
 printf 'fn main() {}\r\n' >src/native/main.rs
@@ -106,6 +136,20 @@ diff -r merged again
 project -C copy git-export repo mirror
 test "$(git --git-dir=repo rev-parse mirror)" = "$(git --git-dir=repo rev-parse readable)"
 fail project -b edit git-export repo readable
+# A legacy ancestor can be archived. It can never be the tip, even if cached.
+git init -q legacy_repo
+printf 'fn broken(' >legacy_repo/lib.sloppy
+git -C legacy_repo add lib.sloppy
+git -C legacy_repo commit -qm broken
+printf 'fn fixed() -> void {}' >legacy_repo/lib.sloppy
+git -C legacy_repo add lib.sloppy
+git -C legacy_repo commit -qm fixed
+fail project -C archive git-import legacy_repo HEAD
+project -C archive git-import legacy_repo HEAD --archive-legacy
+fail project -C archive -b bad git-import legacy_repo HEAD~1 --archive-legacy
+project -C archive export fixed
+grep -F 'fn fixed' fixed/lib.sloppy
+fail project -C archive git-export legacy_repo "$(git -C legacy_repo branch --show-current)"
 # Renaming a function on one branch preserves a body edit on another.
 project branch rename
 project branch change
@@ -119,6 +163,19 @@ project -b rename export renamed
 grep -F 'fn another' renamed/compiler/math.sloppy
 grep -F 'return 3;' renamed/compiler/math.sloppy
 project -b rename status renamed | grep clean
+# A one-letter name is distinct from a keyword prefix.
+mkdir short
+echo 'pub fn f() -> byte { return 1; }' >short/m.sloppy
+project -C small import short -m initial
+project -C small branch edit
+echo 'pub fn renamed() -> byte { return 1; }' >short/m.sloppy
+project -C small import short -m rename
+echo 'pub fn f() -> byte { return 2; }' >short/m.sloppy
+project -C small -b edit import short -m edit
+project -C small merge edit
+project -C small export short_out
+grep -F 'fn renamed(' short_out/m.sloppy
+grep -F 'return 2;' short_out/m.sloppy
 # Comments participate in status and survive sorting, combining and packing.
 mkdir notes
 cat >notes/first.sloppy <<'SRC'
@@ -174,21 +231,36 @@ notes_project export updated
 grep -F '// changed' updated/notes.sloppy
 notes_project status updated | grep -x clean
 
-# Simulate a new AST and a printer that accepts input but changes the tree.
-# It must not reuse either cache or publish a broken revision.
+# Build an isolated executable with a switchable printer and schema.
+# No test overrides or external codec files are used in the shipped binary.
 mkdir next
-cp "$a" "$(dirname "$a")/fields" "$(dirname "$a")/tree.sloppy" next/
-cp -R "$(dirname "$a")/project" next/
-export PREVIOUS_CODEC="$(dirname "$a")/astik-local"
-cat >next/astik-local <<'SH'
-#!/bin/sh
-if [ "$1" = format ]; then
-    echo 'fn wrong() -> void {}'
-else
-    exec "$PREVIOUS_CODEC" "$@"
-fi
-SH
-chmod +x next/astik-local
+cp "$(dirname "$a")"/*.sloppy next/
+sed 's/pub fn schema()/fn original()/' next/version.sloppy >next/version.tmp
+mv next/version.tmp next/version.sloppy
+sed 's/^module version;/module version; import std.process;/' next/version.sloppy >next/version.tmp
+mv next/version.tmp next/version.sloppy
+cat >>next/version.sloppy <<'EOF'
+
+pub fn schema() -> bytes {
+    let value = try process.env("ASTIK_TEST_SCHEMA") match {
+        (_: process.ProcessError) => return original(),
+    };
+    return value;
+}
+EOF
+sed -e 's/^module fmt;/module fmt; import std.process;/' -e 's/^pub fn format(/fn original(/' next/fmt.sloppy >next/fmt.tmp
+mv next/fmt.tmp next/fmt.sloppy
+cat >>next/fmt.sloppy <<'EOF'
+
+pub fn format(source: bytes, tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
+    let value = try process.env("ASTIK_TEST_PRINTER") match {
+        (_: process.ProcessError) => { return try original(.source, .tests); },
+    };
+    return value;
+}
+EOF
+"$sloppy" build "$tmp/next/main.sloppy" -o "$tmp/next/astik"
+export ASTIK_TEST_PRINTER='fn wrong() -> void {}'
 # A merge may synthesize a module neither parent has seen before.
 project branch left
 project branch right
@@ -202,7 +274,7 @@ before=$(project -b left log)
 fail next/astik project -b left merge right
 grep -F 'cannot export module' error
 test "$(project -b left log)" = "$before"
-echo 'FutureNode extra' >>next/fields
+export ASTIK_TEST_SCHEMA=future
 fail next/astik project -b left merge right
 grep -F 'incompatible AST schema' error
 test "$(project -b left log)" = "$before"
@@ -216,12 +288,12 @@ test "$(notes_project log)" = "$tip"
 fail next/astik project -C rejected git-import repo readable
 fail project -C rejected log
 # A schema-only upgrade must create a snapshot even when the AST is identical.
-cp "$PREVIOUS_CODEC" next/astik-local
+unset ASTIK_TEST_PRINTER
 next/astik project -C records import notes -m upgrade
 test "$(notes_project log)" != "$tip"
 next/astik project -C records import notes -m unchanged | grep -x clean
-# Old snapshots export from the pack without the parser executable.
-mv next/astik-local next/disabled
+# Old snapshots must export from the pack even with a broken formatter.
+export ASTIK_TEST_PRINTER='broken'
 next/astik project -C records export recovered --rev "$initial"
 diff -r saved recovered
 next/astik project -C records git-export repo recovered

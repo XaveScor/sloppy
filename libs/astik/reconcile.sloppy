@@ -1,0 +1,141 @@
+module reconcile;
+import wire;
+import store;
+import std.byteops;
+import std.ascii;
+import vault;
+
+// Only a one-to-one match can transfer an identity to a different name.
+fn candidate(t: borrow wire.Table, shape: bytes, key: bytes) -> void {
+    if len(wire.get(.t, k: shape)) > 0 {
+        wire.set(borrow .t, k: shape, v: "-");
+    } else {
+        wire.set(borrow .t, k: shape, v: key);
+    }
+}
+
+fn fingerprint(fields: wire.Table) -> bytes {
+    let key: bytes = wire.get(t: fields, k: "key");
+    let kind: bytes = wire.get(t: fields, k: "kind");
+    if len(kind) > 0 {
+        return kind + wire.get(t: fields, k: "content");
+    }
+    if len(key) <= 1 || key[0] < '2' {
+        return key;
+    }
+    let head: bytes = wire.get(t: fields, k: "head");
+    let name: bytes = key[1..];
+    // A short name such as f also occurs at the start of the keyword fn.
+    var cursor: uint64 = 0;
+    while cursor < len(head) {
+        let pos: int64 = byteops.find(data: head, pattern: b" " + name, start: cursor);
+        if pos < 0 {
+            break;
+        }
+        let start: uint64 = uint64(pos) + 1;
+        let end: uint64 = start + len(name);
+        assert(start <= len(head) && end <= len(head));
+        if end < len(head) && (ascii.is_alnum(head[end]) || head[end] == '_') {
+            cursor = end;
+            continue;
+        }
+        return vault.digest(wire.frame(head[..start]) + wire.frame(head[end..]) + wire.get(t: fields, k: "body"));
+    }
+    return key;
+}
+
+pub fn assign(old: wire.Table, fresh: wire.Table, seed: bytes, files: bool) -> Result<wire.Table, vault.Error> {
+    var names: wire.Table = wire.empty();
+    var removed: wire.Table = wire.empty();
+    var added: wire.Table = wire.empty();
+    for id in wire.keys(old) {
+        if !files && id == "4" {
+            continue;
+        }
+        let fields = try wire.decode(wire.get(t: old, k: id));
+        let key: bytes = wire.get(t: fields, k: "key");
+        wire.set(t: borrow names, k: key, v: id);
+        if len(wire.get(t: fresh, k: key)) == 0 {
+            candidate(t: borrow removed, shape: fingerprint(fields), key: id);
+        }
+    }
+    for key in wire.keys(fresh) {
+        if (files || key != "4") && len(wire.get(t: names, k: key)) == 0 {
+            let fields = try wire.decode(wire.get(t: fresh, k: key));
+            candidate(t: borrow added, shape: fingerprint(fields), .key);
+        }
+    }
+    var stable: wire.Table = wire.empty();
+    for key in wire.keys(fresh) {
+        let value: bytes = wire.get(t: fresh, k: key);
+        var id: bytes = wire.get(t: names, k: key);
+        if !files && key == "4" {
+            id = key;
+        }
+        if len(id) == 0 {
+            let fields = try wire.decode(value);
+            let signature: bytes = fingerprint(fields);
+            let prior: bytes = wire.get(t: removed, k: signature);
+            if len(prior) > 0 && prior != "-" && wire.get(t: added, k: signature) == key {
+                id = prior;
+            } else if files || len(wire.get(t: old, k: key)) > 0 {
+                id = vault.digest(wire.frame(seed) + key);
+            } else {
+                id = key;
+            }
+        }
+        if len(wire.get(t: stable, k: id)) > 0 {
+            return err(store.error("duplicate identity"));
+        }
+        wire.set(t: borrow stable, k: id, v: value);
+    }
+    return stable;
+}
+
+pub fn union_keys(a: wire.Table, b: wire.Table) -> [bytes] {
+    var t: wire.Table = a;
+    for k in wire.keys(b) {
+        wire.set(borrow .t, .k, v: "");
+    }
+    return wire.keys(t);
+}
+
+pub fn choose(base: bytes, left: bytes, right: bytes) -> Result<bytes, vault.Error> {
+    if left == right || right == base {
+        return left;
+    }
+    if left == base {
+        return right;
+    }
+    return err(store.error("merge conflict"));
+}
+
+pub fn merge(base: wire.Table, left: wire.Table, right: wire.Table) -> Result<wire.Table, vault.Error> {
+    var out: wire.Table = wire.empty();
+    for id in union_keys(a: left, b: right) {
+        let a: bytes = wire.get(t: base, k: id);
+        let b: bytes = wire.get(t: left, k: id);
+        let c: bytes = wire.get(t: right, k: id);
+        if id == "4" || len(a) == 0 || len(b) == 0 || len(c) == 0 {
+            let value = try choose(base: a, left: b, right: c);
+            if len(value) > 0 {
+                wire.set(t: borrow out, k: id, v: value);
+            }
+            continue;
+        }
+        let before = try wire.decode(a);
+        let one = try wire.decode(b);
+        let two = try wire.decode(c);
+        var item: wire.Table = wire.empty();
+        for k in union_keys(a: one, b: two) {
+            let value = try choose(
+                base: wire.get(t: before, .k),
+                left: wire.get(t: one, .k),
+                right: wire.get(t: two, .k)
+            );
+            wire.set(t: borrow item, .k, v: value);
+        }
+        wire.set(t: borrow out, k: id, v: wire.encode(item));
+    }
+    return out;
+}

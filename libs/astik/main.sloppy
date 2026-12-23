@@ -1,4 +1,4 @@
-import codec;
+import project;
 import model;
 import history;
 import workspace;
@@ -6,7 +6,7 @@ import verify;
 import store;
 import std.io;
 import std.fs;
-import std.vault;
+import vault;
 
 fn report(message: bytes) -> uint8 {
     try io.eprintln(message) match {
@@ -18,6 +18,10 @@ fn report(message: bytes) -> uint8 {
 }
 
 fn main() -> uint8 {
+    let argv: [bytes] = args();
+    if len(argv) > 0 && argv[0] == "project" {
+        return project.dispatch(argv);
+    }
     try run() match {
         (e: fs.FileError) => return report(bytes(e.message)),
         (e: io.WriteError) => return report(bytes(e.message)),
@@ -29,7 +33,7 @@ fn main() -> uint8 {
 type Failure = store.Failure | io.WriteError;
 
 fn usage() -> vault.Error {
-    return store.error("usage: astik init | status | diff [REV REV] | signatures | commit MESSAGE | log | branch NAME [REV] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | check COMPILER | export DIR | show REV MODULE.NAME");
+    return store.error("usage: astik init | status | diff [REV REV] | signatures | commit MESSAGE | log | branch NAME [REV] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | check COMPILER | export DIR | show REV MODULE.NAME | project --help");
 }
 
 fn init() -> Result<void, Failure> {
@@ -37,7 +41,7 @@ fn init() -> Result<void, Failure> {
         return err(store.error("work already exists"));
     }
     try vault.mkdir(".astik");
-    try vault.lock();
+    let guard = try vault.lock();
     try vault.mkdir(".astik/objects");
     try vault.mkdir(".astik/refs");
     try vault.mkdir("work");
@@ -45,6 +49,7 @@ fn init() -> Result<void, Failure> {
     let first = try history.commit(parent: "-", other: "-", entries: [], message: "init");
     try vault.write(path: ".astik/refs/main", data: first);
     try vault.write(path: ".astik/HEAD", data: "main");
+    fs.unlock(move guard);
     try io.println("work/main");
 }
 
@@ -109,7 +114,7 @@ fn recover(current: bytes) -> Result<void, store.Failure> {
 }
 
 fn publish(current: bytes, entries: [model.Entry], id: bytes) -> Result<void, Failure> {
-    let token: bytes = vault.unique();
+    let token: bytes = try vault.unique();
     try workspace.project(path: ".astik/stage_" + token, .entries);
     try vault.write(path: ".astik/pending", data: current + " " + id + " " + token);
     try recover(current);
@@ -142,10 +147,6 @@ fn run() -> Result<void, Failure> {
         return err(usage());
     }
     let op: bytes = argv[0];
-    if (op == "encode" || op == "format") && len(argv) == 3 {
-        try codec.convert(.op, path: argv[2], tests: argv[1] == "tests");
-        return;
-    }
     if op == "--help" && len(argv) == 1 {
         let help: vault.Error = usage();
         try io.println(help.message);
@@ -155,7 +156,13 @@ fn run() -> Result<void, Failure> {
         try init();
         return;
     }
-    try vault.lock();
+    let guard = try vault.lock();
+    try locked(.argv, .op);
+    fs.unlock(move guard);
+}
+
+fn locked(argv: [bytes], op: bytes) -> Result<void, Failure> {
+    assert(len(argv) > 0);
     let dirs: [bytes] = ["work", ".astik/refs", ".astik/objects"];
     for dir in dirs {
         let info = try fs.info(dir);

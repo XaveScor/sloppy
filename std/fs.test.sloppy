@@ -90,3 +90,107 @@ test current_directory_and_missing_path -> Result<void, FileError> {
         panic("unexpected file");
     }
 }
+
+test exclusive_files_seek_sync_and_publish -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let folder: bytes = dir + "/pending";
+    try mkdir(folder);
+    let src: bytes = folder + "/item";
+    let dst: bytes = dir + "/done";
+    let file = try open_write(path: src, exclusive: true);
+    try write_all(borrow .file, data: b"a\0bc");
+    try truncate(borrow .file, size: 3);
+    try sync(borrow file);
+    assert(try file_size(borrow file) == 3);
+    try seek(borrow .file, offset: 1);
+    assert(try read_all(borrow file) == b"\0b");
+    try chmod(borrow .file, mode: 493);
+    close(move file);
+    assert(try executable(src));
+    try rename_new(source: src, target: dst);
+    try write(path: src, data: "other");
+    try rename_new(source: src, target: dst) match {
+        (_: FileError) => {
+            assert(try read(dst) == b"a\0b");
+            try remove(src);
+            try remove(folder);
+            try remove(dst);
+            return;
+        },
+    };
+    panic("overwrote destination");
+}
+
+test recursive_directories -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let parent: bytes = dir + "/tree";
+    let child: bytes = parent + "/branch";
+    try mkdir_all(child);
+    try mkdir_all(child);
+    assert(try info(child).dir);
+    try remove(child);
+    try remove(parent);
+}
+
+test lock_contention_and_release -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let first = try lock(dir);
+    while true {
+        unlock(try lock(dir) match {
+            (e: FileError) => {
+                assert(!e.missing);
+                break;
+            },
+        });
+        panic("second lock succeeded");
+    }
+    unlock(move first);
+    let again = try lock(dir);
+    unlock(move again);
+}
+
+test atomic_replace_and_failure_cleanup -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let folder: bytes = dir + "/atomic";
+    try mkdir(folder);
+    let dest: bytes = folder + "/file";
+    try write_atomic(path: dest, data: "first");
+    let old = try open_read(dest);
+    try write_atomic(path: dest, data: b"next\0");
+    assert(try read_all(borrow old) == "first");
+    close(move old);
+    assert(try read(dest) == b"next\0");
+    assert(len(try random_bytes(0)) == 0 && len(try random_bytes(64)) == 64);
+    try remove(dest);
+    try mkdir(dest);
+    try write_atomic(path: dest, data: "bad") match {
+        (_: FileError) => {
+            assert(try info(dest).dir && len(try list_dir(folder)) == 1);
+            try remove(dest);
+            try remove(folder);
+            return;
+        },
+    };
+    panic("replaced directory");
+}
+
+test lock_rejects_symlink_and_nondirectory -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let link: bytes = dir + "/lock-link";
+    let file: bytes = dir + "/lock-file";
+    try write(path: file, data: "x");
+    assert(
+        try process.run(program: "/bin/ln", arguments: ["-s", dir, link]).code == 0
+    );
+    let invalid: [bytes] = [link, file, dir + b"\0suffix"];
+    for name in invalid {
+        unlock(try lock(name) match {
+            (_: FileError) => {
+                continue;
+            },
+        });
+        panic("locked invalid path");
+    }
+    try remove(link);
+    try remove(file);
+}

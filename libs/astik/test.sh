@@ -4,6 +4,10 @@ cd "$(dirname "$0")/../.."
 a="$PWD/target/astik/astik"
 project_tests="$PWD/libs/astik/project.test.sh"
 sloppy=${SLOPPY:-"$PWD/target/release/sloppy"}
+SLOPPY_STD="$PWD/std" "$sloppy" test "$PWD/libs/sha256/sha256.test.sloppy"
+for lib in sqlite zlib; do
+    SLOPPY_STD="$PWD/target/astik/std" "$sloppy" test "$PWD/target/astik/std/$lib.test.sloppy"
+done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
@@ -48,6 +52,18 @@ caller=$(entry main main main)
 test -n "$caller" && test -n "$original"
 "$a" status | grep clean
 fail commit empty
+# The lock spans the whole check, including child processes. Failure releases it.
+cat >probe <<'SH'
+#!/bin/sh
+if "$ASTIK_PROBE" status >nested 2>&1; then exit 1; fi
+grep -F 'repository busy or missing' nested || exit 1
+exit 2
+SH
+chmod +x probe
+export ASTIK_PROBE="$a"
+fail check ./probe
+grep -F 'repository busy or missing' nested
+"$a" status | grep clean
 "$a" check "$sloppy" > checks
 grep 'checked main' checks
 "$a" check "$sloppy" > checks

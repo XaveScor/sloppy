@@ -6,6 +6,8 @@
 #include <spawn.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include "write_all.h"
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -49,45 +51,55 @@ fail:
     return error;
 }
 
-// Some implementations of posix_spawnp run /bin/sh on ENOEXEC.
-// Try each path directly, without a separate access check or shell fallback.
-static int spawn_program(pid_t *pid, char **argv, posix_spawn_file_actions_t *actions,
-                         posix_spawnattr_t *attr) {
-    const char *name = argv[0];
-    if (strchr(name, '/')) return posix_spawn(pid, name, actions, attr, argv, environ);
-
-    const char *path = getenv("PATH");
-    if (!path) path = "/usr/bin:/bin";
-    size_t length = strlen(name);
-    char *file = malloc(strlen(path) + length + 2);
-    if (!file) return ENOMEM;
-    int error, denied = 0;
-    for (;;) {
-        size_t n = strcspn(path, ":");
-        memcpy(file, path, n);
-        size_t offset = n;
-        if (n) file[offset++] = '/';
-        memcpy(file + offset, name, length + 1);
-        error = posix_spawn(pid, file, actions, attr, argv, environ);
-        if (error == EACCES) denied = 1;
-        else if (error != ENOENT && error != ENOTDIR) break;
-        if (!path[n]) {
-            error = denied ? EACCES : ENOENT;
-            break;
-        }
-        path += n + 1;
-    }
-    free(file);
-    return error;
+// Both vectors are packed with NUL separators and a final terminator
+// supplied by the ABI. Empty arguments (including the last) are valid.
+static char **vector(const char *data, size_t len) {
+    size_t count = 1;
+    for (size_t i = 0; i < len; i++) if (!data[i]) count++;
+    char **v = calloc(count + 1, sizeof(*v));
+    if (!v) return NULL;
+    v[0] = (char *)data;
+    size_t j = 1;
+    for (size_t i = 0; i < len; i++) if (!data[i]) v[j++] = (char *)data + i + 1;
+    return v;
 }
 
-static int launch(struct child *child, char **argv, int capture) {
+int64_t sl_process_environ(uint8_t *out, size_t cap) {
+    size_t used = 0;
+    for (char **p = environ; *p; p++) {
+        size_t n = strlen(*p) + 1;
+        if (used + n <= cap) memcpy(out + used, *p, n);
+        used += n;
+    }
+    return (int64_t)used;
+}
+
+int32_t sl_process_tmp(void) {
+    FILE *file = tmpfile();
+    if (!file) return -errno;
+    int fd = fcntl(fileno(file), F_DUPFD_CLOEXEC, 3);
+    int error = errno;
+    fclose(file);
+    return fd < 0 ? -error : fd;
+}
+
+int32_t sl_process_write(int32_t fd, const uint8_t *p, size_t n) { return write_once(fd, p, n); }
+int32_t sl_process_rewind(int32_t fd) { return lseek(fd, 0, SEEK_SET) < 0 ? -errno : 0; }
+void sl_process_close(int32_t fd) { close(fd); }
+
+int32_t sl_process_retry(int64_t code) {
+    if (code == -EACCES) return 2;
+    return code == -ENOENT || code == -ENOTDIR;
+}
+
+static int launch(struct child *child, const char *file, char **argv, int capture, int input, char **env) {
     posix_spawn_file_actions_t actions;
     int error = posix_spawn_file_actions_init(&actions);
     if (error) return error;
     int writers[2] = {-1, -1};
     if (capture) {
-        error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        if (input >= 0) error = posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO);
+        else error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
         for (int i = 0; !error && i < 2; ++i) {
             error = capture_pipe(&child->fd[i], &writers[i]);
             if (!error) error = posix_spawn_file_actions_adddup2(&actions, writers[i], i + 1);
@@ -104,7 +116,7 @@ static int launch(struct child *child, char **argv, int capture) {
         sigaddset(&defaults, SIGPIPE);
         error = posix_spawnattr_setsigdefault(&attr, &defaults);
         if (!error) error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
-        if (!error) error = spawn_program(&child->pid, argv, &actions, &attr);
+        if (!error) error = posix_spawn(&child->pid, file, &actions, &attr, argv, env);
         posix_spawnattr_destroy(&attr);
     }
     posix_spawn_file_actions_destroy(&actions);
@@ -112,32 +124,24 @@ static int launch(struct child *child, char **argv, int capture) {
     return error;
 }
 
-int64_t sl_process_spawn(const uint8_t *data, size_t length, int32_t capture) {
-    // The FFI supplies the final terminator, including for a last empty arg.
-    size_t count = 1;
-    for (size_t i = 0; i < length; ++i)
-        if (!data[i]) ++count;
-    char **argv = calloc(count + 1, sizeof(*argv));
-    if (!argv) return -ENOMEM;
-    argv[0] = (char *)data;
-    size_t n = 1;
-    for (size_t i = 0; i < length; ++i)
-        if (!data[i]) argv[n++] = (char *)data + i + 1;
-
+int64_t sl_process_spawn(const char *file, size_t n, const char *args, size_t length,
+                         int32_t capture, int32_t input, const char *vars, size_t len) {
+    if (strlen(file) != n) return -EINVAL;
+    char **argv = vector(args, length);
+    char **env = len ? vector(vars, len) : environ;
     struct child *child = calloc(1, sizeof(*child));
-    if (!child) {
-        free(argv);
-        return -ENOMEM;
+    int error = ENOMEM;
+    if (child) {
+        child->fd[0] = child->fd[1] = -1;
+        if (argv && env) error = launch(child, file, argv, capture, input, env);
+        if (error) {
+            close_pair(child->fd);
+            free(child);
+        }
     }
-    child->fd[0] = child->fd[1] = -1;
-    int error = launch(child, argv, capture);
+    if (len) free(env);
     free(argv);
-    if (error) {
-        close_pair(child->fd);
-        free(child);
-        return -error;
-    }
-    return (intptr_t)child;
+    return error ? -error : (intptr_t)child;
 }
 
 static struct child *get_child(int64_t handle) {
@@ -182,19 +186,15 @@ int32_t sl_process_signal(int64_t handle) {
 }
 
 int32_t sl_process_stop(int64_t handle, int32_t force) {
-    int state = sl_process_wait(handle, 0);
-    if (state < 0) return state;
-    if (state) return -ESRCH;
+    if (get_child(handle)->done) return -ESRCH;
     return kill(get_child(handle)->pid, force ? SIGKILL : SIGTERM) < 0 ? -errno : 0;
 }
+
+int32_t sl_process_gone(void) { return -ESRCH; }
 
 void sl_process_dispose(int64_t handle) {
     struct child *child = get_child(handle);
     close_pair(child->fd);
-    if (!child->done) {
-        int rc = sl_process_stop(handle, 1);
-        if (rc == 0 || rc == -ESRCH) sl_process_wait(handle, 1);
-    }
     free(child);
 }
 

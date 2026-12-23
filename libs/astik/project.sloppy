@@ -1,0 +1,243 @@
+module project;
+import git;
+import std.sqlite;
+import std.zlib;
+import vault;
+import std.io;
+import std.fs;
+import std.set;
+import wire;
+import store;
+import objects;
+import snapshots;
+import checkout;
+import reconcile;
+
+type Failure = objects.Failure | io.WriteError;
+
+struct Options {
+    root: bytes,
+    branch: bytes,
+    op: bytes,
+    positional: [bytes],
+    message: bytes,
+    rev: bytes,
+    archive: bool,
+    excluded: set.Set,
+}
+
+fn usage() -> vault.Error {
+    return store.error("usage: astik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
+}
+
+fn options(argv: [bytes]) -> Result<Options, vault.Error> {
+    var a: Options = new Options {
+        root: ".",
+        branch: "main",
+        op: "",
+        positional: [],
+        message: "",
+        rev: "",
+        archive: false,
+        excluded: set.empty(),
+    };
+    var i: uint64 = 0;
+    var literal: bool = false;
+    while i < len(argv) {
+        let arg: bytes = argv[i];
+        i += 1;
+        if literal || len(arg) == 0 || arg[0] != '-' {
+            if a.op == "" {
+                a.op = arg;
+            } else {
+                push(a.positional, arg);
+            }
+            continue;
+        }
+        if arg == "--" {
+            literal = true;
+            continue;
+        }
+        if arg == "--archive-legacy" && a.op == "git-import" {
+            a.archive = true;
+            continue;
+        }
+        if i >= len(argv) {
+            return err(usage());
+        }
+        let value: bytes = argv[i];
+        i += 1;
+        if arg == "-C" || arg == "--root" {
+            a.root = value;
+        } else if arg == "-b" || arg == "--branch" {
+            a.branch = value;
+        } else if (arg == "-m" || arg == "--message") && a.op == "import" {
+            a.message = value;
+        } else if arg == "--rev" && a.op == "export" {
+            a.rev = value;
+        } else if arg == "--exclude" && (a.op == "import" || a.op == "status") {
+            if !set.insert(s: borrow a.excluded, key: value) {
+                continue;
+            }
+        } else {
+            return err(usage());
+        }
+    }
+    let n: uint64 = len(a.positional);
+    if len(a.root) == 0 || len(a.branch) == 0 || (a.op == "import" && len(a.message) == 0) {
+        return err(usage());
+    }
+    if n == 0 && (a.op == "log" || a.op == "verify" || a.op == "pack") {
+        return a;
+    }
+    if n == 1 && (a.op == "import" || a.op == "export" || a.op == "status" || a.op == "branch" || a.op == "merge" || a.op == "git-import") {
+        return a;
+    }
+    if n == 2 && (a.op == "git-export" || a.op == "git-import") {
+        return a;
+    }
+    return err(usage());
+}
+
+fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
+    let ref: bytes = b"r" + a.branch;
+    let tip = try objects.lookup(borrow .db, key: ref);
+    if a.op == "pack" {
+        let count = try objects.compact(borrow db);
+        try io.println(bytes(text(count)) + " objects packed");
+        return;
+    }
+    if a.op == "verify" {
+        let count = try objects.verify(borrow db);
+        try io.println(bytes(text(count)) + " objects verified");
+        return;
+    }
+    if len(tip) == 0 && a.op != "import" && a.op != "git-import" {
+        return err(store.error("unknown branch"));
+    }
+    if a.op == "log" {
+        for key in try snapshots.history(borrow .db, rev: tip) {
+            let c = try snapshots.load(borrow .db, kind: "commit", id: key);
+            let lines: [bytes] = store.split(data: wire.get(t: c, k: "message"), sep: '\n');
+            assert(len(lines) > 0);
+            try io.println(key + " " + lines[0]);
+        }
+        return;
+    }
+    if len(a.positional) == 0 {
+        return err(usage());
+    }
+    let name: bytes = a.positional[0];
+    var rev: bytes = tip;
+    if a.op == "import" || a.op == "status" {
+        var files: [checkout.File] = [];
+        try checkout.scan(root: name, prefix: "", excluded: a.excluded, borrow .files);
+        var meta: wire.Table = wire.empty();
+        wire.set(t: borrow meta, k: "parents", v: tip);
+        wire.set(t: borrow meta, k: "message", v: a.message);
+        rev = try snapshots.ingest(borrow .db, .files, .meta, archive: false);
+        let before = try snapshots.load(borrow .db, kind: "commit", id: tip);
+        let after = try snapshots.load(borrow .db, kind: "commit", id: rev);
+        if wire.get(t: before, k: "snapshot") == wire.get(t: after, k: "snapshot") && (
+            a.op == "status" || wire.get(t: before, k: "schema") == wire.get(t: after, k: "schema")
+        ) {
+            try io.println("clean");
+            return;
+        }
+        if a.op == "status" {
+            let old = try snapshots.snapshot(borrow .db, rev: tip);
+            let fresh = try snapshots.snapshot(borrow .db, .rev);
+            for id in reconcile.union_keys(a: old, b: fresh) {
+                if wire.get(t: old, k: id) != wire.get(t: fresh, k: id) {
+                    var value: bytes = wire.get(t: fresh, k: id);
+                    if len(value) == 0 {
+                        value = wire.get(t: old, k: id);
+                    }
+                    let e = try wire.decode(value);
+                    try io.println(wire.get(t: e, k: "key"));
+                }
+            }
+            return;
+        }
+    } else if a.op == "git-import" {
+        var target: bytes = "HEAD";
+        if len(a.positional) == 2 {
+            target = a.positional[1];
+        }
+        rev = try git.read(borrow .db, repo: name, ref: target, archive: a.archive, previous: tip);
+    } else if a.op == "git-export" {
+        assert(len(a.positional) == 2);
+        let published = try git.publish(borrow .db, repo: name, rev: tip, branch: a.positional[1]);
+        try io.println(published);
+        return;
+    } else if a.op == "branch" {
+        if len(name) == 0 || len(try objects.lookup(borrow .db, key: b"r" + name)) > 0 {
+            return err(store.error("invalid or existing branch"));
+        }
+        try objects.update(borrow .db, key: b"r" + name, value: tip);
+        return;
+    } else if a.op == "merge" {
+        let other = try objects.lookup(borrow .db, key: b"r" + name);
+        if len(other) == 0 {
+            return err(store.error("unknown branch"));
+        }
+        rev = try snapshots.merge(borrow .db, left: tip, right: other);
+    } else if a.op == "export" {
+        if len(a.rev) > 0 {
+            rev = try objects.lookup(borrow .db, key: b"r" + a.rev);
+            if len(rev) == 0 {
+                rev = a.rev;
+            }
+        }
+        let files = try snapshots.materialize(borrow .db, .rev);
+        try checkout.export_files(destination: name, .files);
+        return;
+    } else {
+        return err(usage());
+    }
+    try objects.update(borrow .db, key: ref, value: rev);
+    try io.println(rev);
+}
+
+fn command(argv: [bytes]) -> Result<void, Failure> {
+    let a = try options(argv);
+    let db = try objects.open(root: a.root, create: a.op == "import" || a.op == "git-import");
+    try run(borrow .db, .a);
+    if a.op != "status" {
+        try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+    }
+    if a.op == "pack" {
+        try sqlite.execute(borrow .db, sql: "VACUUM", params: []);
+    }
+    sqlite.close(move db);
+}
+
+fn report(message: bytes) -> uint8 {
+    try io.eprintln(b"astik: " + message) match {
+        (_: io.WriteError) => return 1,
+    };
+    return 1;
+}
+
+pub fn dispatch(argv: [bytes]) -> uint8 {
+    var tail: [bytes] = [];
+    for i, arg in argv {
+        if i > 0 {
+            push(tail, arg);
+        }
+    }
+    if len(tail) == 1 && (tail[0] == "--help" || tail[0] == "-h") {
+        try io.println(usage().message) match {
+            (_: io.WriteError) => return 1,
+        };
+        return 0;
+    }
+    try command(tail) match {
+        (e: fs.FileError) => return report(bytes(e.message)),
+        (e: io.WriteError) => return report(bytes(e.message)),
+        (e: vault.Error) => return report(e.message),
+        (e: sqlite.Error) => return report(e.message),
+        (e: zlib.Error) => return report(e.message),
+    };
+    return 0;
+}

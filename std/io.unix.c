@@ -18,6 +18,6 @@ int64_t sl_stdin(uint8_t *data, size_t length) {
     return n < 0 ? -errno : n;
 }
 
-int32_t sl_write_all(int32_t fd, uint8_t *data, size_t length) {
-    return write_all(fd, data, length);
+int32_t sl_io_write_once(int32_t fd, uint8_t *data, size_t length) {
+    return write_once(fd, data, length);
 }

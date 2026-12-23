@@ -1,0 +1,91 @@
+module sqlite;
+
+extern "C" fn sl_sql_open(path: bytes) -> int64;
+
+extern "C" fn sl_sql_close(h: int64) -> void;
+
+extern "C" fn sl_sql_prepare(h: int64, sql: bytes, count: int64) -> int64;
+
+extern "C" fn sl_sql_finalize(h: int64) -> void;
+
+extern "C" fn sl_sql_bind(h: int64, i: int64, data: bytes) -> int32;
+
+extern "C" fn sl_sql_step(h: int64) -> int32;
+
+extern "C" fn sl_sql_column(h: int64, out: borrow Buffer) -> int64;
+
+pub resource Database cleanup close_db {
+    handle: int64,
+}
+
+resource Statement cleanup finalize {
+    handle: int64,
+}
+
+pub struct Error {
+    message: bytes,
+}
+
+fn close_db(db: borrow Database) -> void {
+    sl_sql_close(db.handle);
+}
+
+fn finalize(st: borrow Statement) -> void {
+    sl_sql_finalize(st.handle);
+}
+
+pub fn open(path: bytes) -> Result<Database, Error> {
+    let handle: int64 = sl_sql_open(path);
+    if handle <= 0 {
+        return err(new Error { message: b"cannot open SQLite database " + path });
+    }
+    return new Database { .handle };
+}
+
+// Execute one statement with blob parameters. Collect the first column of each row.
+pub fn query(db: borrow Database, sql: bytes, params: [bytes]) -> Result<[bytes], Error> {
+    let handle: int64 = sl_sql_prepare(h: db.handle, .sql, count: int64(len(params)));
+    if handle <= 0 {
+        return err(new Error { message: b"cannot prepare " + sql });
+    }
+    let st: Statement = new Statement { .handle };
+    for i, data in params {
+        if sl_sql_bind(h: st.handle, i: int64(i + 1), .data) != 0 {
+            return err(new Error { message: "cannot bind blob" });
+        }
+    }
+    var rows: [bytes] = [];
+    while true {
+        let code: int32 = sl_sql_step(st.handle);
+        if code == 101 {
+            break;
+        }
+        if code != 100 {
+            return err(new Error { message: b"SQLite error " + bytes(text(code)) + " in " + sql });
+        }
+        let probe: Buffer = buffer(0);
+        let n: int64 = sl_sql_column(h: st.handle, out: borrow probe);
+        release(move probe);
+        if n < 0 {
+            return err(new Error { message: "cannot read blob" });
+        }
+        let buf: Buffer = buffer(uint64(n));
+        if sl_sql_column(h: st.handle, out: borrow buf) != n {
+            return err(new Error { message: "blob length changed" });
+        }
+        push(rows, freeze(move buf));
+    }
+    release(move st);
+    return rows;
+}
+
+pub fn execute(db: borrow Database, sql: bytes, params: [bytes]) -> Result<void, Error> {
+    let rows = try query(borrow .db, .sql, .params);
+    if len(rows) != 0 {
+        return err(new Error { message: "unexpected rows" });
+    }
+}
+
+pub fn close(db: Database) -> void {
+    release(move db);
+}

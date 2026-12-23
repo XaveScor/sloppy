@@ -1,9 +1,26 @@
 module process;
 import std.errno;
+import std.byteops;
+import std.map;
+import std.optional;
 
 const BLOCK: uint64 = 65536;
 
-extern "C" fn sl_process_spawn(argv: bytes, capture: int32) -> int64;
+extern "C" fn sl_process_spawn(file: bytes, argv: bytes, capture: int32, input: int32, vars: bytes) -> int64;
+
+extern "C" fn sl_process_environ(data: borrow Buffer) -> int64;
+
+extern "C" fn sl_process_tmp() -> int32;
+
+extern "C" fn sl_process_write(fd: int32, data: bytes) -> int32;
+
+extern "C" fn sl_process_rewind(fd: int32) -> int32;
+
+extern "C" fn sl_process_close(fd: int32) -> void;
+
+extern "C" fn sl_process_retry(code: int64) -> int32;
+
+extern "C" fn sl_process_gone() -> int32;
 
 extern "C" fn sl_process_dispose(handle: int64) -> void;
 
@@ -55,10 +72,163 @@ pub struct Output {
 
 // Unwinding or a capture failure must not leave a live child or a zombie.
 fn dispose_child(child: borrow Child) -> void {
+    if sl_process_wait(handle: child.handle, block: 0) == 0 {
+        let sent: int32 = sl_process_stop(handle: child.handle, force: 1);
+        if sent == 0 || sent == sl_process_gone() {
+            if sl_process_wait(handle: child.handle, block: 1) < 0 {
+                sl_process_dispose(child.handle);
+                return;
+            }
+        }
+    }
     sl_process_dispose(child.handle);
 }
 
-fn start(program: bytes, arguments: [bytes], capture: Flag) -> Result<Child, ProcessError> {
+resource Input cleanup dispose_input {
+    fd: int32,
+}
+
+fn dispose_input(input: borrow Input) -> void {
+    if input.fd >= 0 {
+        sl_process_close(input.fd);
+    }
+}
+
+fn check(code: int32) -> Result<void, ProcessError> {
+    if code < 0 {
+        return err(new ProcessError { message: errno.message(int64(code)) });
+    }
+}
+
+// Only stage once, even when PATH requires several launch attempts.
+fn stage(data: bytes) -> Result<Input, ProcessError> {
+    if len(data) == 0 {
+        return new Input { fd: -1 };
+    }
+    let fd: int32 = sl_process_tmp();
+    try check(fd);
+    let input: Input = new Input { .fd };
+    try check(byteops.write_all<sl_process_write>(.fd, .data));
+    try check(sl_process_rewind(fd));
+    return move input;
+}
+
+fn inherited() -> Result<bytes, ProcessError> {
+    let probe: Buffer = buffer(0);
+    let size: int64 = sl_process_environ(borrow probe);
+    release(move probe);
+    if size < 0 {
+        return err(new ProcessError { message: "cannot read environment" });
+    }
+    let buf: Buffer = buffer(uint64(size));
+    if sl_process_environ(borrow buf) != size {
+        return err(new ProcessError { message: "environment changed" });
+    }
+    return freeze(move buf);
+}
+
+struct Environment {
+    vars: bytes,
+    search: bytes,
+}
+
+fn search_path() -> bytes {
+    return try env("PATH") match {
+        (_: ProcessError) => return "/usr/bin:/bin",
+    };
+}
+
+fn variables(environment: [bytes]) -> Result<Environment, ProcessError> {
+    var search: bytes = search_path();
+    if len(environment) == 0 {
+        return new Environment { vars: "", .search };
+    }
+    var values: map.Map<bytes> = map.empty<bytes>();
+    for pair in environment {
+        let sep: uint64 satisfies sep < len(pair) = find_byte(data: pair, needle: '=', start: 0) else {
+            return err(new ProcessError { message: "invalid environment assignment" });
+        }
+        if sep == 0 || contains_byte(data: pair, needle: 0) {
+            return err(new ProcessError { message: "invalid environment assignment" });
+        }
+        let key: bytes = pair[..sep];
+        if key == "PATH" {
+            assert(sep + 1 <= len(pair));
+            search = pair[sep + 1..];
+        }
+        if !map.put<bytes>(m: borrow values, .key, value: pair) {
+            continue;
+        }
+    }
+    let raw = try inherited();
+    var parts: [bytes] = [];
+    var start: uint64 = 0;
+    for i, c in raw {
+        if c == 0 {
+            assert(start <= i);
+            let pair: bytes = raw[start..i];
+            start = i + 1;
+            let sep: uint64 satisfies sep < len(pair) = find_byte(data: pair, needle: '=', start: 0) else {
+                push(parts, pair);
+                continue;
+            }
+            if !map.contains<bytes>(m: values, key: pair[..sep]) {
+                push(parts, pair);
+            }
+        }
+    }
+    for key in map.keys<bytes>(values) {
+        if let pair: optional.Some<bytes> = map.get<bytes>(m: values, .key) {
+            push(parts, pair.value);
+        }
+    }
+    return new Environment { vars: byteops.join(.parts, separator: b"\0"), .search };
+}
+
+// Resolve bare names by trying posix_spawn directly. No access check or
+// shell fallback. A denied candidate takes precedence over later misses.
+fn launch(program: bytes, argv: bytes, capture: Flag, input: int32, vars: Environment) -> int64 {
+    if contains_byte(data: program, needle: '/') {
+        return sl_process_spawn(file: program, .argv, .capture, .input, vars: vars.vars);
+    }
+    let search: bytes = vars.search + ":";
+    var start: uint64 = 0;
+    var denied: int64 = 0;
+    var last: int64 = 0;
+    for i, c in search {
+        if c == ':' {
+            assert(start <= i);
+            var file: bytes = program;
+            if i > start {
+                file = search[start..i] + "/" + program;
+            }
+            start = i + 1;
+            last = sl_process_spawn(.file, .argv, .capture, .input, vars: vars.vars);
+            if last >= 0 {
+                return last;
+            }
+            let retry: int32 = sl_process_retry(last);
+            if retry == 0 {
+                return last;
+            }
+            if retry == 2 {
+                denied = last;
+            }
+        }
+    }
+    if denied < 0 {
+        return denied;
+    }
+    return last;
+}
+
+fn start_child(
+    program: bytes,
+    arguments: [bytes],
+    capture: Flag,
+    input: bytes,
+    environment: [bytes]
+) -> Result<Child, ProcessError> {
     if len(program) == 0 {
         return err(new ProcessError { message: "empty program" });
     }
@@ -75,7 +245,10 @@ fn start(program: bytes, arguments: [bytes], capture: Flag) -> Result<Child, Pro
         buffer_append(output: borrow argv, data: b"\0");
         buffer_append(output: borrow argv, data: arg);
     }
-    let handle: int64 = sl_process_spawn(argv: freeze(move argv), capture: capture);
+    let vars = try variables(environment);
+    let staged = try stage(input);
+    let handle: int64 = launch(.program, argv: freeze(move argv), .capture, input: staged.fd, .vars);
+    release(move staged);
     if handle < 0 {
         return err(new ProcessError { message: errno.message(handle) });
     }
@@ -84,7 +257,13 @@ fn start(program: bytes, arguments: [bytes], capture: Flag) -> Result<Child, Pro
 
 // Search PATH for a bare program name. Inherit cwd, environment and stdio.
 pub fn spawn(program: bytes, arguments: [bytes]) -> Result<Child, ProcessError> {
-    return try start(program: program, arguments: arguments, capture: 0);
+    return try start_child(
+        program: program,
+        arguments: arguments,
+        capture: 0,
+        input: "",
+        environment: []
+    );
 }
 
 pub fn current_pid() -> int32 {
@@ -147,6 +326,9 @@ fn finish(child: Child, state: int32) -> Result<Status, ProcessError> {
 }
 
 fn stop(child: borrow Child, force: Flag) -> Result<void, ProcessError> {
+    if !try running(borrow child) {
+        return err(new ProcessError { message: errno.message(int64(sl_process_gone())) });
+    }
     let code: int32 = sl_process_stop(handle: child.handle, force: force);
     if code < 0 {
         return err(new ProcessError { message: errno.message(int64(code)) });
@@ -206,7 +388,12 @@ fn drain(
 
 // Give stdin EOF and collect the complete, separate byte streams in memory.
 pub fn output(program: bytes, arguments: [bytes]) -> Result<Output, ProcessError> {
-    let child: Child = try start(program: program, arguments: arguments, capture: 1);
+    return try execute(.program, .arguments, input: "", environment: []);
+}
+
+// Capture both streams with finite binary stdin and child-only NAME=value overrides.
+pub fn execute(program: bytes, arguments: [bytes], input: bytes, environment: [bytes]) -> Result<Output, ProcessError> {
+    let child: Child = try start_child(.program, .arguments, capture: 1, .input, .environment);
     let stdout: Buffer = buffer(0);
     let stderr: Buffer = buffer(0);
     let buf: Buffer = buffer(BLOCK);
@@ -233,7 +420,13 @@ pub fn output(program: bytes, arguments: [bytes]) -> Result<Output, ProcessError
 }
 
 pub async fn output_async(program: bytes, arguments: [bytes]) -> Result<Output, ProcessError> {
-    let child: Child = try start(program: program, arguments: arguments, capture: 1);
+    let child: Child = try start_child(
+        program: program,
+        arguments: arguments,
+        capture: 1,
+        input: "",
+        environment: []
+    );
     let stdout: Buffer = buffer(0);
     let stderr: Buffer = buffer(0);
     let buf: Buffer = buffer(BLOCK);

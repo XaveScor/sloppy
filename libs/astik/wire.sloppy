@@ -1,0 +1,90 @@
+module wire;
+import std.map;
+import vault;
+import store;
+
+pub struct Table {
+    entries: map.Map<bytes>,
+}
+
+pub fn empty() -> Table {
+    return new Table { entries: map.empty<bytes>() };
+}
+
+pub fn get(t: Table, k: bytes) -> bytes {
+    return store.lookup(table: t.entries, key: k);
+}
+
+pub fn set(t: borrow Table, k: bytes, v: bytes) -> void {
+    if map.put<bytes>(m: borrow t.entries, key: k, value: v) {
+        return;
+    }
+}
+
+pub fn keys(t: Table) -> [bytes] {
+    return map.keys<bytes>(t.entries);
+}
+
+pub fn number(data: bytes) -> Result<uint64, vault.Error> {
+    if len(data) == 0 {
+        return err(store.error("empty number"));
+    }
+    var n: uint64 = 0;
+    for c in data {
+        if c < '0' || c > '9' || n > 922337203685477579 {
+            return err(store.error("invalid number"));
+        }
+        n = n * 10 + uint64(c - '0');
+    }
+    return n;
+}
+
+pub fn frame(data: bytes) -> bytes {
+    return bytes(text(len(data))) + ":" + data;
+}
+
+// Sorted keys and explicit byte lengths make object IDs independent of insertion order.
+pub fn encode(t: Table) -> bytes {
+    let out: Buffer = buffer(0);
+    for k in keys(t) {
+        buffer_append(output: borrow out, data: frame(k));
+        buffer_append(output: borrow out, data: frame(get(.t, .k)));
+    }
+    return freeze(move out);
+}
+
+pub fn decode(data: bytes) -> Result<Table, vault.Error> {
+    var t: Table = empty();
+    var i: uint64 = 0;
+    var key: bytes = "";
+    var value: bool = false;
+    while i < len(data) {
+        let end: uint64 satisfies end < len(data) = find_byte(.data, needle: ':', start: i) else {
+            return err(store.error("missing frame size"));
+        }
+        if end < i {
+            return err(store.error("invalid frame"));
+        }
+        let n = try number(data[i..end]);
+        i = end + 1;
+        if i > len(data) || n > len(data) - i {
+            return err(store.error("truncated frame"));
+        }
+        let stop: uint64 = i + n;
+        assert(i <= stop && stop <= len(data));
+        let part: bytes = data[i..stop];
+        if value {
+            if !map.put<bytes>(m: borrow t.entries, .key, value: part) {
+                return err(store.error("duplicate key"));
+            }
+        } else {
+            key = part;
+        }
+        value = !value;
+        i = stop;
+    }
+    if value {
+        return err(store.error("missing value"));
+    }
+    return t;
+}

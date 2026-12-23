@@ -2,18 +2,10 @@
 #include <stdint.h>
 #include <unistd.h>
 
-// Keep the same borrowed byte slice across short writes and interruptions.
-static int32_t write_all(int32_t fd, const uint8_t *data, size_t length) {
-    while (length > 0) {
-        size_t count = length > INT32_MAX ? INT32_MAX : length;
-        ssize_t n = write(fd, data, count);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -errno;
-        }
-        if (n == 0) return -EIO;
-        data += n;
-        length -= n;
-    }
-    return 0;
+// One write, retrying only interrupted calls. Sloppy advances the slice.
+static int32_t write_once(int32_t fd, const uint8_t *data, size_t length) {
+    size_t count = length > INT32_MAX ? INT32_MAX : length;
+    ssize_t n;
+    do { n = write(fd, data, count); } while (n < 0 && errno == EINTR);
+    return n < 0 ? -errno : n == 0 ? -EIO : (int32_t)n;
 }
