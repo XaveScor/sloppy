@@ -1,0 +1,224 @@
+module diagnostic;
+import std.byteops;
+import std.json;
+
+struct Explanation {
+    reason: str,
+    suggestions: [str],
+}
+
+fn lookup(code: str) -> Explanation {
+    return match bytes(code) {
+        "E0000" => new Explanation {
+            reason: "The compiler could not complete the command.",
+            suggestions: ["Check the command arguments, file paths and Rust toolchain."],
+        },
+        "E0001" => new Explanation {
+            reason: "The source does not follow the grammar.",
+            suggestions: ["Check the token at the reported location."],
+        },
+        "E0100" => new Explanation {
+            reason: "The expression or declaration is invalid.",
+            suggestions: ["Check the expected type, scope and declaration."],
+        },
+        "E0101" => new Explanation {
+            reason: "An operation is invalid for all known inputs.",
+            suggestions: ["Check numeric limits, divisors, indices and exit codes."],
+        },
+        "E0102" => new Explanation {
+            reason: "Function arguments do not match the signature.",
+            suggestions: ["Use each parameter name exactly once for calls with multiple arguments."],
+        },
+        "E0103" => new Explanation {
+            reason: "The compiler cannot prove that an index or slice is in bounds.",
+            suggestions: ["Guard the bounds, use if let or let else with $Index, $LastIndex or $Offset, or state the required precondition."],
+        },
+        "E0201" => new Explanation {
+            reason: "A checked exception is not handled explicitly.",
+            suggestions: ["Catch the exception or use try at the call and declare the type in throws."],
+        },
+        "E0202" => new Explanation {
+            reason: "The exception declaration or handler is invalid.",
+            suggestions: ["Use distinct struct types and remove unused throws, redundant try or unreachable handlers."],
+        },
+        "E0301" => new Explanation {
+            reason: "The call does not match the function's async declaration.",
+            suggestions: ["Use await only on async calls inside an async function or test. To propagate an exception use try await."],
+        },
+        "E0401" => new Explanation {
+            reason: "A binding or write has no observable use.",
+            suggestions: ["Remove the dead write, use the value or replace var with let."],
+        },
+        "E0402" => new Explanation {
+            reason: "Control flow cannot reach a statement or branch.",
+            suggestions: ["Review the condition and earlier exits."],
+        },
+        "E0501" => new Explanation {
+            reason: "The function contract is invalid or disproved.",
+            suggestions: ["Check the call's preconditions and every return path."],
+        },
+        "E0601" => new Explanation {
+            reason: "Module resolution failed.",
+            suggestions: ["Check file names, direct imports, visibility and dependency cycles."],
+        },
+        "E0701" => new Explanation {
+            reason: "The previous move consumed this binding.",
+            suggestions: ["Use the new owner or borrow the resource in the earlier call."],
+        },
+        "E0702" => new Explanation {
+            reason: "A normal exit can leave a resource without an owner.",
+            suggestions: ["Close or transfer the resource on every normal path."],
+        },
+        "E0703" => new Explanation {
+            reason: "Linear values cannot be copied and ordinary values cannot be moved.",
+            suggestions: ["Use move on a linear binding or borrow a resource for one call."],
+        },
+        "E0704" => new Explanation {
+            reason: "A loan must be exclusive and end with the call.",
+            suggestions: ["Pass borrow explicitly on a resource or mutable aggregate. Do not move or store a loan."],
+        },
+        "E0705" => new Explanation {
+            reason: "This storage location cannot own a linear value.",
+            suggestions: ["Use let for an owned resource and pass it directly."],
+        },
+        "E0706" => new Explanation {
+            reason: "Continuing branches disagree about resource ownership.",
+            suggestions: ["Keep or consume the same resources on both paths."],
+        },
+        "E0707" => new Explanation {
+            reason: "A loop edge changes ownership of an outer resource.",
+            suggestions: ["Borrow the outer resource or acquire a separate resource inside the loop."],
+        },
+        "E0801" => new Explanation {
+            reason: "External functions require a trusted system module and a supported C ABI.",
+            suggestions: ["Declare a private external function in the configured standard library."],
+        },
+        "E0901" => new Explanation {
+            reason: "The generic declaration or specialization is invalid.",
+            suggestions: ["Supply explicit value types and synchronous callbacks with matching parameter modes, result and exceptions, without preconditions."],
+        },
+        else => new Explanation { reason: "", suggestions: [] },
+    };
+}
+
+// An empty result denotes an unknown command-line code.
+pub fn explain(code: str) -> bytes {
+    let info: Explanation = lookup(code);
+    if info.reason == "" {
+        return "";
+    }
+    var lines: [bytes] = [bytes(code + " " + info.reason)];
+    for hint in info.suggestions {
+        push(lines, bytes("- " + hint));
+    }
+    return byteops.join(parts: lines, separator: "\n");
+}
+
+pub struct Site {
+    file: str,
+    line: uint64,
+    column: uint64,
+}
+
+pub struct Related {
+    label: str,
+    site: Site,
+}
+
+pub struct Unlocated {
+}
+
+pub type Location = Unlocated | Site;
+
+pub struct Error {
+    code: str,
+    site: Location,
+    function: str,
+    message: str,
+    chain: [str],
+    related: [Related],
+}
+
+fn position(site: Site) -> str {
+    return site.file + ":" + text(site.line) + ":" + text(site.column);
+}
+
+pub fn display(errors: [Error]) -> bytes {
+    var lines: [bytes] = [];
+    for e in errors {
+        var line: str = e.code + " " + e.message;
+        if let at: Site = e.site {
+            line = position(at) + ": " + line;
+        }
+        if len(e.chain) > 1 {
+            for i, name in e.chain {
+                if i == 0 {
+                    line += " via ";
+                } else {
+                    line += " -> ";
+                }
+                line += name;
+            }
+        }
+        for r in e.related {
+            line += " (" + r.label + " at " + position(r.site) + ")";
+        }
+        push(lines, bytes(line));
+    }
+    return byteops.join(parts: lines, separator: "\n");
+}
+
+fn location(site: Site) -> json.Value {
+    return json.object(
+        [
+            json.member(key: "file", value: json.string(site.file)),
+            json.member(key: "line", value: json.unsigned(site.line)),
+            json.member(key: "column", value: json.unsigned(site.column))
+        ]
+    );
+}
+
+pub fn encode(errors: [Error]) -> bytes {
+    var entries: [json.Value] = [];
+    for e in errors {
+        let info: Explanation = lookup(e.code);
+        assert(info.reason != "");
+        var site: json.Value = json.null();
+        if let at: Site = e.site {
+            site = location(at);
+        }
+        var name: json.Value = json.null();
+        if e.function != "" {
+            name = json.string(e.function);
+        }
+        var related: [json.Value] = [];
+        for r in e.related {
+            push(
+                related,
+                json.object(
+                    [
+                        json.member(key: "label", value: json.string(r.label)),
+                        json.member(key: "location", value: location(r.site))
+                    ]
+                )
+            );
+        }
+        push(
+            entries,
+            json.object(
+                [
+                    json.member(key: "code", value: json.string(e.code)),
+                    json.member(key: "severity", value: json.string("error")),
+                    json.member(key: "function", value: name),
+                    json.member(key: "message", value: json.string(e.message)),
+                    json.member(key: "location", value: site),
+                    json.member(key: "reason", value: json.string(info.reason)),
+                    json.member(key: "suggestions", value: json.strings(info.suggestions)),
+                    json.member(key: "chain", value: json.strings(e.chain)),
+                    json.member(key: "related", value: json.array(related))
+                ]
+            )
+        );
+    }
+    return json.encode(json.array(entries));
+}

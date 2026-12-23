@@ -11,6 +11,10 @@ const IMPORTS: &[&str] = &[
     "lexer.sloppy",
     "ast.sloppy",
     "parser.sloppy",
+    "fmt.sloppy",
+    "diagnostic.sloppy",
+    "inspect.sloppy",
+    "frontend.sloppy",
 ];
 
 const GENERATED: &[&str] = &["dfa.sloppy", "peg.sloppy", "generated.sloppy"];
@@ -49,18 +53,11 @@ fn frontend(root: &Path, compiler: &Path, out: &Path) {
     for file in IMPORTS {
         fs::copy(root.join("compiler").join(file), out.join(file)).unwrap();
     }
-    // The build command needs an executable entry point.
-    let fmt = fs::read_to_string(root.join("compiler/fmt.sloppy")).unwrap();
-    fs::write(
-        out.join("fmt.sloppy"),
-        format!("{fmt}\nfn main() -> uint8 {{ return 0; }}\n"),
-    )
-    .unwrap();
     let status = Command::new(compiler)
         .current_dir(out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
-        .args(["build", "fmt.sloppy", "-o", "unit.rs"])
+        .args(["build", "frontend.sloppy", "-o", "unit.rs"])
         .status()
         .expect("cannot run bootstrap compiler");
     assert!(
@@ -81,7 +78,6 @@ fn main() {
     }
     for path in [
         "src",
-        "compiler/fmt.sloppy",
         "std",
         "libs/ebnf-generator",
         "spec",

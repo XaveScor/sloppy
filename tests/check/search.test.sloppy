@@ -1,0 +1,83 @@
+test streaming_file_search {
+    let build: check.Output = check.run(program: check.compiler(), argv: ["build", "examples/srg.sloppy", "-o", check.path("srg")]);
+    if build.code != 0 {
+        panic(build.stderr);
+    }
+    // Split the first match and the second CRLF across real 64 KiB reads.
+    let first: bytes = padded(prefix: "first\n", size: BLOCK - 4, fill: 'x') + "\nNeEdLe\r\n";
+    let split: bytes = padded(prefix: first, size: 2 * BLOCK - 8, fill: 'y') + "\nneedle\r\n\nneedle";
+    check.put(name: "split", src: split);
+    run(
+        argv: ["-in", "^needle$", "split"],
+        code: 0,
+        stdout: "3:NeEdLe\n5:needle\n7:needle\n"
+    );
+    run(
+        argv: ["-HinF", "needle", "split"],
+        code: 0,
+        stdout: "split:3:NeEdLe\nsplit:5:needle\nsplit:7:needle\n"
+    );
+    run(argv: ["-in", "^$", "split"], code: 0, stdout: "6:\n");
+    run(argv: ["-ic", "^needle$", "split"], code: 0, stdout: "3\n");
+    run(argv: ["-ivc", "^needle$", "split"], code: 0, stdout: "4\n");
+    run(argv: ["-icl", "^needle$", "split"], code: 0, stdout: "split\n");
+    run(argv: ["-il", "absent", "split"], code: 1, stdout: "");
+    // Split UTF-8 across reads and retain invalid bytes in the long line.
+    let prefix: bytes = padded(prefix: "", size: 2 * BLOCK - 1, fill: 'x') + "ёж";
+    let long: bytes = padded(.prefix, size: 5 * BLOCK + 3, fill: 255);
+    check.put(name: "long", src: long);
+    run(argv: ["-F", "ёж", "long"], code: 0, stdout: long + "\n");
+    run(argv: ["-acF", "ёж", "long"], code: 0, stdout: "1\n");
+    check.put(name: "empty", src: "");
+    run(argv: ["^$", "empty"], code: 1, stdout: "");
+    run(argv: ["-c", "", "empty"], code: 1, stdout: "");
+    let endings: [bytes] = ["hit\n", "hit"];
+    for ending in endings {
+        let data: bytes = padded(prefix: "", size: BLOCK - len(ending) - 1, fill: 'x') + "\n" + ending;
+        check.put(name: "exact", src: data);
+        run(argv: ["-an", "^hit$", "exact"], code: 0, stdout: "2:hit\n");
+        run(argv: ["-c", "", "exact"], code: 0, stdout: "2\n");
+        run(argv: ["-n", "^$", "exact"], code: 1, stdout: "");
+    }
+    check.put(name: "blanks", src: padded(prefix: "", size: BLOCK * 2, fill: '\n'));
+    run(argv: ["-c", "^$", "blanks"], code: 0, stdout: "131072\n");
+    check.put(
+        name: "binary",
+        src: padded(prefix: "hit\n", size: 2 * BLOCK + 9, fill: 'z') + "\0\nhit\n"
+    );
+    let flags: [bytes] = ["-n", "-c", "-l", "-vl", "-vc"];
+    for flag in flags {
+        run(argv: [flag, "hit", "binary"], code: 1, stdout: "");
+    }
+    run(argv: ["-an", "hit", "binary"], code: 0, stdout: "1:hit\n3:hit\n");
+    run(argv: ["-ac", "hit", "binary"], code: 0, stdout: "2\n");
+    run(argv: ["-al", "hit", "binary"], code: 0, stdout: "binary\n");
+    check.put(name: "tail", src: "hit\nunfinished\0");
+    run(argv: ["-l", "hit", "tail"], code: 1, stdout: "");
+    run(argv: ["-al", "hit", "tail"], code: 0, stdout: "tail\n");
+    check.put(name: "text", src: "hit\n");
+    run(argv: ["hit", "binary", "text"], code: 0, stdout: "text:hit\n");
+    run(argv: ["-I", "hit", "missing", "text"], code: 2, stdout: "hit\n");
+    assert(
+        check.run(program: "mkdir", argv: ["-p", check.path("tree/sub")]).code == 0
+    );
+    let rules: bytes = padded(prefix: "", size: 2 * BLOCK - 4, fill: '#') + "\ndrop*.tmp\r\n!drop-keep.tmp";
+    check.put(name: "tree/.gitignore", src: rules);
+    check.put(name: "tree/.ignore", src: "skip.txt\n");
+    check.put(name: "tree/sub/.rgignore", src: "skip-too.txt\n");
+    let names: [bytes] = ["drop.tmp", "drop-keep.tmp", "skip.txt", "skip-too.txt"];
+    for name in names {
+        check.put(name: b"tree/sub/" + name, src: "needle");
+    }
+    check.put(name: "tree/sub/input", src: split);
+    run(
+        argv: ["-ic", "needle", "tree"],
+        code: 0,
+        stdout: "tree/sub/drop-keep.tmp:1\ntree/sub/input:3\n"
+    );
+    run(
+        argv: ["--no-ignore", "-il", "needle", "tree"],
+        code: 0,
+        stdout: "tree/sub/drop-keep.tmp\ntree/sub/drop.tmp\ntree/sub/input\ntree/sub/skip-too.txt\ntree/sub/skip.txt\n"
+    );
+}

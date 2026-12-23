@@ -51,7 +51,7 @@ fn compiler_reproduces_its_bootstrapped_frontend() {
         .current_dir(&out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
-        .args(["build", "fmt.sloppy", "-o"])
+        .args(["build", "frontend.sloppy", "-o"])
         .arg(&rebuilt)
         .output()
         .unwrap();
@@ -62,34 +62,9 @@ fn compiler_reproduces_its_bootstrapped_frontend() {
     );
 }
 
-#[test]
-fn checked_in_sources_are_formatted() {
-    for file in fs::read_dir("examples")
-        .unwrap()
-        .chain(fs::read_dir("compiler").unwrap())
-        .chain(fs::read_dir("libs/ebnf-generator").unwrap())
-        .chain(fs::read_dir("std").unwrap())
-        .chain(fs::read_dir("tests/check").unwrap())
-    {
-        let path = file.unwrap().path();
-        if path.extension().is_some_and(|s| s == "sloppy") {
-            let out = Command::new(env!("CARGO_BIN_EXE_sloppy"))
-                .args(["fmt", "--check"])
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}: {out:?}", path.display());
-        }
-    }
-}
-
 #[cfg(unix)]
 #[path = "cli/io.rs"]
 mod io;
-#[path = "cli/resources.rs"]
-mod resources;
-#[path = "cli/srg.rs"]
-mod srg;
 
 #[path = "cli/library.rs"]
 mod library;

@@ -1,19 +1,18 @@
 mod ast;
 mod check;
-mod diagnostic;
 mod exceptions;
 mod facts;
 mod ffi;
+mod frontend;
 mod generics;
-mod inspect;
 mod integer;
 mod lint;
 mod modules;
 mod ownership;
-mod parser;
 mod types;
 
 use ast::{Program, Result};
+use frontend::{diagnostic, inspect, parser};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -210,11 +209,8 @@ fn cli() -> Result<u8> {
         if args.next().is_some() {
             return Err(HELP.into());
         }
-        let (reason, hints) = diagnostic::explain(&code).ok_or("unknown diagnostic code")?;
-        println!("{code} {reason}");
-        for hint in hints {
-            println!("- {hint}");
-        }
+        let explanation = diagnostic::explain(&code).ok_or("unknown diagnostic code")?;
+        println!("{explanation}");
         return Ok(0);
     }
     if cmd == "check" || cmd == "fmt" || cmd == "inspect" {

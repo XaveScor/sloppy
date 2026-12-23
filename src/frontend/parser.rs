@@ -1,30 +1,6 @@
-//! Bridge the Sloppy parser and formatter to the CLI and Rust compiler passes.
-#![allow(
-    dead_code,
-    non_camel_case_types,
-    non_snake_case,
-    unused_parens,
-    unused_braces,
-    unused_labels,
-    while_true,
-    unused_mut,
-    unused_variables,
-    unreachable_code
-)]
-include!(concat!(env!("OUT_DIR"), "/frontend.rs"));
-
+use super::*;
 use crate::ast::*;
 use crate::integer::{IntKind, Interval};
-
-impl Str {
-    fn text(&self) -> &str {
-        std::str::from_utf8(self.bytes()).expect("parser returned invalid text")
-    }
-
-    fn optional(&self) -> Option<String> {
-        (!self.bytes().is_empty()).then(|| self.text().to_owned())
-    }
-}
 
 fn integer(n: &sM3_ast_Integer) -> i128 {
     let value = i128::from(n.m_magnitude);
@@ -399,12 +375,12 @@ pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
     match f_format(Str::owned(text.as_bytes().to_vec()), tests) {
         out_format::Done(formatted) => Ok(formatted.text().to_owned()),
         out_format::errM6_parser_ParseError(e) => Err(Source(file.into()).error(e)),
-        out_format::err_ChangedTokens(_) => {
+        out_format::errM3_fmt_ChangedTokens(_) => {
             Err(format!("{file}: formatting changed tokens").into())
         }
     }
 }
 
 #[cfg(test)]
-#[path = "../tests/grammar/mod.rs"]
+#[path = "../../tests/grammar/mod.rs"]
 mod grammar;

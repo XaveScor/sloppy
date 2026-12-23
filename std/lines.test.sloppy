@@ -1,3 +1,5 @@
+import std.process;
+
 test complete_lines {
     assert(complete_prefix("") == 0);
     assert(complete_prefix("unfinished\r") == 0);
@@ -36,4 +38,75 @@ test last_byte_and_cr_before_start {
     assert(cr.data == "\r" && cr.next == 2);
     assert(complete_prefix("\ntail") == 1);
     assert(complete_prefix("\n\n") == 2);
+}
+
+test cursor throws fs.FileError | process.ProcessError {
+    let path: bytes = try process.env("SLOPPY_TEST_DIR") + "/input";
+    var data: bytes = [];
+    while len(data) < 65531 {
+        push(data, 'x');
+    }
+    try fs.write(.path, data: data + "\nneedle\nnext\nlast");
+    let r: fs.File = try fs.open_read(path);
+    let f: fs.File = move r;
+    let first: Batch = try read_batch(file: borrow f, tail: "", limit: 65536);
+    assert(!first.eof && len(first.data) == 65532 && first.tail == "need");
+    let next: fs.ReadChunk = try fs.read_chunk(file: borrow f, limit: 2);
+    assert(next.data == "le");
+    let second: Batch = try read_batch(file: borrow f, tail: first.tail + next.data, limit: 65536);
+    assert(!second.eof && second.data == "needle\nnext\n" && second.tail == "last");
+    let final: Batch = try read_batch(file: borrow f, tail: second.tail, limit: 65536);
+    assert(!final.eof && final.data == "last" && final.tail == "");
+    let end: Batch = try read_batch(file: borrow f, tail: final.tail, limit: 65536);
+    assert(end.eof && end.data == "" && end.tail == "");
+    fs.close(move f);
+}
+
+test one_byte_reads throws fs.FileError | process.ProcessError {
+    let path: bytes = try process.env("SLOPPY_TEST_DIR") + "/raw";
+    try fs.write(.path, data: b"a\r\n\xff\0\nx");
+    let r: fs.File = try fs.open_read(path);
+    let f: fs.File = move r;
+    try {
+        panic(read_batch(file: borrow f, tail: "", limit: 0).data);
+    } catch {
+        (e: fs.FileError) {
+            assert(len(e.message) > 0);
+        }
+    }
+    try {
+        panic(read_batch(file: borrow f, tail: "bad\n", limit: 1).data);
+    } catch {
+        (e: fs.FileError) {
+            assert(len(e.message) > 0);
+        }
+    }
+    let first: Batch = try read_batch(file: borrow f, tail: "", limit: 1);
+    assert(first.data == "a\r\n" && first.tail == "");
+    let second: Batch = try read_batch(file: borrow f, tail: first.tail, limit: 1);
+    assert(second.data == b"\xff\0\n" && second.tail == "");
+    let last: Batch = try read_batch(file: borrow f, tail: second.tail, limit: 1);
+    fs.close(move f);
+    assert(!last.eof && last.data == "x" && last.tail == "");
+}
+
+test empty_file throws fs.FileError | process.ProcessError {
+    let path: bytes = try process.env("SLOPPY_TEST_DIR") + "/empty";
+    try fs.write(.path, data: "");
+    let r: fs.File = try fs.open_read(path);
+    let end: Batch = try read_batch(file: borrow r, tail: "", limit: 1);
+    fs.close(move r);
+    assert(end.eof && end.data == "" && end.tail == "");
+}
+
+test stop_mid_line_and_resume throws fs.FileError | process.ProcessError {
+    let path: bytes = try process.env("SLOPPY_TEST_DIR") + "/early";
+    try fs.write(.path, data: "abcd\0xend\n");
+    let r: fs.File = try fs.open_read(path);
+    let f: fs.File = move r;
+    let first: Batch = try read_batch_until(file: borrow f, tail: "", limit: 3, stop: 0);
+    assert(!first.eof && first.data == "" && first.tail == b"abcd\0x");
+    let second: Batch = try read_batch_until(file: borrow f, tail: first.tail, limit: 3, stop: 0);
+    assert(!second.eof && second.data == b"abcd\0xend\n" && second.tail == "");
+    fs.close(move f);
 }
