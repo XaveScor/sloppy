@@ -3,8 +3,7 @@
 use super::*;
 
 impl Checker<'_> {
-    // Match on the original value once. Widen for the comparison before
-    // converting, so even i64::MIN and u64::MAX take the correct branch.
+    // Check representability before testing a refined range or index.
     pub(super) fn checked_pattern(
         &self,
         env: &Env,
@@ -37,11 +36,11 @@ impl Checker<'_> {
         target.validate_index(pos, env.iter().map(|l| (l.name.as_str(), &l.ty)))?;
         let test = match target {
             Type::Index(kind, name) => {
-                let len = format!("v_{name}.len() as i128");
+                let len = format!("v_{name}.len() as u64");
                 match kind {
-                    IndexKind::Index => format!("n >= 0 && n < {len}"),
-                    IndexKind::LastIndex => format!("n >= 0 && n == {len} - 1"),
-                    IndexKind::Offset => format!("n >= 0 && n <= {len}"),
+                    IndexKind::Index => format!("n < {len}"),
+                    IndexKind::LastIndex => format!("n.checked_add(1) == Some({len})"),
+                    IndexKind::Offset => format!("n <= {len}"),
                 }
             }
             _ => {
@@ -50,7 +49,10 @@ impl Checker<'_> {
             }
         };
         Ok((
-            format!("raw if {{ let n = raw as i128; {test} }}"),
+            format!(
+                "raw if {}::try_from(raw).is_ok_and(|n| {test})",
+                target.rust()
+            ),
             format!("raw as {}", target.rust()),
         ))
     }

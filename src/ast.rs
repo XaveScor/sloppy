@@ -1,4 +1,4 @@
-use crate::integer::{IntKind, Interval};
+use crate::integer::{Int, IntKind, Interval};
 use std::{fmt, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,7 +117,7 @@ pub struct Constant {
     pub public: bool,
     pub name: String,
     pub kind: IntKind,
-    pub value: i128,
+    pub value: Int,
 }
 
 #[derive(Clone)]
@@ -275,8 +275,8 @@ impl CallMode {
 #[derive(Clone)]
 pub enum Expression {
     Block(Block),
-    Int(i128),
-    Constant(IntKind, i128),
+    Int(Int),
+    Constant(IntKind, Int),
     Bool(bool),
     Str(Vec<u8>),
     Bytes(Vec<u8>),

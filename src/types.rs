@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::integer::{IntKind, Interval};
+use crate::integer::{Int, IntKind, Interval};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -90,8 +90,8 @@ impl Type {
             Self::Number(kind, bounds) => Some(bounds.unwrap_or_else(|| kind.bounds())),
             Self::Index(IndexKind::Offset, _) => Some(IntKind::U64.bounds()),
             Self::Index(..) => Some(Interval {
-                lo: 0,
-                hi: IntKind::U64.bounds().hi - 1,
+                lo: Int::ZERO,
+                hi: IntKind::U64.bounds().hi.prev(),
             }),
             _ => None,
         }

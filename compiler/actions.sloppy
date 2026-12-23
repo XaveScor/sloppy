@@ -8,31 +8,59 @@ pub fn integer(value: token.Kind, negative: bool) -> ast.Integer {
     let n: token.Integer = value else {
         panic("integer token");
     }
-    return new ast.Integer { negative: negative && n.value != 0, magnitude: n.value };
+    return new ast.Integer { negative: negative && n.value != "0", magnitude: n.value };
 }
 
-// Zero distinguishes other words from integer types.
-pub fn maximum(word: bytes) -> uint64 {
+pub fn maximum(word: bytes) -> bytes {
     return match word {
-        "int8" => 127,
-        "int16" => 32767,
-        "int32" => 2147483647,
-        "int64" => 9223372036854775807,
-        "byte", "uint8" => 255,
-        "uint16" => 65535,
-        "uint32" => 4294967295,
-        "uint64" => 18446744073709551615,
-        else => 0,
+        "int8" => b"127",
+        "int16" => b"32767",
+        "int32" => b"2147483647",
+        "int64" => b"9223372036854775807",
+        "int128" => b"170141183460469231731687303715884105727",
+        "byte", "uint8" => b"255",
+        "uint16" => b"65535",
+        "uint32" => b"4294967295",
+        "uint64" => b"18446744073709551615",
+        "uint128" => b"340282366920938463463374607431768211455",
+        else => b"",
     };
+}
+
+// Carry or borrow through at most 39 decimal digits.
+fn step(digits: bytes, up: bool) -> bytes {
+    if len(digits) == 0 {
+        assert(up);
+        return "1";
+    }
+    let last: uint64 = len(digits) - 1;
+    assert(last < len(digits));
+    let prefix: bytes = digits[..last];
+    let digit: byte = digits[last];
+    if up {
+        if digit == '9' {
+            return step(digits: prefix, .up) + "0";
+        }
+        return prefix + [digit + 1];
+    }
+    if digit == '0' {
+        let head: bytes = step(digits: prefix, .up);
+        if head == "0" {
+            return "9";
+        }
+        return head + "9";
+    }
+    return prefix + [digit - 1];
 }
 
 fn fits(base: bytes, n: ast.Integer) -> bool
     requires(len(base) > 0)
 {
+    let limit: bytes = maximum(base);
     if n.negative {
-        return base[0] == 'i' && n.magnitude <= maximum(base) + 1;
+        return base[0] == 'i' && !lexer.less_digits(a: step(digits: limit, up: true), b: n.magnitude);
     }
-    return n.magnitude <= maximum(base);
+    return !lexer.less_digits(a: limit, b: n.magnitude);
 }
 
 fn less(a: ast.Integer, b: ast.Integer) -> bool {
@@ -40,16 +68,16 @@ fn less(a: ast.Integer, b: ast.Integer) -> bool {
         return a.negative;
     }
     if a.negative {
-        return a.magnitude > b.magnitude;
+        return lexer.less_digits(a: b.magnitude, b: a.magnitude);
     }
-    return a.magnitude < b.magnitude;
+    return lexer.less_digits(a: a.magnitude, b: b.magnitude);
 }
 
-fn decimal(n: ast.Integer) -> bytes {
+pub fn decimal(n: ast.Integer) -> bytes {
     if n.negative {
-        return b"-" + bytes(text(n.magnitude));
+        return b"-" + n.magnitude;
     }
-    return bytes(text(n.magnitude));
+    return n.magnitude;
 }
 
 pub fn primitive(word: bytes) -> ast.Type {
@@ -80,14 +108,8 @@ pub fn interval(
 ) -> ast.Type {
     var hi: ast.Integer = upper;
     if op == ".." {
-        if hi.negative || hi.magnitude == 0 {
-            hi.negative = true;
-            if hi.magnitude < 18446744073709551615 {
-                hi.magnitude += 1;
-            }
-        } else {
-            hi.magnitude -= 1;
-        }
+        hi.negative = hi.negative || hi.magnitude == "0";
+        hi.magnitude = step(digits: hi.magnitude, up: hi.negative);
     }
     let r: ast.Range = new ast.Range { name: base, .lo, .hi };
     if less(a: upper, b: lo) {
@@ -118,15 +140,20 @@ pub fn interval(
     return ast.Type(r);
 }
 
-pub fn literal_expr(s: borrow peg.State, pos: uint64) -> ast.Expr {
+pub fn literal_expr(s: borrow peg.State, pos: uint64, negative: bool) -> ast.Expr {
     let at: lexer.Cursor = peg.location(borrow .s, .pos);
-    let value: token.Kind = peg.payload(borrow .s, .pos);
+    var index: uint64 = pos;
+    if negative {
+        index += 1;
+    }
+    let value: token.Kind = peg.payload(borrow .s, pos: index);
     match value {
         (_: token.Integer) => {
-            return new ast.Expr {
-                .at,
-                kind: ast.Expression(ast.Literal(integer(.value, negative: false))),
-            };
+            let n: ast.Integer = integer(.value, .negative);
+            if !fits(base: "uint128", .n) && !fits(base: "int128", .n) {
+                peg.problem(borrow .s, .at, code: "E0101", message: "integer out of range");
+            }
+            return new ast.Expr { .at, kind: ast.Expression(ast.Literal(n)) };
         },
         (v: token.StringLiteral) => {
             return new ast.Expr {

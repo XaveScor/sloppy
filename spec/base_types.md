@@ -6,8 +6,8 @@ the set of values an integer can hold. Lists and tuples combine other types.
 | Syntax | Meaning |
 | --- | --- |
 | `bool` | `true` or `false` |
-| `int8`, `int16`, `int32`, `int64` | Signed integers |
-| `uint8`, `uint16`, `uint32`, `uint64` | Unsigned integers |
+| `int8`, `int16`, `int32`, `int64`, `int128` | Signed integers |
+| `uint8`, `uint16`, `uint32`, `uint64`, `uint128` | Unsigned integers |
 | `byte` | Another name for `uint8` |
 | `uint8(1..=10)` | An integer restricted to a range, here 1 through 10 |
 | `$Index<xs>`, `$LastIndex<xs>`, `$Offset<xs>` | Positions whose bounds depend on the length of `xs` |
@@ -39,6 +39,7 @@ of each range below are inclusive.
 | 16 | `int16` | −32,768 … 32,767 | `uint16` | 0 … 65,535 |
 | 32 | `int32` | −2³¹ … 2³¹ − 1 | `uint32` | 0 … 2³² − 1 |
 | 64 | `int64` | −2⁶³ … 2⁶³ − 1 | `uint64` | 0 … 2⁶⁴ − 1 |
+| 128 | `int128` | −2¹²⁷ … 2¹²⁷ − 1 | `uint128` | 0 … 2¹²⁸ − 1 |
 
 A decimal literal takes the integer type expected by its context.
 If the context supplies no expected integer type, the literal defaults
@@ -56,6 +57,11 @@ fn next(n: uint8) -> uint16 {
 The addition takes place in `uint16`, so `next(255)` returns 256.
 Writing `uint16(n + 1)` would perform the addition in `uint8` and
 overflow before the conversion.
+
+[Integer arithmetic](numbers/int.md#arithmetic-and-checks) checks for
+overflow by default. Use [`number_overflow(n + 1)`](numbers/int.md#explicit-overflow)
+to wrap a single operation. Division and remainder always require a nonzero
+divisor.
 
 ### Ranges and bounds checking
 

@@ -3,11 +3,9 @@ use super::*;
 use crate::ast::*;
 use crate::types::Types;
 
-fn number(n: i128) -> sM7_inspect_Number {
-    if n < 0 {
-        sM7_inspect_Number::V0(n.try_into().unwrap())
-    } else {
-        sM7_inspect_Number::V1(n.try_into().unwrap())
+fn number(n: crate::integer::Int) -> sM7_inspect_Number {
+    sM7_inspect_Number {
+        m_decimal: n.to_string().as_str().into(),
     }
 }
 

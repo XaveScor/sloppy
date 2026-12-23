@@ -33,12 +33,8 @@ fn f_utf8(bytes: Str) -> out_utf8 {
     }
 }
 
-fn bounded<T: Copy + Into<i128>>(value: T, min: i128, max: i128, site: &str) -> T {
-    let n = value.into();
-    assert!(
-        (min..=max).contains(&n),
-        "{site}: integer out of range {min}..={max}"
-    );
+fn bounded<T: Ord>(value: T, min: T, max: T, message: &str) -> T {
+    assert!((min..=max).contains(&value), "{message}");
     value
 }
 

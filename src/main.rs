@@ -412,10 +412,12 @@ fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
             ("int16", "i16"),
             ("int32", "i32"),
             ("int64", "i64"),
+            ("int128", "i128"),
             ("uint8", "u8"),
             ("uint16", "u16"),
             ("uint32", "u32"),
             ("uint64", "u64"),
+            ("uint128", "u128"),
             ("byte", "u8"),
         ] {
             let crate::integer::Interval { lo, hi } =

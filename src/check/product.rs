@@ -18,12 +18,12 @@ fn subtract(row: &Row, mask: &Row, out: &mut Vec<Row>) -> bool {
     for (i, r) in middle.iter().enumerate() {
         if rest[i].lo < r.lo {
             let mut left = rest.clone();
-            left[i].hi = r.lo - 1;
+            left[i].hi = r.lo.prev();
             out.push(left);
         }
         if rest[i].hi > r.hi {
             let mut right = rest.clone();
-            right[i].lo = r.hi + 1;
+            right[i].lo = r.hi.next();
             out.push(right);
         }
         rest[i] = *r;
@@ -43,7 +43,7 @@ pub(super) struct Header {
 
 struct Matrix<'a> {
     types: &'a Types,
-    strings: BTreeMap<Vec<u8>, i128>,
+    strings: BTreeMap<Vec<u8>, Int>,
 }
 
 impl Matrix<'_> {
@@ -59,7 +59,7 @@ impl Matrix<'_> {
             if pattern.end.is_some() {
                 return Err(invalid());
             }
-            let id = self.strings.len() as i128;
+            let id = Int::from(self.strings.len() as u128);
             let key = *self.strings.entry(s.clone()).or_insert(id);
             return Ok((format!("{s:?}"), Interval::point(key)));
         }
@@ -70,12 +70,12 @@ impl Matrix<'_> {
             if pattern.end.is_some() {
                 return Err(invalid());
             }
-            return Ok((b.to_string(), Interval::point(b as i128)));
+            return Ok((b.to_string(), Interval::point(Int::from(b as u128))));
         }
         let domain = ty.bounds().ok_or_else(invalid)?;
         let endpoint = |e: &Expr| match e.kind {
             E::Int(n) => Ok(n),
-            E::Byte(b) if ty.base() == Type::BYTE => Ok(i128::from(b)),
+            E::Byte(b) if ty.base() == Type::BYTE => Ok(Int::from(b as u128)),
             E::Constant(kind, n) if ty.base() == kind.ty() => Ok(n),
             _ => Err(e
                 .pos
@@ -83,7 +83,9 @@ impl Matrix<'_> {
         };
         let lo = endpoint(&pattern.start)?;
         let hi = if let Some(end) = &pattern.end {
-            endpoint(end)? - i128::from(!pattern.inclusive)
+            endpoint(end)?
+                .checked_sub(Int::from(!pattern.inclusive as u128))
+                .ok_or_else(|| pos.issue("E0101", "empty match range"))?
         } else {
             lo
         };
@@ -111,15 +113,18 @@ impl Matrix<'_> {
                 }
             }
             Type::Record(n) if self.types.nominal.contains_key(n) => row.push(Interval {
-                lo: 0,
-                hi: self.types.nominal[n].len() as i128 - 1,
+                lo: Int::ZERO,
+                hi: Int::from(self.types.nominal[n].len() as u128).prev(),
             }),
-            Type::Bool => row.push(Interval { lo: 0, hi: 1 }),
+            Type::Bool => row.push(Interval {
+                lo: Int::ZERO,
+                hi: Int::ONE,
+            }),
             _ if ty.string() => row.push(Interval {
-                lo: 0,
-                hi: i128::MAX,
+                lo: Int::ZERO,
+                hi: Int::MAX,
             }),
-            _ => row.push(ty.bounds().unwrap_or(Interval::point(0))),
+            _ => row.push(ty.bounds().unwrap_or(Interval::point(Int::ZERO))),
         }
     }
 
@@ -158,7 +163,7 @@ impl Matrix<'_> {
                 let (index, v) = variant
                     .and_then(|vs| vs.iter().enumerate().find(|(_, v)| v.ty == *t))
                     .ok_or_else(|| pos.error(format!("'{t}' is not an alternative of '{ty}'")))?;
-                h.row.push(Interval::point(index as i128));
+                h.row.push(Interval::point(Int::from(index as u128)));
                 if n != "_" {
                     h.bindings.push((n.clone(), t.clone()));
                     let value = if v.indirect {
@@ -214,7 +219,7 @@ impl Checker<'_> {
             // The successful tuple takes the fast path before matching.
             subtract(
                 &domain,
-                &vec![Interval::point(0); domain.len()],
+                &vec![Interval::point(Int::ZERO); domain.len()],
                 &mut remaining,
             );
         } else {
@@ -260,7 +265,7 @@ impl Checker<'_> {
         }
         let missing = remaining
             .iter()
-            .flat_map(|r| r[0].lo as usize..=r[0].hi as usize)
+            .flat_map(|r| r[0].lo.magnitude() as usize..=r[0].hi.magnitude() as usize)
             .collect();
         Ok((headers, missing))
     }

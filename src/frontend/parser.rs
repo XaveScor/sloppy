@@ -2,13 +2,8 @@ use super::*;
 use crate::ast::*;
 use crate::integer::{IntKind, Interval};
 
-fn integer(n: &sM3_ast_Integer) -> i128 {
-    let value = i128::from(n.m_magnitude);
-    if n.m_negative {
-        -value
-    } else {
-        value
-    }
+fn integer(n: &sM3_ast_Integer) -> crate::integer::Int {
+    crate::integer::Int::new(n.m_negative, n.m_magnitude.text().parse().unwrap())
 }
 
 fn named(n: &sM3_ast_Named) -> Type {

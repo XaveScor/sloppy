@@ -1,17 +1,17 @@
 //! Stable paths include fields and constant subscripts. A write invalidates
 //! relations about the affected path and all its possible descendants.
 use crate::ast::*;
-use crate::integer::{IntKind, Interval};
+use crate::integer::{Int, IntKind, Interval};
 use std::collections::{BTreeMap, BTreeSet};
 use Expression as E;
 use Statement as S;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
-    Num(i128),
+    Num(Int),
     Path(String),
     Len(String),
-    Offset(Box<Key>, i128),
+    Offset(Box<Key>, Int),
 }
 use Key::*;
 
@@ -36,8 +36,8 @@ impl Key {
 
     pub fn last_index(&self) -> Self {
         match self {
-            Num(n) => Num(n - 1),
-            _ => Offset(Box::new(self.clone()), -1),
+            Num(n) => Num(n.prev()),
+            _ => Offset(Box::new(self.clone()), Int::NEG_ONE),
         }
     }
 }
@@ -75,8 +75,8 @@ pub fn length(e: &Expr) -> Option<Key> {
         E::Call(n, args, CallMode::PLAIN) if n == "bytes" && args.len() == 1 => {
             length(&args[0].value)
         }
-        E::Str(s) | E::Bytes(s) => Some(Num(s.len() as i128)),
-        E::List(xs) => Some(Num(xs.len() as i128)),
+        E::Str(s) | E::Bytes(s) => Some(Num(Int::from(s.len() as u128))),
+        E::List(xs) => Some(Num(Int::from(xs.len() as u128))),
         _ => path(e).map(Len),
     }
 }
@@ -209,21 +209,21 @@ pub fn key(e: &Expr) -> Option<Key> {
             _ => path(e).map(Path),
         },
         E::Int(n) | E::Constant(_, n) => Some(Num(*n)),
-        E::Bool(b) => Some(Num(*b as i128)),
-        E::Byte(b) => Some(Num(*b as i128)),
+        E::Bool(b) => Some(Num(Int::from(*b as u128))),
+        E::Byte(b) => Some(Num(Int::from(*b as u128))),
         E::Call(n, args, CallMode::PLAIN) if n == "len" && args.len() == 1 => {
             length(&args[0].value)
         }
         E::Call(n, args, CallMode::PLAIN) if IntKind::parse(n).is_some() && args.len() == 1 => {
             key(&args[0].value)
         }
-        E::Unary(op, x) if op == "-" => number(x)?.checked_neg().map(Num),
+        E::Unary(op, x) if op == "-" => Some(Num(number(x)?.negated())),
         E::Binary(op, a, b) => {
             let (base, b) = (key(a)?, number(b)?);
             let Num(a) = base else {
                 let delta = match op.as_str() {
                     "+" => b,
-                    "-" => b.checked_neg()?,
+                    "-" => b.negated(),
                     _ => return None,
                 };
                 return Some(Offset(Box::new(base), delta));
@@ -242,7 +242,7 @@ pub fn key(e: &Expr) -> Option<Key> {
     }
 }
 
-pub fn number(e: &Expr) -> Option<i128> {
+pub fn number(e: &Expr) -> Option<Int> {
     match key(e)? {
         Num(n) => Some(n),
         _ => None,
@@ -300,8 +300,8 @@ impl Facts {
             .collect();
         self.0
             .retain(|(a, _, b)| !a.uses_length(&name) && !b.uses_length(&name));
-        self.add(len.clone(), ">=", Num(old.lo + 1));
-        self.add(len.clone(), "<=", Num(old.hi.saturating_add(1)));
+        self.add(len.clone(), ">=", Num(old.lo.next()));
+        self.add(len.clone(), "<=", Num(old.hi.next()));
         for k in kept {
             self.add(k, "<", len.clone());
         }
@@ -376,7 +376,7 @@ impl Facts {
                 return;
             }
             self.add(key.clone(), "<", length.clone());
-            let end = Offset(Box::new(key.clone()), 1);
+            let end = Offset(Box::new(key.clone()), Int::ONE);
             if kind == IndexKind::LastIndex {
                 self.add(key, "==", length.last_index());
                 self.add(end, "==", length);
@@ -425,7 +425,7 @@ impl Facts {
         // length. The caller still has to prove nonnegativity before indexing.
         if let E::Call(n, args, CallMode::PLAIN) = &value.kind {
             if n == "find_byte" {
-                self.add(Path(name.into()), ">=", Num(-1));
+                self.add(Path(name.into()), ">=", Num(Int::NEG_ONE));
                 if let Some(len) = args
                     .iter()
                     .find(|a| a.label.as_deref() == Some("data"))
@@ -492,12 +492,12 @@ impl Facts {
             return Interval::point(*n);
         }
         let (mut lo, mut hi) = match k {
-            Len(_) => (0, u64::MAX as i128),
+            Len(_) => (Int::ZERO, Int::from(u64::MAX as u128)),
             Offset(base, delta) => {
                 let Interval { lo: l, hi: h } = self.bounds(base);
                 (l.saturating_add(*delta), h.saturating_add(*delta))
             }
-            _ => (i64::MIN as i128, u64::MAX as i128),
+            _ => (Int::MIN, Int::MAX),
         };
         for (a, op, b) in &self.0 {
             if a != k {
@@ -509,19 +509,19 @@ impl Facts {
                         lo = lo.max(n);
                         hi = hi.min(n);
                     }
-                    ">" => lo = lo.max(n.saturating_add(1)),
+                    ">" => lo = lo.max(n.next()),
                     ">=" => lo = lo.max(n),
-                    "<" => hi = hi.min(n.saturating_sub(1)),
+                    "<" => hi = hi.min(n.prev()),
                     "<=" => hi = hi.min(n),
                     _ => {}
                 }
             }
         }
         if self.has(k, "!=", &Num(lo)) {
-            lo = lo.saturating_add(1);
+            lo = lo.next();
         }
         if self.has(k, "!=", &Num(hi)) {
-            hi = hi.saturating_sub(1);
+            hi = hi.prev();
         }
         Interval { lo, hi }
     }
@@ -532,18 +532,18 @@ impl Facts {
 
     pub fn proves(&self, a: &Key, op: &str, b: &Key) -> bool {
         if let Offset(base, delta) = a {
-            if *delta < 0 && matches!(op, "<" | "<=") && self.proves(base, "<=", b) {
+            if *delta < Int::ZERO && matches!(op, "<" | "<=") && self.proves(base, "<=", b) {
                 return true;
             }
-            if *delta == 1 && op == "<=" && self.proves(base, "<", b) {
+            if *delta == Int::ONE && op == "<=" && self.proves(base, "<", b) {
                 return true;
             }
         }
         if let Offset(base, delta) = b {
-            if *delta > 0 && matches!(op, "<" | "<=") && self.proves(a, "<=", base) {
+            if *delta > Int::ZERO && matches!(op, "<" | "<=") && self.proves(a, "<=", base) {
                 return true;
             }
-            if *delta == -1 && op == "<=" && self.proves(a, "<", base) {
+            if *delta == Int::NEG_ONE && op == "<=" && self.proves(a, "<", base) {
                 return true;
             }
         }
@@ -624,7 +624,7 @@ impl Facts {
                 }
                 self.compare(key(a), op, key(b))
             }
-            _ => self.compare(key(e), "==", Some(Num(1))),
+            _ => self.compare(key(e), "==", Some(Num(Int::ONE))),
         }
     }
 
@@ -647,7 +647,7 @@ impl Facts {
             }
             _ => {
                 if let Some(p) = path(e) {
-                    self.add(Path(p), "==", Num(value as i128));
+                    self.add(Path(p), "==", Num(Int::from(value as u128)));
                 }
             }
         }

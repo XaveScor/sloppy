@@ -150,7 +150,7 @@ fn declarations_and_lexical_boundaries() {
         "fn push()->T{}",
         "fn\x0bfoo()->T{}",
         "/* comment */",
-        "fn f()->T{18446744073709551616;}",
+        "fn f()->T{340282366920938463463374607431768211457;}",
         r#"fn f()->T{"\xff";}"#,
         r#"fn f()->T{b"\x0";}"#,
         r#"fn f()->T{"\q";}"#,

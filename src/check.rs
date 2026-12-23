@@ -4,7 +4,7 @@ mod result;
 
 use crate::ast::*;
 use crate::facts::{self, key, length, number, Facts, IndexFact, Key};
-use crate::integer::{IntKind, Interval};
+use crate::integer::{Int, IntKind, Interval};
 use crate::types::{rust_id, Types};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -67,12 +67,16 @@ struct Bound {
 impl Bound {
     fn indices(&self, kind: IndexKind) -> Interval {
         let lo = match kind {
-            IndexKind::Index | IndexKind::Offset => 0,
-            IndexKind::LastIndex => (self.range.lo - 1).max(0),
+            IndexKind::Index | IndexKind::Offset => Int::ZERO,
+            IndexKind::LastIndex => self.range.lo.prev().max(Int::ZERO),
         };
         Interval {
             lo,
-            hi: self.range.hi - i128::from(kind != IndexKind::Offset),
+            hi: if kind == IndexKind::Offset {
+                self.range.hi
+            } else {
+                self.range.hi.prev()
+            },
         }
     }
 }
@@ -253,7 +257,13 @@ impl Checker<'_> {
             return Err(pos.issue("E0101", format!("integer out of range {lo}..={hi}")));
         };
         if valid != value.bounds() {
-            value.code = format!("bounded({}, {lo}, {hi}, {:?})", value.code, pos.to_string());
+            // Compare in the source type. The intersection fits even when the
+            // destination has a different signedness or a wider domain.
+            let message = pos.site(&format!("integer out of range {lo}..={hi}"));
+            value.code = format!(
+                "bounded({}, {}, {}, {message:?})",
+                value.code, valid.lo, valid.hi
+            );
             value.range = Some(valid);
         }
         Ok(())
@@ -270,16 +280,16 @@ impl Checker<'_> {
     // Checked subtraction can trap before an index is used. Do not prove
     // len(xs)-1 valid solely from the range of successful unsigned results.
     fn may_underflow(&self, e: &Expr) -> bool {
-        matches!(key(e), Some(k @ Key::Offset(_, delta)) if delta < 0 && self.facts.bounds(&k).lo < 0)
+        matches!(key(e), Some(k @ Key::Offset(_, delta)) if delta < Int::ZERO && self.facts.bounds(&k).lo < Int::ZERO)
     }
 
     fn index_value(&mut self, env: &Env, expr: &Expr) -> Result<(String, Bound)> {
         let v = self.integer_value(env, expr)?;
         let range = v.bounds();
-        if range.hi < 0 {
+        if range.hi < Int::ZERO {
             return Err(expr.pos.issue("E0101", "index out of bounds"));
         }
-        if range.lo < 0 || self.may_underflow(expr) {
+        if range.lo < Int::ZERO || self.may_underflow(expr) {
             return Err(expr.pos.issue("E0103", "cannot prove index is nonnegative"));
         }
         let code = format!(
@@ -352,7 +362,7 @@ impl Checker<'_> {
         // Only an exact length fixes the last index. A length in 0..1
         // does not prove that zero is valid.
         if length.range.lo == length.range.hi && value.range.lo == value.range.hi {
-            return Some(value.range.lo == length.range.hi - 1);
+            return Some(value.range.lo == length.range.hi.prev());
         }
         self.facts.compare(
             value.key.clone(),
@@ -432,6 +442,17 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, env: &Env, expr: &Expr, expected: Option<&Type>) -> Result<Value> {
+        self.expression(env, expr, expected, false)
+    }
+
+    // Only the outer operation can wrap. Operands re-enter through expr.
+    fn expression(
+        &mut self,
+        env: &Env,
+        expr: &Expr,
+        expected: Option<&Type>,
+        wrapping: bool,
+    ) -> Result<Value> {
         use Type::*;
         let pos = &expr.pos;
         let mut value = match &expr.kind {
@@ -599,10 +620,28 @@ impl Checker<'_> {
                     return Err(pos.error("negation requires a signed integer"));
                 };
                 let min = kind.bounds().lo;
-                if min >= 0 {
+                if min >= Int::ZERO {
                     return Err(pos.error("negation requires a signed integer"));
                 }
                 let Interval { lo, hi } = v.bounds();
+                if wrapping {
+                    let range = if lo == hi {
+                        Interval::point(kind.wrap(lo.bits().wrapping_neg()))
+                    } else if lo == min {
+                        kind.bounds()
+                    } else {
+                        Interval {
+                            lo: hi.negated(),
+                            hi: lo.negated(),
+                        }
+                    };
+                    return Ok(Value {
+                        code: format!("({}).wrapping_neg()", v.code),
+                        ty: kind.ty(),
+                        range: Some(range),
+                        index: None,
+                    });
+                }
                 if hi == min {
                     return Err(pos.issue("E0101", "integer out of range after negation"));
                 }
@@ -615,8 +654,8 @@ impl Checker<'_> {
                     ty: kind.ty(),
                     index: None,
                     range: Some(Interval {
-                        lo: -hi,
-                        hi: -lo.max(min + 1),
+                        lo: hi.negated(),
+                        hi: lo.max(min.next()).negated(),
                     }),
                 }
             }
@@ -645,7 +684,7 @@ impl Checker<'_> {
                     (a, b)
                 };
                 match op.as_str() {
-                    "+" if a.ty.string() => {
+                    "+" if a.ty.string() && !wrapping => {
                         Value::new(format!("concat({}, {})", a.code, b.code), a.ty)
                     }
                     _ if bitwise => {
@@ -659,19 +698,19 @@ impl Checker<'_> {
                             let Type::Number(kind, _) = a.ty.base() else {
                                 unreachable!()
                             };
-                            let width = (kind.bounds().hi - kind.bounds().lo + 1).ilog2();
+                            let width = kind.width();
                             self.restrict(
                                 &rhs.pos,
                                 &mut b,
                                 Interval {
-                                    lo: 0,
-                                    hi: i128::from(width) - 1,
+                                    lo: Int::ZERO,
+                                    hi: Int::from(u128::from(width - 1)),
                                 },
                             )?;
                         }
                         Value::new(format!("(({}) {op} ({}))", a.code, b.code), a.ty.base())
                     }
-                    _ if arith && a.ty.numeric() => self.arithmetic(pos, op, a, b)?,
+                    _ if arith && a.ty.numeric() => self.arithmetic(pos, op, a, b, wrapping)?,
                     "<" | "<=" | ">" | ">=" if a.ty.numeric() => {
                         Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
                     }
@@ -706,6 +745,20 @@ impl Checker<'_> {
                 }
                 let mut v = if mode.propagate {
                     self.result_call(env, pos, name, args)?
+                } else if name == "number_overflow" {
+                    labelled_order(pos, name, args, &["operation"])?;
+                    let operation = &args[0].value;
+                    let arithmetic = match &operation.kind {
+                        E::Unary(op, _) => op == "-",
+                        E::Binary(op, _, _) => matches!(op.as_str(), "+" | "-" | "*" | "/" | "%"),
+                        _ => false,
+                    };
+                    if !arithmetic {
+                        return Err(
+                            pos.error("number_overflow requires an integer arithmetic operation")
+                        );
+                    }
+                    self.expression(env, operation, expected, true)?
                 } else {
                     self.call(env, pos, name, args)?
                 };
@@ -722,6 +775,10 @@ impl Checker<'_> {
                 v
             }
         };
+        // Facts about a checked offset such as x + 1 do not hold after wrapping.
+        if wrapping {
+            return Ok(value);
+        }
         if let (Some(bounds), Some(k)) = (value.range, key(expr)) {
             // Path facts can be invalidated by assignments. The declared type
             // still holds at each read, including reads of nested fields.
@@ -745,27 +802,36 @@ impl Checker<'_> {
         Ok(value)
     }
 
-    fn arithmetic(&self, pos: &Pos, op: &str, a: Value, b: Value) -> Result<Value> {
+    fn arithmetic(&self, pos: &Pos, op: &str, a: Value, b: Value, wrapping: bool) -> Result<Value> {
         let Type::Number(kind, _) = a.ty.base() else {
             unreachable!()
         };
         let division = matches!(op, "/" | "%");
-        let range = a.bounds().arithmetic(pos, op, b.bounds(), kind)?;
         let method = match op {
-            "+" => "checked_add",
-            "-" => "checked_sub",
-            "*" => "checked_mul",
-            "/" => "checked_div",
-            "%" => "checked_rem",
+            "+" => "add",
+            "-" => "sub",
+            "*" => "mul",
+            "/" => "div",
+            "%" => "rem",
             _ => unreachable!(),
         };
-        let error = if division {
-            "division by zero or integer overflow"
+        let x = a.bounds();
+        let y = b.bounds();
+        let range = x.arithmetic(pos, op, y, kind, wrapping)?;
+        let mode = if wrapping { "wrapping" } else { "checked" };
+        let rhs = if division && y.lo <= Int::ZERO && y.hi >= Int::ZERO {
+            format!(
+                "{{ let divisor = {}; assert!(divisor != 0, {:?}); divisor }}",
+                b.code,
+                pos.site("division by zero")
+            )
         } else {
-            "integer overflow"
+            b.code
         };
-        let mut code = format!("({}).{method}({})", a.code, b.code);
-        write!(code, ".expect({:?})", pos.site(error)).unwrap();
+        let mut code = format!("({}).{mode}_{method}({rhs})", a.code);
+        if !wrapping {
+            write!(code, ".expect({:?})", pos.site("integer overflow")).unwrap();
+        }
         Ok(Value {
             code,
             ty: kind.ty(),
@@ -1323,6 +1389,7 @@ impl Checker<'_> {
                     if op == Assignment::Add { "+" } else { "-" },
                     old,
                     rhs_value,
+                    false,
                 )?
             } else {
                 return Err(pos.error(format!("invalid compound assignment for {ty}")));
@@ -1714,7 +1781,11 @@ impl Checker<'_> {
                             item,
                             Interval {
                                 lo: a.bounds().lo,
-                                hi: b.bounds().hi - i128::from(!*inclusive),
+                                hi: if *inclusive {
+                                    b.bounds().hi
+                                } else {
+                                    b.bounds().hi.prev()
+                                },
                             },
                         );
                         if let Some(lo) = key(start).filter(|_| !facts::has_borrow(end)) {

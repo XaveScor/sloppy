@@ -370,3 +370,110 @@ test dynamic_offsets_slices_and_compound_writes {
         reason: "integer overflow"
     );
 }
+
+test wide_arithmetic_and_explicit_overflow {
+    check.put(
+        name: "wide.sloppy",
+        src: check.source(
+            [
+                "fn increment(x:uint8)->uint8(1..=255){return number_overflow(x+1);}",
+                "fn narrow(x:int128)->int64 {return int64(x);}",
+                "fn add(x:int128)->int64 {return narrow(HIGH + x);}",
+                "pub const LOW: int128 = -170141183460469231731687303715884105728;",
+                "pub const HIGH: int128 = 170141183460469231731687303715884105727;",
+                "fn main() -> int64 {",
+                "let a:[bytes] = args();",
+                "let d:int128 = int128(len(a)) - 1;",
+                "if len(a) > 0 {",
+                "if a[0] == \"div\" { return int64(number_overflow(HIGH / d)); }",
+                "if a[0] == \"rem\" { return int64(number_overflow(LOW % d)); }",
+                "if a[0] == \"cast\" { return narrow(HIGH); }",
+                "if a[0] == \"range\" { return int64(increment(255)); }",
+                "return add(int128(len(a)));",
+                "}",
+                "let x:int128 = number_overflow(HIGH + 1);",
+                "assert(x == LOW && number_overflow(LOW - 1) == HIGH);",
+                "assert(number_overflow(-LOW) == LOW);",
+                "assert(number_overflow(LOW / -1) == LOW);",
+                "assert(number_overflow(LOW % -1) == 0);",
+                "assert(number_overflow(operation: HIGH * 2) == -2);",
+                "assert(number_overflow(int8(127) + 1) == -128);",
+                "assert(number_overflow(uint8(0) - 1) == 255);",
+                "assert(number_overflow(number_overflow(int8(127) + 1) - 1) == 127);",
+                "assert(int128(1) << 127 == LOW && LOW >> 127 == -1);",
+                "assert(int128(uint64(18446744073709551615)) + 1 == 18446744073709551616);",
+                "assert(text(LOW) == \"-170141183460469231731687303715884105728\");",
+                "return 0;",
+                "}"
+            ]
+        )
+    );
+    cli.includes(
+        data: cli.success(["inspect", "wide.sloppy"]),
+        parts: [
+            "\"value\":-170141183460469231731687303715884105728",
+            "\"value\":170141183460469231731687303715884105727"
+        ]
+    );
+    build("wide.sloppy");
+    assert(run(argv: [], code: 0) == "");
+    trap(argv: ["div"], location: "wide.sloppy:", reason: "division by zero");
+    trap(argv: ["rem"], location: "wide.sloppy:", reason: "division by zero");
+    trap(argv: ["range"], location: "wide.sloppy:", reason: "integer out of range 1..=255");
+    trap(argv: ["cast"], location: "wide.sloppy:", reason: "integer out of range");
+    trap(argv: ["add"], location: "wide.sloppy:", reason: "integer overflow");
+}
+
+test uint128_high_bit_arithmetic_and_conversions {
+    check.put(
+        name: "unsigned.sloppy",
+        src: check.source(
+            [
+                "pub const MAX: uint128 = 340282366920938463463374607431768211455;",
+                "const TOP: uint128 = 170141183460469231731687303715884105728;",
+                "fn signed(x:uint128)->int128 {return int128(x);}",
+                "fn unsigned(x:int128)->uint128 {return uint128(x);}",
+                "fn checked(x:uint128)->int128 {let n:int128=x else{return -1;}return n;}",
+                "fn positive(x:int128)->uint128 {let n:uint128=x else{return 0;}return n;}",
+                "fn upper(x:uint128)->uint128(170141183460469231731687303715884105728..=340282366920938463463374607431768211455) {return x;}",
+                "fn add(x:uint128)->uint128 {return x + 1;}",
+                "fn high(x:uint128)->bool {return match x {0..170141183460469231731687303715884105728 => false, 170141183460469231731687303715884105728..=340282366920938463463374607431768211455 => true,};}",
+                "fn main()->int64 {",
+                "let a:[bytes]=args();",
+                "if len(a)>0 {",
+                "if a[0]==\"signed\" {return int64(signed(TOP));}",
+                "if a[0]==\"unsigned\" {return int64(unsigned(-1));}",
+                "if a[0]==\"upper\" {assert(upper(1)==TOP); return 0;}",
+                "return int64(add(MAX));",
+                "}",
+                "assert(checked(MAX)==-1 && checked(TOP)==-1 && checked(TOP-1)==170141183460469231731687303715884105727);",
+                "assert(positive(-1)==0 && positive(7)==7);",
+                "assert(unsigned(signed(TOP-1))==TOP-1 && upper(MAX)==MAX);",
+                "assert(high(TOP) && high(MAX) && !high(TOP-1));",
+                "let pair:[uint128]=[TOP,MAX];",
+                "if let i:$Index<pair>=MAX {return int64(i)+1;}",
+                "assert(pair[1]==MAX);",
+                "var count:uint8=0;",
+                "for n in MAX-1..=MAX {assert(n>=MAX-1);count+=1;}",
+                "assert(count==2);",
+                "assert(uint128(1)<<127==TOP && MAX>>127==1 && ~uint128(0)==MAX);",
+                "assert(MAX / TOP == 1 && MAX % TOP == TOP-1);",
+                "assert(number_overflow(MAX+1)==0 && number_overflow(uint128(0)-1)==MAX);",
+                "assert(number_overflow(MAX*MAX)==1 && number_overflow(TOP*2)==0);",
+                "assert(text(MAX)==\"340282366920938463463374607431768211455\");",
+                "return 0;",
+                "}"
+            ]
+        )
+    );
+    cli.includes(
+        data: cli.success(["inspect", "unsigned.sloppy"]),
+        parts: ["\"value\":340282366920938463463374607431768211455"]
+    );
+    build("unsigned.sloppy");
+    assert(run(argv: [], code: 0) == "");
+    trap(argv: ["signed"], location: "unsigned.sloppy:", reason: "integer out of range");
+    trap(argv: ["unsigned"], location: "unsigned.sloppy:", reason: "integer out of range");
+    trap(argv: ["upper"], location: "unsigned.sloppy:", reason: "integer out of range");
+    trap(argv: ["overflow"], location: "unsigned.sloppy:", reason: "integer overflow");
+}
