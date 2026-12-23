@@ -159,10 +159,94 @@ pub fn read(
     archive: bool,
     previous: bytes
 ) -> Result<bytes, objects.Failure> {
+    return try receive(borrow .db, .repo, .ref, .archive, .previous, exclude: "");
+}
+
+// ls-tree -z preserves tabs and newlines in paths. Batch output is length
+// delimited, so neither empty blobs nor embedded NULs require escaping.
+pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<[checkout.File], vault.Error> {
+    let listing = try command(.repo, argv: ["ls-tree", "-rz", key]);
+    var entries: [checkout.File] = [];
+    var missing: set.Set = set.empty();
+    for row in store.split(data: listing, sep: 0) {
+        if len(row) == 0 {
+            continue;
+        }
+        let tab: uint64 satisfies tab < len(row) = find_byte(data: row, needle: '\t', start: 0) else {
+            return err(store.error("invalid ls-tree row"));
+        }
+        let meta: [bytes] = store.split(data: row[..tab], sep: ' ');
+        if len(meta) != 3 || meta[1] != "blob" || meta[0] != "100644" && meta[0] != "100755" {
+            return err(store.error("unsupported git entry"));
+        }
+        assert(tab + 1 <= len(row));
+        push(
+            entries,
+            new checkout.File { name: row[tab + 1..], mode: meta[0], data: meta[2] }
+        );
+        if len(wire.get(t: blobs, k: meta[2])) == 0 && !set.insert(s: borrow missing, key: meta[2]) {
+            continue;
+        }
+    }
+    if set.count(missing) > 0 {
+        let ids: [bytes] = set.values(missing);
+        let input: bytes = byteops.join(parts: ids, separator: "\n") + "\n";
+        let raw = try gitwork.run(.repo, argv: ["cat-file", "--batch"], .input, env: []);
+        var pos: uint64 = 0;
+        for id in ids {
+            if pos >= len(raw) {
+                return err(store.error("short batch"));
+            }
+            let end: uint64 satisfies end < len(raw) = find_byte(data: raw, needle: '\n', start: pos) else {
+                return err(store.error("invalid batch"));
+            }
+            assert(pos <= end);
+            let fields: [bytes] = store.split(data: raw[pos..end], sep: ' ');
+            if len(fields) != 3 || fields[0] != id || fields[1] != "blob" {
+                return err(store.error("unexpected batch object"));
+            }
+            let n = try wire.number(fields[2]);
+            pos = end + 1;
+            if pos > len(raw) || n > len(raw) - pos {
+                return err(store.error("truncated blob"));
+            }
+            let stop: uint64 = pos + n;
+            assert(pos <= stop && stop <= len(raw));
+            wire.set(t: borrow blobs, k: id, v: b"+" + raw[pos..stop]);
+            pos = stop + 1;
+        }
+    }
+    var out: [checkout.File] = [];
+    for e in entries {
+        let blob: bytes = wire.get(t: blobs, k: e.data);
+        assert(len(blob) > 0);
+        push(
+            out,
+            new checkout.File { name: e.name, mode: e.mode, data: blob[1..] }
+        );
+    }
+    return out;
+}
+
+pub fn receive(
+    db: borrow sqlite.Database,
+    repo: bytes,
+    ref: bytes,
+    archive: bool,
+    previous: bytes,
+    exclude: bytes
+) -> Result<bytes, objects.Failure> {
     let tip = try command(.repo, argv: ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"]);
-    let history = try command(.repo, argv: ["rev-list", "--reverse", "--topo-order", "--parents", tip]);
+    var history_args: [bytes] = ["rev-list", "--reverse", "--topo-order", "--parents", tip];
+    if len(exclude) > 0 {
+        push(history_args, b"^" + exclude);
+    }
+    let history = try command(.repo, argv: history_args);
     var blobs: wire.Table = wire.empty();
     for line in store.split(data: history, sep: '\n') {
+        if len(line) == 0 {
+            continue;
+        }
         let ids: [bytes] = store.split(data: line, sep: ' ');
         assert(len(ids) > 0);
         let key: bytes = ids[0];
@@ -242,9 +326,21 @@ pub fn read(
             } else {
                 try objects.update(borrow .db, key: b"p" + rev, value: key);
             }
+            if len(exclude) > 0 {
+                let known = try objects.lookup(borrow .db, key: b"B" + rev);
+                if len(known) > 0 && known != key {
+                    return err(store.error("different Git commits for the same Astik revision"));
+                }
+                let payload = try command(.repo, argv: ["cat-file", "commit", key]);
+                try objects.update(borrow .db, key: b"G" + key, value: payload + "\n");
+                try objects.update(borrow .db, key: b"B" + rev, value: key);
+            }
             try objects.update(borrow .db, key: b"u" + key, value: original);
             try objects.update(borrow .db, key: b"g" + key, value: rev);
         } else {
+            if len(exclude) > 0 {
+                return err(store.error("remote commit has no Astik snapshot"));
+            }
             let rev = try snapshots.ingest(borrow .db, files: items, .meta, archive: archive && key != tip);
             try remember(borrow .db, .key, .rev);
         }
@@ -266,72 +362,6 @@ pub fn read(
         return err(store.error("divergent history"));
     }
     return rev;
-}
-
-// ls-tree -z preserves tabs and newlines in paths. Batch output is length
-// delimited, so neither empty blobs nor embedded NULs require escaping.
-pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<[checkout.File], vault.Error> {
-    let listing = try command(.repo, argv: ["ls-tree", "-rz", key]);
-    var entries: [checkout.File] = [];
-    var missing: set.Set = set.empty();
-    for row in store.split(data: listing, sep: 0) {
-        if len(row) == 0 {
-            continue;
-        }
-        let tab: uint64 satisfies tab < len(row) = find_byte(data: row, needle: '\t', start: 0) else {
-            return err(store.error("invalid ls-tree row"));
-        }
-        let meta: [bytes] = store.split(data: row[..tab], sep: ' ');
-        if len(meta) != 3 || meta[1] != "blob" || meta[0] != "100644" && meta[0] != "100755" {
-            return err(store.error("unsupported git entry"));
-        }
-        assert(tab + 1 <= len(row));
-        push(
-            entries,
-            new checkout.File { name: row[tab + 1..], mode: meta[0], data: meta[2] }
-        );
-        if len(wire.get(t: blobs, k: meta[2])) == 0 && !set.insert(s: borrow missing, key: meta[2]) {
-            continue;
-        }
-    }
-    if set.count(missing) > 0 {
-        let ids: [bytes] = set.values(missing);
-        let input: bytes = byteops.join(parts: ids, separator: "\n") + "\n";
-        let raw = try gitwork.run(.repo, argv: ["cat-file", "--batch"], .input, env: []);
-        var pos: uint64 = 0;
-        for id in ids {
-            if pos >= len(raw) {
-                return err(store.error("short batch"));
-            }
-            let end: uint64 satisfies end < len(raw) = find_byte(data: raw, needle: '\n', start: pos) else {
-                return err(store.error("invalid batch"));
-            }
-            assert(pos <= end);
-            let fields: [bytes] = store.split(data: raw[pos..end], sep: ' ');
-            if len(fields) != 3 || fields[0] != id || fields[1] != "blob" {
-                return err(store.error("unexpected batch object"));
-            }
-            let n = try wire.number(fields[2]);
-            pos = end + 1;
-            if pos > len(raw) || n > len(raw) - pos {
-                return err(store.error("truncated blob"));
-            }
-            let stop: uint64 = pos + n;
-            assert(pos <= stop && stop <= len(raw));
-            wire.set(t: borrow blobs, k: id, v: b"+" + raw[pos..stop]);
-            pos = stop + 1;
-        }
-    }
-    var out: [checkout.File] = [];
-    for e in entries {
-        let blob: bytes = wire.get(t: blobs, k: e.data);
-        assert(len(blob) > 0);
-        push(
-            out,
-            new checkout.File { name: e.name, mode: e.mode, data: blob[1..] }
-        );
-    }
-    return out;
 }
 
 fn remember(db: borrow sqlite.Database, key: bytes, rev: bytes) -> Result<void, sqlite.Error> {

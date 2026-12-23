@@ -1,0 +1,204 @@
+module remote;
+import bare;
+import checkout;
+import git;
+import gitwork;
+import objects;
+import portable;
+import snapshots;
+import std.io;
+import std.sqlite;
+import store;
+import transaction;
+import vault;
+
+pub type Failure = objects.Failure | io.WriteError;
+
+// Bare Git runs three directories below the working tree.
+fn address(url: bytes) -> Result<bytes, vault.Error> {
+    if len(url) == 0 || url[0] == '-' {
+        return err(store.error("invalid remote URL"));
+    }
+    for c in url {
+        if c == ':' || url[0] == '/' {
+            return url;
+        }
+        if c == '/' {
+            break;
+        }
+    }
+    return b"../../../" + url;
+}
+
+pub fn run(
+    db: borrow sqlite.Database,
+    root: bytes,
+    argv: [bytes],
+    branch: bytes,
+    tip: bytes,
+    disk: [checkout.File]
+) -> Result<void, Failure> {
+    assert(len(argv) > 0);
+    let op: bytes = argv[0];
+    let repo: bytes = root + "/.astik/local/git";
+    let names = try git.command(.repo, argv: ["remote"]);
+    if op == "remote" {
+        if len(argv) == 1 {
+            if len(names) > 0 {
+                try io.println(names);
+            }
+            return;
+        }
+        if len(argv) != 4 || argv[1] != "add" {
+            return err(store.error("expected remote [add NAME URL]"));
+        }
+        try validate(argv[2]);
+        let url = try address(argv[3]);
+        let output = try git.command(.repo, argv: ["remote", "add", "--", argv[2], url]);
+        if len(output) > 0 {
+            try io.println(output);
+        }
+        return;
+    }
+    var name: bytes = "origin";
+    if len(argv) == 2 {
+        name = argv[1];
+    } else if len(argv) != 1 {
+        return err(store.error("expected push [REMOTE] or pull [REMOTE]"));
+    }
+    try validate(name);
+    var found: bool = false;
+    for entry in store.split(data: names, sep: '\n') {
+        if entry == name {
+            found = true;
+        }
+    }
+    if !found {
+        return err(store.error(b"unknown remote: " + name));
+    }
+    let tracking: bytes = name + "/" + branch;
+    if len(try gitwork.pointer(.repo, ref: b"refs/heads/" + tracking)) > 0 || branch == "HEAD" {
+        return err(store.error("ambiguous remote tracking branch"));
+    }
+    let ref: bytes = b"refs/heads/" + branch;
+    try bare.verify(borrow .db, .root, .branch, rev: tip);
+    let local = try objects.lookup(borrow .db, key: b"B" + tip);
+    if try objects.lookup(borrow .db, key: b"R" + branch) != local {
+        return err(store.error("bare branch differs from Astik"));
+    }
+    var sha: bytes = local;
+    var rev: bytes = tip;
+    var ahead: bool = false;
+    var behind: bool = false;
+    if op == "push" {
+        let response = try git.command(
+            .repo,
+            argv: [
+                "push",
+                "--porcelain",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--",
+                name,
+                local + ":" + ref
+            ]
+        );
+        if len(response) == 0 {
+            return err(store.error("missing push result"));
+        }
+    } else {
+        let base = try snapshots.materialize(borrow .db, rev: tip);
+        if portable.digest(files: disk) != portable.digest(files: base) {
+            return err(store.error("uncommitted changes"));
+        }
+        // Leave tracking refs alone until the entire incoming graph validates.
+        let output = try git.command(
+            .repo,
+            argv: ["fetch", "--no-tags", "--no-recurse-submodules", "--refmap=", "--", name, ref]
+        );
+        if len(output) > 0 {
+            try io.println(output);
+        }
+        sha = try git.command(.repo, argv: ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+        let counts = try git.command(.repo, argv: ["rev-list", "--left-right", "--count", local + "..." + sha]);
+        let sides: [bytes] = store.split(data: counts, sep: '\t');
+        if len(sides) != 2 {
+            return err(store.error("invalid Git history counts"));
+        }
+        ahead = sides[0] != "0";
+        behind = sides[1] != "0";
+        if behind && ahead {
+            if len(try git.command(.repo, argv: ["merge-base", local, sha])) == 0 {
+                return err(store.error("unrelated histories"));
+            }
+        }
+        try seed(borrow db);
+        if ahead && !behind && len(try objects.lookup(borrow .db, key: b"g" + sha)) == 0 {
+            // Pre-adoption Git ancestors may have no corresponding native ID.
+            try io.println("already up to date (legacy Git ancestor)");
+            return;
+        }
+        if sha != local {
+            rev = try git.receive(borrow .db, .repo, ref: sha, archive: false, previous: "", exclude: local);
+            if behind {
+                // convert can have imported a tracking tip before adoption.
+                let mapped = try objects.lookup(borrow .db, key: b"B" + rev);
+                if len(mapped) == 0 {
+                    try objects.update(borrow .db, key: b"B" + rev, value: sha);
+                } else if mapped != sha {
+                    return err(store.error("ambiguous Git commit for remote revision"));
+                }
+            }
+        }
+    }
+    try objects.update(borrow .db, key: b"T" + tracking, value: sha);
+    try objects.update(borrow .db, key: b"r" + tracking, value: rev);
+    if behind && !ahead {
+        let files = try snapshots.materialize(borrow .db, .rev);
+        let change = try bare.plan(borrow .db, .root, .branch, .op, target: branch, .rev, sources: files);
+        try objects.update(borrow .db, key: b"r" + branch, value: rev);
+        try transaction.install(borrow .db, .root, old: disk, .files, message: "", .change);
+    } else {
+        try objects.finish(borrow db);
+    }
+    if len(
+        try git.command(.repo, argv: ["update-ref", "--no-deref", b"refs/remotes/" + tracking, sha])
+    ) > 0 {
+        return err(store.error("unexpected update-ref output"));
+    }
+    if ahead && behind {
+        return err(store.error(b"branches diverged, run astik merge " + tracking));
+    }
+    if behind {
+        try io.println(b"fast-forward " + tracking + " " + rev);
+    } else if op == "push" {
+        try io.println(b"pushed " + tracking + " " + rev);
+    } else {
+        try io.println("already up to date");
+    }
+}
+
+// Older bare stores only recorded the native-to-Git direction.
+fn seed(db: borrow sqlite.Database) -> Result<void, sqlite.Error> {
+    let revisions = try sqlite.query(
+        borrow .db,
+        sql: "SELECT substr(k,2) FROM kv WHERE k>=x'42' AND k<x'43' AND NOT EXISTS (SELECT 1 FROM kv AS g WHERE g.k=CAST('g'||kv.v AS BLOB))",
+        params: []
+    );
+    for rev in revisions {
+        let sha = try objects.lookup(borrow .db, key: b"B" + rev);
+        try objects.update(borrow .db, key: b"g" + sha, value: rev);
+        try objects.update(borrow .db, key: b"u" + sha, value: rev);
+    }
+}
+
+fn validate(name: bytes) -> Result<void, vault.Error> {
+    if len(name) == 0 || name[0] == '-' {
+        return err(store.error("invalid remote name"));
+    }
+    for c in name {
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+            return err(store.error("invalid remote name"));
+        }
+    }
+}

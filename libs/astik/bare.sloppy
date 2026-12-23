@@ -5,6 +5,7 @@ import gitwork;
 import objects;
 import portable;
 import snapshots;
+import std.byteops;
 import std.fs;
 import std.sqlite;
 import store;
@@ -237,22 +238,48 @@ pub fn plan(
         return new Change { .ref, .old, fresh: known };
     }
     let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
-    var entries: [checkout.File] = sources;
-    for f in try portable.render(borrow .db, .rev, .sources) {
-        push(entries, f);
-    }
-    let tree = try write_tree(.repo, previous: old, files: entries);
-    var argv: [bytes] = ["commit-tree", tree];
+    var parent_ids: [bytes] = [];
+    var parents: [bytes] = [];
     for i, parent in snapshots.parents(c) {
         let sha = try objects.lookup(borrow .db, key: b"B" + parent);
         if len(sha) == 0 || i == 0 && sha != old {
             return err(store.error("missing or mismatched Git parent"));
         }
+        push(parents, sha);
+        let original = try objects.lookup(borrow .db, key: b"u" + sha);
+        if len(original) > 0 {
+            push(parent_ids, original);
+        } else {
+            push(parent_ids, parent);
+        }
+    }
+    // A converted Git prefix can give the same parent different local IDs.
+    // Keep the portable graph in the IDs declared by the published snapshots.
+    var record: wire.Table = c;
+    wire.set(
+        t: borrow record,
+        k: "parents",
+        v: byteops.join(parts: parent_ids, separator: " ")
+    );
+    let published = try objects.put(borrow .db, kind: "commit", data: wire.encode(record), base: "");
+    let metadata = try portable.render(borrow .db, rev: published, .sources);
+    if published != rev {
+        try objects.update(borrow .db, key: b"v" + rev, value: portable.digest(files: metadata));
+    }
+    var entries: [checkout.File] = sources;
+    for f in metadata {
+        push(entries, f);
+    }
+    let tree = try write_tree(.repo, previous: old, files: entries);
+    var argv: [bytes] = ["commit-tree", tree];
+    for sha in parents {
         push(argv, "-p");
         push(argv, sha);
     }
     let fresh = try gitwork.run(.repo, .argv, input: wire.get(t: c, k: "message") + "\n", env: []);
     try bind(borrow .db, .branch, .rev, sha: fresh);
+    try objects.update(borrow .db, key: b"g" + fresh, value: rev);
+    try objects.update(borrow .db, key: b"u" + fresh, value: published);
     let raw = try git.command(.repo, argv: ["cat-file", "commit", fresh]);
     try objects.update(borrow .db, key: b"G" + fresh, value: raw + "\n");
     return new Change { .ref, .old, .fresh };
@@ -312,7 +339,11 @@ pub fn rebuild(db: borrow sqlite.Database, root: bytes, branch: bytes) -> Result
         }
         let sources = try snapshots.materialize(borrow .db, .rev);
         var entries: [checkout.File] = sources;
-        for f in try portable.render(borrow .db, .rev, .sources) {
+        var published_id: bytes = try objects.lookup(borrow .db, key: b"u" + sha);
+        if len(published_id) == 0 {
+            published_id = rev;
+        }
+        for f in try portable.render(borrow .db, rev: published_id, .sources) {
             push(entries, f);
         }
         let tree = try git.tree(.repo, .entries, borrow .written);
@@ -338,6 +369,15 @@ pub fn rebuild(db: borrow sqlite.Database, root: bytes, branch: bytes) -> Result
     for name in branches {
         let sha = try objects.lookup(borrow .db, key: b"R" + name);
         try quiet(.repo, argv: ["update-ref", b"refs/heads/" + name, sha]);
+    }
+    let tracking = try sqlite.query(
+        borrow .db,
+        sql: "SELECT substr(k,2) FROM kv WHERE k>=x'54' AND k<x'55' ORDER BY k",
+        params: []
+    );
+    for name in tracking {
+        let sha = try objects.lookup(borrow .db, key: b"T" + name);
+        try quiet(.repo, argv: ["update-ref", "--no-deref", b"refs/remotes/" + name, sha]);
     }
     try quiet(.repo, argv: ["symbolic-ref", "HEAD", b"refs/heads/" + branch]);
     try quiet(.repo, argv: ["fsck", "--full", "--no-dangling"]);
