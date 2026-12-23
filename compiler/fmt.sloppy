@@ -5,41 +5,11 @@ import std.ascii;
 struct Part {
     raw: bytes,
     angle: bool,
+    detached: bool,
 }
 
 fn comment(raw: bytes) -> bool {
     return len(raw) >= 2 && raw[..2] == "//";
-}
-
-// Comments may end in Unicode whitespace, even though the lexer only
-// allows ASCII whitespace between tokens.
-fn whitespace(s: bytes) -> bool {
-    if len(s) == 1 {
-        return ascii.is_space(s[0]);
-    }
-    return match s {
-        b"\xc2\x85", b"\xc2\xa0", b"\xe1\x9a\x80", b"\xe3\x80\x80" => true,
-        b"\xe2\x80\xa8", b"\xe2\x80\xa9", b"\xe2\x80\xaf", b"\xe2\x81\x9f" => true,
-        else => len(s) == 3 && s[..2] == b"\xe2\x80" && s[2] >= 128 && s[2] <= 138,
-    };
-}
-
-fn trim_comment(raw: bytes) -> bytes {
-    var end: uint64 = len(raw);
-    while end > 0 {
-        assert(end <= len(raw));
-        var start: uint64 = end - 1;
-        while start > 0 && start < len(raw) && (raw[start] & 192) == 128 {
-            start -= 1;
-        }
-        assert(start <= end && end <= len(raw));
-        if !whitespace(raw[start..end]) {
-            break;
-        }
-        end = start;
-    }
-    assert(end <= len(raw));
-    return raw[..end];
 }
 
 // Merge the two ordered streams by byte offset. Only the parser knows
@@ -48,20 +18,30 @@ fn tokens(source: bytes, tests: bool) -> Result<[Part], parser.ParseError> {
     let parsed: parser.Parsed = try parser.parse(.source, .tests, has_module: false, formatting: true);
     var parts: [Part] = [];
     var angle: uint64 = 0;
-    for span in parsed.spelling {
+    for i, span in parsed.spelling {
         assert(span.end <= len(source));
         var start: uint64 = span.start.offset;
         while start < span.end && angle < len(parsed.angles) && parsed.angles[angle].offset == start {
-            push(parts, new Part { raw: source[start..=start], angle: true });
+            push(
+                parts,
+                new Part { raw: source[start..=start], angle: true, detached: false }
+            );
             start += 1;
             angle += 1;
         }
         if start < span.end {
             var raw: bytes = source[start..span.end];
+            var detached: bool = false;
             if comment(raw) {
-                raw = trim_comment(raw);
+                raw = parser.trim_comment(raw);
+                if i > 0 && i <= len(parsed.spelling) {
+                    detached = parsed.spelling[i - 1].start.line == span.start.line;
+                }
+                if i + 1 < len(parsed.spelling) && parsed.spelling[i + 1].start.line > span.start.line + 1 {
+                    detached = true;
+                }
             }
-            push(parts, new Part { .raw, angle: false });
+            push(parts, new Part { .raw, angle: false, .detached });
         }
     }
     return parts;
@@ -246,7 +226,7 @@ fn render(parts: [Part]) -> bytes {
     var top: uint64 = 0;
     var opened: uint64 = 0;
     var p: Printer = new Printer { out: [], depth: 0, lines: 0 };
-    var prev: Part = new Part { raw: "", angle: false };
+    var prev: Part = new Part { raw: "", angle: false, detached: false };
     var prefix: bool = false;
     var contract: bool = false;
     var signature: bool = false;
@@ -260,6 +240,10 @@ fn render(parts: [Part]) -> bytes {
             }
             add(borrow .p, .word, space: false);
             p.lines = 1;
+            // A trailing or separated comment must not become documentation.
+            if part.detached && (top == 0 || groups[top].kind == FIELDS) {
+                p.lines = 2;
+            }
             continue;
         }
         let end: bool = ends_expression(prev.raw);

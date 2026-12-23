@@ -2,6 +2,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 a="$PWD/target/astik/astik"
+project_tests="$PWD/libs/astik/project.test.sh"
 sloppy=${SLOPPY:-"$PWD/target/release/sloppy"}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -130,3 +131,4 @@ echo corrupt > ".astik/objects/$base"
 fail log
 grep 'corrupt commit' output
 echo 'astik tests passed'
+sh "$project_tests"

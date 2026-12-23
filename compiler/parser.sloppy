@@ -6,6 +6,7 @@ import token;
 import generated;
 import peg;
 import dfa;
+import std.ascii;
 
 pub struct ParseError {
     at: lexer.Cursor,
@@ -125,11 +126,45 @@ fn recognize(s: borrow peg.State, tests: bool, has_module: bool) -> peg.Parsed<a
     };
 }
 
+// Comments may end in Unicode whitespace, even though the lexer only
+// allows ASCII whitespace between tokens.
+fn whitespace(s: bytes) -> bool {
+    if len(s) == 1 {
+        return ascii.is_space(s[0]);
+    }
+    return match s {
+        b"\xc2\x85", b"\xc2\xa0", b"\xe1\x9a\x80", b"\xe3\x80\x80" => true,
+        b"\xe2\x80\xa8", b"\xe2\x80\xa9", b"\xe2\x80\xaf", b"\xe2\x81\x9f" => true,
+        else => len(s) == 3 && s[..2] == b"\xe2\x80" && s[2] >= 128 && s[2] <= 138,
+    };
+}
+
+pub fn trim_comment(raw: bytes) -> bytes {
+    var end: uint64 = len(raw);
+    while end > 0 {
+        assert(end <= len(raw));
+        var start: uint64 = end - 1;
+        while start > 0 && start < len(raw) && (raw[start] & 192) == 128 {
+            start -= 1;
+        }
+        assert(start <= end && end <= len(raw));
+        if !whitespace(raw[start..end]) {
+            break;
+        }
+        end = start;
+    }
+    assert(end <= len(raw));
+    return raw[..end];
+}
+
 pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> Result<Parsed, ParseError> {
     var scan: dfa.Scanner = dfa.scanner(source);
     var cursor: lexer.Cursor = lexer.start();
     var spelling: [Span] = [];
     var tokens: [peg.Input] = [];
+    var user: syntax.Context = syntax.new_context(formatting);
+    var pending: [bytes] = [];
+    var previous: uint64 = 0;
     while true {
         let t: lexer.Token = try lexer.next_token(s: borrow scan, borrow .cursor) match {
             (e: lexer.LexError) => {
@@ -142,8 +177,30 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
         if formatting && t.start.offset < cursor.offset {
             push(spelling, new Span { start: t.start, end: cursor.offset });
         }
+        // Collect only standalone lines adjacent to the next token. The
+        // grammar decides which token positions can own documentation.
+        if t.start.line != previous + 1 {
+            pending = [];
+        }
         if let _: token.Comment = t.kind {
+            if t.start.line > previous {
+                let start: uint64 = t.start.offset;
+                assert(start <= cursor.offset && cursor.offset <= len(source));
+                let raw: bytes = trim_comment(source[start..cursor.offset]);
+                assert(len(raw) >= 2);
+                if len(raw) > 2 && raw[2] == ' ' {
+                    push(pending, raw[3..]);
+                } else {
+                    push(pending, raw[2..]);
+                }
+            }
+            previous = cursor.line;
             continue;
+        }
+        previous = cursor.line;
+        if len(pending) > 0 {
+            push(user.docs, new syntax.Documentation { pos: len(tokens), lines: pending });
+            pending = [];
         }
         assert(t.start.offset <= cursor.offset && cursor.offset <= len(source));
         let word: bytes = source[t.start.offset..cursor.offset];
@@ -165,7 +222,7 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
     }
     assert(len(tokens) > 0);
     let end: uint64 = len(tokens) - 1;
-    var s: peg.State = peg.parser(.tokens, user: syntax.new_context(formatting));
+    var s: peg.State = peg.parser(.tokens, .user);
     if let file: ast.File = recognize(borrow .s, .tests, .has_module) {
         if s.pos == end {
             if s.problem.code != "" {
