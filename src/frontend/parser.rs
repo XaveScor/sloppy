@@ -1,6 +1,6 @@
 use super::*;
 use crate::ast::*;
-use crate::integer::{IntKind, Interval};
+use crate::integer::IntKind;
 
 fn integer(n: &sM3_ast_Integer) -> crate::integer::Int {
     crate::integer::Int::new(n.m_negative, n.m_magnitude.text().parse().unwrap())
@@ -35,31 +35,15 @@ impl Source {
                 "Buffer" => Type::Buffer,
                 name => IntKind::parse(name).unwrap().ty(),
             },
-            V1(r) => Type::Number(
-                IntKind::parse(r.m_name.text()).unwrap(),
-                Some(Interval {
-                    lo: integer(&r.m_lo),
-                    hi: integer(&r.m_hi),
-                }),
-            ),
-            V2(i) => Type::Index(
-                match i.m_kind.text() {
-                    "$LastIndex" => IndexKind::LastIndex,
-                    "$Offset" => IndexKind::Offset,
-                    "$Index" => IndexKind::Index,
-                    _ => unreachable!(),
-                },
-                i.m_source.text().into(),
-            ),
-            V3(list) => Type::List(Box::new(self.refined(
+            V1(list) => Type::List(Box::new(self.refined(
                 self.ty(&list.m_item),
                 "<element>",
                 list.m_binder.text(),
                 &list.m_conditions,
                 false,
             ))),
-            V4(n) => self.named(n),
-            V5(loan) => Type::Borrow(Box::new(self.ty(&loan.m_target))),
+            V2(n) => self.named(n),
+            V3(loan) => Type::Borrow(Box::new(self.ty(&loan.m_target))),
         }
     }
 
@@ -415,7 +399,6 @@ impl Source {
         let outputs: Vec<String> = f.m_outputs.iter().map(|n| n.text().into()).collect();
         Function {
             pure: f.m_is_pure,
-            strict: f.m_strict,
             outputs,
             pos: self.pos(&f.m_at),
             public: f.m_public,

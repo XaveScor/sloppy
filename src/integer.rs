@@ -107,7 +107,7 @@ impl IntKind {
     }
 
     pub const fn ty(self) -> Type {
-        Type::Number(self, None)
+        Type::Number(self)
     }
 }
 

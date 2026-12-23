@@ -29,19 +29,13 @@ comes from context and defaults to `int64` when no integer type is expected.
 For a directly negated literal, the signed value must fit the selected
 type. For example, `-128` fits `int8` even though `128` does not.
 
-A range restricts the values of a base type without changing its width.
-Both bounds must be integer literals. The lower bound is inclusive.
-`..` excludes the upper bound and `..=` includes it. A range must contain
-at least one value and every included value must fit the base type.
-An exclusive upper bound may be one greater than the maximum.
-
-For example, `int8(-3..0)` and `int8(-3..=-1)` admit the same three values.
+A [refinement](../constraints.md) can restrict the values of an integer
+without changing its width. For example, `type Small = n: int8 satisfies n >= -3 && n < 0;`
+admits −3, −2 and −1. Each bound must fit the base type.
 
 The [lexer](../lexical.ebnf) accepts magnitudes up to 2¹²⁸. Leading zeros
 do not affect the value. The magnitude 2¹²⁷ can appear as the absolute
-value of the `int128` minimum, the exclusive upper bound of an `int128`
-range or a positive `uint128` value. Only an exclusive upper bound of
-a `uint128` range can use 2¹²⁸.
+value of the `int128` minimum or a positive `uint128` value.
 
 ### Types and conversions
 

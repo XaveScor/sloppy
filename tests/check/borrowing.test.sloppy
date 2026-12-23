@@ -109,7 +109,7 @@ test an_exclusive_loan_reserves_the_entire_root {
         "fn f(a:borrow [uint64])->void{add(a:borrow a,n:length(borrow a));}",
         "fn f(s:borrow S)->void{pair(a:borrow s.xs,b:borrow s.ys);}",
         "fn f(s:borrow S)->void{add(a:borrow s.xs,n:len(s.xs));}",
-        "fn f(rows:borrow [[uint64]])->void requires(len(rows)>=2){pair(a:borrow rows[0],b:borrow rows[1]);}"
+        "fn f(rows:borrow [[uint64]])->void {assert(len(rows)>=2);pair(a:borrow rows[0],b:borrow rows[1]);}"
     ];
     for src in invalid {
         check.rejects(src: prefix + src, message: "E0704");
@@ -125,8 +125,8 @@ test public_borrow_signatures_and_private_fields {
                 "module state;",
                 "pub struct S{private xs:[uint64]}",
                 "pub fn make()->S{return new S{xs:[]};}",
-                "pub fn fill(xs:borrow [uint64])->void ensures(len(xs)>0){push(xs,42);}",
-                "pub fn update(s:borrow S)->uint64{fill(borrow s.xs);return s.xs[0];}"
+                "pub fn fill(xs:borrow [uint64])->void {push(xs,42);}",
+                "pub fn update(s:borrow S)->uint64{fill(borrow s.xs);assert(len(s.xs)>0);return s.xs[0];}"
             ]
         )
     );
@@ -180,7 +180,7 @@ test borrowed_writes_invalidate_facts_on_all_paths {
     check.accepts(
         check.source(
             [
-                "fn old(before:[uint64],out:borrow [uint64])->uint64 ensures(result==len(before)){out=[];return len(before);}",
+                "fn old(before:[uint64],out:borrow [uint64])->answer:uint64 satisfies answer==len(before) {out=[];return len(before);}",
                 "fn f()->bool{var xs:[uint64]=[1];let n:uint64=old(before:xs,out:borrow xs);",
                 "if n>len(xs){return true;}return false;}"
             ]
@@ -189,23 +189,23 @@ test borrowed_writes_invalidate_facts_on_all_paths {
     check.rejects(src: "fn f(xs:borrow [uint64])->void{xs=[];xs=[1];}", message: "unread assignment");
 }
 
-test contracts_apply_to_the_input_and_output_of_a_loan {
-    let clear: bytes = "fn clear(xs:borrow [uint64])->void requires(len(xs)>0) ensures(len(xs)==0){xs=[];}";
+test contracts_on_mutable_loans_are_ambiguous {
+    let clear: bytes = "fn clear(xs:borrow [uint64])->void satisfies len(xs)>0 satisfies len(xs)==0 {xs=[];}";
     check.rejects(
         src: clear + "fn f()->void{var xs:[uint64]=[];clear(borrow xs);}",
-        message: "precondition"
+        message: "ambiguous constraint"
     );
     check.rejects(
         src: clear + "fn f()->uint64{var xs:[uint64]=[5];clear(borrow xs);return xs[0];}",
-        message: "index out of bounds"
+        message: "ambiguous constraint"
     );
     check.rejects(
-        src: "fn f(xs:borrow [uint64])->void ensures(len(xs)>0){xs=[];}",
-        message: "postcondition"
+        src: "fn f(xs:borrow [uint64])->void satisfies len(xs)>0 {xs=[];}",
+        message: "ambiguous constraint"
     );
     check.rejects(
-        src: "fn f(xs:borrow [uint64])->void requires(len(xs)>0){xs=[];let i:$Index<xs>=0;assert(i==0);}",
-        message: "E0101"
+        src: "fn f(xs:borrow [uint64])->void satisfies len(xs)>0 {xs=[];let i:uint64 satisfies i<len(xs) =0;assert(i==0);}",
+        message: "ambiguous constraint"
     );
 }
 
@@ -213,13 +213,16 @@ test stale_indices_are_rejected_after_a_loan {
     let prefix: bytes = check.source(
         [
             "fn clear(xs:borrow [uint64])->uint64{xs=[];return 0;}",
-            "fn accept(xs:borrow [uint64], i:$Index<xs>)->uint64{return i;}",
+            "fn accept(xs:[uint64], i:uint64)->uint64 satisfies i<len(xs) {return i;}",
             "fn f()->uint64{var data:[uint64]=[3];"
         ]
     );
     check.rejects(
-        src: prefix + "let i:$Index<data>=0;assert(clear(borrow data)==0);return accept(xs:borrow data,i:i);}",
-        message: "E0103"
+        src: prefix + "let i:uint64 satisfies i<len(data) =0;assert(clear(borrow data)==0);return accept(xs:data,i:i);}",
+        message: "E0501"
     );
-    check.rejects(src: prefix + "let j:$Index<data>=clear(borrow data);return j;}", message: "E0103");
+    check.rejects(
+        src: prefix + "let j:uint64 satisfies j<len(data) =clear(borrow data);return j;}",
+        message: "E0501"
+    );
 }

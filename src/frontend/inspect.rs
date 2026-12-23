@@ -133,7 +133,6 @@ pub fn json(program: &Program, env: &Types) -> String {
             m_asynchronous: f.asynchronous,
             m_testing: f.test,
             m_is_pure: f.pure,
-            m_strict: f.strict,
             m_outputs: list(f.outputs.iter().map(|n| n.as_str().into())),
             m_external: f.external,
             m_signature: signature(&f.params, &f.result, &f.failures, env),

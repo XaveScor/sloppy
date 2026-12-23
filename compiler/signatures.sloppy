@@ -2,7 +2,6 @@ module signatures;
 import actions;
 import ast;
 import generics;
-import lexer;
 import resolve;
 import types;
 import std.map;
@@ -23,16 +22,6 @@ fn integer(item: ast.Type) -> bool {
     return false;
 }
 
-fn numeric(item: ast.Type) -> bool {
-    if let _: ast.Range = item {
-        return true;
-    }
-    if let _: ast.Index = item {
-        return true;
-    }
-    return integer(item);
-}
-
 fn list_type(item: ast.Type) -> bool {
     if let _: ast.List = item {
         return true;
@@ -40,45 +29,6 @@ fn list_type(item: ast.Type) -> bool {
     return primitive(.item, name: "bytes");
 }
 
-fn indexable(item: ast.Type) -> bool {
-    if let loan: ast.Loan = item {
-        return list_type(loan.target);
-    }
-    return list_type(item) || primitive(.item, name: "str");
-}
-
-fn validate_index(file: uint64, at: lexer.Cursor, item: ast.Type, params: [ast.Binding]) -> Result<void, generics.Failure> {
-    let i: ast.Index = item else {
-        return;
-    }
-    let name: bytes = generics.spelling(.item, key: false);
-    for p in params {
-        if p.name == i.source {
-            if !indexable(p.ty) {
-                return err(
-                    types.issue(
-                        .file,
-                        .at,
-                        code: "E0100",
-                        message: name + " requires a list, bytes or str, got " + generics.spelling(item: p.ty, key: false)
-                    )
-                );
-            }
-            return;
-        }
-    }
-    return err(
-        types.issue(
-            .file,
-            .at,
-            code: "E0100",
-            message: b"unknown collection '" + i.source + "' in " + name
-        )
-    );
-}
-
-// Layout checking has ruled out cycles consisting only of single alternatives.
-// Symbolic parameters are checked again on each concrete specialization.
 pub fn borrowable(
     registry: types.Registry,
     nominal: [generics.Located<ast.Nominal>],
@@ -142,7 +92,9 @@ fn c_symbol(name: bytes) -> bytes {
 
 fn byte_list(item: ast.Type) -> bool {
     if let l: ast.List = item {
-        return primitive(item: l.item, name: "byte") || primitive(item: l.item, name: "uint8");
+        return len(l.conditions) == 0 && (
+            primitive(item: l.item, name: "byte") || primitive(item: l.item, name: "uint8")
+        );
     }
     return primitive(.item, name: "bytes");
 }
@@ -314,13 +266,11 @@ pub fn check(program: generics.Output, registry: types.Registry) -> Result<void,
                 );
             }
             try parameter(.registry, nominal: program.nominal, .file, .p);
-            try validate_index(.file, at: p.at, item: p.ty, params: f.params);
         }
         if !primitive(item: f.output, name: "void") {
             try types.validate(.registry, .file, at: f.at, item: f.output);
-            try validate_index(.file, at: f.at, item: f.output, params: f.params);
         }
-        if f.name == "main" && (len(f.params) != 0 || !numeric(f.output)) {
+        if f.name == "main" && (len(f.params) != 0 || !integer(f.output)) {
             return err(
                 types.issue(
                     .file,

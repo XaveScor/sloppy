@@ -1,4 +1,4 @@
-use crate::integer::{Int, IntKind, Interval};
+use crate::integer::{Int, IntKind};
 use std::{fmt, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,13 +29,6 @@ impl Pos {
 
 pub type Result<T> = std::result::Result<T, Errors>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IndexKind {
-    Index,
-    LastIndex,
-    Offset,
-}
-
 #[derive(Clone)]
 pub struct Refinement {
     pub name: String,
@@ -62,8 +55,7 @@ impl fmt::Debug for Refinement {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Type {
     Refined(Rc<Refinement>),
-    Number(IntKind, Option<Interval>),
-    Index(IndexKind, String),
+    Number(IntKind),
     Bool,
     Str,
     Void,
@@ -81,16 +73,7 @@ impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refined(r) => f.write_str(&r.name),
-            Self::Number(kind, bounds) => {
-                f.write_str(kind.name())?;
-                if let Some(Interval { lo, hi }) = bounds {
-                    write!(f, "({lo}..={hi})")?;
-                }
-                Ok(())
-            }
-            Self::Index(IndexKind::Offset, name) => write!(f, "$Offset<{name}>"),
-            Self::Index(IndexKind::Index, name) => write!(f, "$Index<{name}>"),
-            Self::Index(IndexKind::LastIndex, name) => write!(f, "$LastIndex<{name}>"),
+            Self::Number(kind) => f.write_str(kind.name()),
             Self::Bool => write!(f, "bool"),
             Self::Str => write!(f, "str"),
             Self::Void => write!(f, "void"),
@@ -194,7 +177,6 @@ pub struct Binding {
 #[derive(Clone)]
 pub struct Function {
     pub pure: bool,
-    pub strict: bool,
     pub outputs: Vec<String>,
     pub generics: Vec<Generic>,
     pub asynchronous: bool,

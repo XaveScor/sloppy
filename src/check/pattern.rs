@@ -3,10 +3,9 @@
 use super::*;
 
 impl Checker<'_> {
-    // Check representability before testing a refined range or index.
+    // Check representability before testing a refinement.
     pub(super) fn checked_pattern(
         &self,
-        env: &Env,
         pos: &Pos,
         source: &Type,
         target: &Type,
@@ -29,25 +28,12 @@ impl Checker<'_> {
         }
         if !source.numeric()
             || !target.numeric()
-            || (target == source && matches!(target, Type::Number(_, None)))
+            || (target == source && matches!(target, Type::Number(_)))
         {
             return Err(pos.error("if let requires a nominal type or a checked numeric narrowing"));
         }
-        target.validate_index(pos, env.iter().map(|l| (l.name.as_str(), &l.ty)))?;
-        let test = match target {
-            Type::Index(kind, name) => {
-                let len = format!("v_{name}.len() as u64");
-                match kind {
-                    IndexKind::Index => format!("n < {len}"),
-                    IndexKind::LastIndex => format!("n.checked_add(1) == Some({len})"),
-                    IndexKind::Offset => format!("n <= {len}"),
-                }
-            }
-            _ => {
-                let Interval { lo, hi } = target.bounds().unwrap();
-                format!("n >= {lo} && n <= {hi}")
-            }
-        };
+        let Interval { lo, hi } = target.bounds().unwrap();
+        let test = format!("n >= {lo} && n <= {hi}");
         Ok((
             format!(
                 "raw if {}::try_from(raw).is_ok_and(|n| {test})",
@@ -105,7 +91,6 @@ impl Checker<'_> {
         let mut after = None;
         let mut result: Option<Type> = None;
         let mut range: Option<Interval> = None;
-        let mut index = None;
         for (case, header) in cases.iter().zip(headers) {
             self.facts.clone_from(&initial);
             let mut inner = env.clone();
@@ -126,12 +111,8 @@ impl Checker<'_> {
             };
             if let Some(ty) = &result {
                 branch.expect_base(&case.action.pos, ty)?;
-                if index != branch.index {
-                    index = None;
-                }
             } else {
                 result = Some(branch.ty.base());
-                index = branch.index;
             }
             if let Some(bounds) = branch.range {
                 range = Some(match range {
@@ -155,7 +136,6 @@ impl Checker<'_> {
             code,
             ty: result.unwrap(),
             range,
-            index,
         })
     }
 

@@ -17,18 +17,16 @@ An unsigned integer of width *N* represents values from 0 through 2ᴺ − 1.
 
 `byte` is an alias for `uint8`. The two names are interchangeable,
 including in arithmetic, comparisons and range restrictions.
-For example, `byte(0..256)` covers the full range of `uint8`.
 
 ### 128-bit literals and ranges
 
 The largest `uint128` value is `340282366920938463463374607431768211455`.
 Decimal literals still default to `int64` without a type context. An
-explicit `uint128` conversion supplies that context. The exclusive upper
-bound of a range may be 2¹²⁸, one greater than the maximum value.
+explicit `uint128` conversion supplies that context.
 
 ```sloppy
 const MAX: uint128 = 340282366920938463463374607431768211455;
-type Full = uint128(0..340282366920938463463374607431768211456);
+type Nonzero = n: uint128 satisfies n > 0;
 ```
 
 ## Unsigned arithmetic
@@ -71,7 +69,7 @@ type or its range. The `else` branch must exit the current control flow path.
 
 ```sloppy
 fn port_or_zero(n: int64) -> uint16 {
-    let port: uint16(1..=65535) = n else {
+    let port: uint16 satisfies port > 0 = n else {
         return 0;
     }
     return port;
@@ -83,9 +81,7 @@ branch. All other inputs retain their value.
 
 ## Lengths and positions
 
-`len` returns `uint64`. The collection-dependent types `$Index<xs>`,
-`$LastIndex<xs>` and `$Offset<xs>` use `uint64` as their base type.
-Their additional constraints are defined in
+`len` returns `uint64`. For constraints on positions see
 [indices and offsets](../base_types.md#indices-and-offsets).
 
 ## Existing tests

@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::integer::{Int, IntKind, Interval};
+use crate::integer::{IntKind, Interval};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -38,7 +38,7 @@ impl Type {
     }
 
     pub fn numeric(&self) -> bool {
-        matches!(self.storage(), Self::Number(..) | Self::Index(..))
+        matches!(self.storage(), Self::Number(..))
     }
 
     pub fn storage(&self) -> &Self {
@@ -50,8 +50,7 @@ impl Type {
 
     pub fn base(&self) -> Self {
         match self.storage() {
-            Self::Number(kind, _) => kind.ty(),
-            Self::Index(..) => Self::UINT64,
+            Self::Number(kind) => kind.ty(),
             other => other.clone(),
         }
     }
@@ -66,40 +65,9 @@ impl Type {
             || matches!(self, Self::Borrow(t) if matches!(**t, Self::List(_)))
     }
 
-    pub fn index_source(&self) -> Option<&str> {
-        match self {
-            Self::Index(_, collection) => Some(collection),
-            _ => None,
-        }
-    }
-
-    pub fn validate_index<'a>(
-        &self,
-        pos: &Pos,
-        mut bindings: impl Iterator<Item = (&'a str, &'a Type)>,
-    ) -> Result<()> {
-        if let Some(name) = self.index_source() {
-            match bindings.find(|(n, _)| *n == name) {
-                None => return Err(pos.error(format!("unknown collection '{name}' in {self}"))),
-                Some((_, ty)) if !ty.indexable() => {
-                    return Err(pos.error(format!("{self} requires a list, bytes or str, got {ty}")))
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    // Only the numeric envelope is invariant. Relations with a particular
-    // collection belong in Facts and can expire when that collection changes.
     pub fn bounds(&self) -> Option<Interval> {
         match self.storage() {
-            Self::Number(kind, bounds) => Some(bounds.unwrap_or_else(|| kind.bounds())),
-            Self::Index(IndexKind::Offset, _) => Some(IntKind::U64.bounds()),
-            Self::Index(..) => Some(Interval {
-                lo: Int::ZERO,
-                hi: IntKind::U64.bounds().hi.prev(),
-            }),
+            Self::Number(kind) => Some(kind.bounds()),
             _ => None,
         }
     }
@@ -107,8 +75,7 @@ impl Type {
     pub fn rust(&self) -> String {
         match self {
             Self::Refined(r) => r.base.rust(),
-            Self::Number(kind, _) => kind.rust().into(),
-            Self::Index(..) => IntKind::U64.rust().into(),
+            Self::Number(kind) => kind.rust().into(),
             Self::Bool => "bool".into(),
             Self::Void => "()".into(),
             Self::Buffer => "Buffer".into(),
@@ -128,7 +95,6 @@ impl Type {
 }
 
 pub struct Signature {
-    pub strict: bool,
     pub pure: bool,
     pub template: Option<Block>,
     pub outputs: Vec<String>,
@@ -214,7 +180,6 @@ impl Types {
                 Signature {
                     asynchronous: false,
                     labels,
-                    strict: false,
                     pure: false,
                     template: None,
                     outputs: vec![],
@@ -264,7 +229,6 @@ impl Types {
                 Signature {
                     asynchronous: false,
                     labels: callback.params.iter().map(|p| p.name.clone()).collect(),
-                    strict: false,
                     pure: false,
                     template: None,
                     outputs: vec![],
@@ -290,7 +254,6 @@ impl Types {
                     asynchronous: f.asynchronous,
                     labels: f.params.iter().map(|p| p.name.clone()).collect(),
                     template: f.pure.then(|| f.body.clone()),
-                    strict: f.strict,
                     pure: f.pure,
                     outputs: f.outputs.clone(),
                     requires: f.requires.clone(),
@@ -360,17 +323,11 @@ impl Types {
             Type::Tuple(items) => {
                 for t in items {
                     self.validate(pos, t)?;
-                    if self.resource(t) || t.index_source().is_some() {
-                        return Err(pos.issue(
-                            "E0705",
-                            "cannot store linear or dependent values in a tuple",
-                        ));
+                    if self.resource(t) {
+                        return Err(pos.issue("E0705", "cannot store linear values in a tuple"));
                     }
                 }
                 Ok(())
-            }
-            Type::List(inner) if inner.index_source().is_some() => {
-                Err(pos.error("collection-dependent indices cannot be list elements"))
             }
             Type::List(inner) if self.resource(inner) => {
                 Err(pos.issue("E0705", "a list cannot contain linear values"))

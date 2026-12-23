@@ -4,7 +4,7 @@ mod product;
 mod result;
 
 use crate::ast::*;
-use crate::facts::{self, key, length, number, Facts, IndexFact, Key};
+use crate::facts::{self, key, length, number, Facts, Key};
 use crate::integer::{Int, IntKind, Interval};
 use crate::types::{rust_id, Types};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,8 +20,6 @@ struct Value {
     code: String,
     ty: Type,
     range: Option<Interval>,
-    // Keep a returned index tied to the actual collection in the caller.
-    index: Option<IndexFact>,
 }
 
 impl Value {
@@ -30,7 +28,6 @@ impl Value {
             code,
             refinement: None,
             range: ty.bounds(),
-            index: None,
             ty,
         }
     }
@@ -41,12 +38,8 @@ impl Value {
 
     fn bound(&self, expr: &Expr) -> Bound {
         Bound {
-            key: key(expr).or_else(|| {
-                let index = self.index.as_ref()?;
-                (index.kind == IndexKind::LastIndex).then(|| index.length.last_index())
-            }),
+            key: key(expr),
             range: self.bounds(),
-            index: self.index.clone(),
         }
     }
 
@@ -64,24 +57,6 @@ impl Value {
 struct Bound {
     key: Option<Key>,
     range: Interval,
-    index: Option<IndexFact>,
-}
-
-impl Bound {
-    fn indices(&self, kind: IndexKind) -> Interval {
-        let lo = match kind {
-            IndexKind::Index | IndexKind::Offset => Int::ZERO,
-            IndexKind::LastIndex => self.range.lo.prev().max(Int::ZERO),
-        };
-        Interval {
-            lo,
-            hi: if kind == IndexKind::Offset {
-                self.range.hi
-            } else {
-                self.range.hi.prev()
-            },
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -182,18 +157,12 @@ impl Checker<'_> {
         } else {
             self.expr(env, expr, Some(ty.storage()))?
         };
-        self.fit(expr, value, ty, None)
+        self.fit(expr, value, ty)
     }
 
     // Every destination, including list elements and function arguments, uses
     // the same check. Only an explicit conversion can change the integer kind.
-    fn fit(
-        &mut self,
-        expr: &Expr,
-        mut value: Value,
-        ty: &Type,
-        len_arg: Option<Bound>,
-    ) -> Result<Value> {
+    fn fit(&mut self, expr: &Expr, mut value: Value, ty: &Type) -> Result<Value> {
         let pos = &expr.pos;
         // An anonymous status can be consumed by a helper with the same
         // closed set of alternatives. Named sums remain nominal.
@@ -227,29 +196,7 @@ impl Checker<'_> {
         }
         value.expect_base(pos, ty)?;
         self.prove_type(ty, expr, &value)?;
-        if let Type::Index(kind, name) = ty {
-            let limit = len_arg.unwrap_or_else(|| self.length_bound(Some(Key::Len(name.clone()))));
-            let proof = self.prove_index(*kind, &value.bound(expr), &limit);
-            let allowed = limit.indices(*kind);
-            let Some(valid) = value
-                .bounds()
-                .intersect(allowed)
-                .filter(|_| proof != Some(false))
-            else {
-                return Err(pos.issue("E0101", format!("integer out of range for {ty}")));
-            };
-            if proof.is_none() || self.may_underflow(expr) {
-                return Err(pos.issue(
-                    "E0103",
-                    format!("cannot prove bounds for {ty}, use if let or let else"),
-                ));
-            }
-            value.range = Some(valid);
-            value.index = limit.key.map(|length| IndexFact {
-                kind: *kind,
-                length,
-            });
-        } else if let Some(bounds) = ty.bounds() {
+        if let Some(bounds) = ty.bounds() {
             self.restrict(pos, &mut value, bounds)?;
         }
         value.ty = ty.clone();
@@ -309,11 +256,7 @@ impl Checker<'_> {
         let range = key
             .as_ref()
             .map_or_else(|| IntKind::U64.bounds(), |k| self.facts.bounds(k));
-        Bound {
-            key,
-            range,
-            index: None,
-        }
+        Bound { key, range }
     }
 
     // A call is not a stable key. Its contract may still guarantee a
@@ -327,11 +270,7 @@ impl Checker<'_> {
                 for condition in &sig.ensures {
                     post.assume(condition, true);
                 }
-                let name = if sig.strict {
-                    sig.outputs.first().map(String::as_str).unwrap_or("$unused")
-                } else {
-                    "result"
-                };
+                let name = sig.outputs.first().map(String::as_str).unwrap_or("$unused");
                 bound.range = post.bounds(&Key::Len(name.into()));
             }
         }
@@ -346,39 +285,12 @@ impl Checker<'_> {
         if !fits(a.range.lo, b.range.hi) {
             return Some(false);
         }
-        if let (Some(index), Some(limit)) = (&a.index, &b.key) {
-            if (index.kind != IndexKind::Offset || op == "<=")
-                && self.facts.ordered(&index.length, "<=", limit)
-            {
-                return Some(true);
-            }
-        }
         if let (Some(x), Some(y)) = (&a.key, &b.key) {
             if self.facts.ordered(x, op, y) {
                 return Some(true);
             }
         }
         self.facts.compare(a.key.clone(), op, b.key.clone())
-    }
-
-    fn prove_index(&self, kind: IndexKind, value: &Bound, length: &Bound) -> Option<bool> {
-        if kind == IndexKind::Offset {
-            return self.compare_bounds(value, "<=", length);
-        }
-        let within = self.compare_bounds(value, "<", length);
-        if kind == IndexKind::Index || within == Some(false) {
-            return within;
-        }
-        // Only an exact length fixes the last index. A length in 0..1
-        // does not prove that zero is valid.
-        if length.range.lo == length.range.hi && value.range.lo == value.range.hi {
-            return Some(value.range.lo == length.range.hi.prev());
-        }
-        self.facts.compare(
-            value.key.clone(),
-            "==",
-            length.key.as_ref().map(Key::last_index),
-        )
     }
 
     fn require_bound(&mut self, pos: &Pos, a: &Bound, op: &str, b: &Bound) -> Result<()> {
@@ -619,14 +531,14 @@ impl Checker<'_> {
             }
             E::Unary(op, arg) if op == "~" => {
                 let v = self.expr(env, arg, expected)?;
-                if !v.ty.numeric() || matches!(v.ty, Index(..)) {
+                if !v.ty.numeric() {
                     return Err(pos.error("bitwise complement requires a fixed-width integer"));
                 }
                 Value::new(format!("(!({}))", v.code), v.ty.base())
             }
             E::Unary(_, arg) => {
                 let v = self.expr(env, arg, expected)?;
-                let Number(kind, _) = v.ty.base() else {
+                let Number(kind) = v.ty.base() else {
                     return Err(pos.error("negation requires a signed integer"));
                 };
                 let min = kind.bounds().lo;
@@ -650,7 +562,6 @@ impl Checker<'_> {
                         code: format!("({}).wrapping_neg()", v.code),
                         ty: kind.ty(),
                         range: Some(range),
-                        index: None,
                     });
                 }
                 if hi == min {
@@ -664,7 +575,6 @@ impl Checker<'_> {
                         pos.site("integer overflow")
                     ),
                     ty: kind.ty(),
-                    index: None,
                     range: Some(Interval {
                         lo: hi.negated(),
                         hi: lo.max(min.next()).negated(),
@@ -704,14 +614,14 @@ impl Checker<'_> {
                         Value::new(format!("concat({}, {})", a.code, b.code), a.ty)
                     }
                     _ if bitwise => {
-                        if !a.ty.numeric() || matches!(a.ty, Index(..)) {
+                        if !a.ty.numeric() {
                             return Err(
                                 pos.error("bitwise operations require fixed-width integers")
                             );
                         }
                         let mut b = b;
                         if matches!(op.as_str(), "<<" | ">>") {
-                            let Type::Number(kind, _) = a.ty.base() else {
+                            let Type::Number(kind) = a.ty.base() else {
                                 unreachable!()
                             };
                             let width = kind.width();
@@ -817,14 +727,6 @@ impl Checker<'_> {
             if let Key::Path(path) = &k {
                 if matches!(expr.kind, E::Var(_) | E::Field(..)) {
                     self.facts.declare(path, &value.ty);
-                    // Loop analysis forgets mutable indices. Every write was
-                    // checked, so an immutable source still justifies the type.
-                    if let Type::Index(_, source) = &value.ty {
-                        if !lookup(env, pos, source)?.mutable {
-                            self.facts.declare_index(path, &value.ty);
-                        }
-                        value.index = self.facts.index_fact(&k, source);
-                    }
                 }
             }
             if let Some(valid) = bounds.intersect(self.facts.bounds(&k)) {
@@ -835,7 +737,7 @@ impl Checker<'_> {
     }
 
     fn arithmetic(&self, pos: &Pos, op: &str, a: Value, b: Value, wrapping: bool) -> Result<Value> {
-        let Type::Number(kind, _) = a.ty.base() else {
+        let Type::Number(kind) = a.ty.base() else {
             unreachable!()
         };
         let division = matches!(op, "/" | "%");
@@ -886,7 +788,6 @@ impl Checker<'_> {
             code,
             ty: kind.ty(),
             range: Some(range),
-            index: None,
         })
     }
 
@@ -922,7 +823,6 @@ impl Checker<'_> {
                     let (code, mut bound) = self.index_value(env, expr)?;
                     if effects {
                         bound.key = None;
-                        bound.index = None;
                     }
                     if label == "start" {
                         start = Some(bound);
@@ -997,7 +897,7 @@ impl Checker<'_> {
             let index = variants.iter().position(|v| match &v.ty {
                 Type::Str => label == "str",
                 Type::Bool => label == "bool",
-                Type::Number(kind, None) => IntKind::parse(label) == Some(*kind),
+                Type::Number(kind) => IntKind::parse(label) == Some(*kind),
                 Type::Record(n) => self.local_type(n) && n.rsplit('.').next() == Some(label),
                 ty => ty.is_bytes() && label == "bytes",
             });
@@ -1050,7 +950,7 @@ impl Checker<'_> {
                         value.ty
                     ))
                 })?;
-            (index, self.fit(expr, value, &variants[index].ty, None)?)
+            (index, self.fit(expr, value, &variants[index].ty)?)
         };
         let payload = if variants[index].indirect {
             format!("Rc::new({})", value.code)
@@ -1067,7 +967,6 @@ impl Checker<'_> {
             } else {
                 None
             },
-            index: None,
         })
     }
 
@@ -1199,12 +1098,6 @@ impl Checker<'_> {
             formals[j] = i;
         }
         let nested = nested_loans(args);
-        // Resolve the collection through the formal parameter, even if a
-        // different local has the same name in the caller.
-        let len_arg = |name: &str| {
-            let i = sig.labels.iter().position(|n| n == name).unwrap();
-            &args[order[i]].value
-        };
         let mut values = vec![String::new(); args.len()];
         let mut bindings = BTreeMap::new();
         let mut arguments = Facts::default();
@@ -1213,21 +1106,16 @@ impl Checker<'_> {
         for (j, i) in formals.into_iter().enumerate() {
             let e = &args[j].value;
             let param = &sig.params[i];
-            let mut v = match param {
+            let v = match param {
                 Borrow(_) => {
                     let E::Borrow(place) = &e.kind else {
                         return Err(e.pos.issue("E0704", "expected an explicit borrow argument"));
                     };
                     let value = self.borrow(env, place)?;
-                    self.fit(e, value, param, None)?
+                    self.fit(e, value, param)?
                 }
-                Index(..) => self.expr(env, e, Some(param))?,
                 _ => self.typed(env, e, param)?,
             };
-            if let Some(source) = param.index_source() {
-                let limit = self.collection_bound(len_arg(source), !nested);
-                v = self.fit(e, v, param, Some(limit))?;
-            }
             if args.len() > 1 {
                 temporaries[j] = format!("let arg_{j} = {};", v.code);
                 values[i] = format!("arg_{j}");
@@ -1239,29 +1127,22 @@ impl Checker<'_> {
                 if !sig.requires.is_empty() {
                     if let Some(range) = v.range {
                         arguments.restrict(label, range);
-                        arguments.declare_index(label, param);
                     }
                 }
             }
         }
         for pre in &sig.requires {
-            let condition = facts::replace(pre, &bindings, sig.strict)?;
+            let condition = facts::replace(pre, &bindings)?;
             let known = if nested {
                 None
             } else {
                 self.facts.truth(&condition)
             };
             let proven = known.or_else(|| arguments.truth(pre));
-            if sig.strict && proven != Some(true) {
+            if proven != Some(true) {
                 return Err(pos.issue(
                     "E0501",
                     format!("cannot prove precondition of '{name}' ({})", pre.pos),
-                ));
-            }
-            if proven == Some(false) {
-                return Err(pos.issue(
-                    "E0501",
-                    format!("precondition of '{name}' is false ({})", pre.pos),
                 ));
             }
         }
@@ -1304,20 +1185,6 @@ impl Checker<'_> {
                 .intersect(post.bounds(&Key::Path(name.clone())))
                 .or(Some(bounds));
         }
-        if let Type::Index(kind, source) = &sig.result {
-            let collection = len_arg(source);
-            let stable = !nested && !facts::snapshot(collection, args);
-            let limit = self.collection_bound(collection, stable);
-            let range = limit.indices(*kind);
-            if range.hi < range.lo {
-                return Err(pos.issue("E0101", format!("empty return range for {}", sig.result)));
-            }
-            result.range = Some(range);
-            result.index = limit.key.map(|length| IndexFact {
-                kind: *kind,
-                length,
-            });
-        }
         Ok(result)
     }
 
@@ -1353,17 +1220,12 @@ impl Checker<'_> {
                 kind: E::Var(name.clone()),
             })
             .collect();
-        if sig.strict {
-            if names.len() != sig.outputs.len() || names.iter().any(|n| n == "_") {
-                return Ok(());
-            }
-            bindings.extend(sig.outputs.iter().cloned().zip(&outputs));
-        } else if let [value] = &outputs[..] {
-            bindings.insert("result".into(), value);
+        if names.len() != sig.outputs.len() || names.iter().any(|n| n == "_") {
+            return Ok(());
         }
+        bindings.extend(sig.outputs.iter().cloned().zip(&outputs));
         for post in &sig.ensures {
-            self.facts
-                .assume(&facts::replace(post, &bindings, sig.strict)?, true);
+            self.facts.assume(&facts::replace(post, &bindings)?, true);
         }
         Ok(())
     }
@@ -1493,7 +1355,7 @@ impl Checker<'_> {
                     Box::new(rhs.clone()),
                 ),
             };
-            self.fit(&computed, result, &ty, None)?
+            self.fit(&computed, result, &ty)?
         } else {
             self.typed(env, rhs, &ty)?
         };
@@ -1504,9 +1366,6 @@ impl Checker<'_> {
         }
         self.facts.declare(name, &lookup(env, pos, name)?.ty);
         if !push {
-            if whole {
-                self.facts.add_index(name, v.index);
-            }
             if let (Some(bounds), Some(path)) = (v.range, facts::path(lhs)) {
                 self.facts.restrict(&path, bounds);
             }
@@ -1541,46 +1400,13 @@ impl Checker<'_> {
         ))
     }
 
-    fn postconditions(&mut self, env: &Env, value: Option<(&Expr, &Value)>) -> Result<String> {
-        let mut checks = String::new();
-        if self.f.ensures.is_empty() {
-            return Ok(checks);
-        }
-        if self.f.strict {
+    fn postconditions(&mut self, value: Option<(&Expr, &Value)>) -> Result<()> {
+        if !self.f.ensures.is_empty() {
             let saved = self.facts.clone();
             self.prove_outputs(value)?;
             self.facts = saved;
-            return Ok(checks);
         }
-        let mut params = env[..self.f.params.len()].to_vec();
-        let saved = self.facts.clone();
-        let mut vars = BTreeMap::new();
-        if let Some((e, v)) = value {
-            define(&mut params, &e.pos, "result", self.f.result.clone(), false)?;
-            self.facts.bind("result", &self.f.result, e);
-            self.facts.add_index("result", v.index.clone());
-            if let Some(range) = v.range {
-                self.facts.restrict("result", range);
-            }
-            vars.insert("result".into(), e);
-        }
-        for post in &self.f.ensures {
-            let condition = self.typed(&params, post, &Type::Bool)?;
-            let actual = facts::substitute(post, &vars)?;
-            if self.facts.truth(&actual).or_else(|| self.facts.truth(post)) == Some(false) {
-                return Err(post.pos.issue("E0501", "postcondition is false"));
-            }
-            self.facts.assume(post, true);
-            writeln!(
-                checks,
-                "assert!({}, \"{{}}\", {:?});",
-                condition.code,
-                post.pos.site("postcondition failed")
-            )
-            .unwrap();
-        }
-        self.facts = saved;
-        Ok(checks)
+        Ok(())
     }
 
     fn condition(&mut self, env: &Env, e: &Expr) -> Result<String> {
@@ -1595,7 +1421,6 @@ impl Checker<'_> {
         if name != "_" {
             define(env, pos, name, ty.clone(), false)?;
             self.facts.declare(name, ty);
-            self.facts.declare_index(name, ty);
             self.assume_binding(ty, name, pos)?;
         }
         Ok(())
@@ -1654,7 +1479,6 @@ impl Checker<'_> {
                 S::Bind(mutable, name, ty, init) => {
                     self.types.validate(pos, ty)?;
                     self.validate_refinement(env, ty)?;
-                    ty.validate_index(pos, env.iter().map(|l| (l.name.as_str(), &l.ty)))?;
                     if *mutable && self.types.resource(ty) {
                         return Err(pos.issue("E0705", "linear bindings require let"));
                     }
@@ -1663,7 +1487,6 @@ impl Checker<'_> {
                     self.facts.bind(name, ty, init);
                     self.assume_binding(ty, name, pos)?;
                     self.assume_postconditions(init, Some(name))?;
-                    self.facts.add_index(name, value.index);
                     if let Some(bounds) = value.range {
                         self.facts.restrict(name, bounds);
                     }
@@ -1752,7 +1575,7 @@ impl Checker<'_> {
                 }
                 S::Guard(name, ty, expr, failure) => {
                     let value = self.expr(env, expr, None)?;
-                    let (pattern, payload) = self.checked_pattern(env, pos, &value.ty, ty)?;
+                    let (pattern, payload) = self.checked_pattern(pos, &value.ty, ty)?;
                     let success = self.facts.clone();
                     let (body, continues) = self.block(env, failure, depth)?;
                     if continues {
@@ -1769,8 +1592,7 @@ impl Checker<'_> {
                 }
                 S::IfLet(expr, arm, other) => {
                     let value = self.expr(env, expr, None)?;
-                    let (pattern, payload) =
-                        self.checked_pattern(env, &arm.pos, &value.ty, &arm.ty)?;
+                    let (pattern, payload) = self.checked_pattern(&arm.pos, &value.ty, &arm.ty)?;
                     let initial = self.facts.clone();
                     let mut after = None;
                     let (yes, _) = self.arm(env, arm, depth, &mut after)?;
@@ -1792,7 +1614,7 @@ impl Checker<'_> {
                 S::Return(expr) => {
                     match expr {
                         None if self.f.result == Type::Void => {
-                            code.push_str(&self.postconditions(env, None)?);
+                            self.postconditions(None)?;
                             writeln!(code, "return {};", self.success("()")).unwrap();
                         }
                         Some(e) if self.f.result != Type::Void => {
@@ -1803,10 +1625,10 @@ impl Checker<'_> {
                                         pos.issue("E0101", "exit code must be in 0..=255")
                                     })?;
                             }
-                            let checks = self.postconditions(env, Some((e, &v)))?;
+                            self.postconditions(Some((e, &v)))?;
                             writeln!(
                                 code,
-                                "{{ let v_result: {} = {}; {checks} return {}; }}",
+                                "{{ let v_result: {} = {}; return {}; }}",
                                 v.ty.rust(),
                                 v.code,
                                 self.success("v_result")
@@ -2040,7 +1862,6 @@ impl Checker<'_> {
             let mutable = matches!(&p.ty, Type::Borrow(t) if self.types.aggregate(t));
             define(&mut env, &p.pos, &p.name, p.ty.clone(), mutable)?;
             self.facts.declare(&p.name, &p.ty);
-            self.facts.declare_index(&p.name, &p.ty);
             if self.types.resource(&p.ty) {
                 code.push_str("mut ");
             }
@@ -2055,47 +1876,14 @@ impl Checker<'_> {
         for p in &f.params {
             self.assume_binding(&p.ty, &p.name, &p.pos)?;
         }
-        if f.strict {
-            self.strict_signature(&env)?;
-        } else {
-            for e in f.requires.iter().chain(&f.ensures) {
-                facts::substitute(e, &BTreeMap::new())?;
-            }
-            for pre in &f.requires {
-                let cond = self.typed(&env, pre, &Type::Bool)?;
-                if self.facts.truth(pre) == Some(false) {
-                    return Err(pre.pos.issue("E0501", "precondition is false"));
-                }
-                self.facts.assume(pre, true);
-                writeln!(
-                    code,
-                    "assert!({}, \"{{}}\", {:?});",
-                    cond.code,
-                    pre.pos.site("precondition failed")
-                )
-                .unwrap();
-            }
-            if f.name == "main" && !f.requires.is_empty() {
-                return Err(f.pos.issue("E0501", "main cannot have preconditions"));
-            }
-            let mut post_env = env.clone();
-            if f.result != Type::Void && !f.ensures.is_empty() {
-                define(&mut post_env, &f.pos, "result", f.result.clone(), false)?;
-            }
-            let entry = self.facts.clone();
-            for post in &f.ensures {
-                self.typed(&post_env, post, &Type::Bool)?;
-                self.facts.assume(post, true);
-            }
-            self.facts = entry;
-        }
+        self.strict_signature(&env)?;
         let (body, falls) = self.block(&mut env, &f.body, 0)?;
         if falls && f.result != Type::Void {
             return Err(f.pos.error(format!("'{}' can end without return", f.name)));
         }
         code.push_str(&body);
         if falls {
-            code.push_str(&self.postconditions(&env, None)?);
+            self.postconditions(None)?;
             code.push_str(&self.success("()"));
         }
         code.push_str("}\n");

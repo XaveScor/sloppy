@@ -3,8 +3,6 @@ import ast;
 import flow;
 import lexer;
 import types;
-import std.map;
-import std.optional;
 import std.set;
 
 pub struct Problem {
@@ -27,7 +25,6 @@ struct Analysis {
     outputs: Live,
     loops: [Edges],
     errors: [Problem],
-    sources: map.Map<bytes>,
 }
 
 fn empty() -> Live {
@@ -73,12 +70,6 @@ fn kill(live: borrow Live, name: bytes) -> void {
         if part(path: key, base: name) {
             assert(set.remove(s: borrow live.reads, .key));
         }
-    }
-}
-
-fn bound(live: borrow Live, item: ast.Type) -> void {
-    if let i: ast.Index = item {
-        flow.add(s: borrow live.reads, key: i.source);
     }
 }
 
@@ -279,9 +270,6 @@ fn assign(
     flow.add(s: borrow live.mutations, key: name);
     if replace && path != "" {
         kill(borrow .live, name: path);
-        if let source: optional.Some<bytes> = map.get<bytes>(m: a.sources, key: path) {
-            flow.add(s: borrow live.reads, key: source.value);
-        }
     } else {
         expr(borrow .a, borrow .live, item: target);
     }
@@ -369,18 +357,6 @@ fn typed(
 
 fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
     var live: Live = after;
-    // Assigning a dependent index implicitly reads its collection's length.
-    for item in body {
-        if let decl: ast.Bind = item.kind {
-            if decl.mutable {
-                if let index: ast.Index = decl.ty {
-                    assert(
-                        map.put<bytes>(m: borrow a.sources, key: decl.name, value: index.source)
-                    );
-                }
-            }
-        }
-    }
     var i: uint64 = len(body);
     while i > 0 {
         i -= 1;
@@ -408,9 +384,6 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
                 expr(borrow .a, borrow .live, item: v.value);
             },
             (v: ast.Bind) => {
-                if map.contains<bytes>(m: a.sources, key: v.name) {
-                    assert(map.remove<bytes>(m: borrow a.sources, key: v.name));
-                }
                 typed(
                     borrow .a,
                     borrow .live,
@@ -424,7 +397,6 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
                     expr(borrow .a, borrow .live, item: condition);
                     kill(borrow .live, name: v.name);
                 }
-                bound(borrow .live, item: v.ty);
                 expr(borrow .a, borrow .live, item: v.value);
             },
             (v: ast.Assign) => {
@@ -481,7 +453,6 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
                     expr(borrow .a, borrow .live, item: condition);
                     kill(borrow .live, name: v.binding.name);
                 }
-                bound(borrow .live, item: v.binding.ty);
                 branch(borrow .live, other: block(borrow .a, body: v.failure, after: empty()));
                 expr(borrow .a, borrow .live, item: v.value);
             },
@@ -497,7 +468,6 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
             (v: ast.IfLet) => {
                 let other: Live = block(borrow .a, body: v.no, after: live);
                 live = block(borrow .a, body: v.yes.body, after: live);
-                bound(borrow .live, item: v.yes.ty);
                 if v.yes.name != "_" {
                     typed(
                         borrow .a,
@@ -539,18 +509,8 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
 
 pub fn check(input: flow.Input, f: ast.Function, writes: set.Set) -> [Problem] {
     let outputs: Live = new Live { reads: writes, mutations: set.empty() };
-    var a: Analysis = new Analysis {
-        .input,
-        .outputs,
-        loops: [],
-        errors: [],
-        sources: map.empty<bytes>(),
-    };
+    var a: Analysis = new Analysis { .input, .outputs, loops: [], errors: [] };
     var live: Live = block(borrow .a, body: f.body, after: outputs);
-    bound(borrow .live, item: f.output);
-    for p in f.params {
-        bound(borrow .live, item: p.ty);
-    }
     for pre in f.pre {
         expr(borrow .a, borrow .live, item: pre);
     }

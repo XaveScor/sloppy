@@ -95,7 +95,7 @@ fn expand_body(
     for (i, stmt) in body.iter().enumerate() {
         match &stmt.kind {
             S::Return(Some(e)) => return expand(types, e, scope, fuel, true),
-            S::Bind(_, name, ty, e) if matches!(ty, Type::Number(_, None) | Type::Bool) => {
+            S::Bind(_, name, ty, e) if matches!(ty, Type::Number(_) | Type::Bool) => {
                 charge(&stmt.pos, fuel)?;
                 let value = expand(types, e, scope, fuel, true)?;
                 scope.insert(name.clone(), value);
@@ -196,7 +196,11 @@ pub(super) fn proof(types: &Types, e: &Expr) -> Result<Expr> {
 // Keep source expressions on Function for diagnostics and inspect. Call
 // sites share the normalized obligations of each concrete signature.
 pub(super) fn prepare(types: &mut Types, program: &Program) -> Result<()> {
-    for f in program.functions.iter().filter(|f| f.strict) {
+    for f in program
+        .functions
+        .iter()
+        .filter(|f| !f.requires.is_empty() || !f.ensures.is_empty())
+    {
         let mut remaining = BUDGET;
         let mut normalize = |e: &Expr| expand(types, e, &BTreeMap::new(), &mut remaining, false);
         let pre = f
@@ -237,7 +241,7 @@ pub(super) fn conditions(ty: &Type, actual: &Expr) -> Result<Vec<Expr>> {
     while let Type::Refined(r) = base {
         let bindings = BTreeMap::from([(r.binder.clone(), actual)]);
         for e in r.conditions.iter().rev() {
-            items.push(facts::replace(e, &bindings, true)?);
+            items.push(facts::replace(e, &bindings)?);
         }
         base = &r.base;
     }
@@ -266,7 +270,6 @@ pub(super) fn validate_declarations(
         };
         let f = Function {
             pure: false,
-            strict: false,
             outputs: vec![],
             generics: vec![],
             asynchronous: false,
@@ -393,9 +396,9 @@ impl Checker<'_> {
             .iter()
             .zip(&self.types.signatures[&self.f.name].ensures)
         {
-            let synthetic = facts::replace(test, &scope, true)?;
+            let synthetic = facts::replace(test, &scope)?;
             let direct = actuals.len() == scope.len()
-                && self.facts.truth(&facts::replace(test, &actuals, true)?) == Some(true);
+                && self.facts.truth(&facts::replace(test, &actuals)?) == Some(true);
             if !direct && self.facts.truth(&synthetic) != Some(true) {
                 return Err(expr
                     .pos
@@ -453,14 +456,11 @@ impl Checker<'_> {
         while let Type::Refined(r) = base {
             for c in &r.conditions {
                 let test = proof(self.types, c)?;
-                let actual = facts::replace(&test, &BTreeMap::from([(r.binder.clone(), e)]), true)?;
+                let actual = facts::replace(&test, &BTreeMap::from([(r.binder.clone(), e)]))?;
                 if self.facts.truth(&actual) != Some(true) {
                     let snapshot = variable(&e.pos, "$value");
-                    let substituted = facts::replace(
-                        &test,
-                        &BTreeMap::from([(r.binder.clone(), &snapshot)]),
-                        true,
-                    )?;
+                    let substituted =
+                        facts::replace(&test, &BTreeMap::from([(r.binder.clone(), &snapshot)]))?;
                     if evidence.truth(&substituted) != Some(true) {
                         return Err(e
                             .pos
@@ -484,10 +484,7 @@ impl Checker<'_> {
             Type::Refined(r) => {
                 self.validate_refinement(env, r.base.storage())?;
                 if self.types.resource(r.base.storage())
-                    || matches!(
-                        r.base.storage(),
-                        Type::Void | Type::Borrow(_) | Type::Index(_, _)
-                    )
+                    || matches!(r.base.storage(), Type::Void | Type::Borrow(_))
                 {
                     return Err(r.conditions[0]
                         .pos

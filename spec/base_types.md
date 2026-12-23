@@ -9,8 +9,7 @@ the set of values an integer can hold. Lists and tuples combine other types.
 | `int8`, `int16`, `int32`, `int64`, `int128` | Signed integers |
 | `uint8`, `uint16`, `uint32`, `uint64`, `uint128` | Unsigned integers |
 | `byte` | Another name for `uint8` |
-| `uint8(1..=10)` | An integer restricted to a range, here 1 through 10 |
-| `$Index<xs>`, `$LastIndex<xs>`, `$Offset<xs>` | Positions whose bounds depend on the length of `xs` |
+| `type Score = n: uint8 satisfies n >= 1 && n <= 10;` | An integer from 1 through 10 |
 | `[T]` | A list of elements of type `T` |
 | `bytes` | Another name for `[uint8]`, equivalent to `[byte]` |
 | `str` | UTF-8 text |
@@ -65,18 +64,9 @@ divisor.
 
 ### Ranges and bounds checking
 
-Any integer type can be restricted to a range. Both bounds must be
-integer literals. The lower bound is always inclusive.
-
-- `int8(-3..0)` admits −3, −2, and −1.
-- `uint8(1..=10)` admits 1 through 10, inclusive.
-- `byte(0..256)` covers the full byte range. An exclusive upper bound
-  may exceed the maximum value of the type by one.
-
-A range must be nonempty, and every value it includes must fit the base
-type. The compiler rejects a program if it can prove a bounds violation.
-When an ordinary conversion or arithmetic operation requires a runtime
-check, a failed check causes a panic.
+A [refinement](constraints.md) restricts the values of its base type.
+The compiler must prove the restriction at every assignment and return.
+Ordinary arithmetic and conversions can still panic on overflow.
 
 Use `let … else` to handle an out-of-range value in the program.
 The example checks both the conversion from signed to unsigned and
@@ -85,7 +75,7 @@ current control flow path.
 
 ```sloppy
 fn parse_port(n: int64) -> uint16 {
-    let port: uint16(1..=65535) = n else {
+    let port: uint16 satisfies port > 0 = n else {
         return 0;
     }
     return port;
@@ -153,15 +143,13 @@ See the [lexical grammar](lexical.ebnf) and the tests for
 
 ## Indices and offsets
 
-In `$Index<xs>`, the name `xs` refers to a specific list, byte sequence,
-or string. All three position types use `uint64` as their base type.
-Let `n = len(xs)`.
+For a position `i: uint64`, use the following conditions.
 
-| Type | Valid values | Empty collection |
+| Position | Condition | Empty collection |
 | --- | --- | --- |
-| `$Index<xs>` | `0 <= i < n` | None |
-| `$LastIndex<xs>` | Only `n - 1` when `n > 0` | None |
-| `$Offset<xs>` | `0 <= i <= n` | Only 0 |
+| Element | `i < len(xs)` | None |
+| Last element | `len(xs) > 0 && i == len(xs) - 1` | None |
+| Slice boundary | `i <= len(xs)` | Only 0 |
 
 The offset at the end of a collection is a valid slice boundary.
 There is no element at that position. Before reading at a dynamic index,
@@ -173,7 +161,7 @@ fn at_or_zero(xs: bytes, i: uint64) -> byte {
     if i >= len(xs) {
         return 0;
     }
-    let j: $Index<xs> = i;
+    let j: uint64 satisfies j < len(xs) = i;
     return xs[j];
 }
 ```

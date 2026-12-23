@@ -7,15 +7,12 @@ excludes the following words wherever an ordinary identifier is required.
 | --- | --- |
 | Modules and visibility | `module`, `import`, `pub`, `private` |
 | Declarations | `const`, `type`, `struct`, `resource`, `fn`, `extern`, `test` |
-| Contracts and asynchronous calls | `pure`, `satisfies`, `requires`, `ensures`, `async`, `await` |
+| Contracts and asynchronous calls | `pure`, `satisfies`, `async`, `await` |
 | Bindings and operations | `let`, `var`, `new`, `move`, `borrow`, `push` |
 | Control flow | `if`, `else`, `for`, `in`, `while`, `break`, `continue`, `return`, `match`, `try` |
 | [Base types](base_types.md) and Boolean literals | `bool`, `true`, `false`, `byte`, `bytes`, `str`, `Buffer`, `void` |
 | [Integers](base_types.md#integers) | `int8`, `int16`, `int32`, `int64`, `int128`, `uint8`, `uint16`, `uint32`, `uint64`, `uint128` |
 | [Function results](base_types.md#function-results-and-built-in-structs) | `Result` |
-
-The [lexer](lexical.ebnf) treats every spelling starting with `$` as a
-separate token class. See [`$Index`, `$LastIndex` and `$Offset`](base_types.md#indices-and-offsets).
 
 ## Additional reserved identifiers
 
@@ -34,7 +31,7 @@ The following names are reserved for specific contexts.
 
 - `main` names the entry point. See `function` in the [grammar](grammar.ebnf).
 - `cleanup` introduces a resource cleanup function. See `record` in the [grammar](grammar.ebnf).
-- `err` appears in [`return err(...)`](grammar.ebnf) and `result` refers to the return value in `ensures`.
+- `err` appears in [`return err(...)`](grammar.ebnf). A named output in a [constraint](constraints.md) can use any ordinary identifier, including `result`.
 - `std` may start an import path such as `std.map`.
 - `_` discards a value, for example in `let (_, b) = (false, true);`.
 

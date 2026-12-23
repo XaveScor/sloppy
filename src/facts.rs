@@ -37,19 +37,6 @@ impl Key {
             _ => false,
         }
     }
-
-    pub fn last_index(&self) -> Self {
-        match self {
-            Num(n) => Num(n.prev()),
-            _ => Offset(Box::new(self.clone()), Int::NEG_ONE),
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct IndexFact {
-    pub kind: IndexKind,
-    pub length: Key,
 }
 
 pub fn local_path(e: &Expr) -> Option<String> {
@@ -391,54 +378,6 @@ impl Facts {
         }
     }
 
-    // Install the relation only when the value was checked. Reading its
-    // declared type again must not revive it after a collection replacement.
-    pub fn add_index(&mut self, name: &str, index: Option<IndexFact>) {
-        if let Some(IndexFact { kind, length }) = index {
-            let key = Path(name.into());
-            if kind == IndexKind::Offset {
-                self.add(key, "<=", length);
-                return;
-            }
-            self.add(key.clone(), "<", length.clone());
-            let end = Offset(Box::new(key.clone()), Int::ONE);
-            if kind == IndexKind::LastIndex {
-                self.add(key, "==", length.last_index());
-                self.add(end, "==", length);
-            } else {
-                self.add(end, "<=", length);
-            }
-        }
-    }
-
-    pub fn index_fact(&self, key: &Key, source: &str) -> Option<IndexFact> {
-        let length = Len(source.into());
-        if !self.has(key, "<", &length) {
-            return self.has(key, "<=", &length).then_some(IndexFact {
-                kind: IndexKind::Offset,
-                length,
-            });
-        }
-        let kind = if self.has(key, "==", &length.last_index()) {
-            IndexKind::LastIndex
-        } else {
-            IndexKind::Index
-        };
-        Some(IndexFact { kind, length })
-    }
-
-    pub fn declare_index(&mut self, name: &str, ty: &Type) {
-        if let Type::Index(kind, source) = ty {
-            self.add_index(
-                name,
-                Some(IndexFact {
-                    kind: *kind,
-                    length: Len(source.clone()),
-                }),
-            );
-        }
-    }
-
     pub fn restrict(&mut self, name: &str, range: Interval) {
         self.add(Path(name.into()), ">=", Num(range.lo));
         self.add(Path(name.into()), "<=", Num(range.hi));
@@ -512,6 +451,14 @@ impl Facts {
         }
     }
 
+    // Facts are sorted by their left operand. A proof only needs the
+    // outgoing edges of the current key, even along a long chain.
+    fn outgoing<'a>(&'a self, key: &'a Key) -> impl Iterator<Item = &'a (Key, String, Key)> {
+        self.0
+            .range((key.clone(), String::new(), Num(Int::MIN))..)
+            .take_while(move |(left, _, _)| left == key)
+    }
+
     pub fn bounds(&self, k: &Key) -> Interval {
         if let Num(n) = k {
             return Interval::point(*n);
@@ -524,11 +471,7 @@ impl Facts {
             }
             _ => (Int::MIN, Int::MAX),
         };
-        // Only visit the contiguous range of facts for this key.
-        for (a, op, b) in self.0.range((k.clone(), String::new(), Num(Int::MIN))..) {
-            if a != k {
-                break;
-            }
+        for (_, op, b) in self.outgoing(k) {
             if let Num(n) = *b {
                 match op.as_str() {
                     "==" => {
@@ -600,8 +543,8 @@ impl Facts {
             if !seen.insert((from, enough)) {
                 continue;
             }
-            for (left, relation, right) in &self.0 {
-                if left != from || !matches!(relation.as_str(), "<" | "<=" | "==") {
+            for (_, relation, right) in self.outgoing(from) {
+                if !matches!(relation.as_str(), "<" | "<=" | "==") {
                     continue;
                 }
                 let enough = enough || relation == "<";
@@ -690,12 +633,7 @@ impl Facts {
     }
 }
 
-// Contract syntax deliberately excludes arbitrary calls and mutable expressions.
-pub fn substitute(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
-    replace(e, values, false)
-}
-
-pub fn replace(e: &Expr, values: &BTreeMap<String, &Expr>, strict: bool) -> Result<Expr> {
+pub fn replace(e: &Expr, values: &BTreeMap<String, &Expr>) -> Result<Expr> {
     let mut out = e.clone();
     match &mut out.kind {
         E::Var(name) => {
@@ -706,20 +644,14 @@ pub fn replace(e: &Expr, values: &BTreeMap<String, &Expr>, strict: bool) -> Resu
                 return Ok((*v).clone());
             }
         }
-        E::Field(a, _) | E::Unary(_, a) => **a = replace(a, values, strict)?,
-        E::Binary(op, a, b)
-            if strict
-                || matches!(
-                    op.as_str(),
-                    "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"
-                ) =>
-        {
-            **a = replace(a, values, strict)?;
-            **b = replace(b, values, strict)?;
+        E::Field(a, _) | E::Unary(_, a) => **a = replace(a, values)?,
+        E::Binary(_, a, b) => {
+            **a = replace(a, values)?;
+            **b = replace(b, values)?;
         }
-        E::Call(n, args, CallMode::PLAIN) if strict || (n == "len" && args.len() == 1) => {
+        E::Call(_, args, CallMode::PLAIN) => {
             for arg in args {
-                arg.value = replace(&arg.value, values, strict)?;
+                arg.value = replace(&arg.value, values)?;
             }
         }
         E::Int(_) | E::Constant(..) | E::Byte(_) | E::Bool(_) | E::Str(_) | E::Bytes(_) => {}
