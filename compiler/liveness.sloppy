@@ -1,0 +1,571 @@
+module liveness;
+import ast;
+import flow;
+import lexer;
+import types;
+import std.map;
+import std.optional;
+import std.set;
+
+pub struct Problem {
+    at: lexer.Cursor,
+    message: bytes,
+}
+
+struct Live {
+    reads: set.Set,
+    mutations: set.Set,
+}
+
+struct Edges {
+    done: Live,
+    next: Live,
+}
+
+struct Analysis {
+    input: flow.Input,
+    outputs: Live,
+    loops: [Edges],
+    errors: [Problem],
+    sources: map.Map<bytes>,
+}
+
+fn empty() -> Live {
+    return new Live { reads: set.empty(), mutations: set.empty() };
+}
+
+fn same(a: set.Set, b: set.Set) -> bool {
+    if set.count(a) != set.count(b) {
+        return false;
+    }
+    for key in set.values(a) {
+        if !set.contains(s: b, .key) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn branch(live: borrow Live, other: Live) -> void {
+    for key in set.values(other.reads) {
+        flow.add(s: borrow live.reads, .key);
+    }
+    for key in set.values(other.mutations) {
+        flow.add(s: borrow live.mutations, .key);
+    }
+}
+
+fn part(path: bytes, base: bytes) -> bool {
+    return path == base || (len(path) > len(base) && path[len(base)] == '.' && path[..len(base)] == base);
+}
+
+fn used(live: Live, name: bytes) -> bool {
+    for path in set.values(live.reads) {
+        if part(.path, base: name) || part(path: name, base: path) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn kill(live: borrow Live, name: bytes) -> void {
+    for key in set.values(live.reads) {
+        if part(path: key, base: name) {
+            assert(set.remove(s: borrow live.reads, .key));
+        }
+    }
+}
+
+fn bound(live: borrow Live, item: ast.Type) -> void {
+    if let i: ast.Index = item {
+        flow.add(s: borrow live.reads, key: i.source);
+    }
+}
+
+fn binding(
+    a: borrow Analysis,
+    live: borrow Live,
+    at: lexer.Cursor,
+    name: bytes,
+    kind: bytes,
+    mutable: bool,
+    owned: bool,
+    loan: bool
+) -> void {
+    let changed: bool = set.contains(s: live.mutations, key: name);
+    // Ownership checks linear bindings on normal exits. Unwinding releases
+    // them even when no explicit read occurs in the source.
+    if !owned {
+        if !used(.live, .name) && !(loan && changed) {
+            if changed {
+                push(
+                    a.errors,
+                    new Problem { .at, message: b"unread initial value of '" + name + "'" }
+                );
+            } else {
+                push(a.errors, new Problem { .at, message: b"unused " + kind + " '" + name + "'" });
+            }
+        } else if mutable && !changed {
+            push(
+                a.errors,
+                new Problem { .at, message: b"variable '" + name + "' never modified, use let" }
+            );
+        }
+    }
+    if changed {
+        assert(set.remove(s: borrow live.mutations, key: name));
+    }
+    kill(borrow .live, .name);
+}
+
+fn simple(
+    a: borrow Analysis,
+    live: borrow Live,
+    at: lexer.Cursor,
+    name: bytes,
+    kind: bytes
+) -> void {
+    binding(
+        borrow .a,
+        borrow .live,
+        .at,
+        .name,
+        .kind,
+        mutable: false,
+        owned: false,
+        loan: false
+    );
+}
+
+fn pattern(
+    a: borrow Analysis,
+    live: borrow Live,
+    at: lexer.Cursor,
+    item: ast.Selector
+) -> void {
+    match item {
+        (p: ast.Product) => {
+            for child in p.items {
+                pattern(borrow .a, borrow .live, .at, item: child);
+            }
+        },
+        (v: ast.Binding) => {
+            if v.name != "_" {
+                simple(borrow .a, borrow .live, .at, name: v.name, kind: "match binding");
+            }
+        },
+        (items: [ast.Pattern]) => {
+            if len(items) == 1 {
+                if let _: ast.Absent = items[0].end {
+                    if let capture: ast.Variable = items[0].start.kind {
+                        if capture.name != "_" {
+                            simple(borrow .a, borrow .live, .at, name: capture.name, kind: "match binding");
+                        }
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn maybe(a: borrow Analysis, live: borrow Live, item: ast.OptionalExpr) -> void {
+    if let v: ast.Expr = item {
+        expr(borrow .a, borrow .live, item: v);
+    }
+}
+
+fn arm_live(a: borrow Analysis, arm: ast.Case, after: Live, statement: bool) -> Live {
+    var state: Live = empty();
+    if let body: [ast.Stmt] = arm.action {
+        state = block(borrow .a, .body, .after);
+    } else {
+        let value: ast.Expr = arm.action else {
+            panic("invalid arm");
+        }
+        if statement && !flow.calls(item: value, name: "panic") {
+            state = after;
+        }
+        expr(borrow .a, live: borrow state, item: value);
+    }
+    pattern(borrow .a, live: borrow state, at: arm.at, item: arm.selector);
+    return state;
+}
+
+fn expr(a: borrow Analysis, live: borrow Live, item: ast.Expr) -> void {
+    let path: bytes = flow.local_path(item);
+    if path != "" {
+        flow.add(s: borrow live.reads, key: path);
+        return;
+    }
+    match item.kind {
+        (_: ast.Literal) => {
+        },
+        (_: ast.Constant) => {
+        },
+        (_: ast.Variable) => {
+            panic("missing path");
+        },
+        (v: ast.Slice) => {
+            expr(borrow .a, borrow .live, item: v.base);
+            maybe(borrow .a, borrow .live, item: v.start);
+            maybe(borrow .a, borrow .live, item: v.end);
+        },
+        (v: ast.Choice) => {
+            for arm in v.cases {
+                let state: Live = arm_live(borrow .a, .arm, after: live, statement: false);
+                branch(borrow .live, other: state);
+            }
+            expr(borrow .a, borrow .live, item: v.value);
+        },
+        (items: [ast.Expr]) => {
+            for v in items {
+                expr(borrow .a, borrow .live, item: v);
+            }
+        },
+        (v: ast.Construct) => {
+            for field in v.fields {
+                expr(borrow .a, borrow .live, item: field.value);
+            }
+        },
+        (v: ast.Call) => {
+            if flow.escapes(input: a.input, at: item.at) {
+                branch(borrow .live, other: a.outputs);
+            }
+            for arg in v.arguments_list {
+                expr(borrow .a, borrow .live, item: arg.value);
+            }
+        },
+        (v: ast.Borrow) => {
+            flow.add(s: borrow live.mutations, key: flow.root(v.value));
+            expr(borrow .a, borrow .live, item: v.value);
+        },
+        (v: ast.Field) => {
+            expr(borrow .a, borrow .live, item: v.base);
+        },
+        (v: ast.Unary) => {
+            expr(borrow .a, borrow .live, item: v.value);
+        },
+        (v: ast.Move) => {
+            expr(borrow .a, borrow .live, item: v.value);
+        },
+        (v: ast.Binary) => {
+            expr(borrow .a, borrow .live, item: v.left);
+            expr(borrow .a, borrow .live, item: v.right);
+        },
+        (v: ast.Subscript) => {
+            expr(borrow .a, borrow .live, item: v.base);
+            expr(borrow .a, borrow .live, item: v.index);
+        },
+    }
+}
+
+fn assign(
+    a: borrow Analysis,
+    live: borrow Live,
+    at: lexer.Cursor,
+    target: ast.Expr,
+    value: ast.Expr,
+    replace: bool
+) -> void {
+    let name: bytes = flow.root(target);
+    let path: bytes = flow.local_path(target);
+    var key: bytes = name;
+    if path != "" {
+        key = path;
+    }
+    if !used(.live, name: key) {
+        push(a.errors, new Problem { .at, message: b"unread assignment to '" + key + "'" });
+    }
+    flow.add(s: borrow live.mutations, key: name);
+    if replace && path != "" {
+        kill(borrow .live, name: path);
+        if let source: optional.Some<bytes> = map.get<bytes>(m: a.sources, key: path) {
+            flow.add(s: borrow live.reads, key: source.value);
+        }
+    } else {
+        expr(borrow .a, borrow .live, item: target);
+    }
+    expr(borrow .a, borrow .live, item: value);
+}
+
+fn repeat(a: borrow Analysis, after: Live, stmt: ast.Stmt, body: [ast.Stmt]) -> Live {
+    var live: Live = after;
+    let outer: [Edges] = a.loops;
+    let saved: [Problem] = a.errors;
+    while true {
+        push(a.loops, new Edges { done: after, next: live });
+        var before: Live = block(borrow .a, .body, after: live);
+        a.loops = outer;
+        if let v: ast.For = stmt.kind {
+            simple(
+                borrow .a,
+                live: borrow before,
+                at: stmt.at,
+                name: v.name,
+                kind: "loop binding"
+            );
+            if v.index != "" {
+                simple(
+                    borrow .a,
+                    live: borrow before,
+                    at: stmt.at,
+                    name: v.index,
+                    kind: "loop binding"
+                );
+            }
+        }
+        branch(live: borrow before, other: after);
+        if let w: ast.While = stmt.kind {
+            expr(borrow .a, live: borrow before, item: w.condition);
+        }
+        if same(a: before.reads, b: live.reads) && same(a: before.mutations, b: live.mutations) {
+            break;
+        }
+        // Only the final iteration has complete information about back edges.
+        a.errors = saved;
+        live = before;
+    }
+    if let v: ast.For = stmt.kind {
+        expr(borrow .a, borrow .live, item: v.value);
+        maybe(borrow .a, borrow .live, item: v.end);
+    }
+    return live;
+}
+
+fn typed(
+    a: borrow Analysis,
+    live: borrow Live,
+    at: lexer.Cursor,
+    name: bytes,
+    kind: bytes,
+    mutable: bool,
+    ty: ast.Type
+) -> void {
+    let owned: bool = types.is_resource(registry: a.input.registry, item: ty);
+    if let _: ast.Loan = ty {
+        binding(
+            borrow .a,
+            borrow .live,
+            .at,
+            .name,
+            .kind,
+            .mutable,
+            .owned,
+            loan: true
+        );
+    } else {
+        binding(
+            borrow .a,
+            borrow .live,
+            .at,
+            .name,
+            .kind,
+            .mutable,
+            .owned,
+            loan: false
+        );
+    }
+}
+
+fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
+    var live: Live = after;
+    // Assigning a dependent index implicitly reads its collection's length.
+    for item in body {
+        if let decl: ast.Bind = item.kind {
+            if decl.mutable {
+                if let index: ast.Index = decl.ty {
+                    assert(
+                        map.put<bytes>(m: borrow a.sources, key: decl.name, value: index.source)
+                    );
+                }
+            }
+        }
+    }
+    var i: uint64 = len(body);
+    while i > 0 {
+        i -= 1;
+        assert(i < len(body));
+        let stmt: ast.Stmt = body[i];
+        let at: lexer.Cursor = stmt.at;
+        match stmt.kind {
+            (v: ast.Unpack) => {
+                let kinds: [flow.Kind] = flow.inferred(input: a.input, .at);
+                for j, name in v.names {
+                    if name != "_" {
+                        assert(j < len(kinds));
+                        binding(
+                            borrow .a,
+                            borrow .live,
+                            .at,
+                            .name,
+                            kind: "binding",
+                            mutable: false,
+                            owned: kinds[j].owned,
+                            loan: false
+                        );
+                    }
+                }
+                expr(borrow .a, borrow .live, item: v.value);
+            },
+            (v: ast.Bind) => {
+                if map.contains<bytes>(m: a.sources, key: v.name) {
+                    assert(map.remove<bytes>(m: borrow a.sources, key: v.name));
+                }
+                typed(
+                    borrow .a,
+                    borrow .live,
+                    .at,
+                    name: v.name,
+                    kind: "binding",
+                    mutable: v.mutable,
+                    ty: v.ty
+                );
+                bound(borrow .live, item: v.ty);
+                expr(borrow .a, borrow .live, item: v.value);
+            },
+            (v: ast.Assign) => {
+                assign(
+                    borrow .a,
+                    borrow .live,
+                    .at,
+                    target: v.target,
+                    value: v.value,
+                    replace: v.op == "="
+                );
+            },
+            (v: ast.Push) => {
+                assign(
+                    borrow .a,
+                    borrow .live,
+                    .at,
+                    target: v.target,
+                    value: v.item,
+                    replace: false
+                );
+            },
+            (v: ast.Invoke) => {
+                if flow.calls(item: v.value, name: "panic") {
+                    live = empty();
+                }
+                expr(borrow .a, borrow .live, item: v.value);
+            },
+            (v: ast.ReturnError) => {
+                if flow.escapes(input: a.input, .at) {
+                    live = a.outputs;
+                } else {
+                    live = empty();
+                }
+                expr(borrow .a, borrow .live, item: v.value);
+            },
+            (v: ast.Return) => {
+                live = a.outputs;
+                maybe(borrow .a, borrow .live, item: v.value);
+            },
+            (v: ast.Guard) => {
+                if v.binding.name != "_" {
+                    typed(
+                        borrow .a,
+                        borrow .live,
+                        .at,
+                        name: v.binding.name,
+                        kind: "guard binding",
+                        mutable: false,
+                        ty: v.binding.ty
+                    );
+                }
+                bound(borrow .live, item: v.binding.ty);
+                branch(borrow .live, other: block(borrow .a, body: v.failure, after: empty()));
+                expr(borrow .a, borrow .live, item: v.value);
+            },
+            (v: ast.Choice) => {
+                var before: Live = empty();
+                for arm in v.cases {
+                    let state: Live = arm_live(borrow .a, .arm, after: live, statement: true);
+                    branch(live: borrow before, other: state);
+                }
+                expr(borrow .a, live: borrow before, item: v.value);
+                live = before;
+            },
+            (v: ast.IfLet) => {
+                let other: Live = block(borrow .a, body: v.no, after: live);
+                live = block(borrow .a, body: v.yes.body, after: live);
+                bound(borrow .live, item: v.yes.ty);
+                if v.yes.name != "_" {
+                    typed(
+                        borrow .a,
+                        borrow .live,
+                        at: v.yes.at,
+                        name: v.yes.name,
+                        kind: "if let binding",
+                        mutable: false,
+                        ty: v.yes.ty
+                    );
+                }
+                branch(borrow .live, .other);
+                expr(borrow .a, borrow .live, item: v.value);
+            },
+            (v: ast.If) => {
+                let other: Live = block(borrow .a, body: v.no, after: live);
+                live = block(borrow .a, body: v.yes, after: live);
+                branch(borrow .live, .other);
+                expr(borrow .a, borrow .live, item: v.condition);
+            },
+            (v: ast.While) => {
+                live = repeat(borrow .a, after: live, .stmt, body: v.body);
+            },
+            (v: ast.For) => {
+                live = repeat(borrow .a, after: live, .stmt, body: v.body);
+            },
+            (_: ast.Break) => {
+                assert(len(a.loops) > 0);
+                live = a.loops[len(a.loops) - 1].done;
+            },
+            (_: ast.Continue) => {
+                assert(len(a.loops) > 0);
+                live = a.loops[len(a.loops) - 1].next;
+            },
+        }
+    }
+    return live;
+}
+
+pub fn check(input: flow.Input, f: ast.Function, writes: set.Set) -> [Problem] {
+    let outputs: Live = new Live { reads: writes, mutations: set.empty() };
+    var a: Analysis = new Analysis {
+        .input,
+        .outputs,
+        loops: [],
+        errors: [],
+        sources: map.empty<bytes>(),
+    };
+    var live: Live = block(borrow .a, body: f.body, after: outputs);
+    bound(borrow .live, item: f.output);
+    for p in f.params {
+        bound(borrow .live, item: p.ty);
+    }
+    for pre in f.pre {
+        expr(borrow .a, borrow .live, item: pre);
+    }
+    for post in f.post {
+        expr(borrow .a, borrow .live, item: post);
+    }
+    for p in f.params {
+        typed(
+            borrow .a,
+            borrow .live,
+            at: p.at,
+            name: p.name,
+            kind: "parameter",
+            mutable: false,
+            ty: p.ty
+        );
+    }
+    var errors: [Problem] = [];
+    var i: uint64 = len(a.errors);
+    while i > 0 {
+        i -= 1;
+        assert(i < len(a.errors));
+        push(errors, a.errors[i]);
+    }
+    return errors;
+}

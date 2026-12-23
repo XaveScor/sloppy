@@ -23,6 +23,7 @@ const IMPORTS: &[&str] = &[
     "effects.sloppy",
     "flow.sloppy",
     "ownership.sloppy",
+    "liveness.sloppy",
     "frontend.sloppy",
 ];
 

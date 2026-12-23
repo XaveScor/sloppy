@@ -1,4 +1,4 @@
-//! Pass only the inferred binding classifications back to the original tree.
+//! Attach inferred bindings and error exits to the original Sloppy tree.
 use super::*;
 use crate::ast::*;
 use crate::types::Types;
@@ -15,8 +15,12 @@ pub fn check(
     f: &Function,
     types: &Types,
     effects: &effects::Effects,
-) -> Result<()> {
+) -> Vec<Errors> {
     let input = sM4_flow_Input {
+        m_exits: list(effects.routes.escapes.iter().map(|pos| sM4_flow_Exit {
+            m_line: pos.line as u64,
+            m_column: pos.column as u64,
+        })),
         m_registry: ctx.0.m_registry.clone(),
         m_nominal: ctx.1.m_nominal.clone(),
         m_unpacked: list(
@@ -42,14 +46,17 @@ pub fn check(
         column: at.m_column as usize,
     };
     let tree = &ctx.1.m_functions[effects.index].m_item;
-    match f_check_ownership(input, tree.clone()) {
-        out_check_ownership::Done(()) => Ok(()),
-        out_check_ownership::errM9_ownership_Problem(e) => {
+    match f_check_flow(input, tree.clone()) {
+        out_check_flow::Done(errors) => errors
+            .iter()
+            .map(|e| pos(&e.m_at).issue("E0401", e.m_message.text()))
+            .collect(),
+        out_check_flow::errM9_ownership_Problem(e) => {
             let mut error = pos(&e.m_at).issue(literal(e.m_code), e.m_message.text());
             for site in e.m_related.iter() {
                 error = error.related(literal(site.m_label.clone()), &pos(&site.m_at));
             }
-            Err(error)
+            vec![error]
         }
     }
 }

@@ -4,7 +4,6 @@ mod facts;
 mod ffi;
 mod frontend;
 mod integer;
-mod lint;
 mod modules;
 mod types;
 

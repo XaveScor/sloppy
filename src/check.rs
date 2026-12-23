@@ -2023,12 +2023,8 @@ fn check_instances(
         errors.extend(effects::validate(context, &valid));
     }
     for (f, effects) in valid {
-        if let Err(e) = crate::frontend::flow::check(context, f, &types, &effects) {
-            errors.push(e.in_function(&f.name));
-            continue;
-        }
         errors.extend(
-            crate::lint::check(f, &types, &effects.routes)
+            crate::frontend::flow::check(context, f, &types, &effects)
                 .into_iter()
                 .map(|e| e.in_function(&f.name)),
         );

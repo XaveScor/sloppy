@@ -3,6 +3,7 @@ import ast;
 import flow;
 import lexer;
 import std.optional;
+import std.set;
 
 pub struct Related {
     label: str,
@@ -34,6 +35,8 @@ struct State {
     post: [ast.Expr],
     slots: [Slot],
     loops: [Edges],
+    loans: set.Set,
+    writes: set.Set,
 }
 
 fn problem(
@@ -159,6 +162,20 @@ fn edge(slots: [Slot], expected: [Slot], at: lexer.Cursor) -> Result<void, Probl
     try merge(before: expected, after: slots, .at, looping: true);
 }
 
+// Record writes through aggregate parameters during the forward walk.
+// The backward pass observes these paths on normal and error returns.
+fn write(s: borrow State, place: ast.Expr) -> void {
+    let name: bytes = flow.root(place);
+    if set.contains(s: s.loans, key: name) {
+        let path: bytes = flow.local_path(place);
+        if path == "" {
+            flow.add(s: borrow s.writes, key: name);
+        } else {
+            flow.add(s: borrow s.writes, key: path);
+        }
+    }
+}
+
 fn access(s: borrow State, place: ast.Expr, at: lexer.Cursor, moving: bool) -> Result<void, Problem> {
     // Evaluate indices before reserving the entire root of a projected loan.
     if let _: ast.Variable = place.kind {
@@ -204,6 +221,7 @@ fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
             try access(borrow .s, place: v.value, at: item.at, moving: true);
         },
         (v: ast.Borrow) => {
+            write(borrow .s, place: v.value);
             try access(borrow .s, place: v.value, at: item.at, moving: false);
         },
         (v: ast.Call) => {
@@ -362,10 +380,12 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
                 bind(borrow .s, .at, name: v.name, .kind);
             },
             (v: ast.Assign) => {
+                write(borrow .s, place: v.target);
                 try expr(borrow .s, item: v.target);
                 try expr(borrow .s, item: v.value);
             },
             (v: ast.Push) => {
+                write(borrow .s, place: v.target);
                 try expr(borrow .s, item: v.target);
                 try expr(borrow .s, item: v.item);
             },
@@ -439,9 +459,22 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
     return true;
 }
 
-pub fn check(input: flow.Input, f: ast.Function) -> Result<void, Problem> {
-    var s: State = new State { .input, post: f.post, slots: [], loops: [] };
+pub fn check(input: flow.Input, f: ast.Function) -> Result<set.Set, Problem> {
+    var s: State = new State {
+        .input,
+        post: f.post,
+        slots: [],
+        loops: [],
+        loans: set.empty(),
+        writes: set.empty(),
+    };
     for p in f.params {
+        if let loan: ast.Loan = p.ty {
+            let target: flow.Kind = flow.classify(.input, item: loan.target);
+            if target.tracked && !target.owned {
+                flow.add(s: borrow s.loans, key: p.name);
+            }
+        }
         bind(
             borrow .s,
             at: p.at,
@@ -452,4 +485,5 @@ pub fn check(input: flow.Input, f: ast.Function) -> Result<void, Problem> {
     if try block(borrow .s, body: f.body) {
         try finish(borrow .s, at: f.at);
     }
+    return s.writes;
 }
