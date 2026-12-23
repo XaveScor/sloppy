@@ -1,3 +1,26 @@
+%module generated ;
+%runtime peg ;
+%import actions ;
+%import ast ;
+%import lexer ;
+%entry file ;
+%entry fragment ;
+%entry test_file ;
+
+(* The compiler supplies decoded tokens and records formatting spans. *)
+%external ;
+%runtime_import lexer ;
+%runtime_import token ;
+%runtime_import syntax ;
+%cursor lexer.Cursor ;
+%payload token.Kind ;
+%context syntax.Context ;
+%checkpoint uint64 save {{ s.user.count }} restore {{ s.user.count = checkpoint; }} ;
+%rank {{ syntax.rank(.key, .context) }} ;
+
+%terminal angle first ( '>' | '>>' | '>=' ) {{ actions.angle(borrow s) }} ;
+%terminal c_abi first ( ?string? ) {{ actions.c_abi(borrow s) }} ;
+
 (* Token EBNF over lexical.ebnf. Juxtaposition concatenates, | is ordered
    choice, [] optional, {} greedy repetition, () grouping. ! is negative
    lookahead. Quoted terminals are exact tokens, ?kind? a lexical class.
@@ -71,7 +94,7 @@ parameter_type : ast.Type = {{ var loan: bool = false; }} [ 'borrow' {{ loan = t
 throws : [ast.Exception] = 'throws' @head exception {{ var result: [ast.Exception] = [head]; }}
     { '|' @e exception {{ push(result, e); }} } {{ = result }} ;
 exception : ast.Exception = @ty named {{ = new ast.Exception { at: peg.location(borrow .s, pos: m.pos), .ty } }} ;
-generics : [ast.Generic] = {{ peg.bracket(borrow s); }} '<' @head generic {{ var result: [ast.Generic] = [head]; }}
+generics : [ast.Generic] = {{ actions.bracket(borrow s); }} '<' @head generic {{ var result: [ast.Generic] = [head]; }}
     { ',' @item generic {{ push(result, item); }} } [ ',' ] close {{ = result }} ;
 generic : ast.Generic = @id name {{ var callback: ast.Callback = ast.Callback(new ast.Absent {}); }}
     [ ':' 'fn' '(' {{ var params: [ast.Binding] = []; var exceptions: [ast.Exception] = []; }}
@@ -81,19 +104,19 @@ generic : ast.Generic = @id name {{ var callback: ast.Callback = ast.Callback(ne
     {{ = new ast.Generic { at: peg.location(borrow .s, pos: m.pos), name: id, .callback } }} ;
 anonymous : ast.Binding = @ty parameter_type
     {{ = new ast.Binding { at: peg.location(borrow .s, pos: m.pos), name: "", .ty, hidden: false } }} ;
-type_params : [ast.Generic] = {{ peg.bracket(borrow s); }} '<' @head type_param {{ var result: [ast.Generic] = [head]; }}
+type_params : [ast.Generic] = {{ actions.bracket(borrow s); }} '<' @head type_param {{ var result: [ast.Generic] = [head]; }}
     { ',' @p type_param {{ push(result, p); }} } [ ',' ] close {{ = result }} ;
 type_param : ast.Generic = @id name
     {{ = new ast.Generic { at: peg.location(borrow .s, pos: m.pos), name: id, callback: ast.Callback(new ast.Absent {}) } }} ;
-type_args : [ast.Type] = {{ peg.bracket(borrow s); }} '<' @head type {{ var result: [ast.Type] = [head]; }}
+type_args : [ast.Type] = {{ actions.bracket(borrow s); }} '<' @head type {{ var result: [ast.Type] = [head]; }}
     { ',' @item type {{ push(result, item); }} } [ ',' ] close {{ = result }} ;
-close = {{ peg.bracket(borrow s); }} ?angle? ;
+close = ?angle? ;
 type : ast.Type =
       @base integer_type {{ var result: ast.Type = actions.primitive(base); }}
       [ '(' @lo endpoint @op range @upper endpoint ')'
         {{ let at: lexer.Cursor = peg.location(borrow .s, pos: m.pos); result = actions.interval(borrow .s, .at, .base, .lo, .op, .upper); }} ] {{ = result }}
     | @word builtin {{ = actions.primitive(word) }}
-    | @key index_type {{ peg.bracket(borrow s); }} '<' @id name close {{ = ast.Type(new ast.Index { kind: key, source: id }) }}
+    | @key index_type {{ actions.bracket(borrow s); }} '<' @id name close {{ = ast.Type(new ast.Index { kind: key, source: id }) }}
     | '[' @item type ']' {{ = ast.Type(new ast.List { .item }) }}
     | @ty named {{ = ast.Type(ty) }} ;
 builtin = 'Buffer' | 'bytes' | 'str' | 'bool' | 'void' ;
@@ -104,7 +127,7 @@ qualified : bytes = @id name {{ var path: bytes = id; }} [ '.' @member name {{ p
 integer_type = 'byte' | 'uint8' | 'uint16' | 'uint32' | 'uint64'
              | 'int8' | 'int16' | 'int32' | 'int64' ;
 endpoint : ast.Integer = {{ var negative: bool = false; }} [ '-' {{ negative = true; }} ] ?integer?
-    {{ assert(s.pos >= 2); let pos: uint64 = s.pos - 2; }} {{ = actions.integer(value: peg.payload(borrow .s, .pos), .negative) }} ;
+    {{ assert(s.pos >= 1); let pos: uint64 = s.pos - 1; }} {{ = actions.integer(value: peg.payload(borrow .s, .pos), .negative) }} ;
 range = '..=' | '..' ;
 
 block : [ast.Stmt] = '{' {{ var items: [ast.Stmt] = []; }} { @item statement {{ push(items, item); }} } '}' {{ = items }} ;
@@ -160,18 +183,22 @@ pattern : ast.Pattern = @start expr {{ var end: ast.OptionalExpr = ast.OptionalE
     {{ = new ast.Pattern { .start, .end, .inclusive } }} ;
 
 (* Each binary level folds to the left, weakest first. *)
-expr : ast.Expr = conjunction { '||' conjunction } ;
-conjunction = equality { '&&' equality } ;
-equality = comparison { ( '==' | '!=' ) comparison } ;
-comparison = bit_or { ( '<' | '>' | '<=' | '>=' ) bit_or } ;
-bit_or = bit_xor { '|' bit_xor } ;
-bit_xor = bit_and { '^' bit_and } ;
-bit_and = shift { '&' shift } ;
-shift = sum { ( '<<' | '>>' ) sum } ;
-sum = product { ( '+' | '-' ) product } ;
-product = prefix { ( '*' | '/' | '%' ) prefix } ;
+%binary expr : ast.Expr
+    operand prefix
+    left '||'
+    left '&&'
+    left '==' '!='
+    left '<' '>' '<=' '>='
+    left '|'
+    left '^'
+    left '&'
+    left '<<' '>>'
+    left '+' '-'
+    left '*' '/' '%'
+    {{ = new ast.Expr { .at, kind: ast.Expression(new ast.Binary { .op, .left, .right }) } }} ;
+
 prefix : ast.Expr =
-      '-' ?integer? {{ let at: lexer.Cursor = peg.location(borrow .s, pos: m.pos); let n: ast.Integer = actions.integer(value: peg.payload(borrow .s, pos: m.pos + 2), negative: true); }}
+      '-' ?integer? {{ let at: lexer.Cursor = peg.location(borrow .s, pos: m.pos); let n: ast.Integer = actions.integer(value: peg.payload(borrow .s, pos: m.pos + 1), negative: true); }}
       {{ = new ast.Expr { .at, kind: ast.Expression(ast.Literal(n)) } }}
     | @op unary @value prefix {{ = actions.unary(at: peg.location(borrow .s, pos: m.pos), .op, .value) }}
     | @base primary {{ var current: ast.Expr = base; }}

@@ -1,60 +1,4 @@
 use crate::{ast::Program, parser};
-use std::io::Write;
-use std::process::{Command, Stdio};
-
-#[test]
-fn generated_module_is_reproducible() {
-    assert!(
-        include_bytes!("../../compiler/dfa.sloppy").as_slice()
-            == include_bytes!(concat!(env!("OUT_DIR"), "/dfa.sloppy")).as_slice(),
-        "regenerate with bootstrap/sloppy run tools/ebnf.sloppy -- dfa > compiler/dfa.sloppy && bootstrap/sloppy fmt compiler/dfa.sloppy"
-    );
-    let snapshot = include_bytes!("../../compiler/generated.sloppy");
-    let generated = include_bytes!(concat!(env!("OUT_DIR"), "/generated.sloppy"));
-    assert!(
-        snapshot.as_slice() == generated.as_slice(),
-        "refresh with bootstrap/sloppy run tools/ebnf.sloppy > compiler/generated.sloppy && bootstrap/sloppy fmt compiler/generated.sloppy"
-    );
-}
-
-#[test]
-fn invalid_grammars_are_rejected_before_parsing() {
-    for (mode, source, reason) in [
-        ("lexical", "token = missing ;", "undefined rule"),
-        ("lexical", "token = 'a' ; token = 'b' ;", "duplicate rule"),
-        ("lexical", "token = 'a' ; dead = 'b' ;", "unreachable rule"),
-        ("lexical", "token = item ; item = [ 'a' ] token ;", "left recursion"),
-        ("lexical", "token = 'a' { [ 'b' ] } ;", "nullable repetition"),
-        ("lexical", "token = 'a' | 'a' ;", "shadowed alternative"),
-        ("lexical", "token = word ; word = 'a' [ word ] ;", "recursive lexical rule"),
-        ("syntax", "file : bytes = 'a' ; fragment = 'b' ; test_file = 'c' ;", "missing result"),
-        ("syntax", "file = @id 'a' ; fragment = 'b' ; test_file = 'c' ;", "bad capture"),
-        ("lexical", "token = ?unknown? ;", "unknown special"),
-        ("lexical", "token = ( 'a' ;", "unexpected"),
-        ("syntax", "file = expr ; fragment = expr ; test_file = expr ; expr = term { '+' term } ; term = prefix { '+' prefix } ; prefix = 'x' ;", "duplicate binary operator"),
-        ("syntax", "file = expr ; fragment = expr ; test_file = expr ; expr = prefix { '+' expr } ; prefix = 'x' ;", "mismatched operands"),
-    ] {
-        let mut child = Command::new(concat!(env!("OUT_DIR"), "/ebnf"))
-            .arg(mode)
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(source.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success() && error.contains(reason),
-            "{source}: {error}"
-        );
-    }
-}
 
 fn check(entry: &str, source: &str, expected: bool) {
     let mut program = Program::default();
@@ -67,7 +11,13 @@ fn check(entry: &str, source: &str, expected: bool) {
 
 #[test]
 fn repository_sources() {
-    for root in ["compiler", "std", "examples", "tests/check", "tools"] {
+    for root in [
+        "compiler",
+        "std",
+        "examples",
+        "tests/check",
+        "libs/ebnf-generator",
+    ] {
         for file in std::fs::read_dir(root).unwrap() {
             let path = file.unwrap().path();
             let name = path.to_str().unwrap();

@@ -321,7 +321,20 @@ mod tests {
 
     #[test]
     fn examples_with_adjacent_suites() {
-        assert_eq!(test(Path::new("compiler")).unwrap(), 0);
+        // Stage adjacent suites with the same generated modules as the compiler.
+        let frontend = Scratch::new().unwrap();
+        for file in fs::read_dir("compiler").unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), frontend.0.join(file.file_name())).unwrap();
+        }
+        for module in ["dfa.sloppy", "peg.sloppy", "generated.sloppy"] {
+            fs::copy(
+                Path::new(env!("OUT_DIR")).join(module),
+                frontend.0.join(module),
+            )
+            .unwrap();
+        }
+        assert_eq!(test(&frontend.0).unwrap(), 0);
         assert_eq!(test(Path::new("examples")).unwrap(), 0);
         assert_eq!(test(Path::new("std")).unwrap(), 0);
         assert!(source_pair(Path::new("unit.txt")).is_err());

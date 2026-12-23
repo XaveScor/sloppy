@@ -1,4 +1,4 @@
-import token;
+import syntax;
 
 fn input(source: bytes) -> peg.State {
     var scan: dfa.Scanner = dfa.scanner(source);
@@ -10,11 +10,6 @@ fn input(source: bytes) -> peg.State {
             assert(item.start.offset <= cursor.offset && cursor.offset <= len(source));
             let raw: bytes = source[item.start.offset..cursor.offset];
             var kind: byte = scan.kind;
-            if let text_value: token.StringLiteral = item.kind {
-                if text_value.decoded == "C" {
-                    kind = dfa.k_c_abi;
-                }
-            }
             if len(raw) == 0 {
                 kind = 0;
             }
@@ -31,9 +26,7 @@ fn input(source: bytes) -> peg.State {
             panic("overflow");
         }
     }
-    var state: peg.State = peg.parser(tokens);
-    state.formatting = true;
-    return state;
+    return peg.parser(.tokens, user: syntax.context(true));
 }
 
 fn accepts<T, recognize: fn(borrow peg.State) -> peg.Result<T>>(source: bytes) -> bool {
@@ -48,75 +41,75 @@ fn accepts<T, recognize: fn(borrow peg.State) -> peg.Result<T>>(source: bytes) -
     if let _: T = recognize(borrow exhaustive) {
         full = true;
     }
-    assert(ok == full && state.pos == exhaustive.pos && state.count == exhaustive.count);
+    assert(ok == full && state.pos == exhaustive.pos && state.user.count == exhaustive.user.count);
     assert(state.problem.code == exhaustive.problem.code);
-    return ok && state.pos + 2 == 2 * len(state.tokens);
+    return ok && state.pos + 1 == len(state.tokens);
 }
 
 test independent_productions {
-    assert(accepts<ast.Type, parse_type>("Box<mod.Pair<byte,[T]>>"));
-    assert(!accepts<ast.Type, parse_type>("Box<>"));
-    assert(!accepts<ast.Type, parse_type>("borrow T"));
-    assert(accepts<ast.Type, parse_parameter_type>("borrow T"));
-    assert(accepts<bytes, parse_name>("cleanup"));
-    assert(!accepts<bytes, parse_name>("while"));
-    assert(!accepts<bytes, parse_name>("$Index"));
-    assert(accepts<ast.Expr, parse_expr>("a < b && c >> 1 >= d"));
-    assert(accepts<ast.Expr, parse_expr>("try await lib.f<T>(move .x)"));
-    assert(!accepts<ast.Expr, parse_expr>("await try lib.f<T>()"));
-    assert(accepts<ast.Stmt, parse_statement>("let x:A<B>=y;"));
-    assert(!accepts<ast.Stmt, parse_statement>("var x:T=y else {}"));
-    assert(accepts<ast.Case, parse_branch>("1,2..=5=>{}"));
-    assert(!accepts<ast.Case, parse_branch>("(v:T)=>{}"));
-    assert(accepts<ast.Case, parse_case>("(v:T)=>v"));
-    assert(!accepts<ast.Case, parse_case>("(v:T)=>{}"));
+    assert(accepts<ast.Type, recognize_type>("Box<mod.Pair<byte,[T]>>"));
+    assert(!accepts<ast.Type, recognize_type>("Box<>"));
+    assert(!accepts<ast.Type, recognize_type>("borrow T"));
+    assert(accepts<ast.Type, recognize_parameter_type>("borrow T"));
+    assert(accepts<bytes, recognize_name>("cleanup"));
+    assert(!accepts<bytes, recognize_name>("while"));
+    assert(!accepts<bytes, recognize_name>("$Index"));
+    assert(accepts<ast.Expr, recognize_expr>("a < b && c >> 1 >= d"));
+    assert(accepts<ast.Expr, recognize_expr>("try await lib.f<T>(move .x)"));
+    assert(!accepts<ast.Expr, recognize_expr>("await try lib.f<T>()"));
+    assert(accepts<ast.Stmt, recognize_statement>("let x:A<B>=y;"));
+    assert(!accepts<ast.Stmt, recognize_statement>("var x:T=y else {}"));
+    assert(accepts<ast.Case, recognize_branch>("1,2..=5=>{}"));
+    assert(!accepts<ast.Case, recognize_branch>("(v:T)=>{}"));
+    assert(accepts<ast.Case, recognize_case>("(v:T)=>v"));
+    assert(!accepts<ast.Case, recognize_case>("(v:T)=>{}"));
     // Range ordering is a value constraint, outside the syntax grammar.
-    assert(accepts<ast.Type, parse_type>("byte(4..1)"));
+    assert(accepts<ast.Type, recognize_type>("byte(4..1)"));
 }
 
 test failed_recognizers_restore_positions_and_diagnostics {
     var s: peg.State = input("f<T>>");
-    let id: bytes = parse_name(borrow s) else {
+    let id: bytes = recognize_name(borrow s) else {
         panic("name");
     }
     assert(id == "f");
-    if let _: ast.Call = parse_call(borrow s) {
+    if let _: ast.Call = recognize_call(borrow s) {
         panic("incomplete call");
     }
-    assert(s.pos == 2 && s.count == 0);
-    let args: [ast.Type] = parse_type_args(borrow s) else {
+    assert(s.pos == 1 && s.user.count == 0);
+    let args: [ast.Type] = recognize_type_args(borrow s) else {
         panic("type arguments");
     }
-    assert(len(args) == 1 && s.pos == 7 && s.count == 2);
+    assert(len(args) == 1 && s.pos == 3 && s.offset == 1 && s.user.count == 2);
     assert(peg.word(borrow s) == ">");
-    let last: bytes = parse_close(borrow s) else {
+    let last: bytes = recognize_close(borrow s) else {
         panic("close");
     }
-    assert(last == ">" && s.pos == 8 && s.count == 3);
+    assert(last == ">" && s.pos == 4 && s.offset == 0 && s.user.count == 3);
     var bad: peg.State = input("<byte(4..1)>");
-    if let _: ast.Call = parse_call(borrow bad) {
+    if let _: ast.Call = recognize_call(borrow bad) {
         panic("missing arguments");
     }
-    assert(bad.pos == 0 && bad.problem.code == "" && bad.count == 0);
-    let types: [ast.Type] = parse_type_args(borrow bad) else {
+    assert(bad.pos == 0 && bad.problem.code == "" && bad.user.count == 0);
+    let types: [ast.Type] = recognize_type_args(borrow bad) else {
         panic("types");
     }
-    assert(len(types) == 1 && bad.problem.code == "E0101" && bad.count == 2);
+    assert(len(types) == 1 && bad.problem.code == "E0101" && bad.user.count == 2);
 }
 
 test overlapping_first_sets {
-    assert(accepts<ast.Expr, parse_expr>("-1"));
-    assert(accepts<ast.Expr, parse_expr>("-x"));
-    assert(accepts<ast.Expr, parse_expr>("f<A<B>>(x)"));
-    assert(accepts<ast.Expr, parse_expr>("f < x"));
-    assert(accepts<ast.Expr, parse_expr>("byte(x)"));
-    assert(accepts<ast.Expr, parse_expr>("\"C\""));
-    assert(!accepts<ast.Expr, parse_expr>("f<A<B>>(x"));
+    assert(accepts<ast.Expr, recognize_expr>("-1"));
+    assert(accepts<ast.Expr, recognize_expr>("-x"));
+    assert(accepts<ast.Expr, recognize_expr>("f<A<B>>(x)"));
+    assert(accepts<ast.Expr, recognize_expr>("f < x"));
+    assert(accepts<ast.Expr, recognize_expr>("byte(x)"));
+    assert(accepts<ast.Expr, recognize_expr>("\"C\""));
+    assert(!accepts<ast.Expr, recognize_expr>("f<A<B>>(x"));
 }
 
 test typed_binary_result {
     var s: peg.State = input("x+y*z");
-    let value: ast.Expr = parse_expr(borrow s) else {
+    let value: ast.Expr = recognize_expr(borrow s) else {
         panic("expression");
     }
     let outer: ast.Binary = value.kind else {
@@ -125,6 +118,6 @@ test typed_binary_result {
     let inner: ast.Binary = outer.right.kind else {
         panic("binary");
     }
-    assert(s.pos == 10 && outer.op == "+" && inner.op == "*");
+    assert(s.pos == 5 && outer.op == "+" && inner.op == "*");
     assert(value.at.column == 2 && outer.right.at.column == 4);
 }

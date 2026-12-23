@@ -1,0 +1,272 @@
+module generator;
+import grammar;
+import automata;
+import emitter;
+import std.byteops;
+import std.ascii;
+
+// Expand only the template itself. Substituted actions are opaque Sloppy code.
+fn expand(source: bytes, bindings: [grammar.Binding]) -> bytes {
+    let output: Buffer = buffer(0);
+    var start: uint64 = 0;
+    var i: $Offset<source> = 0;
+    while i < len(source) {
+        let c: byte = source[i];
+        i += 1;
+        if c == '"' || c == '\'' {
+            while i < len(source) {
+                let b: byte = source[i];
+                i += 1;
+                if b == c {
+                    break;
+                }
+                if b == '\\' && i < len(source) {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c != '$' {
+            continue;
+        }
+        let begin: uint64 = i;
+        while i < len(source) && ascii.is_alpha(source[i]) {
+            i += 1;
+        }
+        assert(begin <= i);
+        let key: bytes = source[begin..i];
+        for binding in bindings {
+            if key == binding.key {
+                assert(begin > 0 && start <= begin - 1 && begin - 1 <= len(source));
+                buffer_append(borrow .output, data: source[start..begin - 1]);
+                buffer_append(borrow .output, data: binding.value);
+                start = i;
+                break;
+            }
+        }
+    }
+    assert(start <= len(source));
+    buffer_append(borrow .output, data: source[start..]);
+    return freeze(move output);
+}
+
+fn imports(names: [bytes]) -> bytes {
+    var code: bytes = "";
+    for name in names {
+        code += b"import " + name + ";\n";
+    }
+    return code;
+}
+
+fn check_first(t: grammar.Term, categories: [bytes]) -> void throws grammar.Error {
+    if t.op == '|' {
+        for child in t.children {
+            try check_first(t: child, .categories);
+        }
+    } else if t.op != '=' && (
+        t.op != '?' || grammar.slot(names: categories, name: t.value) == len(categories)
+    ) {
+        throw new grammar.Error { message: "expected literal or lexical class in FIRST" };
+    }
+}
+
+fn categories(g: grammar.Grammar) -> [bytes] throws grammar.Error {
+    var names: [bytes] = [];
+    for item in try automata.alternatives(g) {
+        if item.op != '@' {
+            throw new grammar.Error { message: "token alternatives must name lexical rules" };
+        }
+        try grammar.add(items: borrow names, value: item.value);
+    }
+    for name in g.options.skip {
+        if grammar.slot(.names, .name) == len(names) {
+            throw new grammar.Error { message: b"unknown token " + name };
+        }
+    }
+    for name in g.options.reject {
+        if grammar.slot(.names, .name) == len(names) {
+            throw new grammar.Error { message: b"unknown token " + name };
+        }
+    }
+    var visible: [bytes] = [];
+    for name in names {
+        let skip: bool = grammar.slot(names: g.options.skip, .name) < len(g.options.skip);
+        let reject: bool = grammar.slot(names: g.options.reject, .name) < len(g.options.reject);
+        if skip && reject {
+            throw new grammar.Error { message: b"skipped reject token " + name };
+        }
+        if !skip && !reject {
+            push(visible, name);
+        }
+    }
+    return visible;
+}
+
+fn api(g: grammar.Grammar, name: bytes) -> bytes throws grammar.Error {
+    let ty: bytes = try emitter.result(.g, .name);
+    var suffix: bytes = "";
+    if len(g.options.roots) > 1 {
+        suffix = b"_" + name;
+    }
+    let full: bytes = b"full_" + name;
+    var code: bytes = b"fn " + full + "(source:bytes)->$peg.Result<" + ty + "> throws ParseError {\n";
+    code += "var s:$peg.State=try tokenize(source); let start:$peg.Mark=$peg.mark(borrow s);\n";
+    code += b"if let value:" + ty + "=recognize_" + name + "(borrow s) {if s.pos+1==len(s.tokens) && s.offset==0 {if s.problem.code!=\"\" {throw rejected(borrow s);} return $peg.Result<" + ty + ">(value);}}\n";
+    code += "$peg.restore(borrow .s,m:start); s.diagnose=true;\n";
+    code += b"if let _:" + ty + "=recognize_" + name + "(borrow s) {$peg.failure(borrow .s,key:\"end of input\",context:\"\");}\nthrow rejected(borrow s);}\n";
+    code += b"pub fn parse" + suffix + "(source:bytes)->" + ty + " throws ParseError {let value:" + ty + "=try " + full + "(source) else {panic(\"missing result\");} return value;}\n";
+    return code + "pub fn validate" + suffix + "(source:bytes)->void throws ParseError {let _:" + ty + "=try " + full + "(source) else {panic(\"missing result\");}}\n";
+}
+
+pub struct Source {
+    name: bytes,
+    code: bytes,
+}
+
+pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_template: bytes) -> [Source] throws grammar.Error {
+    var lex: grammar.Grammar = try grammar.read(data: lexical, lexical: true);
+    if len(lex.options.roots) == 0 {
+        push(lex.options.roots, "token");
+    }
+    if len(lex.options.roots) != 1 {
+        throw new grammar.Error { message: "expected one lexical entry" };
+    }
+    try grammar.validate(g: lex, roots: lex.options.roots, lexical: true);
+    let visible: [bytes] = try categories(g: lex);
+    var g: grammar.Grammar = try grammar.read(data: syntax, lexical: false);
+    g.options.categories = visible;
+    for terminal in g.options.terminals {
+        try check_first(t: terminal.starts, categories: visible);
+        try grammar.add(items: borrow g.options.categories, value: terminal.name);
+    }
+    let o: grammar.Options = g.options;
+    let name: bytes = grammar.option(.o, key: "%module", default_value: "");
+    if name == "" || len(o.roots) == 0 {
+        throw new grammar.Error { message: "expected %module and %entry" };
+    }
+    let dfa_name: bytes = grammar.option(o: lex.options, key: "%module", default_value: name + "_dfa");
+    let peg_name: bytes = grammar.option(.o, key: "%runtime", default_value: name + "_peg");
+    if name == dfa_name || name == peg_name || dfa_name == peg_name {
+        throw new grammar.Error { message: "module name collision" };
+    }
+    try grammar.validate(.g, roots: o.roots, lexical: false);
+    let external: bool = grammar.option(.o, key: "%external", default_value: "") != "";
+    if external && (len(o.decoders) > 0 || len(lex.options.skip) > 0) {
+        throw new grammar.Error { message: "automatic token handlers with external lexer" };
+    }
+    let cursor: bytes = grammar.option(.o, key: "%cursor", default_value: "Cursor");
+    let payload: bytes = grammar.option(.o, key: "%payload", default_value: "bytes");
+    let context: bytes = grammar.option(.o, key: "%context", default_value: "bytes");
+    var bindings: [grammar.Binding] = [];
+    try grammar.bind(items: borrow bindings, key: "peg", value: peg_name);
+    try grammar.bind(items: borrow bindings, key: "dfa", value: dfa_name);
+    try grammar.bind(items: borrow bindings, key: "module", value: peg_name);
+    try grammar.bind(items: borrow bindings, key: "imports", value: imports(o.runtime_imports));
+    var types: bytes = "";
+    var location: bytes = cursor;
+    if cursor == "Cursor" {
+        types = "pub struct Cursor { offset:uint64,line:uint64,column:uint64, }";
+        location = peg_name + ".Cursor";
+    } else if !external {
+        throw new grammar.Error { message: "custom cursor requires external tokenization" };
+    }
+    try grammar.bind(items: borrow bindings, key: "types", value: types);
+    try grammar.bind(items: borrow bindings, key: "cursor", value: cursor);
+    try grammar.bind(items: borrow bindings, key: "payload", value: payload);
+    try grammar.bind(items: borrow bindings, key: "context", value: context);
+    try grammar.bind(
+        items: borrow bindings,
+        key: "checkpoint",
+        value: grammar.option(.o, key: "%checkpoint", default_value: "uint64")
+    );
+    try grammar.bind(
+        items: borrow bindings,
+        key: "save",
+        value: grammar.option(.o, key: "save", default_value: "0")
+    );
+    var restore: bytes = "";
+    if grammar.option(.o, key: "%checkpoint", default_value: "") != "" {
+        restore = b"let checkpoint:" + grammar.option(.o, key: "%checkpoint", default_value: "") + "=m.checkpoint;" + grammar.option(.o, key: "restore", default_value: "");
+    }
+    try grammar.bind(items: borrow bindings, key: "restore", value: restore);
+    var filter: bytes = "";
+    if grammar.option(.o, key: "%rank", default_value: "") != "" {
+        filter = "if rank==0 { return; }";
+    }
+    try grammar.bind(items: borrow bindings, key: "filter", value: filter);
+    try grammar.bind(
+        items: borrow bindings,
+        key: "rank",
+        value: grammar.option(.o, key: "%rank", default_value: "1")
+    );
+    let peg_code: bytes = expand(source: peg_template, .bindings);
+    var header: bytes = b"module " + name + ";\nimport " + peg_name + ";\n";
+    var output: [bytes] = [];
+    if !external {
+        var skipped: bytes = "";
+        if len(lex.options.skip) > 0 {
+            skipped = b"if " + emitter.member(value: "scan.kind", values: lex.options.skip, category: true) + " { continue; }";
+        }
+        let fallback: bytes = grammar.option(.o, key: "%default", default_value: "raw");
+        var decode: bytes = fallback;
+        if len(o.decoders) > 0 {
+            decode = "match scan.kind {";
+            for decoder in o.decoders {
+                if grammar.slot(names: visible, name: decoder.key) == len(visible) {
+                    throw new grammar.Error { message: b"unknown decoder " + decoder.key };
+                }
+                decode += dfa_name + ".k_" + decoder.key + "=>" + decoder.value + ",";
+            }
+            decode += "else=>" + fallback + ",}";
+        }
+        let skip_code: bytes = expand(source: skipped, .bindings);
+        try grammar.bind(items: borrow bindings, key: "skip", value: skip_code);
+        try grammar.bind(items: borrow bindings, key: "decode", value: decode);
+        try grammar.bind(
+            items: borrow bindings,
+            key: "init",
+            value: grammar.option(.o, key: "%init", default_value: "b\"\"")
+        );
+        try grammar.bind(
+            items: borrow bindings,
+            key: "end",
+            value: grammar.option(.o, key: "%end", default_value: "b\"\"")
+        );
+        push(output, expand(source: lexer_template, .bindings));
+        for root in o.roots {
+            push(output, expand(source: try api(.g, name: root), .bindings));
+        }
+    }
+    for i, rule in g.names {
+        let public: bool = grammar.slot(names: o.roots, name: rule) < len(o.roots);
+        var body: bytes = "";
+        for b in o.binaries {
+            if b.name == rule {
+                if try emitter.result(.g, name: b.operand) != b.output {
+                    throw new grammar.Error { message: b"mismatched operand " + b.operand };
+                }
+                assert(i < len(g.rules));
+                if try grammar.nullable(.g, t: g.rules[i], stack: []) {
+                    throw new grammar.Error { message: "nullable operand" };
+                }
+                body = emitter.binary_code(.b, .public, cursor: location);
+            }
+        }
+        if body == "" {
+            assert(i < len(g.rules));
+            body = try emitter.production(.g, name: rule, t: g.rules[i], .public);
+        }
+        push(output, expand(source: body, .bindings));
+    }
+    let body: bytes = byteops.join(parts: output, separator: "\n");
+    if byteops.contains(data: body, pattern: dfa_name + ".") {
+        header += "import " + dfa_name + ";\n";
+    }
+    header += imports(o.imports) + grammar.option(.o, key: "%code", default_value: "") + "\n";
+    let machine: bytes = try automata.automaton(g: lex, module_name: dfa_name);
+    return [
+        new Source { name: dfa_name, code: machine },
+        new Source { name: peg_name, code: peg_code },
+        new Source { .name, code: header + body }
+    ];
+}

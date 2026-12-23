@@ -5,7 +5,7 @@ use std::{
 };
 
 const IMPORTS: &[&str] = &[
-    "peg.sloppy",
+    "syntax.sloppy",
     "actions.sloppy",
     "token.sloppy",
     "lexer.sloppy",
@@ -13,24 +13,26 @@ const IMPORTS: &[&str] = &[
     "parser.sloppy",
 ];
 
+const GENERATED: &[&str] = &["dfa.sloppy", "peg.sloppy", "generated.sloppy"];
+
 fn generate(root: &Path, compiler: &Path, out: &Path) {
     let generator = out.join("ebnf");
     let status = Command::new(compiler)
         .env("SLOPPY_STD", root.join("std"))
-        .args(["build", "tools/ebnf.sloppy", "-o"])
+        .args(["build", "libs/ebnf-generator/main.sloppy", "-o"])
         .arg(&generator)
         .status()
         .expect("building EBNF compiler");
     assert!(status.success(), "cannot build the grammar compiler");
-    for (module, args) in [("dfa.sloppy", &["dfa"][..]), ("generated.sloppy", &[])] {
-        let result = Command::new(&generator)
-            .args(args)
-            .stderr(std::process::Stdio::inherit())
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "invalid EBNF");
+    let status = Command::new(&generator)
+        .args(["spec/lexical.ebnf", "spec/grammar.ebnf", "-o"])
+        .arg(out)
+        .args(["--runtime", "libs/ebnf-generator/runtime"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "invalid EBNF");
+    for module in GENERATED {
         let path = out.join(module);
-        fs::write(&path, result.stdout).unwrap();
         assert!(
             Command::new(compiler)
                 .arg("fmt")
@@ -81,7 +83,7 @@ fn main() {
         "src",
         "compiler/fmt.sloppy",
         "std",
-        "tools/ebnf.sloppy",
+        "libs/ebnf-generator",
         "spec",
         "bootstrap/rustc",
     ] {
@@ -95,7 +97,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", previous.display());
     let previous = previous
         .canonicalize()
-        .expect("place a Sloppy v0.2.0 compiler in bootstrap/sloppy or set SLOPPY_STAGE0");
+        .expect("place a Sloppy v0.3.0 compiler in bootstrap/sloppy or set SLOPPY_STAGE0");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let seed = out.join("seed");
     fs::create_dir_all(&seed).unwrap();
@@ -113,7 +115,7 @@ fn main() {
 
     // Regenerate with the current backend even when stage 0 used a different ABI.
     generate(&root, &compiler, &out);
-    for module in ["dfa.sloppy", "generated.sloppy"] {
+    for module in GENERATED {
         assert!(
             fs::read(seed.join(module)).unwrap() == fs::read(out.join(module)).unwrap(),
             "bootstrap produced different versions of {module}"

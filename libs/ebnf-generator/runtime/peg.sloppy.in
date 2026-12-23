@@ -1,0 +1,161 @@
+module $module;
+$imports
+$types
+
+pub struct Input {
+    raw: bytes,
+    kind: byte,
+    at: $cursor,
+    value: $payload,
+}
+
+pub struct Miss {}
+pub type Result<T> = Miss | T;
+
+pub struct Problem {
+    at: $cursor,
+    code: str,
+    message: bytes,
+}
+
+pub struct State {
+    tokens: [Input],
+    pos: uint64,
+    offset: uint64,
+    user: $context,
+    problem: Problem,
+    far: uint64,
+    far_offset: uint64,
+    expected: bytes,
+    context: bytes,
+    rank: uint64,
+    diagnose: bool,
+}
+
+pub fn parser(tokens: [Input], user: $context) -> State {
+    assert(len(tokens) > 0);
+    return new State {
+        .tokens, .user, pos: 0, offset: 0,
+        problem: new Problem { at: tokens[0].at, code: "", message: "" },
+        far: 0, far_offset: 0, expected: "", context: "", rank: 0, diagnose: false,
+    };
+}
+
+// Keep the farthest syntax failure across alternatives. Semantic errors and
+// effects of speculative actions, on the other hand, belong to their branch.
+pub struct Mark {
+    pos: uint64,
+    offset: uint64,
+    checkpoint: $checkpoint,
+    valid: bool,
+}
+
+pub fn mark(s: borrow State) -> Mark {
+    return new Mark { pos: s.pos, offset: s.offset, checkpoint: $save, valid: s.problem.code == "" };
+}
+
+pub fn restore(s: borrow State, m: Mark) -> void {
+    s.pos = m.pos;
+    s.offset = m.offset;
+    $restore
+    if m.valid {
+        s.problem.code = "";
+    }
+}
+
+pub fn problem(s: borrow State, at: $cursor, code: str, message: bytes) -> void {
+    if s.problem.code == "" {
+        s.problem = new Problem { .at, .code, .message };
+    }
+}
+
+pub fn location(s: borrow State, pos: uint64) -> $cursor {
+    assert(pos < len(s.tokens));
+    return s.tokens[pos].at;
+}
+
+pub fn here(s: borrow State) -> $cursor {
+    let i: uint64 = s.pos;
+    assert(i < len(s.tokens));
+    var at: $cursor = s.tokens[i].at;
+    let raw: bytes = s.tokens[i].raw;
+    assert(s.offset <= len(raw));
+    for b in raw[..s.offset] {
+        at.offset += 1;
+        if b == '\n' {
+            at.line += 1;
+            at.column = 1;
+        } else {
+            at.column += 1;
+        }
+    }
+    return at;
+}
+
+pub fn payload(s: borrow State, pos: uint64) -> $payload {
+    assert(pos < len(s.tokens));
+    return s.tokens[pos].value;
+}
+
+pub fn word(s: borrow State) -> bytes {
+    let i: uint64 = s.pos;
+    if i >= len(s.tokens) { return ""; }
+    let raw: bytes = s.tokens[i].raw;
+    if s.offset == 0 { return raw; }
+    assert(s.offset < len(raw));
+    return raw[s.offset..];
+}
+
+pub fn consume(s: borrow State) -> void {
+    s.pos += 1;
+    s.offset = 0;
+}
+
+pub fn consume_prefix(s: borrow State, prefix: bytes) -> bool {
+    let raw: bytes = word(borrow s);
+    if len(prefix) == 0 || len(prefix) > len(raw) { return false; }
+    if raw[..len(prefix)] != prefix { return false; }
+    if len(prefix) == len(raw) {
+        consume(borrow s);
+    } else {
+        s.offset += len(prefix);
+    }
+    return true;
+}
+
+pub fn expect(s: borrow State, key: bytes, context: bytes) -> bool {
+    if word(borrow s) == key {
+        consume(borrow s);
+        return true;
+    }
+    failure(borrow .s, .key, .context);
+    return false;
+}
+
+pub fn kind(s: borrow State) -> byte {
+    let i: uint64 = s.pos;
+    if i < len(s.tokens) { return s.tokens[i].kind; }
+    return 0;
+}
+
+pub fn category(s: borrow State, tag: byte, key: bytes, context: bytes) -> bool {
+    if kind(borrow s) == tag {
+        consume(borrow s);
+        return true;
+    }
+    failure(borrow .s, .key, .context);
+    return false;
+}
+
+pub fn failure(s: borrow State, key: bytes, context: bytes) -> void {
+    if !s.diagnose || s.pos < s.far || (s.pos == s.far && s.offset < s.far_offset) { return; }
+    let rank: uint64 = $rank;
+    $filter
+    if s.pos > s.far || s.offset > s.far_offset || rank > s.rank {
+        s.far = s.pos;
+        s.far_offset = s.offset;
+        s.expected = key;
+        s.context = context;
+        s.rank = rank;
+    }
+}

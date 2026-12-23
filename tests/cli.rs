@@ -67,7 +67,7 @@ fn checked_in_sources_are_formatted() {
     for file in fs::read_dir("examples")
         .unwrap()
         .chain(fs::read_dir("compiler").unwrap())
-        .chain(fs::read_dir("tools").unwrap())
+        .chain(fs::read_dir("libs/ebnf-generator").unwrap())
         .chain(fs::read_dir("std").unwrap())
         .chain(fs::read_dir("tests/check").unwrap())
     {
@@ -102,20 +102,20 @@ fn changing_ebnf_changes_the_frontend_without_editing_parser_code() {
         let source = fs::read_to_string(PathBuf::from("spec").join(file)).unwrap();
         project.put(&format!("spec/{file}"), &source.replace("'||'", "'??'"));
     }
-    for file in ["ast", "token", "lexer", "peg", "actions", "parser"] {
+    for file in ["ast", "token", "lexer", "syntax", "actions", "parser"] {
         let path = format!("{file}.sloppy");
         fs::copy(PathBuf::from("compiler").join(&path), project.0.join(path)).unwrap();
     }
     let generator = PathBuf::from(env!("OUT_DIR")).join("ebnf");
-    for (module, args) in [("dfa.sloppy", &["dfa"][..]), ("generated.sloppy", &[])] {
-        let output = Command::new(&generator)
-            .args(args)
-            .current_dir(&project.0)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        fs::write(project.0.join(module), output.stdout).unwrap();
-    }
+    let status = Command::new(generator)
+        .arg(project.0.join("spec/lexical.ebnf"))
+        .arg(project.0.join("spec/grammar.ebnf"))
+        .arg("-o")
+        .arg(&project.0)
+        .args(["--runtime", "libs/ebnf-generator/runtime"])
+        .status()
+        .unwrap();
+    assert!(status.success());
     project.put("parser.test.sloppy", r#"
 test changed_operator throws ParseError {
     let parsed: Parsed = try parse(source:"fn f()->T{return a ?? b && c;}", tests:false, has_module:false, formatting:false);
@@ -137,4 +137,18 @@ test changed_operator throws ParseError {
 "#);
     let result = project.cmd(&["test", "parser.sloppy"]);
     assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+fn independent_ebnf_generator() {
+    let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .current_dir("libs/ebnf-generator")
+        .env(
+            "SLOPPY_STD",
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("std"),
+        )
+        .args(["test", "generator.sloppy"])
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

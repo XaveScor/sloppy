@@ -1,5 +1,6 @@
 module parser;
 import ast;
+import syntax;
 import lexer;
 import token;
 import generated;
@@ -16,7 +17,7 @@ fn issue(at: lexer.Cursor, code: str, message: bytes) -> ParseError {
     return new ParseError { .at, .code, .message };
 }
 
-fn syntax(at: lexer.Cursor, message: bytes) -> ParseError {
+fn syntax_error(at: lexer.Cursor, message: bytes) -> ParseError {
     return issue(.at, code: "E0001", .message);
 }
 
@@ -32,47 +33,44 @@ pub struct Parsed {
 }
 
 fn part(items: [peg.Input], pos: uint64) -> peg.Input {
-    let i: uint64 = pos / 2;
-    assert(i < len(items));
-    var p: peg.Input = items[i];
-    if pos % 2 == 1 {
-        assert(len(p.raw) == 2);
-        p.raw = p.raw[1..];
-        p.at.offset += 1;
-        p.at.column += 1;
-    }
-    return p;
+    assert(pos < len(items));
+    return items[pos];
 }
 
 fn diagnostic(s: peg.State, items: [peg.Input]) -> ParseError {
     let pos: uint64 = s.far;
-    let aligned: uint64 = pos - pos % 2;
-    let p: peg.Input = part(.items, .pos);
+    var p: peg.Input = part(.items, .pos);
+    if s.far_offset > 0 {
+        assert(s.far_offset < len(p.raw));
+        p.raw = p.raw[s.far_offset..];
+        p.at.offset += s.far_offset;
+        p.at.column += s.far_offset;
+    }
     var before: bytes = "";
     var prior: bytes = "";
-    if aligned >= 2 {
-        before = part(.items, pos: aligned - 2).raw;
+    if pos >= 1 {
+        before = part(.items, pos: pos - 1).raw;
     }
-    if aligned >= 4 {
-        prior = part(.items, pos: aligned - 4).raw;
+    if pos >= 2 {
+        prior = part(.items, pos: pos - 2).raw;
     }
     if s.context == "endpoint" {
-        return syntax(at: p.at, message: "expected integer literal as range bound");
+        return syntax_error(at: p.at, message: "expected integer literal as range bound");
     }
     if prior == "." && p.raw == "(" {
-        return syntax(at: part(.items, pos: aligned - 4).at, message: "expected a module name");
+        return syntax_error(at: part(.items, pos: pos - 2).at, message: "expected a module name");
     }
-    if before == ":" && aligned >= 6 {
-        let owner: peg.Input = part(.items, pos: aligned - 6);
+    if before == ":" && pos >= 3 {
+        let owner: peg.Input = part(.items, pos: pos - 3);
         if owner.raw == "const" {
             return issue(at: owner.at, code: "E0100", message: "constants require an integer base type");
         }
     }
     if p.raw == "module" {
-        return syntax(at: p.at, message: "unexpected module header");
+        return syntax_error(at: p.at, message: "unexpected module header");
     }
     if before == "fn" || ((before == "(" || before == ",") && s.context == "signature") {
-        return syntax(at: p.at, message: "expected identifier");
+        return syntax_error(at: p.at, message: "expected identifier");
     }
     if p.raw == "borrow" {
         return issue(
@@ -89,7 +87,7 @@ fn diagnostic(s: peg.State, items: [peg.Input]) -> ParseError {
         );
     }
     if p.raw == "test" {
-        return syntax(at: p.at, message: "private tests belong in the adjacent .test.sloppy file");
+        return syntax_error(at: p.at, message: "private tests belong in the adjacent .test.sloppy file");
     }
     if s.expected == "catch" {
         return issue(at: p.at, code: "E0202", message: "try block requires a catch");
@@ -115,20 +113,20 @@ fn diagnostic(s: peg.State, items: [peg.Input]) -> ParseError {
         if prior == ")" {
             return issue(at: p.at, code: "E0202", message: "empty catch block");
         }
-        return syntax(at: p.at, message: "expected at least one match arm");
+        return syntax_error(at: p.at, message: "expected at least one match arm");
     }
     if (before == "," && p.raw == ",") || s.expected == "identifier" || s.expected == "" {
-        return syntax(at: p.at, message: "expected identifier");
+        return syntax_error(at: p.at, message: "expected identifier");
     }
-    return syntax(at: p.at, message: b"expected '" + s.expected + "'");
+    return syntax_error(at: p.at, message: b"expected '" + s.expected + "'");
 }
 
 fn recognize(s: borrow peg.State, tests: bool, has_module: bool) -> peg.Result<ast.File> {
     return match tests {
-        true => generated.parse_test_file(borrow s),
+        true => generated.recognize_test_file(borrow s),
         false => match has_module {
-            true => generated.parse_fragment(borrow s),
-            false => generated.parse_file(borrow s),
+            true => generated.recognize_fragment(borrow s),
+            false => generated.recognize_file(borrow s),
         },
     };
 }
@@ -150,11 +148,6 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
             assert(t.start.offset <= cursor.offset && cursor.offset <= len(source));
             let word: bytes = source[t.start.offset..cursor.offset];
             var kind: byte = scan.kind;
-            if let literal: token.StringLiteral = t.kind {
-                if literal.decoded == "C" {
-                    kind = dfa.k_c_abi;
-                }
-            }
             if len(word) == 0 {
                 kind = 0;
             }
@@ -165,29 +158,34 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
         }
     } catch {
         (e: lexer.LexError) {
-            throw syntax(at: e.at, message: bytes(e.message));
+            throw syntax_error(at: e.at, message: bytes(e.message));
         }
         (e: lexer.IntegerOverflow) {
             throw issue(at: e.at, code: "E0101", message: "integer out of range");
         }
     }
     assert(len(tokens) > 0);
-    let end: uint64 = (len(tokens) - 1) * 2;
-    var s: peg.State = peg.parser(tokens);
-    s.formatting = formatting;
+    let end: uint64 = len(tokens) - 1;
+    var s: peg.State = peg.parser(.tokens, user: syntax.context(formatting));
     if let file: ast.File = recognize(borrow .s, .tests, .has_module) {
         if s.pos == end {
             if s.problem.code != "" {
                 throw issue(at: s.problem.at, code: s.problem.code, message: s.problem.message);
             }
-            assert(s.count <= len(s.angles));
-            return new Parsed { .file, .spelling, angles: s.angles[..s.count] };
+            assert(s.user.count <= len(s.user.angles));
+            return new Parsed {
+                .file,
+                .spelling,
+                angles: s.user.angles[..s.user.count],
+            };
         }
     }
     // Collect expectations only on rejection, including pruned alternatives.
     s.pos = 0;
+    s.offset = 0;
+    s.user.count = 0;
     s.problem.code = "";
-    s.formatting = false;
+    s.user.formatting = false;
     s.diagnose = true;
     if let _: ast.File = recognize(borrow .s, .tests, .has_module) {
         if s.pos == end {
