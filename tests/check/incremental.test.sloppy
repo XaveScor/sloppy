@@ -1,0 +1,327 @@
+import std.fs;
+
+test cached_callback_contract_depends_on_the_actual_error_set {
+    let file: bytes = "callbacks.sloppy";
+    let lib: bytes = "module ops;pub struct Failure{}pub struct Other{}pub fn read(x:byte)->Result<byte,Failure>{if x==0{return x;}return err(new Failure{});}";
+    let src: bytes = "import ops;fn apply<T,op:fn(T)->Result<T,ops.Failure>>(x:T)->Result<T,ops.Failure>{return try op(x);}fn run(x:uint8)->Result<uint8,ops.Failure>{return try apply<uint8,ops.read>(x);}";
+    check.put(name: "ops.sloppy", src: lib);
+    check.put(name: file, .src);
+    valid(.file, stats: "validated 1/1 effect graphs");
+    valid(.file, stats: "expanded 0/2 files, validated 0/1 effect graphs");
+    check.put(
+        name: "ops.sloppy",
+        src: "module ops;pub struct Failure{}pub struct Other{}pub fn read(x:byte)->Result<byte,Other>{if x==0{return x;}return err(new Other{});}"
+    );
+    invalid(.file, stats: "resolved 1/2 modules", message: "E0901");
+    invalid(.file, stats: "resolved 0/2 modules", message: "E0901");
+}
+
+test cached_error_sources_participate_in_the_global_fixed_point {
+    let file: bytes = "errors.sloppy";
+    let src: bytes = "struct E{} fn first()->Result<void,E>{try second();} fn second()->Result<void,E>{return err(new E{});}";
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 2/2 functions");
+    valid(.file, stats: "validated 0/1 effect graphs");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "try second();", value: "try second();return;")
+    );
+    valid(
+        .file,
+        stats: "checked 1/2 functions, resolved 1/1 modules, expanded 1/1 files, validated 0/1 effect graphs"
+    );
+    check.put(
+        name: file,
+        src: b"\n" + check.replace(.src, old: "return err(new E{});", value: "try first();")
+    );
+    invalid(.file, stats: "validated 1/1 effect graphs", message: "unused error");
+    invalid(
+        .file,
+        stats: "expanded 0/1 files, validated 1/1 effect graphs",
+        message: "E0202"
+    );
+    check.put(name: file, .src);
+    valid(.file, stats: "validated 0/1 effect graphs");
+}
+
+test contracts_pure_bodies_and_nested_types {
+    let file: bytes = "proof.sloppy";
+    let src: bytes = check.source(
+        [
+            "pure fn ok(n:int64)->bool{return n>0;}",
+            "pure fn accept(n:int64)->bool{return ok(n);}",
+            "type Valid=n:int64 satisfies accept(n);",
+            "struct Inner{value:Valid} struct Outer{item:Inner}",
+            "fn make()->Outer{return new Outer{item:new Inner{value:1}};}",
+            "fn id(n:int64)->int64 satisfies n>0{return n;}",
+            "fn run()->int64{return id(1);}",
+            "fn other()->bool{return true;}"
+        ]
+    );
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 6/6 functions");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "return n>0", value: "return n>1")
+    );
+    invalid(.file, stats: "checked 3/6 functions", message: "E0501");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "satisfies n>0", value: "satisfies n>1")
+    );
+    invalid(.file, stats: "checked 2/6 functions", message: "E0501");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "value:Valid", value: "value:bool")
+    );
+    invalid(.file, stats: "checked 1/6 functions", message: "bool");
+}
+
+test disabled_or_unwritable_cache_never_hides_an_error {
+    let file: bytes = "invalid.sloppy";
+    check.put(name: file, src: "fn f()->bool{return 2;}");
+    let fresh: bytes = cli.invoke(argv: ["check", file, "--json", "--no-cache"], code: 2, custom_std: false);
+    let settings: [bytes] = [b"SLOPPY_CACHE_DIR=", b"SLOPPY_CACHE_DIR=invalid.sloppy"];
+    for setting in settings {
+        let out: check.Output = check.run(
+            program: "env",
+            argv: [
+                "-C",
+                check.path("."),
+                setting,
+                check.compiler(),
+                "check",
+                file,
+                "--json"
+            ]
+        );
+        assert(out.code == 2 && out.stdout == fresh && out.stderr == "");
+    }
+}
+
+test exported_constants_and_unused_imports {
+    let file: bytes = "constants.sloppy";
+    let lib: bytes = "module limits;pub const LOW:uint8=1;";
+    check.put(name: "limits.sloppy", src: lib);
+    check.put(name: file, src: "import limits;fn value()->uint8{return limits.LOW;}");
+    valid(.file, stats: "resolved 2/2 modules");
+    check.put(name: "limits.sloppy", src: lib + "const HIGH:uint8=9;");
+    valid(.file, stats: "resolved 1/2 modules, expanded 1/2 files");
+    check.put(
+        name: "limits.sloppy",
+        src: check.replace(src: lib, old: "uint8", value: "uint16")
+    );
+    invalid(.file, stats: "resolved 2/2 modules", message: "expected uint8");
+    check.put(name: file, src: "import limits;fn value()->uint8{return 1;}");
+    invalid(.file, stats: "resolved 1/2 modules", message: "unused import");
+    invalid(.file, stats: "resolved 1/2 modules", message: "unused import");
+}
+
+test generic_instances_and_resolved_constants {
+    let file: bytes = "generic.sloppy";
+    let src: bytes = check.source(
+        [
+            "const N:uint8=1;",
+            "fn id<T>(v:T)->T{return v;}",
+            "fn one()->uint8{return id<uint8>(N);}",
+            "fn two()->bool{return id<bool>(true);}"
+        ]
+    );
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 5/5 functions");
+    check.put(name: file, src: check.replace(.src, old: "=1", value: "=2"));
+    valid(.file, stats: "checked 1/5 functions");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "return v;", value: "let x:T=v;return x;")
+    );
+    valid(.file, stats: "checked 4/5 functions");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "return v;", value: "let x:T=v;return v;")
+    );
+    invalid(.file, stats: "checked 3/5 functions", message: "E0401");
+}
+
+test indirect_refinement_checks_and_ownership {
+    let file: bytes = "flow.sloppy";
+    let src: bytes = check.source(
+        [
+            "type Valid=n:int64 satisfies n>0;",
+            "fn positive(n:int64)->bool{return n satisfies Valid;}",
+            "resource Handle{}",
+            "fn drop_it(h:Handle)->void{release(move h);}",
+            "fn other()->bool{return true;}"
+        ]
+    );
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 3/3 functions");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "n:int64 satisfies n>0", value: "int64")
+    );
+    invalid(.file, stats: "checked 1/3 functions", message: "unknown refinement");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "release(move h);", value: "release(move h);release(move h);")
+    );
+    invalid(.file, stats: "checked 1/3 functions", message: "E0701");
+}
+
+test invalid_entries_fall_back_to_a_full_check -> Result<void, fs.FileError> {
+    let file: bytes = "recovery.sloppy";
+    let dir: bytes = "cache-" + file;
+    check.put(name: file, src: "fn f()->uint8{return 1;}");
+    valid(.file, stats: "checked 1/1 functions");
+    let names = try fs.list_dir(check.path(dir));
+    assert(len(names) == 5);
+    for name in names {
+        check.put(name: dir + "/" + name, src: "truncated");
+    }
+    valid(.file, stats: "parsed 1/1 files, checked 1/1 functions");
+    valid(.file, stats: "parsed 0/1 files, checked 0/1 functions");
+    check.put(name: file, src: "fn f()->uint8{return ;");
+    invalid(.file, stats: "parsed 1/1 files", message: "E0001");
+}
+
+test one_body_and_unchanged_dependents {
+    let file: bytes = "client.sloppy";
+    let lib: bytes = "module lib;pub fn value()->uint8{return 1;}";
+    let app: bytes = "import lib;\nfn use_value()->uint8{return lib.value();}\nfn other()->bool{return true;}";
+    check.put(name: "lib.sloppy", src: lib);
+    check.put(name: file, src: app);
+    valid(
+        .file,
+        stats: "parsed 2/2 files, checked 3/3 functions, resolved 2/2 modules, expanded 2/2 files, validated 1/1 effect graphs"
+    );
+    valid(
+        .file,
+        stats: "parsed 0/2 files, checked 0/3 functions, resolved 0/2 modules, expanded 0/2 files, validated 0/1 effect graphs"
+    );
+    check.put(name: "lib.sloppy", src: check.replace(src: lib, old: "1", value: "2"));
+    valid(
+        .file,
+        stats: "parsed 1/2 files, checked 1/3 functions, resolved 1/2 modules, expanded 1/2 files, validated 0/1 effect graphs"
+    );
+    check.put(name: file, src: b"// moved\n\n" + app);
+    valid(.file, stats: "parsed 1/2 files, checked 0/3 functions");
+    check.put(
+        name: "lib.sloppy",
+        src: check.replace(src: lib, old: "uint8", value: "uint16")
+    );
+    invalid(
+        .file,
+        stats: "parsed 1/2 files, checked 2/3 functions, resolved 1/2 modules, expanded 2/2 files",
+        message: "expected uint8"
+    );
+    invalid(
+        .file,
+        stats: "parsed 0/2 files, checked 2/3 functions, resolved 0/2 modules, expanded 0/2 files",
+        message: "expected uint8"
+    );
+    check.put(name: "lib.sloppy", src: lib);
+    valid(.file, stats: "checked 1/3 functions");
+    check.put(name: "lib.sloppy", src: "module lib;fn value()->uint8{return 1;}");
+    invalid(.file, stats: "resolved 2/2 modules", message: "private");
+}
+
+test proof_change_reloads_a_cached_callers_body {
+    let file: bytes = "use_bounds.sloppy";
+    let lib: bytes = "module bounds;pure fn ok(n:int64)->bool{return n>0;}pub fn accept(n:int64)->int64 satisfies ok(n){return n;}";
+    check.put(name: "bounds.sloppy", src: lib);
+    check.put(name: file, src: "import bounds;\nfn run()->int64{return bounds.accept(1);}");
+    valid(.file, stats: "checked 3/3 functions");
+    valid(.file, stats: "checked 0/3 functions");
+    check.put(
+        name: "bounds.sloppy",
+        src: check.replace(src: lib, old: "n>0", value: "n>1")
+    );
+    invalid(
+        .file,
+        stats: "checked 3/3 functions, resolved 1/2 modules, expanded 1/2 files",
+        message: "E0501"
+    );
+    invalid(.file, stats: "expanded 0/2 files", message: "E0501");
+}
+
+test reordering_removing_and_reintroducing_a_definition {
+    let file: bytes = "order.sloppy";
+    let caller: bytes = "fn caller()->bool{return flag();}";
+    let flag: bytes = "fn flag()->bool{return true;}";
+    check.put(name: file, src: caller + flag);
+    valid(.file, stats: "checked 2/2 functions");
+    check.put(name: file, src: flag + caller);
+    valid(.file, stats: "checked 0/2 functions");
+    check.put(name: file, src: caller);
+    invalid(.file, stats: "checked 1/1 functions", message: "flag");
+    check.put(name: file, src: flag + caller + "fn added()->bool{return true;}");
+    valid(.file, stats: "checked 1/3 functions");
+}
+
+test specialization_moves_between_files {
+    let file: bytes = "shared.sloppy";
+    let lib: bytes = "module util;pub fn id<T>(v:T)->T{return v;}pub fn zero()->uint8{return 0;}";
+    let mid: bytes = "module client;import util;pub fn call()->uint8{return util.id<uint8>(1);}";
+    check.put(name: "util.sloppy", src: lib);
+    check.put(name: "client.sloppy", src: mid);
+    check.put(
+        name: file,
+        src: "import client;import util;fn run()->uint8{return util.id<uint8>(client.call());}"
+    );
+    valid(.file, stats: "checked 5/5 functions");
+    valid(.file, stats: "resolved 0/3 modules, expanded 0/3 files");
+    check.put(
+        name: "client.sloppy",
+        src: check.replace(src: mid, old: "(1)", value: "(2)")
+    );
+    valid(.file, stats: "checked 1/5 functions, resolved 1/3 modules, expanded 1/3 files");
+    // The root now has to emit the specialization previously owned by client.
+    check.put(
+        name: "client.sloppy",
+        src: check.replace(src: mid, old: "util.id<uint8>(1)", value: "util.zero()")
+    );
+    valid(.file, stats: "checked 1/5 functions, resolved 1/3 modules, expanded 2/3 files");
+    check.put(name: "client.sloppy", src: mid);
+    valid(.file, stats: "checked 1/5 functions, resolved 1/3 modules, expanded 2/3 files");
+    check.put(
+        name: "util.sloppy",
+        src: check.replace(src: lib, old: "return v;", value: "let x:T=v;return v;")
+    );
+    invalid(.file, stats: "resolved 1/3 modules, expanded 3/3 files", message: "E0401");
+}
+
+test successful_change_of_effect_edges_replaces_the_graph {
+    let file: bytes = "edges.sloppy";
+    let src: bytes = "struct Fault{} fn fail()->Result<void,Fault>{return err(new Fault{});}fn run()->Result<void,Fault>{try fail();}";
+    check.put(name: file, .src);
+    valid(.file, stats: "validated 1/1 effect graphs");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "try fail();", value: "return err(new Fault{});")
+    );
+    valid(
+        .file,
+        stats: "checked 1/2 functions, resolved 1/1 modules, expanded 1/1 files, validated 1/1 effect graphs"
+    );
+    valid(.file, stats: "validated 0/1 effect graphs");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "try fail();", value: "fail();")
+    );
+    invalid(.file, stats: "checked 1/2 functions", message: "E0201");
+}
+
+test suite_keeps_the_separate_source_check {
+    let file: bytes = "suite.test.sloppy";
+    check.put(name: "suite.sloppy", src: "fn usable()->bool{return true;}");
+    check.put(name: file, src: "test works {assert(usable());}");
+    valid(.file, stats: "checked 3/3 functions");
+    valid(
+        .file,
+        stats: "checked 0/3 functions, resolved 0/2 modules, expanded 0/3 files, validated 0/2 effect graphs"
+    );
+    check.put(name: file, src: "fn helper()->bool{return true;} test works {assert(usable());}");
+    valid(.file, stats: "checked 1/4 functions, resolved 1/2 modules, expanded 2/3 files");
+    check.put(name: "suite.sloppy", src: "fn usable()->bool{return helper();}");
+    invalid(.file, stats: "checked 1/1 functions", message: "helper");
+}

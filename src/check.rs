@@ -14,6 +14,7 @@ use Expression as E;
 use Statement as S;
 
 use crate::effects::{self, Effects};
+use crate::frontend::cache::{Cache, Plan};
 
 struct Value {
     refinement: Option<Type>,
@@ -1970,8 +1971,24 @@ pub fn compile(program: &crate::parser::Resolved, executable: bool) -> Result<St
 
 pub fn checked(program: &crate::parser::Resolved, executable: bool) -> Result<(String, Types)> {
     program
-        .expand()
-        .and_then(|(expanded, context)| check_instances(&expanded, &context, executable))
+        .expand(None, false)
+        .and_then(|(expanded, context, plan)| {
+            check_instances(&expanded, &context, executable, plan)
+        })
+        .map_err(Errors::source_names)
+}
+
+// A hit supplies a local proof and error edges, never executable code.
+pub fn validate(
+    program: &crate::parser::Resolved,
+    cache: Option<&mut Cache>,
+    tests: bool,
+) -> Result<()> {
+    program
+        .expand(cache, tests)
+        .and_then(|(expanded, context, plan)| {
+            check_instances(&expanded, &context, false, plan).map(|_| ())
+        })
         .map_err(Errors::source_names)
 }
 
@@ -1979,6 +1996,7 @@ fn check_instances(
     program: &Program,
     context: &effects::Context,
     executable: bool,
+    mut plan: Option<Plan<'_>>,
 ) -> Result<(String, Types)> {
     let mut types = Types::collect(program);
     constraints::prepare(&mut types, program)?;
@@ -2000,9 +2018,14 @@ fn check_instances(
     }
     let mut errors = vec![];
     let mut valid = vec![];
+    let mut flow = vec![];
     for (index, f) in program.functions.iter().enumerate() {
         if f.external {
             crate::ffi::emit(f, &mut code);
+            continue;
+        }
+        if let Some(effects) = plan.as_mut().and_then(|p| p.reuse(index)) {
+            valid.push((f, effects));
             continue;
         }
         if f.test {
@@ -2035,20 +2058,28 @@ fn check_instances(
                 continue;
             }
         }
+        flow.push(valid.len());
         valid.push((f, checker.effects));
     }
     if errors.is_empty() {
-        errors.extend(effects::validate(context, &valid));
+        errors.extend(effects::validate(context, &valid, plan.as_mut()));
     }
-    for (f, effects) in valid {
+    for index in flow {
+        let (f, effects) = &valid[index];
         errors.extend(
-            crate::frontend::flow::check(context, f, &types, &effects)
+            crate::frontend::flow::check(context, f, &types, effects)
                 .into_iter()
                 .map(|e| e.in_function(&f.name)),
         );
+        if let Some(p) = &mut plan {
+            p.record(effects);
+        }
     }
     if !errors.is_empty() {
         return Err(Errors::collect(errors));
+    }
+    if let Some(p) = plan {
+        p.publish();
     }
     if executable {
         let entry = entry_call("main", types.signatures["main"].asynchronous);

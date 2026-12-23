@@ -1,12 +1,21 @@
 module generics;
 import ast;
+import cache;
+import codec;
 import lexer;
 import parser;
 import std.byteops;
 import std.map;
 import std.optional;
 import std.set;
+import trees;
 import walk;
+
+struct Batch {
+    input: bytes,
+    names: bytes,
+    output: bytes,
+}
 
 struct Bindings {
     types: map.Map<ast.Type>,
@@ -45,6 +54,15 @@ pub struct Output {
     checks: [Check],
 }
 
+// Reuse a file's contribution to the specialization pass only at a template
+// boundary. No recursion or bindings are active at that point.
+pub struct Replay {
+    program: Output,
+    bodies: [trees.Body],
+    data: bytes,
+    expanded: uint64,
+}
+
 struct State {
     records: map.Map<Located<ast.Record>>,
     nominal: map.Map<Located<ast.Nominal>>,
@@ -77,6 +95,38 @@ fn actual_callback(s: borrow State, at: lexer.Cursor, name: bytes) -> Result<Loc
     return try prototype(borrow .s, at: f.at, .item, env: empty(), file: def.value.file);
 }
 
+fn append(s: borrow State, all: borrow Output, part: Output, restored: bool) -> void {
+    for n in part.nominal {
+        if restored {
+            assert(set.insert(s: borrow s.seen, key: n.item.name));
+        }
+        push(all.nominal, n);
+    }
+    for r in part.records {
+        if restored {
+            assert(set.insert(s: borrow s.seen, key: r.item.name));
+        }
+        push(all.records, r);
+    }
+    for f in part.functions {
+        if restored {
+            assert(set.insert(s: borrow s.seen, key: f.item.name));
+        }
+        push(all.functions, f);
+    }
+    for cb in part.callbacks {
+        if restored {
+            assert(
+                map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: cb.name, value: cb.proto)
+            );
+        }
+        push(all.callbacks, cb);
+    }
+    for deferred in part.checks {
+        push(all.checks, deferred);
+    }
+}
+
 fn arity(at: lexer.Cursor, name: bytes, expected: uint64, got: uint64) -> Result<void, parser.ParseError> {
     if expected != got {
         var suffix: bytes = "s";
@@ -90,6 +140,18 @@ fn arity(at: lexer.Cursor, name: bytes, expected: uint64, got: uint64) -> Result
             )
         );
     }
+}
+
+fn batches(data: bytes) -> Result<[Batch], cache.Invalid> {
+    var r: cache.Reader = cache.reader(data);
+    var out: [Batch] = [];
+    while r.pos < len(data) {
+        let input = try cache.read_bytes(borrow r);
+        let names = try cache.read_bytes(borrow r);
+        let output = try cache.read_bytes(borrow r);
+        push(out, new Batch { .input, .names, .output });
+    }
+    return out;
 }
 
 fn bind(
@@ -155,6 +217,16 @@ fn bindings(s: borrow State, items: [ast.Binding], callback: bool) -> Result<[as
     return out;
 }
 
+fn blank() -> Output {
+    return new Output {
+        nominal: [],
+        records: [],
+        functions: [],
+        callbacks: [],
+        checks: [],
+    };
+}
+
 fn called(s: borrow State, at: lexer.Cursor, name: bytes, items: [ast.Type]) -> Result<bytes, parser.ParseError> {
     if let hit: optional.Some<bytes> = map.get<bytes>(m: s.env.functions, key: name) {
         try arity(.at, .name, expected: 0, got: len(items));
@@ -199,6 +271,27 @@ fn canonical(name: bytes) -> bytes {
     };
 }
 
+// Only seen and callbacks persist between files. The environment already
+// covers callback prototypes. Match the set of newly emitted names before
+// allowing a later file to reuse a previous specialization.
+fn emitted(part: Output) -> bytes {
+    var w: cache.Writer = cache.writer(false);
+    cache.write_number(borrow .w, v: len(part.callbacks));
+    for n in part.nominal {
+        cache.write_bytes(borrow .w, v: n.item.name);
+    }
+    for r in part.records {
+        cache.write_bytes(borrow .w, v: r.item.name);
+    }
+    for f in part.functions {
+        cache.write_bytes(borrow .w, v: f.item.name);
+    }
+    for cb in part.callbacks {
+        cache.write_bytes(borrow .w, v: cb.name);
+    }
+    return w.data;
+}
+
 fn empty() -> Bindings {
     return new Bindings {
         types: map.empty<ast.Type>(),
@@ -227,14 +320,106 @@ fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> Result<
     return true;
 }
 
+// Cross-file expansion can inspect any template and any callback signature,
+// but never the body of an ordinary function. Retain sites for templates
+// instantiated by another file. Ordinary calls keep the caller's sites.
+fn environment(files: [ast.File]) -> bytes {
+    var w: cache.Writer = cache.writer(false);
+    for unit in files {
+        cache.write_list<ast.Record, codec.write_record>(borrow .w, items: unit.records);
+        cache.write_list<ast.Nominal, codec.write_nominal>(borrow .w, items: unit.nominal);
+        cache.write_number(borrow .w, v: len(unit.functions));
+        for item in unit.functions {
+            var f: ast.Function = item;
+            if len(item.generics) == 0 {
+                f.body = [];
+                w.semantic = true;
+            }
+            cache.write_bool(borrow .w, v: len(item.generics) == 0);
+            codec.write_function(borrow .w, v: f);
+            w.semantic = false;
+        }
+    }
+    return w.data;
+}
+
 pub fn expand(files: [ast.File]) -> Result<Output, Failure> {
     var s: State = index(files);
-    try templates(borrow .s, .files) match {
+    try type_templates(borrow .s, .files) match {
         (error: parser.ParseError) => {
             return err(new Failure { file: s.file, .error });
         },
     };
+    for file, unit in files {
+        try functions(borrow .s, .file, .unit) match {
+            (error: parser.ParseError) => {
+                return err(new Failure { file: s.file, .error });
+            },
+        };
+    }
     return s.out;
+}
+
+pub fn expand_cached(files: [ast.File], images: [trees.Tree], data: bytes) -> Result<Replay, Failure | cache.Invalid> {
+    var s: State = index(files);
+    let prior: [Batch] = try batches(data) match {
+        (_: cache.Invalid) => [],
+    };
+    let key: bytes = environment(files);
+    var reuse: bool = len(prior) == len(images) + 1 && len(prior) > 0 && prior[0].input == key;
+    var w: cache.Writer = cache.writer(false);
+    var bodies: [trees.Body] = [];
+    var expanded: uint64 = 0;
+    var all: Output = blank();
+    // The initial batch checks all type templates. Subsequent batches are
+    // ordered by file and include any instances first used in that file.
+    for i in uint64(0)..len(images) + 1 {
+        var input: bytes = key;
+        if i > 0 {
+            assert(i - 1 < len(images));
+            input = images[i - 1].data;
+        }
+        cache.write_bytes(borrow .w, v: input);
+        if reuse && i < len(prior) && prior[i].input == input {
+            let part: Output = try unpack(data: prior[i].output, borrow .bodies) match {
+                (_: cache.Invalid) => {
+                    return try expand_cached(.files, .images, data: "");
+                },
+            };
+            append(borrow .s, borrow .all, .part, restored: true);
+            cache.write_bytes(borrow .w, v: prior[i].names);
+            cache.write_bytes(borrow .w, v: prior[i].output);
+            continue;
+        }
+        s.out = blank();
+        if i == 0 {
+            try type_templates(borrow .s, .files) match {
+                (error: parser.ParseError) => {
+                    return err(new Failure { file: s.file, .error });
+                },
+            };
+        } else {
+            let file: uint64 = i - 1;
+            assert(file < len(images));
+            let unit = try trees.complete(images[file]);
+            try functions(borrow .s, .file, .unit) match {
+                (error: parser.ParseError) => {
+                    return err(new Failure { file: s.file, .error });
+                },
+            };
+            expanded += 1;
+        }
+        let part: Output = s.out;
+        let names: bytes = emitted(part);
+        if i >= len(prior) || prior[i].names != names {
+            reuse = false;
+        }
+        append(borrow .s, borrow .all, .part, restored: false);
+        cache.write_bytes(borrow .w, v: names);
+        let packed: bytes = pack(.part, borrow .bodies);
+        cache.write_bytes(borrow .w, v: packed);
+    }
+    return new Replay { program: all, .bodies, data: w.data, .expanded };
 }
 
 fn failures(s: borrow State, items: [ast.ErrorType]) -> Result<[ast.ErrorType], parser.ParseError> {
@@ -277,6 +462,26 @@ fn function(
     return name;
 }
 
+fn functions(s: borrow State, file: uint64, unit: ast.File) -> Result<void, parser.ParseError> {
+    s.file = file;
+    for item in unit.functions {
+        let env: Bindings = opaque(name: item.name, params: item.generics);
+        for p in item.generics {
+            if let original: ast.Prototype = p.callback {
+                let proto: Located<ast.Prototype> = try prototype(borrow .s, at: p.at, item: original, .env, .file);
+                let name: bytes = lookup<bytes>(m: env.functions, key: p.name);
+                assert(
+                    map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: name, value: proto)
+                );
+                push(s.out.callbacks, new Callback { .name, .proto });
+            }
+        }
+        let def: Located<ast.Function> = new Located<ast.Function> { .file, .item };
+        let name: bytes = try function(borrow .s, at: item.at, .def, .env);
+        assert(len(name) > 0);
+    }
+}
+
 fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
     let original: ast.Call = kind else {
         return kind;
@@ -297,13 +502,7 @@ fn index(files: [ast.File]) -> State {
         seen: set.empty(),
         file: 0,
         env: empty(),
-        out: new Output {
-            nominal: [],
-            records: [],
-            functions: [],
-            callbacks: [],
-            checks: [],
-        },
+        out: blank(),
     };
     for file, unit in files {
         for item in unit.nominal {
@@ -415,6 +614,35 @@ fn opaque(name: bytes, params: [ast.Generic]) -> Bindings {
         }
     }
     return env;
+}
+
+fn pack(part: Output, bodies: borrow [trees.Body]) -> bytes {
+    var w: cache.Writer = cache.writer(false);
+    cache.write_number(borrow .w, v: len(part.nominal));
+    for n in part.nominal {
+        cache.write_number(borrow .w, v: n.file);
+        codec.write_nominal(borrow .w, v: n.item);
+    }
+    cache.write_number(borrow .w, v: len(part.records));
+    for r in part.records {
+        cache.write_number(borrow .w, v: r.file);
+        codec.write_record(borrow .w, v: r.item);
+    }
+    cache.write_number(borrow .w, v: len(part.functions));
+    for f in part.functions {
+        cache.write_number(borrow .w, v: f.file);
+        let body: trees.Body = trees.write_expanded(borrow .w, f: f.item);
+        push(bodies, body);
+    }
+    cache.write_number(borrow .w, v: len(part.callbacks));
+    for cb in part.callbacks {
+        cache.write_bytes(borrow .w, v: cb.name);
+        cache.write_number(borrow .w, v: cb.proto.file);
+        codec.write_prototype(borrow .w, v: cb.proto.item);
+    }
+    // Deferred callback checks are discharged by effects.prepare before
+    // publishing. Both sides of each comparison are covered by the keys.
+    return w.data;
 }
 
 fn prototype(
@@ -577,47 +805,6 @@ fn target(env: Bindings, at: lexer.Cursor, name: bytes, item: ast.Type) -> Resul
     return err(issue(.at, message: b"expected a function for '" + name + "'"));
 }
 
-// Check every template with opaque arguments, including unused templates.
-fn templates(s: borrow State, files: [ast.File]) -> Result<void, parser.ParseError> {
-    for file, unit in files {
-        s.file = file;
-        for item in unit.nominal {
-            let env: Bindings = opaque(name: item.name, params: item.generics);
-            let def: Located<ast.Nominal> = new Located<ast.Nominal> { .file, .item };
-            let name: bytes = try nominal(borrow .s, at: item.at, .def, .env);
-            assert(len(name) > 0);
-        }
-    }
-    for file, unit in files {
-        s.file = file;
-        for item in unit.records {
-            let env: Bindings = opaque(name: item.name, params: item.generics);
-            let def: Located<ast.Record> = new Located<ast.Record> { .file, .item };
-            let name: bytes = try record(borrow .s, at: item.at, .def, .env);
-            assert(len(name) > 0);
-        }
-    }
-    for file, unit in files {
-        s.file = file;
-        for item in unit.functions {
-            let env: Bindings = opaque(name: item.name, params: item.generics);
-            for p in item.generics {
-                if let original: ast.Prototype = p.callback {
-                    let proto: Located<ast.Prototype> = try prototype(borrow .s, at: p.at, item: original, .env, .file);
-                    let name: bytes = lookup<bytes>(m: env.functions, key: p.name);
-                    assert(
-                        map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: name, value: proto)
-                    );
-                    push(s.out.callbacks, new Callback { .name, .proto });
-                }
-            }
-            let def: Located<ast.Function> = new Located<ast.Function> { .file, .item };
-            let name: bytes = try function(borrow .s, at: item.at, .def, .env);
-            assert(len(name) > 0);
-        }
-    }
-}
-
 fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
     if let l: ast.List = item {
         var list: ast.List = l;
@@ -685,6 +872,65 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, par
         return err(issue(.at, message: b"unknown generic struct '" + n.name + "'"));
     }
     return item;
+}
+
+// Check every template with opaque arguments, including unused templates.
+fn type_templates(s: borrow State, files: [ast.File]) -> Result<void, parser.ParseError> {
+    for file, unit in files {
+        s.file = file;
+        for item in unit.nominal {
+            let env: Bindings = opaque(name: item.name, params: item.generics);
+            let def: Located<ast.Nominal> = new Located<ast.Nominal> { .file, .item };
+            let name: bytes = try nominal(borrow .s, at: item.at, .def, .env);
+            assert(len(name) > 0);
+        }
+    }
+    for file, unit in files {
+        s.file = file;
+        for item in unit.records {
+            let env: Bindings = opaque(name: item.name, params: item.generics);
+            let def: Located<ast.Record> = new Located<ast.Record> { .file, .item };
+            let name: bytes = try record(borrow .s, at: item.at, .def, .env);
+            assert(len(name) > 0);
+        }
+    }
+}
+
+fn unpack(data: bytes, bodies: borrow [trees.Body]) -> Result<Output, cache.Invalid> {
+    var r: cache.Reader = cache.reader(data);
+    var part: Output = blank();
+    let ns = try cache.read_number(borrow r);
+    while len(part.nominal) < ns {
+        let file = try cache.read_number(borrow r);
+        let item = try codec.read_nominal(borrow r);
+        push(part.nominal, new Located<ast.Nominal> { .file, .item });
+    }
+    let rs = try cache.read_number(borrow r);
+    while len(part.records) < rs {
+        let file = try cache.read_number(borrow r);
+        let item = try codec.read_record(borrow r);
+        push(part.records, new Located<ast.Record> { .file, .item });
+    }
+    let fs = try cache.read_number(borrow r);
+    while len(part.functions) < fs {
+        let file = try cache.read_number(borrow r);
+        let item = try codec.read_function(borrow r);
+        let body = try trees.read_body(borrow .r, f: item);
+        push(bodies, body);
+        push(part.functions, new Located<ast.Function> { .file, .item });
+    }
+    let cs = try cache.read_number(borrow r);
+    while len(part.callbacks) < cs {
+        let name = try cache.read_bytes(borrow r);
+        let file = try cache.read_number(borrow r);
+        let item = try codec.read_prototype(borrow r);
+        let proto: Located<ast.Prototype> = new Located<ast.Prototype> { .file, .item };
+        push(part.callbacks, new Callback { .name, .proto });
+    }
+    if r.pos != len(data) {
+        return err(new cache.Invalid {});
+    }
+    return part;
 }
 
 fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> Result<void, parser.ParseError> {

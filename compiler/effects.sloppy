@@ -1,5 +1,6 @@
 module effects;
 import ast;
+import cache;
 import generics;
 import resolve;
 import std.byteops;
@@ -141,6 +142,22 @@ fn flatten(ctx: Context, file: uint64, items: [ast.ErrorType]) -> Result<Declara
     return new Declaration { items: out, names: seen };
 }
 
+// These are precisely the inputs of unused(), apart from the builtin table
+// which is part of the compiler version. An unchanged signature alone cannot
+// prove that a forwarding cycle still has a concrete source.
+pub fn graph(ctx: Context, functions: [Summary]) -> bytes {
+    var w: cache.Writer = cache.writer(false);
+    cache.write_list<bytes, cache.write_bytes>(borrow .w, items: set.values(ctx.callbacks));
+    for f in functions {
+        if len(f.declared) > 0 {
+            cache.write_bytes(borrow .w, v: f.owner);
+            cache.write_list<bytes, cache.write_bytes>(borrow .w, items: f.declared);
+            cache.write_bytes(borrow .w, v: save_sources(f));
+        }
+    }
+    return w.data;
+}
+
 fn invalid(message: bytes) -> Problem {
     return new Problem { code: "E0202", .message };
 }
@@ -202,6 +219,21 @@ pub fn raise(flow: borrow Flow, ty: Payload) -> Result<void, Problem> {
     }
 }
 
+pub fn restore_sources(flow: borrow Flow, data: bytes) -> Result<void, cache.Invalid> {
+    var r: cache.Reader = cache.reader(data);
+    let count = try cache.read_number(borrow r);
+    var sources: [Source] = [];
+    while len(sources) < count {
+        let name = try cache.read_bytes(borrow r);
+        let callee = try cache.read_bytes(borrow r);
+        push(sources, new Source { .name, .callee });
+    }
+    if r.pos != len(data) {
+        return err(new cache.Invalid {});
+    }
+    flow.summary.sources = sources;
+}
+
 fn route(flow: borrow Flow, name: bytes, callee: bytes) -> Result<void, Problem> {
     for declared in flow.summary.declared {
         if name == declared {
@@ -222,6 +254,18 @@ fn same(expected: set.Set, actual: set.Set) -> bool {
         }
     }
     return true;
+}
+
+// Restore only the edges. The current signature supplies the owner and
+// declarations. Validate the graph again if any of its inputs changed.
+pub fn save_sources(summary: Summary) -> bytes {
+    var w: cache.Writer = cache.writer(false);
+    cache.write_number(borrow .w, v: len(summary.sources));
+    for source in summary.sources {
+        cache.write_bytes(borrow .w, v: source.name);
+        cache.write_bytes(borrow .w, v: source.callee);
+    }
+    return w.data;
 }
 
 fn unhandled(message: bytes) -> Problem {

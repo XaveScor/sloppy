@@ -34,7 +34,9 @@ impl Drop for Project {
 
 #[test]
 fn type_system_and_validation() {
+    let cache = Project::new();
     let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .env("SLOPPY_CACHE_DIR", &cache.0)
         .args(["test", "tests/check"])
         .status()
         .unwrap();
@@ -137,7 +139,12 @@ fn bootstrap_frontend_suites() {
         let file = file.unwrap();
         fs::copy(file.path(), project.0.join(file.file_name())).unwrap();
     }
-    for module in ["dfa.sloppy", "peg.sloppy", "generated.sloppy"] {
+    for module in [
+        "dfa.sloppy",
+        "peg.sloppy",
+        "generated.sloppy",
+        "codec.sloppy",
+    ] {
         fs::copy(
             PathBuf::from(env!("OUT_DIR")).join(module),
             project.0.join(module),

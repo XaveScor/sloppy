@@ -1,0 +1,203 @@
+module incremental;
+import ast;
+import cache;
+import codec;
+import generics;
+import std.map;
+import std.optional;
+import std.set;
+import trees;
+
+struct Item {
+    key: Key,
+    exposed: [bytes],
+    internal: [bytes],
+}
+
+// One entry per expanded declaration, including symbolic templates. Compare
+// complete, framed keys. No hash equality is used to skip a semantic check.
+struct Key {
+    name: bytes,
+    head: bytes,
+    body: bytes,
+}
+
+pub struct Plan {
+    private items: [Item],
+    // A nonempty entry holds the error sources of a successful local check.
+    reuse: [bytes],
+}
+
+struct Previous {
+    key: Key,
+    summary: bytes,
+    present: bool,
+}
+
+fn affected(changed: set.Set, names: [bytes]) -> bool {
+    for name in names {
+        if set.contains(s: changed, key: name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn declaration(name: bytes, head: cache.Writer, body: cache.Writer) -> Item {
+    return new Item {
+        key: new Key { .name, head: head.data, body: body.data },
+        exposed: head.references,
+        internal: body.references,
+    };
+}
+
+fn describe(program: generics.Output, bodies: [trees.Body]) -> [Item] {
+    var items: [Item] = [];
+    var cleanups: set.Set = set.empty();
+    for record in program.records {
+        let name: bytes = record.item.cleanup_fn;
+        if len(name) > 0 {
+            assert(set.insert(s: borrow cleanups, key: name));
+        }
+    }
+    // Functions come first, in the same order as the checker's loop.
+    for i, def in program.functions {
+        var f: ast.Function = def.item;
+        var head: cache.Writer = cache.writer(true);
+        var body: cache.Writer = cache.writer(true);
+        push(head.data, 1);
+        cache.write_bool(w: borrow head, v: set.contains(s: cleanups, key: f.name));
+        // Proofs can inline a pure body, including the pure calls it makes.
+        if !f.is_pure {
+            assert(i < len(bodies));
+            body.data = bodies[i].key;
+            body.references = bodies[i].references;
+            f.body = [];
+        }
+        codec.write_function(w: borrow head, v: f);
+        push(items, declaration(name: f.name, .head, .body));
+    }
+    for record in program.records {
+        var head: cache.Writer = cache.writer(true);
+        push(head.data, 2);
+        codec.write_record(w: borrow head, v: record.item);
+        push(
+            items,
+            declaration(name: record.item.name, .head, body: cache.writer(true))
+        );
+    }
+    for nominal in program.nominal {
+        var head: cache.Writer = cache.writer(true);
+        push(head.data, 3);
+        codec.write_nominal(w: borrow head, v: nominal.item);
+        push(
+            items,
+            declaration(name: nominal.item.name, .head, body: cache.writer(true))
+        );
+    }
+    for cb in program.callbacks {
+        var head: cache.Writer = cache.writer(true);
+        push(head.data, 4);
+        codec.write_prototype(w: borrow head, v: cb.proto.item);
+        push(items, declaration(name: cb.name, .head, body: cache.writer(true)));
+    }
+    return items;
+}
+
+pub fn plan(program: generics.Output, bodies: [trees.Body], data: bytes) -> Plan {
+    assert(len(bodies) == len(program.functions));
+    let items: [Item] = describe(.program, .bodies);
+    var reuse: [bytes] = [];
+    while len(reuse) < len(program.functions) {
+        push(reuse, b"");
+    }
+    var old: [Previous] = try previous(data) match {
+        (_: cache.Invalid) => [],
+    };
+    if len(old) == 0 {
+        return new Plan { .items, .reuse };
+    }
+    // The common edit preserves declaration order. Only build an index
+    // when insertions, removals or specialization order require it.
+    var indices: map.Map<uint64> = map.empty<uint64>();
+    var changed: set.Set = set.empty();
+    for i, item in items {
+        let name: bytes = item.key.name;
+        var at: uint64 = i;
+        if i >= len(old) || old[i].key.name != name {
+            if map.count<uint64>(indices) == 0 {
+                for j, entry in old {
+                    assert(map.put<uint64>(m: borrow indices, key: entry.key.name, value: j));
+                }
+            }
+            let hit: optional.Some<uint64> = map.get<uint64>(m: indices, key: name) else {
+                assert(set.insert(s: borrow changed, key: name));
+                continue;
+            }
+            at = hit.value;
+        }
+        assert(at < len(old));
+        old[at].present = true;
+        if old[at].key.head != item.key.head {
+            assert(set.insert(s: borrow changed, key: name));
+        } else if i < len(reuse) && old[at].key.body == item.key.body {
+            reuse[i] = old[at].summary;
+        }
+    }
+    for entry in old {
+        if !entry.present {
+            assert(set.insert(s: borrow changed, key: entry.key.name));
+        }
+    }
+    // Propagate through interfaces to a fixed point, including recursive
+    // types. An ordinary body dependency stops at the containing function.
+    var again: bool = set.count(changed) > 0;
+    while again {
+        again = false;
+        for item in items {
+            if affected(.changed, names: item.exposed) && set.insert(s: borrow changed, key: item.key.name) {
+                again = true;
+            }
+        }
+    }
+    if set.count(changed) > 0 {
+        for i, item in items {
+            if i < len(reuse) && (
+                set.contains(s: changed, key: item.key.name) || affected(.changed, names: item.internal)
+            ) {
+                reuse[i] = "";
+            }
+        }
+    }
+    return new Plan { .items, .reuse };
+}
+
+fn previous(data: bytes) -> Result<[Previous], cache.Invalid> {
+    var r: cache.Reader = cache.reader(data);
+    var entries: [Previous] = [];
+    while r.pos < len(data) {
+        let name = try cache.read_bytes(borrow r);
+        let head = try cache.read_bytes(borrow r);
+        let body = try cache.read_bytes(borrow r);
+        let summary = try cache.read_bytes(borrow r);
+        let key: Key = new Key { .name, .head, .body };
+        push(entries, new Previous { .key, .summary, present: false });
+    }
+    return entries;
+}
+
+// Only publish complete programs after local flow and global effects pass.
+pub fn save(state: Plan, summaries: [bytes]) -> bytes {
+    var w: cache.Writer = cache.writer(false);
+    for i, item in state.items {
+        cache.write_bytes(borrow .w, v: item.key.name);
+        cache.write_bytes(borrow .w, v: item.key.head);
+        cache.write_bytes(borrow .w, v: item.key.body);
+        if i < len(summaries) {
+            cache.write_bytes(borrow .w, v: summaries[i]);
+        } else {
+            cache.write_bytes(borrow .w, v: "");
+        }
+    }
+    return w.data;
+}

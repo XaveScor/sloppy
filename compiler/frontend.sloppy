@@ -1,4 +1,5 @@
 import ast;
+import cache;
 import diagnostic;
 import effects;
 import flow;
@@ -6,6 +7,7 @@ import flow;
 // Entry points called by the host compiler.
 import fmt;
 import generics;
+import incremental;
 import inspect;
 import layout;
 import liveness;
@@ -14,11 +16,15 @@ import parser;
 import resolve;
 import signatures;
 import std.set;
+import trees;
 import types;
 
 struct Expanded {
     checked: layout.Checked,
     context: effects.Context,
+    bodies: [trees.Body],
+    replay: bytes,
+    expanded: uint64,
 }
 
 fn check_flow(input: flow.Input, f: ast.Function) -> Result<[liveness.Problem], ownership.Problem> {
@@ -26,13 +32,26 @@ fn check_flow(input: flow.Input, f: ast.Function) -> Result<[liveness.Problem], 
     return liveness.check(.input, .f, .writes);
 }
 
-fn expand(files: [ast.File]) -> Result<Expanded, generics.Failure> {
-    let program: generics.Output = try generics.expand(files);
-    let registry: types.Registry = try types.collect(program);
-    var checked: layout.Checked = try layout.check(.program, .registry);
-    try signatures.check(.program, .registry);
-    let context: effects.Context = try effects.prepare(program: borrow checked.program, .registry);
-    return new Expanded { .checked, .context };
+fn check_plan(program: generics.Output, bodies: [trees.Body], data: bytes) -> incremental.Plan {
+    return incremental.plan(.program, .bodies, .data);
+}
+
+fn expand(images: [trees.Tree], enabled: bool, prior: bytes) -> Result<Expanded, generics.Failure | cache.Invalid> {
+    var files: [ast.File] = [];
+    for image in images {
+        push(files, image.file);
+    }
+    if !enabled {
+        let program = try generics.expand(files);
+        return try prepare(.program, bodies: [], replay: "", expanded: len(files));
+    }
+    let cached = try generics.expand_cached(.files, .images, data: prior);
+    return try prepare(
+        program: cached.program,
+        bodies: cached.bodies,
+        replay: cached.data,
+        expanded: cached.expanded
+    );
 }
 
 fn explain(code: str) -> bytes {
@@ -54,6 +73,19 @@ fn main() -> uint8 {
 
 fn new_registry() -> resolve.Registry {
     return resolve.empty();
+}
+
+fn prepare(
+    program: generics.Output,
+    bodies: [trees.Body],
+    replay: bytes,
+    expanded: uint64
+) -> Result<Expanded, generics.Failure> {
+    let registry: types.Registry = try types.collect(program);
+    var checked: layout.Checked = try layout.check(.program, .registry);
+    try signatures.check(.program, .registry);
+    let context: effects.Context = try effects.prepare(program: borrow checked.program, .registry);
+    return new Expanded { .checked, .context, .bodies, .replay, .expanded };
 }
 
 fn report(errors: [diagnostic.Error], machine: bool) -> bytes {

@@ -54,6 +54,17 @@ fn payload(ty: &Type) -> sM7_effects_Payload {
 }
 
 impl Effects {
+    pub(super) fn save(&self) -> Str {
+        fM7_effects_save_sources(self.flow.m_summary.clone())
+    }
+
+    pub(super) fn restore(&mut self, data: Str) -> bool {
+        matches!(
+            fM7_effects_restore_sources(&mut self.flow, data),
+            outM7_effects_restore_sources::Done(())
+        )
+    }
+
     pub fn new(ctx: &Context, f: &Function, index: usize) -> Self {
         let declared = list(
             f.failures
@@ -168,9 +179,27 @@ impl Effects {
     }
 }
 
-pub fn validate(ctx: &Context, functions: &[(&Function, Effects)]) -> Vec<Errors> {
+pub fn validate(
+    ctx: &Context,
+    functions: &[(&Function, Effects)],
+    mut plan: Option<&mut cache::Plan<'_>>,
+) -> Vec<Errors> {
     let summaries = list(functions.iter().map(|(_, e)| e.flow.m_summary.clone()));
-    fM7_effects_unused(ctx.0.clone(), summaries)
+    let graph = plan
+        .as_ref()
+        .map(|_| fM7_effects_graph(ctx.0.clone(), summaries.clone()));
+    if let (Some(p), Some(key)) = (plan.as_deref_mut(), &graph) {
+        if p.effects_known(key) {
+            return vec![];
+        }
+    }
+    let unused = fM7_effects_unused(ctx.0.clone(), summaries);
+    if unused.is_empty() {
+        if let (Some(p), Some(key)) = (plan, graph) {
+            p.save_effects(&key);
+        }
+    }
+    unused
         .iter()
         .map(|e| {
             let f = functions[e.m_function as usize].0;

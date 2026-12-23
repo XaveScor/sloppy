@@ -1,0 +1,151 @@
+module cache;
+import ast;
+import lexer;
+
+pub struct Invalid {
+}
+
+pub struct Reader {
+    data: bytes,
+    pos: uint64,
+}
+
+// Syntax is lossless. Semantic keys omit positions and documentation, but
+// keep the tags of literals, fully qualified names and specialization arguments.
+pub struct Writer {
+    data: bytes,
+    semantic: bool,
+    references: [bytes],
+}
+
+pub fn read_bool(r: borrow Reader) -> Result<bool, Invalid> {
+    let v = try read_byte(borrow r);
+    if v > 1 {
+        return err(new Invalid {});
+    }
+    return v == 1;
+}
+
+pub fn read_byte(r: borrow Reader) -> Result<byte, Invalid> {
+    let i: uint64 = r.pos;
+    if i >= len(r.data) {
+        return err(new Invalid {});
+    }
+    r.pos += 1;
+    return r.data[i];
+}
+
+pub fn read_bytes(r: borrow Reader) -> Result<bytes, Invalid> {
+    let n = try read_number(borrow r);
+    let start: uint64 = r.pos;
+    if start > len(r.data) || n > len(r.data) - start {
+        return err(new Invalid {});
+    }
+    let end: uint64 = start + n;
+    assert(start <= end && end <= len(r.data));
+    r.pos = end;
+    return r.data[start..end];
+}
+
+pub fn read_cursor(r: borrow Reader) -> Result<lexer.Cursor, Invalid> {
+    return new lexer.Cursor {
+        offset: try read_number(borrow r),
+        line: try read_number(borrow r),
+        column: try read_number(borrow r),
+    };
+}
+
+pub fn read_list<T, get: fn(r: borrow Reader) -> Result<T, Invalid>>(r: borrow Reader) -> Result<[T], Invalid> {
+    let n = try read_number(borrow r);
+    var items: [T] = [];
+    while len(items) < n {
+        push(items, try get(borrow r));
+    }
+    return items;
+}
+
+pub fn read_number(r: borrow Reader) -> Result<uint64, Invalid> {
+    var n: uint64 = 0;
+    for i in uint64(0)..10 {
+        let v = try read_byte(borrow r);
+        if i == 9 && v > 1 {
+            return err(new Invalid {});
+        }
+        n = n | uint64(v & 127) << i * 7;
+        if v < 128 {
+            return n;
+        }
+    }
+    return err(new Invalid {});
+}
+
+pub fn read_str(r: borrow Reader) -> Result<str, Invalid> {
+    let value = try read_bytes(borrow r);
+    return try utf8(value) match {
+        (_: Utf8Error) => {
+            return err(new Invalid {});
+        },
+    };
+}
+
+pub fn reader(data: bytes) -> Reader {
+    return new Reader { .data, pos: 0 };
+}
+
+// resolve.head rewrites the right operand of satisfies to a byte literal.
+pub fn refinement(w: borrow Writer, expr: ast.Expr) -> void {
+    if let v: ast.Literal = expr.kind {
+        if let name: bytes = v {
+            push(w.references, name);
+        }
+    }
+}
+
+pub fn write_bool(w: borrow Writer, v: bool) -> void {
+    if v {
+        push(w.data, 1);
+    } else {
+        push(w.data, 0);
+    }
+}
+
+pub fn write_byte(w: borrow Writer, v: byte) -> void {
+    push(w.data, v);
+}
+
+pub fn write_bytes(w: borrow Writer, v: bytes) -> void {
+    write_number(borrow .w, v: len(v));
+    w.data += v;
+}
+
+pub fn write_cursor(w: borrow Writer, v: lexer.Cursor) -> void {
+    if !w.semantic {
+        write_number(borrow .w, v: v.offset);
+        write_number(borrow .w, v: v.line);
+        write_number(borrow .w, v: v.column);
+    }
+}
+
+pub fn write_list<T, put: fn(w: borrow Writer, v: T) -> void>(w: borrow Writer, items: [T]) -> void {
+    write_number(borrow .w, v: len(items));
+    for v in items {
+        put(borrow .w, .v);
+    }
+}
+
+pub fn write_number(w: borrow Writer, v: uint64) -> void {
+    var n: uint64 = v;
+    while n >= 128 {
+        push(w.data, byte(n & 127 | 128));
+        n = n >> 7;
+    }
+    push(w.data, byte(n));
+}
+
+pub fn write_str(w: borrow Writer, v: str) -> void {
+    write_bytes(borrow .w, v: bytes(v));
+}
+
+pub fn writer(semantic: bool) -> Writer {
+    return new Writer { data: "", .semantic, references: [] };
+}

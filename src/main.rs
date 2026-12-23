@@ -8,14 +8,14 @@ mod modules;
 mod types;
 
 use ast::Result;
-use frontend::{diagnostic, effects, inspect, parser};
+use frontend::{cache::Cache, diagnostic, effects, inspect, parser};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage:
-  sloppy check FILE.sloppy [--json]
+  sloppy check FILE.sloppy [--json] [--no-cache] [--cache-stats]
   sloppy inspect FILE.sloppy
   sloppy explain CODE
   sloppy fmt FILE.sloppy [--check]
@@ -62,28 +62,31 @@ fn source_pair(path: &Path) -> Result<(PathBuf, PathBuf)> {
     ))
 }
 
-fn load(program: &mut parser::Unit, path: &Path, tests: bool) -> Result<()> {
+fn load(
+    program: &mut parser::Unit,
+    path: &Path,
+    tests: bool,
+    cache: Option<&mut Cache>,
+) -> Result<()> {
     let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parser::read(program, &path.to_string_lossy(), &source, tests)
+    parser::read_with_cache(program, &path.to_string_lossy(), &source, tests, cache)
 }
 
-fn program(path: &Path, tests: bool) -> Result<parser::Resolved> {
+fn program(path: &Path, tests: bool, mut cache: Option<&mut Cache>) -> Result<parser::Resolved> {
     let (src, suite) = source_pair(path)?;
-    let source = fs::read_to_string(&src).map_err(|e| format!("{}: {e}", src.display()))?;
     let mut program = parser::Unit::default();
-    parser::read(&mut program, &src.to_string_lossy(), &source, false)?;
+    load(&mut program, &src, false, cache.as_deref_mut())?;
     if tests {
         // Resolve the unmodified unit separately so tests can't hide errors in the source.
-        check::compile(&modules::resolve(program, &src)?, false)?;
-        program = parser::Unit::default();
-        parser::read(&mut program, &src.to_string_lossy(), &source, false)?;
+        let resolved = modules::resolve_with_cache(program.clone(), &src, cache.as_deref_mut())?;
+        check::validate(&resolved, cache.as_deref_mut(), false)?;
         modules::check_suite(&src, &suite)?;
-        load(&mut program, &suite, true)?;
+        load(&mut program, &suite, true, cache.as_deref_mut())?;
         if !program.has_tests {
             return Err(format!("{}: no test declarations", suite.display()).into());
         }
     }
-    modules::resolve(program, &src)
+    modules::resolve_with_cache(program, &src, cache)
 }
 
 struct Translation {
@@ -92,7 +95,7 @@ struct Translation {
 }
 
 fn translate(path: &Path, tests: bool, binary: bool) -> Result<Translation> {
-    let program = program(path, tests)?;
+    let program = program(path, tests, None)?;
     Ok(Translation {
         code: check::compile(&program, binary)?,
         adapters: program.adapters,
@@ -213,16 +216,25 @@ fn cli() -> Result<u8> {
         let args: Vec<_> = args.collect();
         let json = cmd == "check" && args.iter().any(|s| s == "--json");
         let verify = cmd == "fmt" && args.iter().any(|s| s == "--check");
+        let uncached = cmd == "check" && args.iter().any(|s| s == "--no-cache");
+        let stats = cmd == "check" && args.iter().any(|s| s == "--cache-stats");
         let run = || -> Result<()> {
-            if args.len() != 1 + usize::from(json || verify) {
+            if args.len()
+                != 1 + usize::from(json || verify) + usize::from(uncached) + usize::from(stats)
+            {
                 return Err(HELP.into());
             }
             let input = Path::new(
                 args.iter()
-                    .find(|a| *a != "--json" && *a != "--check")
+                    .find(|a| {
+                        *a != "--json"
+                            && *a != "--check"
+                            && *a != "--no-cache"
+                            && *a != "--cache-stats"
+                    })
                     .ok_or(HELP)?,
             );
-            let (_, suite) = source_pair(input)?;
+            let (src, suite) = source_pair(input)?;
             let tests = input == suite;
             if cmd == "fmt" {
                 let source =
@@ -234,12 +246,29 @@ fn cli() -> Result<u8> {
                     }
                     fs::write(input, formatted).map_err(|e| format!("{}: {e}", input.display()))?;
                 }
-            } else {
-                let program = program(input, tests)?;
-                let (_, types) = check::checked(&program, false)?;
-                if cmd == "inspect" {
-                    println!("{}", inspect::json(&program.interface(), &types));
+            } else if cmd == "check" {
+                let mut cache = if uncached {
+                    None
+                } else {
+                    Cache::open(&src, stats)
+                };
+                if stats && cache.is_none() {
+                    eprintln!("cache: disabled");
                 }
+                let run_check = |mut cache: Option<&mut Cache>| {
+                    let program = program(input, tests, cache.as_deref_mut())?;
+                    check::validate(&program, cache, tests)
+                };
+                let result = run_check(cache.as_mut());
+                if cache.is_some_and(|c| c.invalid) {
+                    run_check(None)?;
+                } else {
+                    result?;
+                }
+            } else {
+                let program = program(input, tests, None)?;
+                let (_, types) = check::checked(&program, false)?;
+                println!("{}", inspect::json(&program.interface(), &types));
             }
             Ok(())
         };

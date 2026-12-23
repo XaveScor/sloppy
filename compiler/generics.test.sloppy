@@ -31,6 +31,31 @@ test failure_tracks_the_file_of_the_bad_call -> Result<void, parser.ParseError> 
     panic(text(len(out.functions)));
 }
 
+test replay_preserves_instances_and_defers_ordinary_bodies -> Result<void, parser.ParseError | Failure | cache.Invalid> {
+    let source: bytes = "struct Box<T>{x:T} fn wrap<T>(x:T)->Box<T>{return new Box<T>{x:x};}\nfn make()->Box<uint8>{return wrap<uint8>(1);}";
+    let file: ast.File = try resolve_source(source);
+    let image: trees.Tree = trees.store(file);
+    let cold = try expand_cached(files: [file], images: [image], data: "");
+    let deferred = try trees.load(image.data);
+    assert(len(deferred.file.functions) == 2 && len(deferred.file.functions[0].body) == 1 && len(deferred.file.functions[1].body) == 0);
+    let warm = try expand_cached(files: [deferred.file], images: [deferred], data: cold.data);
+    assert(cold.expanded == 1 && warm.expanded == 0 && cold.data == warm.data);
+    assert(len(warm.program.records) == 2 && len(warm.program.functions) == 3 && len(warm.bodies) == 3);
+    for i, entry in warm.program.functions {
+        assert(i < len(warm.bodies) && i < len(cold.program.functions));
+        var f: ast.Function = entry.item;
+        assert(len(f.body) == 0);
+        f.body = try trees.restore(warm.bodies[i]);
+        var w: cache.Writer = cache.writer(false);
+        var expected: cache.Writer = cache.writer(false);
+        codec.write_function(borrow .w, v: f);
+        codec.write_function(w: borrow expected, v: cold.program.functions[i].item);
+        assert(w.data == expected.data);
+    }
+    let recovered = try expand_cached(files: [deferred.file], images: [deferred], data: b"\xff");
+    assert(recovered.expanded == 1 && recovered.data == cold.data);
+}
+
 test templates_and_canonical_instances -> Result<void, parser.ParseError | Failure> {
     let file: ast.File = try resolve_source(b"struct Box<T>{x:T} fn wrap<T>(x:T)->Box<T>{return new Box<T>{x:x};}" + "fn a(x:bytes)->Box<bytes>{return wrap<bytes>(x);}" + "fn b(x:[byte])->Box<[uint8]>{return wrap<[uint8]>(x);}" + "fn c(x:str)->Box<str>{return wrap<str>(x);}");
     let out: Output = try expand([file]);

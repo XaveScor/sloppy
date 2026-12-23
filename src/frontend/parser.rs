@@ -6,6 +6,7 @@ fn integer(n: &sM3_ast_Integer) -> crate::integer::Int {
     crate::integer::Int::new(n.m_negative, n.m_magnitude.text().parse().unwrap())
 }
 
+#[derive(Clone)]
 struct Source(Rc<str>, Rc<std::collections::BTreeMap<String, Type>>);
 impl Source {
     fn named(&self, n: &sM3_ast_Named) -> Type {
@@ -395,7 +396,7 @@ impl Source {
         }
     }
 
-    fn function(&self, f: &sM3_ast_Function) -> Function {
+    fn signature(&self, f: &sM3_ast_Function) -> Function {
         let outputs: Vec<String> = f.m_outputs.iter().map(|n| n.text().into()).collect();
         Function {
             pure: f.m_is_pure,
@@ -412,7 +413,7 @@ impl Source {
             failures: self.effects(&f.m_failures),
             requires: f.m_pre.iter().map(|e| self.expr(e)).collect(),
             ensures: f.m_post.iter().map(|e| self.expr(e)).collect(),
-            body: self.block(&f.m_body),
+            body: vec![],
         }
     }
 
@@ -433,28 +434,50 @@ impl Source {
             .extend(unit.m_records.iter().map(|r| self.record(r)));
         program
             .functions
-            .extend(unit.m_functions.iter().map(|f| self.function(f)));
+            .extend(unit.m_functions.iter().map(|f| Function {
+                body: self.block(&f.m_body),
+                ..self.signature(f)
+            }));
     }
 }
 
 // Keep the parsed trees in Sloppy until the loader has visited dependencies.
 // A source and its adjacent suite share a scope but have distinct positions.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Unit {
     pub module: Option<(Pos, String)>,
     pub imports: Vec<(Pos, String)>,
     pub external: Option<Pos>,
     pub has_tests: bool,
-    files: Vec<(Source, sM3_ast_File)>,
+    files: Vec<(Source, sM5_trees_Tree)>,
 }
 
+#[cfg(test)]
 pub fn read(unit: &mut Unit, file: &str, text: &str, tests: bool) -> Result<()> {
+    read_with_cache(unit, file, text, tests, None)
+}
+
+pub fn read_with_cache(
+    unit: &mut Unit,
+    file: &str,
+    text: &str,
+    tests: bool,
+    cache: Option<&mut cache::Cache>,
+) -> Result<()> {
     let source = Source(file.into(), Default::default());
-    let input = Str::owned(text.as_bytes().to_vec());
-    let tree = match fM6_parser_parse(input, tests, unit.module.is_some(), false) {
-        outM6_parser_parse::Done(parsed) => parsed.m_file,
-        outM6_parser_parse::errM6_parser_ParseError(e) => return Err(source.error(e)),
+    let has_module = unit.module.is_some();
+    let parse = || {
+        let input = Str::owned(text.as_bytes().to_vec());
+        match fM6_parser_parse(input, tests, has_module, false) {
+            outM6_parser_parse::Done(parsed) => Ok(parsed.m_file),
+            outM6_parser_parse::errM6_parser_ParseError(e) => Err(source.error(e)),
+        }
     };
+    let image = match cache {
+        Some(c) => c.parse(file, text.as_bytes(), tests, has_module, parse)?,
+        None => fM5_trees_plain(parse()?),
+    };
+    let tree = &image.m_file;
     if let outM7_resolve_headers::errM6_parser_ParseError(e) = fM7_resolve_headers(tree.clone()) {
         return Err(source.error(e));
     }
@@ -469,7 +492,7 @@ pub fn read(unit: &mut Unit, file: &str, text: &str, tests: bool) -> Result<()> 
             unit.external = Some(source.pos(&f.m_at));
         }
     }
-    unit.files.push((source, tree));
+    unit.files.push((source, image));
     Ok(())
 }
 
@@ -491,7 +514,7 @@ impl Imports {
 
 #[derive(Default)]
 pub struct Resolved {
-    files: Vec<(Source, sM3_ast_File)>,
+    files: Vec<(Source, sM5_trees_Tree)>,
     module: Option<(Pos, String)>,
     imports: Vec<(Pos, String)>,
     pub adapters: Vec<std::path::PathBuf>,
@@ -506,17 +529,32 @@ impl Resolved {
             ..Program::default()
         };
         for (source, tree) in &self.files {
-            source.append(&mut out, tree);
+            source.append(&mut out, &tree.m_file);
         }
         out
     }
 
-    pub fn expand(&self) -> Result<(Program, effects::Context)> {
+    pub fn expand<'a>(
+        &self,
+        mut cache: Option<&'a mut cache::Cache>,
+        tests: bool,
+    ) -> Result<(Program, effects::Context, Option<cache::Plan<'a>>)> {
         let source = |index: u64| &self.files[index as usize].0;
-        let output = match f_expand(list(self.files.iter().map(|(_, tree)| tree.clone()))) {
+        let prior = cache
+            .as_ref()
+            .map_or_else(|| "".into(), |c| c.expansion(tests));
+        let output = match f_expand(
+            list(self.files.iter().map(|(_, tree)| tree.clone())),
+            cache.is_some(),
+            prior,
+        ) {
             out_expand::Done(output) => output,
+            out_expand::errM5_cache_Invalid(_) => return Err(cache.unwrap().malformed()),
             out_expand::errM8_generics_Failure(e) => return Err(source(e.m_file).error(e.m_error)),
         };
+        if let Some(c) = cache.as_deref_mut() {
+            c.expanded(tests, self.files.len(), &output);
+        }
         let mut out = Program::default();
         let checked = output.m_checked;
         let expanded = checked.m_program;
@@ -537,9 +575,6 @@ impl Resolved {
         for v in expanded.m_records.iter() {
             out.records.push(source(v.m_file).record(&v.m_item));
         }
-        for v in expanded.m_functions.iter() {
-            out.functions.push(source(v.m_file).function(&v.m_item));
-        }
         for cb in expanded.m_callbacks.iter() {
             let p = &cb.m_proto;
             out.callbacks.insert(
@@ -547,15 +582,37 @@ impl Resolved {
                 source(p.m_file).prototype(&p.m_item),
             );
         }
-        Ok((out, effects::Context(output.m_context, expanded)))
+        let mut context = effects::Context(output.m_context, expanded);
+        let mut plan = cache.map(|cache| cache.plan(&context, output.m_bodies.clone(), tests));
+        for index in 0..context.1.m_functions.len() {
+            let v = &context.1.m_functions[index];
+            let src = source(v.m_file);
+            let mut f = src.signature(&v.m_item);
+            // Pure definitions are also proof templates for other functions.
+            let hit = plan
+                .as_mut()
+                .is_some_and(|p| p.prepare(&context, &f, index));
+            if f.pure || !hit {
+                if let Some(p) = &mut plan {
+                    let item = &mut Rc::make_mut(&mut context.1.m_functions)[index].m_item;
+                    p.restore_body(&output.m_bodies[index], item)?;
+                }
+                f.body = src.block(&context.1.m_functions[index].m_item.m_body);
+            }
+            out.functions.push(f);
+        }
+        Ok((out, context, plan))
     }
 }
 
-pub struct Registry(sM7_resolve_Registry);
+pub struct Registry(
+    sM7_resolve_Registry,
+    std::collections::BTreeMap<String, Str>,
+);
 
 impl Default for Registry {
     fn default() -> Self {
-        Self(f_new_registry())
+        Self(f_new_registry(), Default::default())
     }
 }
 
@@ -566,29 +623,62 @@ impl Registry {
         prefix: &str,
         imports: Imports,
         program: &mut Resolved,
+        cache: Option<&mut cache::Cache>,
     ) -> Result<()> {
-        let mut scope = fM7_resolve_begin(std::mem::take(self).0, prefix.into(), imports.0);
-        for (source, file) in &unit.files {
+        let mut scope = fM7_resolve_begin(
+            std::mem::replace(&mut self.0, f_new_registry()),
+            prefix.into(),
+            imports.0,
+        );
+        for (source, image) in &unit.files {
             if let outM7_resolve_collect::errM6_parser_ParseError(e) =
-                fM7_resolve_collect(&mut scope, file.clone())
+                fM7_resolve_collect(&mut scope, image.m_file.clone())
             {
                 return Err(source.error(e));
             }
         }
-        for (source, file) in unit.files {
-            match fM7_resolve_rewrite(&mut scope, file) {
-                outM7_resolve_rewrite::Done(tree) => program.files.push((source, tree)),
-                outM7_resolve_rewrite::errM6_parser_ParseError(e) => return Err(source.error(e)),
+        let (sources, images): (Vec<_>, Vec<_>) = unit.files.into_iter().unzip();
+        let mut rewrite = |files: Vec<sM3_ast_File>| -> Result<Vec<sM3_ast_File>> {
+            let mut resolved = vec![];
+            for (source, file) in sources.iter().zip(files) {
+                match fM7_resolve_rewrite(&mut scope, file) {
+                    outM7_resolve_rewrite::Done(tree) => resolved.push(tree),
+                    outM7_resolve_rewrite::errM6_parser_ParseError(e) => {
+                        return Err(source.error(e))
+                    }
+                }
             }
-        }
-        if let Some(alias) = fM7_resolve_unused(scope.clone()).optional() {
-            let (pos, _) = unit
-                .imports
-                .iter()
-                .find(|(_, path)| path.rsplit('.').next() == Some(alias.as_str()))
-                .expect("unknown import returned by resolver");
-            return Err(pos.issue("E0601", format!("unused import '{alias}'")));
-        }
+            if let Some(alias) = fM7_resolve_unused(scope.clone()).optional() {
+                let (pos, _) = unit
+                    .imports
+                    .iter()
+                    .find(|(_, path)| path.rsplit('.').next() == Some(alias.as_str()))
+                    .expect("unknown import returned by resolver");
+                return Err(pos.issue("E0601", format!("unused import '{alias}'")));
+            }
+            Ok(resolved)
+        };
+        let resolved = if let Some(cache) = cache {
+            // The entire direct import surface is part of the key, including
+            // newly exported names. Private bodies never cross this boundary.
+            let mut key = vec![];
+            for bytes in std::iter::once(prefix.as_bytes())
+                .chain(images.iter().map(|tree| tree.m_data.bytes()))
+                .chain(unit.imports.iter().map(|(_, name)| self.1[name].bytes()))
+            {
+                key.extend_from_slice(&bytes.len().to_le_bytes());
+                key.extend_from_slice(bytes);
+            }
+            if let Some(name) = prefix.strip_suffix('.') {
+                self.1
+                    .insert(name.into(), fM7_resolve_surface(images[0].m_file.clone()));
+            }
+            cache.resolve(&sources[0].0, prefix, &key, images, rewrite)?
+        } else {
+            let files = images.into_iter().map(|image| image.m_file).collect();
+            rewrite(files)?.into_iter().map(fM5_trees_plain).collect()
+        };
+        program.files.extend(sources.into_iter().zip(resolved));
         if prefix.is_empty() {
             program.module = unit.module;
             program.imports = unit.imports;
@@ -608,7 +698,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
     program.module = unit.module;
     program.imports.extend(unit.imports);
     for (source, tree) in unit.files {
-        source.append(program, &tree);
+        source.append(program, &tree.m_file);
     }
     Ok(())
 }

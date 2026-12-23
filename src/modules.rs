@@ -1,5 +1,6 @@
 //! Resolve file-local names before type checking. Only direct imports are visible.
 use crate::ast::*;
+use crate::frontend::cache::Cache;
 use crate::parser::{self, Unit};
 use std::collections::BTreeSet;
 use std::fs;
@@ -42,7 +43,8 @@ pub fn check_suite(source: &Path, suite: &Path) -> Result<()> {
 }
 
 #[derive(Default)]
-struct Loader {
+struct Loader<'a> {
+    cache: Option<&'a mut Cache>,
     active: BTreeSet<PathBuf>,
     base: PathBuf,
     standard: Option<PathBuf>,
@@ -51,8 +53,18 @@ struct Loader {
     program: parser::Resolved,
 }
 
+#[cfg(test)]
 pub fn resolve(root: Unit, path: &Path) -> Result<parser::Resolved> {
+    resolve_with_cache(root, path, None)
+}
+
+pub fn resolve_with_cache(
+    root: Unit,
+    path: &Path,
+    cache: Option<&mut Cache>,
+) -> Result<parser::Resolved> {
     let mut loader = Loader {
+        cache,
         base: path.parent().unwrap_or(Path::new(".")).into(),
         standard: standard_root(),
         ..Loader::default()
@@ -61,7 +73,7 @@ pub fn resolve(root: Unit, path: &Path) -> Result<parser::Resolved> {
     Ok(loader.program)
 }
 
-impl Loader {
+impl Loader<'_> {
     fn load(&mut self, unit: Unit, path: &Path, id: Option<&str>) -> Result<()> {
         let module = unit
             .module
@@ -125,7 +137,13 @@ impl Loader {
                 let text = fs::read_to_string(&resolved)
                     .map_err(|e| pos.issue("E0601", format!("cannot import '{name}': {e}")))?;
                 let mut dep = Unit::default();
-                parser::read(&mut dep, &src.to_string_lossy(), &text, false)?;
+                parser::read_with_cache(
+                    &mut dep,
+                    &src.to_string_lossy(),
+                    &text,
+                    false,
+                    self.cache.as_deref_mut(),
+                )?;
                 if dep.module.is_none() {
                     return Err(pos.issue(
                         "E0601",
@@ -140,8 +158,13 @@ impl Loader {
         } else {
             format!("{module}.")
         };
-        self.registry
-            .resolve(unit, &prefix, imports, &mut self.program)?;
+        self.registry.resolve(
+            unit,
+            &prefix,
+            imports,
+            &mut self.program,
+            self.cache.as_deref_mut(),
+        )?;
         self.active.remove(&canonical);
         self.loaded.insert(module);
         Ok(())
