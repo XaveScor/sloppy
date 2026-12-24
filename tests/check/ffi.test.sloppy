@@ -98,6 +98,103 @@ test a_different_standard_library_can_bind_c_and_release_resources {
     invalid(name: "app.sloppy", parts: ["private or unknown"]);
 }
 
+// Count only calls from the emitted IR, independently of libc and the test
+// process. Check while main is running so exit-time cleanup cannot hide leaks.
+test llvm_reclaims_private_allocations_on_release_and_error {
+    check.directory("sys");
+    check.put(
+        name: "sys/meter.sloppy",
+        src: check.source(
+            [
+                "module meter;",
+                "extern \"C\" fn outstanding()->int64;",
+                "extern \"C\" fn sample(x:bytes,y:bytes)->uint8;",
+                "pub fn live()->int64{return outstanding();}",
+                "pub fn read()->uint8{return sample(x:\"abc\",y:\"def\");}"
+            ]
+        )
+    );
+    check.put(
+        name: "sys/meter.unix.c",
+        src: check.source(
+            [
+                "#include <stdlib.h>",
+                "#include <stdint.h>",
+                "static int64_t live;",
+                "void *count_alloc(size_t n,size_t s){void *p=calloc(n,s); if(p)live++;return p;}",
+                "void count_free(void *p){if(p)live--;free(p);}",
+                "int64_t outstanding(void){return live;}",
+                "uint8_t sample(const uint8_t *a,size_t n,const uint8_t *b,size_t m){return n==3 && m==3 && a[2]=='c' && b[0]=='d';}"
+            ]
+        )
+    );
+    check.put(
+        name: "owners.sloppy",
+        src: check.source(
+            [
+                "import std.meter;",
+                "struct Failed{}",
+                "resource Ticket cleanup close {id:uint8}",
+                "fn close(t:borrow Ticket)->void{assert(t.id==7);}",
+                "fn fail(b:Buffer)->Result<void,Failed>{",
+                "    let t=new Ticket{id:7};",
+                "    buffer_append(output:borrow b,data:\"xyz\");",
+                "    return err(new Failed{});",
+                "}",
+                "fn grow(b:borrow Buffer)->Result<void,Failed>{",
+                "    buffer_append(output:borrow b,data:\"abc\");",
+                "    return err(new Failed{});",
+                "}",
+                "fn main()->uint8{",
+                "    let base=meter.live();",
+                "    for i in uint64(0)..100 {",
+                "        let buffer_one=buffer(i);",
+                "        buffer_append(output:borrow buffer_one,data:\"x\");",
+                "        release(move buffer_one);",
+                "        let buffer_two=buffer(1);",
+                "        try fail(move buffer_two) match {(_:Failed)=>{},};",
+                "        assert(meter.read()==1 && meter.live()==base);",
+                "    }",
+                "    let caller=buffer(0);",
+                "    try grow(borrow caller) match {(_:Failed)=>{},};",
+                "    assert(buffer_len(borrow caller)==3);",
+                "    let frozen=freeze(move caller);",
+                "    assert(frozen==b\"abc\" && meter.live()==base+1);",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    assert(
+        system(argv: ["build", "owners.sloppy", "--emit-llvm", "--no-cache"], code: 0) == ""
+    );
+    let rewrite = check.run(
+        program: "sed",
+        argv: ["s/@calloc(/@count_alloc(/g;s/@free(/@count_free(/g", check.path("owners.ll")]
+    );
+    assert(rewrite.code == 0);
+    check.put(name: "measured.ll", src: rewrite.stdout);
+    let binary = check.path("measured");
+    let build = check.run(
+        program: "clang",
+        argv: [
+            "-Wno-override-module",
+            "-O0",
+            check.path("measured.ll"),
+            check.path("sys/meter.unix.c"),
+            "-o",
+            binary
+        ]
+    );
+    if build.code != 0 {
+        panic(build.stderr);
+    }
+    let out = check.run(program: binary, argv: []);
+    if out.code != 0 {
+        panic(out.stderr);
+    }
+}
+
 test native_declarations_are_restricted_and_checked_before_linking {
     check.directory("sys");
     check.rejects(src: "extern \"C\" fn raw()->int32;", message: "E0801");

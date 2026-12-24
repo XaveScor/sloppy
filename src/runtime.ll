@@ -19,9 +19,9 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
 declare {i64,i1} @llvm.uadd.with.overflow.i64(i64, i64)
 declare {i64,i1} @llvm.umul.with.overflow.i64(i64, i64)
 
-; Immutable slices share allocations until program exit. Keep payloads
-; 16-byte aligned and reserve a trailing zero for native adapters.
-define internal ptr @sl.alloc(i64 %count, i64 %size) {
+; A new allocation is private until published. Its owner must either
+; publish it once or discard it. Keep 16-byte alignment and a zero guard.
+define internal ptr @sl.reserve(i64 %count, i64 %size) {
   %product = call {i64,i1} @llvm.umul.with.overflow.i64(i64 %count, i64 %size)
   %bytes = extractvalue {i64,i1} %product, 0
   %overflow = extractvalue {i64,i1} %product, 1
@@ -34,14 +34,32 @@ allocate:
   %null = icmp eq ptr %head, null
   br i1 %null, label %bad, label %done
 done:
-  %old = load ptr, ptr @sl.heap
-  store ptr %old, ptr %head
-  store ptr %head, ptr @sl.heap
   %data = getelementptr i8, ptr %head, i64 16
   ret ptr %data
 bad:
   call void @sl.oom()
   unreachable
+}
+
+; Immutable sequences and their slices may share storage until program exit.
+define internal void @sl.publish(ptr %data) {
+  %head = getelementptr i8, ptr %data, i64 -16
+  %old = load ptr, ptr @sl.heap
+  store ptr %old, ptr %head
+  store ptr %head, ptr @sl.heap
+  ret void
+}
+
+define internal void @sl.discard(ptr %data) {
+  %head = getelementptr i8, ptr %data, i64 -16
+  call void @free(ptr %head)
+  ret void
+}
+
+define internal ptr @sl.alloc(i64 %count, i64 %size) {
+  %data = call ptr @sl.reserve(i64 %count, i64 %size)
+  call void @sl.publish(ptr %data)
+  ret ptr %data
 }
 
 ; A resource with a destructor is one pointer to a stable, aligned
@@ -91,7 +109,13 @@ done:
 
 define internal ptr @sl.own(i64 %size, ptr %drop) {
   %space = add i64 %size, ptrtoint (ptr getelementptr (%owner, ptr null, i64 1) to i64)
-  %p = call ptr @sl.alloc(i64 1, i64 %space)
+  %p = call ptr @calloc(i64 1, i64 %space)
+  %failed = icmp eq ptr %p, null
+  br i1 %failed, label %bad, label %done
+bad:
+  call void @sl.oom()
+  unreachable
+done:
   %fn = getelementptr %owner, ptr %p, i32 0, i32 2
   store ptr %drop, ptr %fn
   call void @sl.link(ptr %p)
@@ -111,7 +135,39 @@ define internal void @sl.release(ptr %p) {
   %ref = alloca ptr
   store ptr %p, ptr %ref
   call i8 %cleanup(ptr %ref)
+  call void @free(ptr %p)
   ret void
+}
+
+; A Buffer owns its data exclusively. Reallocation changes the data pointer
+; but never the owner stamp, even when a callee grows a borrowed buffer.
+define internal ptr @sl.buffer(i64 %n) {
+  %data = call ptr @sl.reserve(i64 %n, i64 1)
+  %p = call ptr @sl.own(i64 ptrtoint (ptr getelementptr (%seq, ptr null, i64 1) to i64), ptr @sl.drop.buffer)
+  %slot = getelementptr %owner, ptr %p, i64 1
+  %s = insertvalue %seq zeroinitializer, ptr %data, 0
+  %buf = insertvalue %seq %s, i64 %n, 1
+  store %seq %buf, ptr %slot
+  ret ptr %p
+}
+
+define internal i8 @sl.drop.buffer(ptr %ref) {
+  %p = load ptr, ptr %ref
+  %slot = getelementptr %owner, ptr %p, i64 1
+  %data = load ptr, ptr %slot
+  call void @sl.discard(ptr %data)
+  ret i8 0
+}
+
+; Transfer the allocation without copying the bytes or running the destructor.
+define internal %seq @sl.freeze(ptr %p) {
+  %slot = getelementptr %owner, ptr %p, i64 1
+  %buf = load %seq, ptr %slot
+  %data = extractvalue %seq %buf, 0
+  call void @sl.publish(ptr %data)
+  call void @sl.unlink(ptr %p)
+  call void @free(ptr %p)
+  ret %seq %buf
 }
 
 define internal void @sl.unwind(i64 %mark) {
@@ -174,9 +230,16 @@ define internal void @sl.oom() noreturn {
 }
 
 define internal %seq @sl.copy(%seq %a, i64 %stride) {
+  %copy = call %seq @sl.duplicate(%seq %a, i64 %stride)
+  %data = extractvalue %seq %copy, 0
+  call void @sl.publish(ptr %data)
+  ret %seq %copy
+}
+
+define internal %seq @sl.duplicate(%seq %a, i64 %stride) {
   %p = extractvalue %seq %a, 0
   %m = extractvalue %seq %a, 1
-  %dst = call ptr @sl.alloc(i64 %m, i64 %stride)
+  %dst = call ptr @sl.reserve(i64 %m, i64 %stride)
   %bytes = mul i64 %m, %stride
   call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %p, i64 %bytes, i1 false)
   %s = insertvalue %seq zeroinitializer, ptr %dst, 0
@@ -205,6 +268,11 @@ copy:
 ; Writing beyond the longest live prefix cannot modify an older value.
 ; Forking an earlier snapshot copies its prefix into a new allocation.
 define internal %seq @sl.append(%seq %a, %seq %b, i64 %stride) {
+  %seq_out = call %seq @sl.extend(%seq %a, %seq %b, i64 %stride, i1 false)
+  ret %seq %seq_out
+}
+
+define internal %seq @sl.extend(%seq %a, %seq %b, i64 %stride, i1 %exclusive) {
   %p = extractvalue %seq %a, 0
   %m = extractvalue %seq %a, 1
   %cap = extractvalue %seq %a, 2
@@ -235,12 +303,20 @@ snapshot:
   br i1 %latest, label %append, label %grow
 grow:
   %space = mul i64 %len, 2
-  %fresh = call ptr @sl.alloc(i64 %space, i64 %stride)
+  %fresh = call ptr @sl.reserve(i64 %space, i64 %stride)
   call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %p, i64 %left, i1 false)
+  br i1 %exclusive, label %replace, label %share
+replace:
+  call void @sl.discard(ptr %p)
+  br label %grown
+share:
+  call void @sl.publish(ptr %fresh)
+  br label %grown
+grown:
   br label %append
 append:
-  %dst = phi ptr [%p, %snapshot], [%fresh, %grow]
-  %capacity = phi i64 [%cap, %snapshot], [%space, %grow]
+  %dst = phi ptr [%p, %snapshot], [%fresh, %grown]
+  %capacity = phi i64 [%cap, %snapshot], [%space, %grown]
   %last = getelementptr i64, ptr %dst, i64 -1
   store i64 %len, ptr %last
   %right = mul i64 %n, %stride

@@ -297,7 +297,9 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
         return;
     }
     let t = layout(ty);
-    if destructor(table: s.table, .ty) != "" {
+    if ir.is(.ty, name: "Buffer") {
+        line(borrow .s, code: b"call void @sl.move(ptr " + value + ")");
+    } else if destructor(table: s.table, .ty) != "" {
         let handle = extract(borrow .s, .t, .value, index: 0);
         line(borrow .s, code: b"call void @sl.move(ptr " + handle + ")");
     }
@@ -324,6 +326,11 @@ fn branch(s: borrow State, cond: bytes, yes: bytes, no: bytes) -> void {
     end(borrow .s, code: b"br i1 " + cond + ", label %" + yes + ", label %" + no);
 }
 
+fn buffer_slot(s: borrow State, address: bytes) -> bytes {
+    let handle = load(borrow .s, t: "ptr", .address);
+    return fields_pointer(borrow .s, .handle);
+}
+
 fn builtin(s: borrow State, node: ir.Node, name: bytes, value: bytes) -> bytes {
     assert(len(node.inputs) == 1);
     let ty = node.inputs[0].ty;
@@ -345,7 +352,9 @@ fn builtin(s: borrow State, node: ir.Node, name: bytes, value: bytes) -> bytes {
         return b"0";
     }
     assert(name == "release");
-    if destructor(table: s.table, .ty) != "" {
+    if ir.is(.ty, name: "Buffer") {
+        line(borrow .s, code: b"call void @sl.release(ptr " + value + ")");
+    } else if destructor(table: s.table, .ty) != "" {
         let handle = extract(borrow .s, t: layout(ty), .value, index: 0);
         line(borrow .s, code: b"call void @sl.release(ptr " + handle + ")");
     }
@@ -1071,6 +1080,7 @@ fn foreign(s: borrow State, sig: symbols.Signature, values: [bytes]) -> bytes {
     let name = b"@" + sig.name[offset..];
     var types: [bytes] = [];
     var params: [bytes] = [];
+    var copies: [bytes] = [];
     for i, ty in sig.params {
         assert(i < len(values));
         if ir.numeric(ty) {
@@ -1081,11 +1091,15 @@ fn foreign(s: borrow State, sig: symbols.Signature, values: [bytes]) -> bytes {
             var data = values[i];
             if ir.raw(ty) {
                 // Native bytes have a zero guard, even for a slice.
-                data = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + data + ", i64 1)");
+                data = temp(borrow .s, rhs: b"call %seq @sl.duplicate(%seq " + data + ", i64 1)");
             } else {
-                data = load(borrow .s, t: "%seq", address: data);
+                let address = buffer_slot(borrow .s, address: data);
+                data = load(borrow .s, t: "%seq", .address);
             }
             let p = extract(borrow .s, t: "%seq", value: data, index: 0);
+            if ir.raw(ty) {
+                push(copies, p);
+            }
             let n = extract(borrow .s, t: "%seq", value: data, index: 1);
             push(types, "ptr, i64");
             push(params, b"ptr " + p + ", i64 " + n);
@@ -1102,11 +1116,16 @@ fn foreign(s: borrow State, sig: symbols.Signature, values: [bytes]) -> bytes {
         signature: header + byteops.join(parts: types, separator: ", ") + ")"
     );
     let invoke = b"call " + header + byteops.join(parts: params, separator: ", ") + ")";
+    var answer = b"0";
     if unit {
         line(borrow .s, code: invoke);
-        return b"0";
+    } else {
+        answer = temp(borrow .s, rhs: invoke);
     }
-    return temp(borrow .s, rhs: invoke);
+    for copy in copies {
+        line(borrow .s, code: b"call void @sl.discard(ptr " + copy + ")");
+    }
+    return answer;
 }
 
 fn forward(s: borrow State, name: bytes, value: bytes) -> void {
@@ -1284,16 +1303,16 @@ fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) ->
     }
     if name == "buffer" {
         assert(len(values) == 1);
-        let address = temp(borrow .s, rhs: b"call ptr @sl.alloc(i64 " + values[0] + ", i64 1)");
-        return sequence(borrow .s, data: address, count: values[0]);
+        return temp(borrow .s, rhs: b"call ptr @sl.buffer(i64 " + values[0] + ")");
     }
     if name == "freeze" {
         assert(len(values) == 1);
-        return values[0];
+        return temp(borrow .s, rhs: b"call %seq @sl.freeze(ptr " + values[0] + ")");
     }
     if name == "buffer_len" || name == "buffer_prefix" || name == "buffer_append" {
         assert(len(values) > 0);
-        let buf = load(borrow .s, t: "%seq", address: values[0]);
+        let address = buffer_slot(borrow .s, address: values[0]);
+        let buf = load(borrow .s, t: "%seq", .address);
         let length = extract(borrow .s, t: "%seq", value: buf, index: 1);
         if name == "buffer_len" {
             return length;
@@ -1302,9 +1321,9 @@ fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) ->
         if name == "buffer_append" {
             let joined = temp(
                 borrow .s,
-                rhs: b"call %seq @sl.append(%seq " + buf + ", %seq " + values[1] + ", i64 1)"
+                rhs: b"call %seq @sl.extend(%seq " + buf + ", %seq " + values[1] + ", i64 1, i1 true)"
             );
-            store_value(borrow .s, t: "%seq", value: joined, address: values[0]);
+            store_value(borrow .s, t: "%seq", value: joined, .address);
             return b"0";
         }
         let fits = temp(borrow .s, rhs: b"icmp ule i64 " + values[1] + ", " + length);
@@ -1368,6 +1387,9 @@ fn layout(ty: ir.Type) -> bytes {
             }
             if p.name == "void" {
                 return b"i8";
+            }
+            if p.name == "Buffer" {
+                return b"ptr";
             }
             if ir.numeric(ty) {
                 return b"i" + num(uint64(ir.width(ty)));
