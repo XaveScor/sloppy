@@ -33,26 +33,28 @@ fn main() -> uint8 {
 ## Быстрый старт
 
 По умолчанию Sloppy генерирует LLVM IR и собирает программы через Clang.
-Для сборки самого компилятора также нужны стабильный Rust с Cargo, компилятор C11 и заголовки POSIX.
+Для сборки нужны Clang, заголовки POSIX и компилятор C11.
 Для `std.http` нужен `/usr/bin/curl`.
 
 Для первой сборки нужен [Sloppy v0.11.0](https://github.com/XaveScor/sloppy/releases/tag/v0.11.0).
 Сохраните компилятор в `bootstrap/sloppy` и выполните `chmod +x bootstrap/sloppy`
 или укажите путь к исполняемому файлу в `SLOPPY_STAGE0`.
 
-Из корня репозитория соберите компилятор и запустите [пример](examples/bytes.sloppy).
+Для локальной сборки без Rust запустите из корня репозитория
 
 ```sh
-cargo build --offline --release
-./target/release/sloppy check examples/bytes.sloppy
-./target/release/sloppy run examples/bytes.sloppy -- Ada
-./target/release/sloppy test examples/bytes.sloppy
+./bootstrap/llvm.sh
+./target/llvm/sloppy check examples/bytes.sloppy
+./target/llvm/sloppy run examples/bytes.sloppy -- Ada
+./target/llvm/sloppy test examples/bytes.sloppy
 ```
 
 Программа выведет `Hello, Ada!`. Команда `test` найдёт тесты в соседнем
 файле [bytes.test.sloppy](examples/bytes.test.sloppy).
 
-Чтобы увидеть все команды и параметры, выполните `./target/release/sloppy --help`.
+Локальная версия работает без кэша. Для демона, сессий, кэша и бэкенда Rust
+соберите `./target/release/sloppy` командой `cargo build --offline --release`
+со стабильным Rust. Список команд доступен через `sloppy --help`.
 
 ## Примеры
 

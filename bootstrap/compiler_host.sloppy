@@ -1,0 +1,74 @@
+module compiler_host;
+import std.errno;
+import std.fs;
+import std.path;
+
+pub resource Directory cleanup remove {
+    private name: bytes,
+}
+
+pub fn canonical(name: bytes) -> Result<bytes, fs.FileError> {
+    let storage = buffer(4096);
+    let n = sl_host_canonical(.name, dst: borrow storage);
+    if n <= 4096 {
+        return try prefix(move .storage, .n);
+    }
+    release(move storage);
+    let large = buffer(uint64(n));
+    let size = sl_host_canonical(.name, dst: borrow large);
+    return try prefix(storage: move large, n: size);
+}
+
+fn clean(name: bytes) -> Result<void, fs.FileError> {
+    let info = try fs.info(name);
+    if info.dir && !info.link {
+        for item in try fs.list_dir(name) {
+            try clean(path.join(base: name, name: item));
+        }
+    }
+    try fs.remove(name);
+}
+
+pub fn close(dir: Directory) -> void {
+    release(move dir);
+}
+
+pub fn directory(dir: borrow Directory) -> bytes {
+    return dir.name;
+}
+
+fn failure(code: int64) -> fs.FileError {
+    return new fs.FileError { missing: false, message: errno.message(code) };
+}
+
+fn prefix(storage: Buffer, n: int64) -> Result<bytes, fs.FileError> {
+    if n < 0 {
+        release(move storage);
+        return err(failure(n));
+    }
+    let data = try buffer_prefix(buffer: borrow storage, length: uint64(n)) match {
+        (e: BufferError) => {
+            release(move storage);
+            return err(new fs.FileError { missing: false, message: e.message });
+        },
+    };
+    release(move storage);
+    return data;
+}
+
+fn remove(dir: borrow Directory) -> void {
+    try clean(dir.name) match {
+        (_: fs.FileError) => {
+        },
+    };
+}
+
+extern "C" fn sl_host_canonical(name: bytes, dst: borrow Buffer) -> int64;
+
+extern "C" fn sl_host_temp(dst: borrow Buffer) -> int64;
+
+pub fn temporary() -> Result<Directory, fs.FileError> {
+    let storage = buffer(64);
+    let n = sl_host_temp(dst: borrow storage);
+    return new Directory { name: try prefix(move .storage, .n) };
+}

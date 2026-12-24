@@ -1,0 +1,586 @@
+// File and process adapter for the standalone, uncached LLVM compiler.
+import ast;
+import cache;
+import cli;
+import compiler;
+import diagnostic;
+import embedded;
+import fmt;
+import generics;
+import lexer;
+import llvm;
+import loader;
+import parser;
+import pipeline;
+import predicate;
+import query;
+import resolve;
+import std.compiler_host;
+import std.fs;
+import std.io;
+import std.path;
+import std.process;
+import trees;
+
+struct Failure {
+    errors: [diagnostic.Error],
+}
+
+struct Product {
+    session: compiler.Session,
+    unit: pipeline.Unit,
+    adapters: [bytes],
+}
+
+struct Sources {
+    files: [ast.File],
+    paths: [bytes],
+    root: uint64,
+    adapters: [bytes],
+}
+
+fn adapter(canonical: bytes, standard: bytes) -> Result<bytes, Failure | fs.FileError> {
+    var end = len(canonical);
+    while end > 0 {
+        end -= 1;
+        assert(end < len(canonical));
+        if canonical[end] == '.' {
+            break;
+        }
+    }
+    assert(end <= len(canonical));
+    for suffix in [b"." + embedded.platform() + ".c", b".unix.c", b".c"] {
+        let file = canonical[..end] + suffix;
+        let info = try fs.info(file) match {
+            (e: fs.FileError) => {
+                if e.missing {
+                    continue;
+                }
+                return err(e);
+            },
+        };
+        if info.file || info.link {
+            let target = try compiler_host.canonical(file);
+            if !loader.inside(base: standard, file: target) {
+                return err(failed("native adapter outside the standard library"));
+            }
+            if try fs.info(target).file {
+                return target;
+            }
+        }
+    }
+    return b"";
+}
+
+fn analyze(source: bytes, suite: bytes, keep: bool) -> Result<Product, Failure | fs.FileError> {
+    let sources = try load(.source, .suite);
+    let paths = sources.paths;
+    let program = try generics.expand(sources.files) match {
+        (e: generics.Failure) => {
+            return err(expansion(failure: e, .paths));
+        },
+    };
+    let input = try pipeline.prepare(.program, bodies: [], .paths) match {
+        (invalid: generics.Failure) => {
+            return err(expansion(failure: invalid, .paths));
+        },
+        (decl: predicate.Problem) => {
+            return err(new Failure { errors: [problem(e: decl, file: "", owner: "")] });
+        },
+    };
+    let checked = try pipeline.analyze(.input, prior: [], cached: false, previous: "", .keep) match {
+        (p: predicate.Problem) => {
+            return err(new Failure { errors: [problem(e: p, file: "", owner: "")] });
+        },
+    };
+    if len(checked.errors) > 0 {
+        var errors: [diagnostic.Error] = [];
+        for finding in checked.errors {
+            assert(finding.index < len(input.program.functions));
+            let def = input.program.functions[finding.index];
+            assert(def.file < len(paths));
+            let file = paths[def.file];
+            var error = problem(e: finding.problem, .file, owner: def.item.name);
+            for note in finding.related {
+                push(
+                    error.related,
+                    new diagnostic.Related {
+                        label: note.label,
+                        site: new diagnostic.Site {
+                            file: string(file),
+                            line: note.at.line,
+                            column: note.at.column,
+                        },
+                    }
+                );
+            }
+            push(errors, error);
+        }
+        return err(new Failure { .errors });
+    }
+    let session = compiler.checked(
+        files: sources.files,
+        program: input.program,
+        registry: input.registry,
+        inferred: checked.inferred,
+        bodies: [],
+        root: sources.root
+    );
+    return new Product { .session, unit: checked.unit, adapters: sources.adapters };
+}
+
+fn build(command: cli.Command, product: Product, tests: bool) -> Result<uint8, Failure | fs.FileError | process.ProcessError | io.WriteError> {
+    let generated = try pipeline.generate(
+        unit: product.unit,
+        backend: "llvm",
+        suite: tests,
+        library: false,
+        runtime: embedded.runtime(),
+        async_runtime: embedded.async_runtime(),
+        shown: product.unit.paths
+    ) match {
+        (unsupported: llvm.Unsupported) => {
+            return err(failed(unsupported.message));
+        },
+    };
+    if command.emit {
+        if command.output == "-" {
+            try io.stdout(generated.code);
+        } else {
+            try fs.write_atomic(path: command.output, data: generated.code);
+        }
+        return 0;
+    }
+    let dir = try compiler_host.temporary();
+    let scratch = compiler_host.directory(borrow dir);
+    var output = command.output;
+    if command.operation != "build" {
+        output = path.join(base: scratch, name: "program");
+    }
+    let plan = cli.native(backend: "llvm", .tests, .scratch, .output, adapters: product.adapters);
+    try fs.write(path: plan.source, data: generated.code);
+    for step in plan.steps {
+        let result = try process.run(program: step.program, arguments: step.arguments);
+        if result.code != 0 {
+            return err(failed(step.failure));
+        }
+    }
+    var code: uint8 = 0;
+    if command.operation == "run" {
+        let status = try process.run(program: output, arguments: command.arguments);
+        if status.code >= 0 {
+            code = uint8(status.code);
+        } else {
+            code = 1;
+        }
+    } else if tests {
+        let executable = try compiler_host.canonical("");
+        let fixtures = path.join(base: scratch, name: "fixtures");
+        try fs.mkdir(fixtures);
+        var passed: uint64 = 0;
+        for entry in generated.entries {
+            let child = try process.run(
+                program: "env",
+                arguments: [
+                    b"SLOPPY_EXE=" + executable,
+                    b"SLOPPY_TEST_DIR=" + fixtures,
+                    output,
+                    "--test-threads=1",
+                    entry.name
+                ]
+            );
+            var result_text = b"FAILED";
+            if child.code == 0 {
+                passed += 1;
+                result_text = "ok";
+            } else {
+                code = 1;
+            }
+            try io.println(b"test test_" + entry.name + " ... " + result_text);
+        }
+        try io.println(b"test result: " + bytes(text(passed)) + " passed; " + bytes(text(len(generated.entries) - passed)) + " failed");
+    }
+    compiler_host.close(move dir);
+    return code;
+}
+
+fn detail(code: str, message: bytes, file: bytes, at: lexer.Cursor, owner: bytes) -> diagnostic.Error {
+    var source = file;
+    if at.file != "" {
+        source = at.file;
+    }
+    var site = diagnostic.Location(new diagnostic.Unlocated {});
+    if source != "" {
+        site = diagnostic.Location(new diagnostic.Site { file: string(source), line: at.line, column: at.column });
+    }
+    return new diagnostic.Error {
+        .code,
+        .site,
+        message: string(generics.source_names(message)),
+        function: string(generics.source_names(owner)),
+        chain: [],
+        related: [],
+    };
+}
+
+fn execute(command: cli.Command) -> Result<uint8, Failure | fs.FileError | process.ProcessError | io.WriteError> {
+    let op = command.operation;
+    if command.backend == "rust" || op == "session" {
+        return err(failed("standalone compiler supports local LLVM commands only"));
+    }
+    if op == "message" {
+        if len(command.output) > 6 && command.output[..6] == "Usage:" {
+            try io.println("Usage: sloppy check|inspect|type|fmt|build|run|test|explain FILE [OPTIONS]\nStandalone LLVM compiler. All operations run locally without a cache.");
+        } else {
+            try io.println(command.output);
+        }
+        return 0;
+    }
+    if op == "explain" {
+        let explanation = diagnostic.explain(string(command.symbol));
+        if explanation == "" {
+            return err(failed("unknown diagnostic code"));
+        }
+        try io.println(explanation);
+        return 0;
+    }
+    if command.stats {
+        try io.eprintln("cache: disabled");
+    }
+    if op == "test" {
+        return try run_tests(command);
+    }
+    let input = command.input;
+    let files = try pair(input);
+    let suite = input == files.suite;
+    if op == "fmt" {
+        let source = try fs.read(input);
+        let formatted = try fmt.format(.source, tests: suite) match {
+            (e: parser.ParseError) => {
+                return err(syntax(.e, file: input));
+            },
+            (_: fmt.ChangedTokens) => {
+                return err(failed(input + ": formatting changed tokens"));
+            },
+        };
+        if formatted != source {
+            if command.verify {
+                return err(failed(input + " needs formatting"));
+            }
+            try fs.write_atomic(path: input, data: formatted);
+        }
+        return 0;
+    }
+    var result = try product_for(.files, .suite, keep: op == "build" || op == "run");
+    if op == "check" {
+        if command.machine {
+            try io.println("[]");
+        }
+    } else if op == "inspect" {
+        try io.println(compiler.interface(borrow result.session));
+    } else if op == "type" {
+        let answer = try compiler.query_type(
+            s: borrow result.session,
+            symbol: command.symbol,
+            locals: command.locals,
+            machine: command.machine
+        ) match {
+            (issue: query.Problem) => {
+                return err(failed(issue.message));
+            },
+            (_: cache.Invalid) => {
+                return err(failed("invalid checked program"));
+            },
+        };
+        try io.println(answer);
+    } else {
+        return try build(.command, product: result, tests: false);
+    }
+    return 0;
+}
+
+fn expansion(failure: generics.Failure, paths: [bytes]) -> Failure {
+    assert(failure.file < len(paths));
+    return syntax(e: failure.error, file: paths[failure.file]);
+}
+
+fn failed(message: bytes) -> Failure {
+    return new Failure {
+        errors: [
+            detail(code: "E0000", .message, file: "", at: lexer.start(), owner: "")
+        ],
+    };
+}
+
+// A project's working directory must not silently grant access to extern.
+fn installed_standard() -> bytes {
+    let executable = try compiler_host.canonical("") match {
+        (_: fs.FileError) => {
+            return b"";
+        },
+    };
+    return path.join(base: path.parent(executable), name: "std");
+}
+
+fn load(source: bytes, suite: bytes) -> Result<Sources, Failure | fs.FileError> {
+    let standard = standard_root();
+    var state = loader.begin(.source, .standard, cached: false);
+    var out = new Sources { files: [], paths: [], root: 0, adapters: [] };
+    var step = loader.Step(loader.root(source));
+    while true {
+        match step {
+            (_: loader.End) => {
+                return out;
+            },
+            (request: loader.Need) => {
+                let file = request.source;
+                let canonical = try compiler_host.canonical(file) match {
+                    (missing: fs.FileError) => {
+                        if request.name == "" {
+                            return err(failed(file + ": " + bytes(missing.message)));
+                        }
+                        return err(
+                            new Failure {
+                                errors: [
+                                    detail(
+                                        code: "E0601",
+                                        message: b"cannot import '" + request.name + "': " + bytes(missing.message),
+                                        file: "",
+                                        at: request.at,
+                                        owner: ""
+                                    )
+                                ],
+                            }
+                        );
+                    },
+                };
+                try loader.check_target(.state, .request, .canonical) match {
+                    (e: parser.ParseError) => {
+                        return err(syntax(.e, .file));
+                    },
+                };
+                let first = try read(.file, tests: false, has_module: false);
+                var paths = [file];
+                var images = [first];
+                if request.name == "" && suite != "" {
+                    if loader.inside(base: standard, file: canonical) && !loader.inside(base: standard, file: try compiler_host.canonical(suite)) {
+                        return err(failed("standard library tests must be inside the trusted directory"));
+                    }
+                    var header = false;
+                    if let _: ast.Header = first.file.header {
+                        header = true;
+                    }
+                    let extra = try read(file: suite, tests: true, has_module: header);
+                    push(paths, suite);
+                    push(images, extra);
+                }
+                let external = try loader.enter(borrow .state, .request, .canonical, .paths, .images) match {
+                    (bad: parser.ParseError) => {
+                        return err(syntax(e: bad, .file));
+                    },
+                };
+                if external.file != "" {
+                    let native = try adapter(.canonical, .standard);
+                    if native != "" {
+                        push(out.adapters, native);
+                    }
+                }
+            },
+            (ready: loader.Ready) => {
+                if ready.prefix == "" {
+                    out.root = len(out.files);
+                }
+                var originals: [ast.File] = [];
+                for tree in ready.images {
+                    push(originals, tree.file);
+                }
+                let resolved = try loader.rewrite(.ready, files: originals) match {
+                    (invalid: parser.ParseError) => {
+                        return err(syntax(e: invalid, file: ""));
+                    },
+                };
+                for item in resolved {
+                    push(out.files, item);
+                }
+                for name in ready.paths {
+                    push(out.paths, name);
+                }
+            },
+        }
+        step = try loader.next(borrow state) match {
+            (error: parser.ParseError) => {
+                return err(syntax(e: error, file: ""));
+            },
+        };
+    }
+    panic("unreachable loader exit");
+}
+
+fn main() -> uint8 {
+    let command = try cli.parse(argv: args(), version: embedded.version(), sockets: false) match {
+        (e: cli.Problem) => {
+            return report(failure: failed(e.message), machine: e.machine);
+        },
+    };
+    return try execute(command) match {
+        (failure: Failure) => {
+            return report(.failure, machine: command.machine);
+        },
+        (file_error: fs.FileError) => {
+            return report(failure: failed(bytes(file_error.message)), machine: command.machine);
+        },
+        (child_error: process.ProcessError) => {
+            return report(failure: failed(bytes(child_error.message)), machine: command.machine);
+        },
+        (_: io.WriteError) => {
+            return 2;
+        },
+    };
+}
+
+fn pair(file: bytes) -> Result<cli.Pair, Failure> {
+    return try cli.pair(file) match {
+        (e: cli.Problem) => {
+            return err(failed(e.message));
+        },
+    };
+}
+
+fn problem(e: predicate.Problem, file: bytes, owner: bytes) -> diagnostic.Error {
+    var error = detail(code: e.code, message: e.message, .file, at: e.at, .owner);
+    for name in e.via {
+        push(error.chain, string(generics.source_names(name)));
+    }
+    for pos in e.related {
+        push(
+            error.related,
+            new diagnostic.Related {
+                label: "contract",
+                site: new diagnostic.Site {
+                    file: string(pos.file),
+                    line: pos.line,
+                    column: pos.column,
+                },
+            }
+        );
+    }
+    return error;
+}
+
+fn product_for(files: cli.Pair, suite: bool, keep: bool) -> Result<Product, Failure | fs.FileError> {
+    if suite {
+        let original = try analyze(source: files.source, suite: "", keep: false);
+        assert(len(original.unit.paths) > 0);
+        return try analyze(source: files.source, suite: files.suite, .keep);
+    }
+    return try analyze(source: files.source, suite: "", .keep);
+}
+
+fn read(file: bytes, tests: bool, has_module: bool) -> Result<trees.Tree, Failure> {
+    let source = try fs.read(file) match {
+        (e: fs.FileError) => {
+            return err(failed(file + ": " + bytes(e.message)));
+        },
+    };
+    let parsed = try parser.parse(.source, .tests, .has_module, formatting: false) match {
+        (parse_failure: parser.ParseError) => {
+            return err(syntax(e: parse_failure, .file));
+        },
+    };
+    try resolve.headers(parsed.file) match {
+        (bad: parser.ParseError) => {
+            return err(syntax(e: bad, .file));
+        },
+    };
+    return trees.plain(parsed.file);
+}
+
+fn report(failure: Failure, machine: bool) -> uint8 {
+    if machine {
+        try io.println(diagnostic.encode(failure.errors)) match {
+            (_: io.WriteError) => {
+                return 2;
+            },
+        };
+    } else {
+        try io.eprintln(diagnostic.display(failure.errors)) match {
+            (_: io.WriteError) => {
+                return 2;
+            },
+        };
+    }
+    return 2;
+}
+
+fn run_tests(command: cli.Command) -> Result<uint8, Failure | fs.FileError | process.ProcessError | io.WriteError> {
+    var files: [bytes] = [];
+    if try fs.info(command.input).dir {
+        for entry in try suites(command.input) {
+            push(files, entry);
+        }
+    } else {
+        let names = try pair(command.input);
+        push(files, names.suite);
+    }
+    if len(files) == 0 {
+        return err(failed("no .test.sloppy files found"));
+    }
+    var status: uint8 = 0;
+    for file in files {
+        try io.println(file);
+        let paths = try pair(file);
+        let checked = try product_for(files: paths, suite: true, keep: true);
+        if try build(.command, product: checked, tests: true) != 0 {
+            status = 1;
+        }
+    }
+    return status;
+}
+
+fn standard_root() -> bytes {
+    let name = try process.env("SLOPPY_STD") match {
+        (_: process.ProcessError) => installed_standard(),
+    };
+    if name == "" {
+        return b"";
+    }
+    return try compiler_host.canonical(name) match {
+        (_: fs.FileError) => {
+            return b"";
+        },
+    };
+}
+
+fn string(data: bytes) -> str {
+    return try utf8(data) match {
+        (_: Utf8Error) => {
+            return "<non-UTF-8>";
+        },
+    };
+}
+
+fn suites(directory: bytes) -> Result<[bytes], fs.FileError> {
+    var result: [bytes] = [];
+    for name in try fs.list_dir(directory) {
+        let file = path.join(base: directory, .name);
+        let info = try fs.info(file);
+        if (info.dir || info.file) && !info.link && cli.discover(.name, directory: info.dir) {
+            if info.dir {
+                for entry in try suites(file) {
+                    push(result, entry);
+                }
+            } else {
+                push(result, file);
+            }
+        }
+    }
+    return result;
+}
+
+fn syntax(e: parser.ParseError, file: bytes) -> Failure {
+    return new Failure {
+        errors: [
+            detail(code: e.code, message: e.message, .file, at: e.at, owner: "")
+        ],
+    };
+}
