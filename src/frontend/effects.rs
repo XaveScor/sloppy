@@ -11,6 +11,21 @@ pub struct Context {
     pub(super) paths: Rc<Vec<Str>>,
 }
 
+impl Context {
+    pub(super) fn position(&self, index: usize, at: &sM5_lexer_Cursor) -> Pos {
+        let path = if at.m_file.bytes().is_empty() {
+            &self.paths[self.program.m_functions[index].m_file as usize]
+        } else {
+            &at.m_file
+        };
+        Pos {
+            file: path.text().into(),
+            line: at.m_line as usize,
+            column: at.m_column as usize,
+        }
+    }
+}
+
 pub struct Effects {
     pub(super) flow: sM7_effects_Flow,
     pub(super) index: usize,
@@ -34,11 +49,12 @@ impl Effects {
         }
     }
 
-    pub fn new(ctx: &Context, f: &Function, index: usize) -> Self {
-        let declared = fM7_symbols_errors(ctx.program.m_functions[index].m_item.m_failures.clone());
+    pub fn new(ctx: &Context, index: usize) -> Self {
+        let f = &ctx.program.m_functions[index].m_item;
+        let declared = fM7_symbols_errors(f.m_failures.clone());
         Self {
             index,
-            flow: fM7_effects_begin(ctx.graph.clone(), f.name.as_str().into(), declared),
+            flow: fM7_effects_begin(ctx.graph.clone(), f.m_name.clone(), declared),
             exits: Default::default(),
             unpacked: Default::default(),
         }
@@ -47,10 +63,10 @@ impl Effects {
 
 pub fn validate(
     ctx: &Context,
-    functions: &[(&Function, Effects)],
+    functions: &[Effects],
     mut plan: Option<&mut cache::Plan<'_>>,
 ) -> Vec<Errors> {
-    let summaries = list(functions.iter().map(|(_, e)| e.flow.m_summary.clone()));
+    let summaries = list(functions.iter().map(|e| e.flow.m_summary.clone()));
     let graph = plan
         .as_ref()
         .map(|_| fM7_effects_graph(ctx.graph.clone(), summaries.clone()));
@@ -68,11 +84,11 @@ pub fn validate(
     unused
         .iter()
         .map(|e| {
-            let f = functions[e.m_function as usize].0;
-            f.failures[e.m_index as usize]
-                .0
+            let index = functions[e.m_function as usize].index;
+            let f = &ctx.program.m_functions[index].m_item;
+            ctx.position(index, &f.m_failures[e.m_index as usize].m_at)
                 .issue("E0202", e.m_message.text())
-                .in_function(&f.name)
+                .in_function(f.m_name.text())
         })
         .collect()
 }

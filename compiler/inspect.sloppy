@@ -1,218 +1,161 @@
 module inspect;
+import actions;
+import ast;
+import generics;
+import printer;
 import std.byteops;
 import std.json;
+import types;
 
-pub struct Binary {
-    left: Expr,
-    op: str,
-    right: Expr,
-}
-
-// The checker supplies resolved type names and ownership information.
-pub struct Binding {
-    name: str,
-    ty: str,
-    hidden: bool,
-    linear: bool,
-    loan: bool,
-}
-
-pub struct Constant {
-    name: str,
-    exported: bool,
-    ty: str,
-    value: Number,
-}
-
-pub type Expr = bool | Number | byte | str | bytes | Variable | Field | Unary | Binary | Invocation;
-
-pub struct Field {
-    base: Expr,
-    name: str,
-}
-
-pub struct Function {
-    is_pure: bool,
-    outputs: [str],
-    header: Header,
-    asynchronous: bool,
-    testing: bool,
-    external: bool,
-    signature: Signature,
-    linear: bool,
-    pre: [Expr],
-    post: [Expr],
-}
-
-pub struct Header {
-    name: str,
-    exported: bool,
-    generics: [Parameter],
-}
-
-pub struct Invocation {
-    name: str,
-    labels: [str],
-    arguments_list: [Expr],
-}
-
-pub struct Nominal {
-    binder: str,
-    conditions: [Expr],
-    header: Header,
-    variants: [str],
-}
-
-pub struct Number {
-    decimal: bytes,
-}
-
-pub struct Parameter {
-    name: str,
-    kind: ParameterKind,
-}
-
-pub type ParameterKind = TypeParameter | Signature;
-
-pub struct Program {
-    name: str,
-    imports: [str],
-    nominal: [Nominal],
-    records: [Record],
-    functions: [Function],
-    constants: [Constant],
-}
-
-pub struct Record {
-    header: Header,
-    linear: bool,
-    fields: [Binding],
-}
-
-pub struct Signature {
-    params: [Binding],
-    output: str,
-}
-
-pub struct TypeParameter {
-}
-
-pub struct Unary {
-    op: str,
-    operand: Expr,
-}
-
-pub struct Variable {
-    name: str,
-}
-
-fn contract(expr: Expr) -> bytes {
-    match expr {
+fn constant(value: ast.Literal) -> bytes {
+    match value {
         (v: bool) => {
             return json.encode(json.boolean(v));
         },
-        (num: Number) => {
-            return num.decimal;
+        (num: ast.Integer) => {
+            return actions.decimal(num);
         },
         (octet: byte) => {
             return literal(data: [octet], delim: '\'');
         },
-        (string_value: str) => {
-            return literal(data: bytes(string_value), delim: '"');
+        (word: str) => {
+            return literal(data: bytes(word), delim: '"');
         },
         (raw: bytes) => {
             return b"b" + literal(data: raw, delim: '"');
         },
-        (variable: Variable) => {
-            return bytes(variable.name);
-        },
-        (field: Field) => {
-            return contract(field.base) + "." + bytes(field.name);
-        },
-        (unary: Unary) => {
-            return bytes(unary.op) + "(" + contract(unary.operand) + ")";
-        },
-        (binary: Binary) => {
-            return b"(" + contract(binary.left) + " " + bytes(binary.op) + " " + contract(binary.right) + ")";
-        },
-        (invocation: Invocation) => {
-            var parts: [bytes] = [];
-            for i, arg in invocation.arguments_list {
-                assert(i < len(invocation.labels));
-                var label = bytes(invocation.labels[i]);
-                if len(label) > 0 {
-                    label += ": ";
-                }
-                push(parts, label + contract(arg));
-            }
-            return bytes(invocation.name) + "(" + byteops.join(.parts, separator: ", ") + ")";
-        },
     }
 }
 
-fn contracts(items: [Expr]) -> json.Value {
-    var values: [str] = [];
+fn contract(expr: ast.Expr) -> bytes {
+    if let v: ast.Literal = expr.kind {
+        return constant(v);
+    }
+    if let c: ast.Constant = expr.kind {
+        return actions.decimal(c.value);
+    }
+    if let variable: ast.Variable = expr.kind {
+        return variable.name;
+    }
+    if let field: ast.Field = expr.kind {
+        return contract(field.base) + "." + field.name;
+    }
+    if let unary: ast.Unary = expr.kind {
+        return unary.op + "(" + contract(unary.value) + ")";
+    }
+    if let binary: ast.Binary = expr.kind {
+        return b"(" + contract(binary.left) + " " + binary.op + " " + contract(binary.right) + ")";
+    }
+    if let call: ast.Call = expr.kind {
+        var parts: [bytes] = [];
+        for arg in call.arguments_list {
+            var label = arg.label;
+            if len(label) > 0 {
+                label += ": ";
+            }
+            push(parts, label + contract(arg.value));
+        }
+        return call.name + "(" + byteops.join(.parts, separator: ", ") + ")";
+    }
+    panic("invalid checked contract");
+}
+
+fn contracts(items: [ast.Expr]) -> json.Value {
+    var values: [bytes] = [];
     for item in items {
-        push(
-            values,
-            try utf8(contract(item)) match {
-                (_: Utf8Error) => {
-                    panic("invalid contract spelling");
-                },
-            }
-        );
+        push(values, contract(item));
     }
-    return json.strings(values);
+    return strings(values);
 }
 
-pub fn encode(program: Program) -> bytes {
+// Dependencies precede the root source and its optional adjacent test file.
+// Keep declaration order within each category and show only direct imports.
+pub fn encode(files: [ast.File], root: uint64, registry: types.Registry) -> bytes {
+    assert(root < len(files));
     var name = json.null();
-    if program.name != "" {
-        name = json.string(program.name);
+    if let h: ast.Header = files[root].header {
+        name = json.string(string(h.name));
     }
-    var members = [
-        json.member(key: "module", value: name),
-        json.member(key: "imports", value: json.strings(program.imports)),
-        json.member(key: "types", value: types(program)),
-        json.member(key: "functions", value: functions(program.functions))
-    ];
-    if len(program.constants) > 0 {
-        var constants: [json.Value] = [];
-        for c in program.constants {
-            if visible(name: c.name, exported: c.exported) {
+    var imports: [bytes] = [];
+    var declarations: [json.Value] = [];
+    var functions: [json.Value] = [];
+    var constants: [json.Value] = [];
+    var has_constants = false;
+    for i, file in files {
+        if i >= root {
+            for dep in file.imports {
+                push(imports, dep.name);
+            }
+        }
+        for n in file.nominal {
+            if visible(name: n.name, exported: n.public) {
+                push(declarations, nominal(.n, .registry));
+            }
+        }
+        for f in file.functions {
+            if !f.testing && !f.external && visible(name: f.name, exported: f.public) {
+                push(functions, function(.f, .registry));
+            }
+        }
+        for c in file.constants {
+            has_constants = true;
+            if visible(name: c.name, exported: c.public) {
+                let ty = generics.spelling(item: ast.Type(new ast.Primitive { name: c.base }), key: false);
                 push(
                     constants,
                     json.object(
                         [
-                            json.member(key: "name", value: json.string(c.name)),
-                            json.member(key: "type", value: json.string(c.ty)),
-                            json.member(key: "value", value: json.decimal_integer(c.value.decimal))
+                            json.member(key: "name", value: json.string(string(c.name))),
+                            json.member(key: "type", value: json.string(string(ty))),
+                            json.member(key: "value", value: json.decimal_integer(actions.decimal(c.value)))
                         ]
                     )
                 );
             }
         }
+    }
+    for source in files {
+        for r in source.records {
+            if visible(name: r.name, exported: r.public) {
+                push(declarations, record(.r, .registry));
+            }
+        }
+    }
+    var members = [
+        json.member(key: "module", value: name),
+        json.member(key: "imports", value: strings(imports)),
+        json.member(key: "types", value: json.array(declarations)),
+        json.member(key: "functions", value: json.array(functions))
+    ];
+    if has_constants {
         push(members, json.member(key: "constants", value: json.array(constants)));
     }
     return json.encode(json.object(members));
 }
 
-fn fields(items: [Binding]) -> json.Value {
+fn fields(items: [ast.Binding], registry: types.Registry) -> json.Value {
     var entries: [json.Value] = [];
     for p in items {
         if p.hidden {
             continue;
         }
+        var ty = p.ty;
+        var borrowed = false;
+        if let loan: ast.Loan = p.ty {
+            ty = loan.target;
+            borrowed = true;
+        }
         var members = [
-            json.member(key: "name", value: json.string(p.name)),
-            json.member(key: "type", value: json.string(p.ty))
+            json.member(key: "name", value: json.string(string(p.name))),
+            json.member(key: "type", value: json.string(string(spelling(ty))))
         ];
-        if p.linear {
+        let linear = types.is_resource(.registry, item: ty);
+        if linear {
             push(members, json.member(key: "linear", value: json.boolean(true)));
         }
-        if p.loan {
+        if borrowed {
             push(members, json.member(key: "mode", value: json.string("borrow")));
-        } else if p.linear {
+        } else if linear {
             push(members, json.member(key: "mode", value: json.string("move")));
         }
         push(entries, json.object(members));
@@ -220,56 +163,70 @@ fn fields(items: [Binding]) -> json.Value {
     return json.array(entries);
 }
 
-fn functions(items: [Function]) -> json.Value {
-    var entries: [json.Value] = [];
-    for f in items {
-        if f.testing || f.external || !visible(name: f.header.name, exported: f.header.exported) {
-            continue;
-        }
-        var item = header(h: f.header, asynchronous: f.asynchronous);
-        push(item, json.member(key: "params", value: fields(f.signature.params)));
-        push(
-            item,
-            json.member(key: "return", value: json.string(f.signature.output))
-        );
-        if f.linear {
-            push(item, json.member(key: "return_linear", value: json.boolean(true)));
-        }
-        if f.is_pure {
-            push(item, json.member(key: "pure", value: json.boolean(true)));
-        }
-        if len(f.outputs) > 0 {
-            push(item, json.member(key: "outputs", value: json.strings(f.outputs)));
-        }
-        var restrictions = f.pre;
-        for condition in f.post {
-            push(restrictions, condition);
-        }
-        push(item, json.member(key: "satisfies", value: contracts(restrictions)));
-        push(entries, json.object(item));
+fn function(f: ast.Function, registry: types.Registry) -> json.Value {
+    var item = header(
+        name: f.name,
+        exported: f.public,
+        asynchronous: f.asynchronous,
+        params: f.generics,
+        .registry
+    );
+    push(
+        item,
+        json.member(key: "params", value: fields(items: f.params, .registry))
+    );
+    push(
+        item,
+        json.member(key: "return", value: result(output: f.output, failures: f.failures))
+    );
+    if types.is_resource(.registry, item: f.output) {
+        push(item, json.member(key: "return_linear", value: json.boolean(true)));
     }
-    return json.array(entries);
+    if f.is_pure {
+        push(item, json.member(key: "pure", value: json.boolean(true)));
+    }
+    if len(f.outputs) > 0 {
+        push(item, json.member(key: "outputs", value: strings(f.outputs)));
+    }
+    var restrictions = f.pre;
+    for condition in f.post {
+        push(restrictions, condition);
+    }
+    push(item, json.member(key: "satisfies", value: contracts(restrictions)));
+    return json.object(item);
 }
 
-fn header(h: Header, asynchronous: bool) -> [json.Member] {
+fn header(
+    name: bytes,
+    exported: bool,
+    asynchronous: bool,
+    params: [ast.Generic],
+    registry: types.Registry
+) -> [json.Member] {
     var members = [
-        json.member(key: "name", value: json.string(h.name)),
-        json.member(key: "public", value: json.boolean(h.exported))
+        json.member(key: "name", value: json.string(string(name))),
+        json.member(key: "public", value: json.boolean(exported))
     ];
     if asynchronous {
         push(members, json.member(key: "async", value: json.boolean(true)));
     }
-    if len(h.generics) > 0 {
-        var params: [json.Value] = [];
-        for p in h.generics {
-            var item = [json.member(key: "name", value: json.string(p.name))];
-            if let cb: Signature = p.kind {
-                push(item, json.member(key: "params", value: fields(cb.params)));
-                push(item, json.member(key: "return", value: json.string(cb.output)));
+    if len(params) > 0 {
+        var entries: [json.Value] = [];
+        for p in params {
+            var item = [json.member(key: "name", value: json.string(string(p.name)))];
+            if let cb: ast.Prototype = p.callback {
+                push(
+                    item,
+                    json.member(key: "params", value: fields(items: cb.params, .registry))
+                );
+                push(
+                    item,
+                    json.member(key: "return", value: result(output: cb.output, failures: cb.failures))
+                );
             }
-            push(params, json.object(item));
+            push(entries, json.object(item));
         }
-        push(members, json.member(key: "generics", value: json.array(params)));
+        push(members, json.member(key: "generics", value: json.array(entries)));
     }
     return members;
 }
@@ -294,47 +251,120 @@ fn literal(data: bytes, delim: byte) -> bytes {
     return computed;
 }
 
-fn types(program: Program) -> json.Value {
-    var entries: [json.Value] = [];
-    for n in program.nominal {
-        if !visible(name: n.header.name, exported: n.header.exported) {
-            continue;
-        }
-        var item = header(h: n.header, asynchronous: false);
-        if len(n.conditions) > 0 {
-            push(item, json.member(key: "binder", value: json.string(n.binder)));
-            push(item, json.member(key: "satisfies", value: contracts(n.conditions)));
-        }
-        if len(n.variants) == 1 {
-            push(item, json.member(key: "base", value: json.string(n.variants[0])));
-        } else {
-            push(item, json.member(key: "variants", value: json.strings(n.variants)));
-        }
-        push(entries, json.object(item));
+fn nominal(n: ast.Nominal, registry: types.Registry) -> json.Value {
+    var item = header(
+        name: n.name,
+        exported: n.public,
+        asynchronous: false,
+        params: n.generics,
+        .registry
+    );
+    if len(n.conditions) > 0 {
+        push(
+            item,
+            json.member(key: "binder", value: json.string(string(n.binder)))
+        );
+        push(item, json.member(key: "satisfies", value: contracts(n.conditions)));
     }
-    for r in program.records {
-        if !visible(name: r.header.name, exported: r.header.exported) {
-            continue;
+    if len(n.variants) == 1 {
+        push(
+            item,
+            json.member(key: "base", value: json.string(string(spelling(n.variants[0]))))
+        );
+    } else {
+        var variants: [bytes] = [];
+        for v in n.variants {
+            push(variants, spelling(v));
         }
-        var record_fields = header(h: r.header, asynchronous: false);
-        if r.linear {
-            push(record_fields, json.member(key: "resource", value: json.boolean(true)));
-            push(record_fields, json.member(key: "linear", value: json.boolean(true)));
-            push(record_fields, json.member(key: "opaque", value: json.boolean(true)));
-        } else {
-            for field in r.fields {
-                if field.hidden {
-                    push(record_fields, json.member(key: "opaque", value: json.boolean(true)));
-                    break;
-                }
-            }
-            push(record_fields, json.member(key: "fields", value: fields(r.fields)));
-        }
-        push(entries, json.object(record_fields));
+        push(item, json.member(key: "variants", value: strings(variants)));
     }
-    return json.array(entries);
+    return json.object(item);
 }
 
-fn visible(name: str, exported: bool) -> bool {
-    return exported || !byteops.contains(data: bytes(name), pattern: ".");
+fn record(r: ast.Record, registry: types.Registry) -> json.Value {
+    var members = header(
+        name: r.name,
+        exported: r.public,
+        asynchronous: false,
+        params: r.generics,
+        .registry
+    );
+    if r.linear {
+        push(members, json.member(key: "resource", value: json.boolean(true)));
+        push(members, json.member(key: "linear", value: json.boolean(true)));
+        push(members, json.member(key: "opaque", value: json.boolean(true)));
+    } else {
+        for field in r.fields {
+            if field.hidden {
+                push(members, json.member(key: "opaque", value: json.boolean(true)));
+                break;
+            }
+        }
+        push(
+            members,
+            json.member(key: "fields", value: fields(items: r.fields, .registry))
+        );
+    }
+    return json.object(members);
+}
+
+fn result(output: ast.Type, failures: [ast.ErrorType]) -> json.Value {
+    let value = spelling(output);
+    if len(failures) == 0 {
+        return json.string(string(value));
+    }
+    var names: [bytes] = [];
+    for f in failures {
+        push(names, spelling(f.ty));
+    }
+    return json.string(
+        string(
+            b"Result<" + value + ", " + byteops.join(parts: names, separator: " | ") + ">"
+        )
+    );
+}
+
+// Resolved templates retain their arguments, unlike specialized names.
+fn spelling(item: ast.Type) -> bytes {
+    if let n: ast.Named = item {
+        if len(n.arguments_list) > 0 {
+            var parts: [bytes] = [];
+            for arg in n.arguments_list {
+                push(parts, spelling(arg));
+            }
+            let fields_text = byteops.join(.parts, separator: ", ");
+            if n.name == "$tuple" {
+                return b"(" + fields_text + ")";
+            }
+            return n.name + "<" + fields_text + ">";
+        }
+    } else if let l: ast.List = item {
+        if len(l.conditions) > 0 {
+            return printer.ty(item);
+        }
+        return b"[" + spelling(l.item) + "]";
+    }
+    return generics.spelling(.item, key: false);
+}
+
+// The parser has already checked identifiers, and literals are escaped
+// before they reach JSON. Raw binary data never goes through this conversion.
+fn string(data: bytes) -> str {
+    return try utf8(data) match {
+        (_: Utf8Error) => {
+            panic("invalid declaration spelling");
+        },
+    };
+}
+
+fn strings(items: [bytes]) -> json.Value {
+    var values: [str] = [];
+    for item in items {
+        push(values, string(item));
+    }
+    return json.strings(values);
+}
+
+fn visible(name: bytes, exported: bool) -> bool {
+    return exported || !contains_byte(data: name, needle: '.');
 }

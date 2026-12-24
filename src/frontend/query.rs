@@ -27,7 +27,7 @@ impl Checked {
             ctx.graph.m_registry.clone(),
             list(bindings.into_iter().map(|b| b.inferred)),
             ctx.bodies,
-            inspect::declarations(&program.interface(), &ctx.graph.m_registry),
+            program.root as u64,
         );
         Self {
             session,

@@ -2,18 +2,14 @@
 use super::*;
 use crate::ast::*;
 
-pub fn check(ctx: &effects::Context, f: &Function, effects: &effects::Effects) -> Vec<Errors> {
+pub fn check(ctx: &effects::Context, effects: &effects::Effects) -> Vec<Errors> {
     let input = sM4_flow_Input {
         m_exits: effects.exits.clone(),
         m_unpacked: effects.unpacked.clone(),
         m_registry: ctx.graph.m_registry.clone(),
         m_nominal: ctx.program.m_nominal.clone(),
     };
-    let pos = |at: &sM5_lexer_Cursor| Pos {
-        file: f.pos.file.clone(),
-        line: at.m_line as usize,
-        column: at.m_column as usize,
-    };
+    let pos = |at| ctx.position(effects.index, at);
     let tree = &ctx.program.m_functions[effects.index].m_item;
     match f_check_flow(input, tree.clone()) {
         out_check_flow::Done(errors) => errors

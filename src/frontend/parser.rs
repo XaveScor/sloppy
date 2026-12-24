@@ -1,63 +1,8 @@
 use super::*;
 use crate::ast::*;
-use crate::integer::IntKind;
-
-#[derive(Clone)]
-pub struct Integer(pub(super) sM3_ast_Integer);
 
 #[derive(Clone)]
 struct Source(Rc<str>);
-impl Source {
-    fn named(&self, n: &sM3_ast_Named) -> Type {
-        let name = n.m_name.text().to_owned();
-        if name == "$tuple" {
-            Type::Tuple(n.m_arguments_list.iter().map(|t| self.ty(t)).collect())
-        } else if n.m_parameter {
-            Type::Param(name)
-        } else if n.m_arguments_list.is_empty() {
-            Type::Record(name)
-        } else {
-            Type::Applied(
-                name,
-                n.m_arguments_list.iter().map(|t| self.ty(t)).collect(),
-            )
-        }
-    }
-
-    fn ty(&self, t: &sM3_ast_Type) -> Type {
-        use sM3_ast_Type::*;
-        match t {
-            V0(p) => match p.m_name.text() {
-                "bool" => Type::Bool,
-                "bytes" => Type::List(Box::new(IntKind::U8.ty())),
-                "str" => Type::Str,
-                "void" => Type::Void,
-                "Buffer" => Type::Buffer,
-                name => IntKind::parse(name).unwrap().ty(),
-            },
-            V1(list) => Type::List(Box::new(self.refined(
-                self.ty(&list.m_item),
-                "<element>",
-                list.m_binder.text(),
-                &list.m_conditions,
-            ))),
-            V2(n) => self.named(n),
-            V3(loan) => Type::Borrow(Box::new(self.ty(&loan.m_target))),
-        }
-    }
-
-    fn refined(&self, base: Type, name: &str, binder: &str, items: &[sM3_ast_Expr]) -> Type {
-        if items.is_empty() {
-            return base;
-        }
-        Type::Refined(Rc::new(Refinement {
-            name: name.into(),
-            binder: binder.into(),
-            base,
-            conditions: items.iter().map(|e| self.expr(e)).collect(),
-        }))
-    }
-}
 impl Source {
     fn pos(&self, at: &sM5_lexer_Cursor) -> Pos {
         Pos {
@@ -75,127 +20,7 @@ impl Source {
         self.pos(&e.m_at)
             .issue(e.m_code.diagnostic_literal(), e.m_message.text())
     }
-
-    fn bindings(&self, bindings: &[sM3_ast_Binding]) -> Vec<Binding> {
-        bindings
-            .iter()
-            .map(|b| Binding {
-                private: b.m_hidden,
-                name: b.m_name.text().into(),
-                ty: self.ty(&b.m_ty),
-            })
-            .collect()
-    }
-
-    fn effects(&self, items: &[sM3_ast_ErrorType]) -> Vec<(Pos, Type)> {
-        items
-            .iter()
-            .map(|e| (self.pos(&e.m_at), self.ty(&e.m_ty)))
-            .collect()
-    }
-
-    fn prototype(&self, p: &sM3_ast_Prototype) -> Prototype {
-        Prototype {
-            params: self.bindings(&p.m_params),
-            result: self.ty(&p.m_output),
-            failures: self.effects(&p.m_failures),
-        }
-    }
-
-    fn generics(&self, items: &[sM3_ast_Generic]) -> Vec<Generic> {
-        items
-            .iter()
-            .map(|g| Generic {
-                name: g.m_name.text().into(),
-                callback: match &g.m_callback {
-                    sM3_ast_Callback::V0(_) => None,
-                    sM3_ast_Callback::V1(p) => Some(self.prototype(p)),
-                },
-            })
-            .collect()
-    }
-
-    fn expr(&self, e: &sM3_ast_Expr) -> Expr {
-        Expr {
-            tree: Rc::new(Tree(e.clone())),
-            pos: self.pos(&e.m_at),
-        }
-    }
-
-    fn nominal(&self, n: &sM3_ast_Nominal) -> Nominal {
-        Nominal {
-            refinement: (!n.m_conditions.is_empty()).then(|| {
-                self.refined(
-                    self.ty(&n.m_variants[0]),
-                    n.m_name.text(),
-                    n.m_binder.text(),
-                    &n.m_conditions,
-                )
-            }),
-            public: n.m_public,
-            name: n.m_name.text().into(),
-            generics: self.generics(&n.m_generics),
-            variants: n
-                .m_variants
-                .iter()
-                .map(|t| Variant { ty: self.ty(t) })
-                .collect(),
-        }
-    }
-
-    fn record(&self, r: &sM3_ast_Record) -> Record {
-        Record {
-            public: r.m_public,
-            name: r.m_name.text().into(),
-            generics: self.generics(&r.m_generics),
-            resource: r.m_linear,
-            fields: self.bindings(&r.m_fields),
-        }
-    }
-
-    fn signature(&self, f: &sM3_ast_Function) -> Function {
-        let outputs: Vec<String> = f.m_outputs.iter().map(|n| n.text().into()).collect();
-        Function {
-            pure: f.m_is_pure,
-            outputs,
-            pos: self.pos(&f.m_at),
-            public: f.m_public,
-            name: f.m_name.text().into(),
-            generics: self.generics(&f.m_generics),
-            asynchronous: f.m_asynchronous,
-            external: f.m_external,
-            test: f.m_testing,
-            params: self.bindings(&f.m_params),
-            result: self.ty(&f.m_output),
-            failures: self.effects(&f.m_failures),
-            requires: f.m_pre.iter().map(|e| self.expr(e)).collect(),
-            ensures: f.m_post.iter().map(|e| self.expr(e)).collect(),
-        }
-    }
-
-    fn append(&self, program: &mut Program, unit: &sM3_ast_File) {
-        program
-            .constants
-            .extend(unit.m_constants.iter().map(|c| Constant {
-                public: c.m_public,
-                name: c.m_name.text().into(),
-                kind: IntKind::parse(c.m_base.text()).unwrap(),
-                value: Integer(c.m_value.clone()),
-            }));
-        program
-            .nominal
-            .extend(unit.m_nominal.iter().map(|n| self.nominal(n)));
-        program
-            .records
-            .extend(unit.m_records.iter().map(|r| self.record(r)));
-        program
-            .functions
-            .extend(unit.m_functions.iter().map(|f| self.signature(f)));
-    }
 }
-
-#[derive(Clone)]
-pub struct Tree(pub(super) sM3_ast_Expr);
 
 // Keep the parsed trees in Sloppy until the loader has visited dependencies.
 // A source and its adjacent suite share a scope but have distinct positions.
@@ -271,8 +96,7 @@ impl Imports {
 #[derive(Default)]
 pub struct Resolved {
     files: Vec<(Source, sM5_trees_Tree)>,
-    module: Option<(Pos, String)>,
-    imports: Vec<(Pos, String)>,
+    pub(super) root: usize,
     pub adapters: Vec<std::path::PathBuf>,
 }
 
@@ -281,24 +105,11 @@ impl Resolved {
         list(self.files.iter().map(|(_, tree)| tree.m_file.clone()))
     }
 
-    // Inspect describes the original templates, independent of instantiation.
-    pub fn interface(&self) -> Program {
-        let mut out = Program {
-            module: self.module.clone(),
-            imports: self.imports.clone(),
-            ..Program::default()
-        };
-        for (source, tree) in &self.files {
-            source.append(&mut out, &tree.m_file);
-        }
-        out
-    }
-
     pub fn expand<'a>(
         &self,
         mut cache: Option<&'a mut cache::Cache>,
         tests: bool,
-    ) -> Result<(Program, effects::Context, Option<cache::Plan<'a>>)> {
+    ) -> Result<(effects::Context, Option<cache::Plan<'a>>)> {
         let source = |index: u64| &self.files[index as usize].0;
         let prior = cache
             .as_deref_mut()
@@ -315,7 +126,6 @@ impl Resolved {
         if let Some(c) = cache.as_deref_mut() {
             c.expanded(tests, self.files.len(), &output);
         }
-        let mut out = Program::default();
         let checked = output.m_checked;
         let expanded = checked.m_program;
         let paths = list(self.files.iter().map(|(s, _)| Str::from(s.0.as_ref())));
@@ -335,23 +145,18 @@ impl Resolved {
                 self.files.iter().map(|(src, _)| Str::from(src.0.as_ref())),
             )
         });
-        for index in 0..context.program.m_functions.len() {
-            let v = &context.program.m_functions[index];
-            let src = source(v.m_file);
-            let f = src.signature(&v.m_item);
-            // Pure definitions are also proof templates for other functions.
-            let hit = plan
-                .as_mut()
-                .is_some_and(|p| p.prepare(&context, &f, index));
-            if f.pure || !hit {
-                if let Some(p) = &mut plan {
+        if let Some(p) = &mut plan {
+            for index in 0..context.program.m_functions.len() {
+                // Pure definitions are also proof templates for other functions.
+                if !p.prepare(&context, index)
+                    || context.program.m_functions[index].m_item.m_is_pure
+                {
                     let item = &mut Rc::make_mut(&mut context.program.m_functions)[index].m_item;
                     p.restore_body(&context.bodies[index], item)?;
                 }
             }
-            out.functions.push(f);
         }
-        Ok((out, context, plan))
+        Ok((context, plan))
     }
 }
 
@@ -428,29 +233,13 @@ impl Registry {
             let files = images.into_iter().map(|image| image.m_file).collect();
             rewrite(files)?.into_iter().map(fM5_trees_plain).collect()
         };
-        program.files.extend(sources.into_iter().zip(resolved));
         if prefix.is_empty() {
-            program.module = unit.module;
-            program.imports = unit.imports;
+            program.root = program.files.len();
         }
+        program.files.extend(sources.into_iter().zip(resolved));
         self.0 = fM7_resolve_finish(scope);
         Ok(())
     }
-}
-
-#[cfg(test)]
-pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Result<()> {
-    let mut unit = Unit {
-        module: program.module.clone(),
-        ..Unit::default()
-    };
-    read(&mut unit, file, text, tests)?;
-    program.module = unit.module;
-    program.imports.extend(unit.imports);
-    for (source, tree) in unit.files {
-        source.append(program, &tree.m_file);
-    }
-    Ok(())
 }
 
 pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {

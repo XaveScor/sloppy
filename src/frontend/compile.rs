@@ -1,6 +1,6 @@
 //! Host driver for whole-function checks, cache reuse and native units.
 use super::*;
-use crate::ast::{Errors, Program, Result};
+use crate::ast::{Errors, Result};
 use cache::{Cache, Plan, TestPlan};
 use effects::Effects;
 use std::fmt::Write;
@@ -188,8 +188,8 @@ pub fn local(
 ) -> Result<(Generated, Option<TestPlan>)> {
     program
         .expand(None, suite)
-        .and_then(|(expanded, context, _)| {
-            let (_, module) = check_instances(&expanded, &context, None, true)?;
+        .and_then(|(context, _)| {
+            let (_, module) = check_instances(&context, None, true)?;
             let module = module.unwrap();
             module.validate_entry(suite)?;
             let plan = cache.map(|c| c.tests(&context, backend));
@@ -208,8 +208,8 @@ pub fn local(
 
 #[cfg(test)]
 pub fn rust_library(program: &parser::Resolved) -> Result<String> {
-    let (expanded, context, _) = program.expand(None, false)?;
-    let (_, module) = check_instances(&expanded, &context, None, true)?;
+    let (context, _) = program.expand(None, false)?;
+    let (_, module) = check_instances(&context, None, true)?;
     Ok(render(&module.unwrap().rust(false).code, None))
 }
 
@@ -222,15 +222,14 @@ pub fn analyze(
     let keep = cache.as_ref().is_some_and(|c| c.emit);
     program
         .expand(cache, tests)
-        .and_then(|(expanded, context, plan)| {
-            let (bindings, module) = check_instances(&expanded, &context, plan, keep)?;
+        .and_then(|(context, plan)| {
+            let (bindings, module) = check_instances(&context, plan, keep)?;
             Ok(query::Checked::new(program, context, bindings, module))
         })
         .map_err(Errors::source_names)
 }
 
 fn check_instances(
-    program: &Program,
     context: &effects::Context,
     mut plan: Option<Plan<'_>>,
     keep: bool,
@@ -247,30 +246,33 @@ fn check_instances(
             return Err(contracts::problem("", e))
         }
     };
-    let mut bindings = vec![query::Bindings::default(); program.functions.len()];
+    let declarations = &context.program.m_functions;
+    let mut bindings = vec![query::Bindings::default(); declarations.len()];
     let mut errors = vec![];
     let mut valid = vec![];
     let mut flow = vec![];
-    for (index, f) in program.functions.iter().enumerate() {
-        if f.external {
+    for (index, def) in declarations.iter().enumerate() {
+        let f = &def.m_item;
+        if f.m_external {
             continue;
         }
         if let Some((effects, inferred)) = plan.as_mut().and_then(|p| p.reuse(index)) {
             bindings[index] = inferred;
-            valid.push((f, effects));
+            valid.push(effects);
             continue;
         }
-        let mut effects = Effects::new(context, f, index);
+        let mut effects = Effects::new(context, index);
+        let file = &context.paths[def.m_file as usize];
         let checked = match f_check_function(
             table.clone(),
             context.contracts.clone(),
             effects.flow.clone(),
-            f.pos.file.as_ref().into(),
-            context.program.m_functions[index].m_item.clone(),
+            file.clone(),
+            f.clone(),
         ) {
             out_check_function::Done(checked) => checked,
             out_check_function::errM9_predicate_Problem(e) => {
-                errors.push(contracts::problem(&f.pos.file, e).in_function(&f.name));
+                errors.push(contracts::problem(file.text(), e).in_function(f.m_name.text()));
                 continue;
             }
         };
@@ -279,20 +281,21 @@ fn check_instances(
         effects.exits = checked.m_exits;
         bindings[index] = query::Bindings {
             inferred: checked.m_inferred,
-            body: (keep && !symbolic(&f.name)).then_some(checked.m_function),
+            body: (keep && !fM8_generics_symbolic(f.m_name.clone())).then_some(checked.m_function),
         };
         flow.push(valid.len());
-        valid.push((f, effects));
+        valid.push(effects);
     }
     if errors.is_empty() {
         errors.extend(effects::validate(context, &valid, plan.as_mut()));
     }
     for index in flow {
-        let (f, effects) = &valid[index];
+        let effects = &valid[index];
+        let f = &declarations[effects.index].m_item;
         errors.extend(
-            flow::check(context, f, effects)
+            flow::check(context, effects)
                 .into_iter()
-                .map(|e| e.in_function(&f.name)),
+                .map(|e| e.in_function(f.m_name.text())),
         );
         if let Some(p) = &mut plan {
             p.record(effects, &bindings[effects.index]);
@@ -307,9 +310,9 @@ fn check_instances(
     let module = keep.then(|| {
         let mut functions = vec![];
         let mut tests = vec![];
-        for (index, (f, b)) in program.functions.iter().zip(&mut bindings).enumerate() {
+        for (index, (f, b)) in declarations.iter().zip(&mut bindings).enumerate() {
             if let Some(body) = b.body.take() {
-                if f.test {
+                if f.m_item.m_testing {
                     tests.push((index, functions.len()));
                 }
                 functions.push(body);
@@ -320,19 +323,17 @@ fn check_instances(
             functions: Rc::new(functions),
             paths: context.paths.clone(),
             externals: list(
-                program
-                    .functions
+                declarations
                     .iter()
-                    .filter(|f| f.external)
-                    .map(|f| Str::from(f.name.as_str())),
+                    .filter(|d| d.m_item.m_external)
+                    .map(|d| d.m_item.m_name.clone()),
             ),
             tests,
-            main: program
-                .functions
+            main: declarations
                 .iter()
-                .find(|f| !f.test && f.name == "main")
-                .map(|f| f.asynchronous),
-            has_async: program.functions.iter().any(|f| f.asynchronous),
+                .find(|d| !d.m_item.m_testing && d.m_item.m_name.bytes() == b"main")
+                .map(|d| d.m_item.m_asynchronous),
+            has_async: declarations.iter().any(|d| d.m_item.m_asynchronous),
             rust: None,
             llvm: None,
         }

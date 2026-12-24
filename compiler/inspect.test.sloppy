@@ -1,49 +1,62 @@
-test contract_spelling_preserves_source_bytes {
-    assert(contract(Expr(byte(39))) == "'\\x27'");
+import parser;
+import resolve;
+
+fn parsed(source: bytes) -> Result<ast.File, parser.ParseError> {
+    return try parser.parse(.source, tests: false, has_module: false, formatting: false).file;
+}
+
+test collection_binder_and_condition_survive_inspection -> Result<void, parser.ParseError> {
+    let file = try parsed("struct Values { small: [n: uint8 satisfies n < 20] }");
+    assert(len(file.records) == 1 && len(file.records[0].fields) == 1);
+    assert(spelling(file.records[0].fields[0].ty) == "[n: uint8 satisfies n < 20]");
+}
+
+test contract_spelling_preserves_source_bytes -> Result<void, parser.ParseError> {
+    assert(constant(ast.Literal(byte(39))) == "'\\x27'");
     let word = "a b\"";
-    assert(contract(Expr(word)) == "\"a\\x20b\\x22\"");
-    assert(contract(Expr(b"\xff\\\x00")) == "b\"\\xff\\x5c\\x00\"");
-    let field = Expr(new Field { base: Expr(new Variable { name: "p" }), name: "ok" });
-    let negated = Expr(new Unary { op: "!", operand: field });
+    assert(constant(ast.Literal(word)) == "\"a\\x20b\\x22\"");
+    assert(constant(ast.Literal(b"\xff\\\x00")) == "b\"\\xff\\x5c\\x00\"");
+    let file = try parsed("fn f(p:P)->void satisfies !p.ok == false {}");
+    assert(len(file.functions) == 1);
+    let conditions = file.functions[0].pre;
+    assert(len(conditions) == 1 && contract(conditions[0]) == "(!(p.ok) == false)");
+}
+
+test interface_includes_only_visible_constants -> Result<void, parser.ParseError | generics.Failure> {
+    let dep = try parsed("module lib; const HIDDEN: int64 = 1; pub const MAX: uint64 = 18446744073709551615;");
+    var scope = resolve.begin(registry: resolve.empty(), prefix: "lib.", table: resolve.imports());
+    try resolve.collect(s: borrow scope, file: dep);
+    let lib = try resolve.rewrite(s: borrow scope, file: dep);
+    let app = try parsed("module app; import lib; const MIN: int64 = -9223372036854775808;");
+    let files = [lib, app];
+    let expanded = try generics.expand(files);
+    let registry = try types.collect(expanded);
     assert(
-        contract(Expr(new Binary { left: negated, op: "==", right: Expr(false) })) == "(!(p.ok) == false)"
+        encode(.files, root: 1, .registry) == byteops.join(
+            parts: [
+                "{\"module\":\"app\",\"imports\":[\"lib\"],\"types\":[],\"functions\":[],\"constants\":[",
+                "{\"name\":\"lib.MAX\",\"type\":\"uint64\",\"value\":18446744073709551615},",
+                "{\"name\":\"MIN\",\"type\":\"int64\",\"value\":-9223372036854775808}]}"
+            ],
+            separator: ""
+        )
     );
 }
 
-test interface_includes_only_visible_constants {
-    let unit = new Program {
-        name: "app",
-        imports: ["lib"],
-        nominal: [],
-        records: [],
-        functions: [],
-        constants: [
-            new Constant {
-                name: "lib.hidden",
-                exported: false,
-                ty: "int64",
-                value: new Number { decimal: "1" },
-            },
-            new Constant {
-                name: "lib.MAX",
-                exported: true,
-                ty: "uint64",
-                value: new Number { decimal: "18446744073709551615" },
-            },
-            new Constant {
-                name: "MIN",
-                exported: false,
-                ty: "int64",
-                value: new Number { decimal: "-9223372036854775808" },
-            }
-        ],
-    };
-    assert(encode(unit) == byteops.join(
-        parts: [
-            "{\"module\":\"app\",\"imports\":[\"lib\"],\"types\":[],\"functions\":[],\"constants\":[",
-            "{\"name\":\"lib.MAX\",\"type\":\"uint64\",\"value\":18446744073709551615},",
-            "{\"name\":\"MIN\",\"type\":\"int64\",\"value\":-9223372036854775808}]}"
-        ],
-        separator: ""
-    ));
+test original_template_and_callback_keep_nested_type_arguments -> Result<void, parser.ParseError | generics.Failure> {
+    let file = try parsed("struct Box<T>{v:T} fn wrap<T,cb:fn(T)->Box<T>>(x:T)->Box<T>{return cb(x);}");
+    var scope = resolve.begin(registry: resolve.empty(), prefix: "", table: resolve.imports());
+    try resolve.collect(s: borrow scope, .file);
+    let files = [try resolve.rewrite(s: borrow scope, .file)];
+    let expanded = try generics.expand(files);
+    let registry = try types.collect(expanded);
+    let data = encode(.files, root: 0, .registry);
+    assert(
+        byteops.contains(
+            .data,
+            pattern: "\"name\":\"cb\",\"params\":[{\"name\":\"\",\"type\":\"T\"}],\"return\":\"Box<T>\""
+        )
+    );
+    assert(byteops.contains(.data, pattern: "\"return\":\"Box<T>\",\"satisfies\":[]"));
+    assert(!byteops.contains(.data, pattern: "@{"));
 }

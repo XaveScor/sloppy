@@ -4,7 +4,6 @@ mod compiler;
 mod daemon;
 mod ffi;
 mod frontend;
-mod integer;
 mod modules;
 
 use ast::Result;

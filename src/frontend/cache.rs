@@ -545,18 +545,14 @@ impl Plan<'_> {
         let _ = self.cache.write(&self.graph, &[], graph);
     }
 
-    pub(super) fn prepare(
-        &mut self,
-        ctx: &effects::Context,
-        f: &crate::ast::Function,
-        index: usize,
-    ) -> bool {
+    pub(super) fn prepare(&mut self, ctx: &effects::Context, index: usize) -> bool {
         let data = &self.summaries[index];
         let mut hit = None;
-        if !f.external && data.len() > 0 {
-            let mut effects = effects::Effects::new(ctx, f, index);
+        let f = &ctx.program.m_functions[index].m_item;
+        if !f.m_external && data.len() > 0 {
+            let mut effects = effects::Effects::new(ctx, index);
             if let Some(summary) = effects.restore(data.clone()) {
-                let needs_body = self.cache.emit && !symbolic(&f.name);
+                let needs_body = self.cache.emit && !fM8_generics_symbolic(f.m_name.clone());
                 let body = if needs_body {
                     self.cache.bodies.borrow_body(summary.m_handle)
                 } else {

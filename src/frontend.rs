@@ -20,7 +20,6 @@ pub mod contracts;
 pub mod diagnostic;
 pub mod effects;
 pub mod flow;
-pub mod inspect;
 pub mod parser;
 pub mod query;
 

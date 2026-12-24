@@ -1,11 +1,11 @@
-use crate::{ast::Program, parser};
+use crate::parser;
 
 fn check(entry: &str, source: &str, expected: bool) {
-    let mut program = Program::default();
+    let mut program = parser::Unit::default();
     if entry == "fragment" {
-        parser::parse(&mut program, "header", "module demo;", false).unwrap();
+        parser::read(&mut program, "header", "module demo;", false).unwrap();
     }
-    let result = parser::parse(&mut program, "case", source, entry == "test_file");
+    let result = parser::read(&mut program, "case", source, entry == "test_file");
     assert_eq!(result.is_ok(), expected, "parser {result:?} for {source:?}");
 }
 
@@ -199,7 +199,7 @@ fn statements_and_expressions() {
         for (i, _) in source.char_indices() {
             let mut changed = source.clone();
             changed.remove(i);
-            let parsed = parser::parse(&mut Program::default(), "case", &changed, false);
+            let parsed = parser::read(&mut parser::Unit::default(), "case", &changed, false);
             let formatted = parser::format("case", &changed, false);
             assert_eq!(
                 parsed.is_ok(),
