@@ -267,6 +267,13 @@ impl Source {
             .map(|s| {
                 let kind = match &s.m_kind {
                     V0(t) => S::ReturnError(self.expr(&t.m_value)),
+                    V15(b) => S::Bind(true, b.m_name.text().into(), None, self.expr(&b.m_value)),
+                    V14(b) if b.m_names.len() == 1 => S::Bind(
+                        false,
+                        b.m_names[0].text().into(),
+                        None,
+                        self.expr(&b.m_value),
+                    ),
                     V14(b) => S::Unpack(
                         b.m_names.iter().map(|s| s.text().into()).collect(),
                         self.expr(&b.m_value),
@@ -274,13 +281,13 @@ impl Source {
                     V1(b) => S::Bind(
                         b.m_mutable,
                         b.m_name.text().into(),
-                        self.refined(
+                        Some(self.refined(
                             self.ty(&b.m_ty),
                             "<local>",
                             b.m_name.text(),
                             &b.m_conditions,
                             true,
-                        ),
+                        )),
                         self.expr(&b.m_value),
                     ),
                     V2(a) => S::Assign(

@@ -66,22 +66,6 @@ impl Checker<'_> {
             E::Call(n, args, _) if n == "$tuple" => self.tuple(env, pos, args, None, true)?,
             _ => self.expr(env, expr, None)?,
         };
-        if let [name] = names {
-            if name == "_" || value.ty == Type::Void {
-                return Err(pos.error("expected a named, non-void result"));
-            }
-            if matches!(&value.ty, Type::Tuple(items) if items.iter().any(|t| self.types.resource(t) || *t == Type::Void))
-            {
-                return Err(pos.issue("E0705", "destructure this result directly"));
-            }
-            self.bind_pattern(env, pos, name, &value.ty)?;
-            self.effects
-                .routes
-                .unpacked
-                .insert(pos.clone(), vec![value.ty]);
-            self.assume_postconditions(expr, Some(name))?;
-            return Ok(format!("let mut v_{name}={};", value.code));
-        }
         let Type::Tuple(parts) = value.ty else {
             return Err(pos.error("destructuring requires a tuple"));
         };

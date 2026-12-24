@@ -20,6 +20,33 @@ the set of values an integer can hold. Lists and tuples combine other types.
 Sloppy currently has no built-in type for floating-point numbers or
 individual Unicode code points.
 
+## Local type inference
+
+Both `let` and `var` can omit the type. The initializer determines it once
+at the declaration. Later assignments, calls and returns must accept that
+type. Function parameters, return types and struct fields still require
+explicit types.
+
+```sloppy
+fn total() -> uint16 {
+    let items = [uint16(10), 20];
+    var sum = uint16(0);
+    for item in items {
+        sum += item;
+    }
+    return sum;
+}
+```
+
+`let n = 1;` gives `n` type `int64`. Use `let n: uint16 = 1;` or
+`let n = uint16(1);` to choose a different width. A plain string defaults
+to `str`, a binary string to `bytes`. A call uses its declared result type,
+including named refinements. With `try`, the binding gets the success type.
+The usual mutation, ownership and error checks apply.
+
+See the [binding tests](../tests/check/check.test.sloppy) and
+[type queries](../tests/check/cli.test.sloppy).
+
 ## Booleans
 
 The conditions of `if` and `while` must have type `bool`. To test an integer,
@@ -88,9 +115,11 @@ See the tests for [type checking](../tests/check/check.test.sloppy),
 
 ## Lists and tuples
 
-A list `[T]` has variable length and a single element type. List literals,
-including `[]`, require an expected list type. Use `push` to append an
-element to a mutable list. The length `len(xs)` has type `uint64`.
+A list `[T]` has variable length and a single element type. Without an
+expected list type, the first element sets the type for the rest.
+For example, `[uint16(1), 2]` has type `[uint16]`. An empty list needs a
+context such as `var xs: [uint16] = [];`. Use `push` to append an element
+to a mutable list. The length `len(xs)` has type `uint64`.
 
 A tuple has a fixed number of ordered positions, each with its own type.
 A tuple must contain at least two values.

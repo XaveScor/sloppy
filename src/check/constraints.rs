@@ -95,7 +95,7 @@ fn expand_body(
     for (i, stmt) in body.iter().enumerate() {
         match &stmt.kind {
             S::Return(Some(e)) => return expand(types, e, scope, fuel, true),
-            S::Bind(_, name, ty, e) if matches!(ty, Type::Number(_) | Type::Bool) => {
+            S::Bind(_, name, None | Some(Type::Number(_) | Type::Bool), e) => {
                 charge(&stmt.pos, fuel)?;
                 let value = expand(types, e, scope, fuel, true)?;
                 scope.insert(name.clone(), value);

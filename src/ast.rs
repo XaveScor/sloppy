@@ -245,7 +245,7 @@ pub enum Statement {
     ReturnError(Expr),
     IfLet(Expr, Arm, Block),
     Unpack(Vec<String>, Expr),
-    Bind(bool, String, Type, Expr),
+    Bind(bool, String, Option<Type>, Expr),
     Guard(String, Type, Expr, Block),
     Select(Expr, Vec<Case<Block>>),
     Assign(Expr, Assignment, Expr),

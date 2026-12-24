@@ -186,6 +186,43 @@ test formatting_is_stable_and_rejects_broken_source -> Result<void, fs.FileError
     assert(after == "fn broken (");
 }
 
+test inferred_locals_round_trip_and_report_mutability {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "struct Box<T>{value:T}",
+                "fn id<T>(x:T)->T{let copy=x;return copy;}",
+                "fn main()->uint8{",
+                "let n=42;let s=\"abc\";let raw=b\"abc\";let ok=s==\"abc\"&&raw==b\"abc\";",
+                "let item=new Box<int64>{value:id<int64>(n)};",
+                "var total=match ok{true=>item.value,false=>0};total+=1;",
+                "let pair=(total,ok);let (answer,flag)=pair;assert(answer==43&&flag);",
+                "let buf=buffer(0);release(move buf);return 0;}"
+            ]
+        )
+    );
+    includes(data: formatted("app.sloppy"), parts: ["let n = 42;", "var total = match ok", "let pair = (total, ok);"]);
+    assert(success(["type", "app.sloppy", "id.copy"]) == "let copy: T\n");
+    assert(success(["type", "app.sloppy", "main.item.value"]) == "int64\n");
+    includes(
+        data: success(["type", "app.sloppy", "main", "--locals"]),
+        parts: [
+            "let n: int64\nlet s: str\nlet raw: [uint8]\nlet ok: bool",
+            "var total: int64\nlet pair: (int64, bool)"
+        ]
+    );
+    includes(
+        data: success(["type", "app.sloppy", "main", "--locals", "--json"]),
+        parts: [
+            "\"name\":\"item\",\"kind\":\"let\",\"type\":\"Box<int64>\",\"mutable\":false,\"inferred\":true",
+            "\"name\":\"total\",\"kind\":\"var\",\"type\":\"int64\",\"mutable\":true,\"inferred\":true",
+            "\"name\":\"buf\",\"kind\":\"let\",\"type\":\"Buffer\",\"mutable\":false,\"inferred\":true,\"resource\":true"
+        ]
+    );
+    assert(success(["run", "app.sloppy"]) == "");
+}
+
 test lexer_reports_byte_columns_and_distinguishes_overflow {
     check.put(name: "app.sloppy", src: "// heading\r\n\"λ\" b\"\\xG0\"");
     includes(

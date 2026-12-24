@@ -151,6 +151,26 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
+    // Check the initializer once, in source order. Reads use the storage
+    // type for operators, but a named refinement is part of the value's type.
+    fn inferred_value(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
+        let mut value = self.expr(env, expr, None)?;
+        if let Some(Type::Refined(r)) = &value.refinement {
+            if r.name != "<element>" {
+                value.ty = Type::Refined(r.clone());
+            }
+        }
+        Ok(value)
+    }
+
+    fn validate_local(&self, pos: &Pos, ty: &Type, mutable: bool) -> Result<()> {
+        self.types.validate(pos, ty)?;
+        if mutable && self.types.resource(ty) {
+            return Err(pos.issue("E0705", "linear bindings require let"));
+        }
+        Ok(())
+    }
+
     fn typed(&mut self, env: &Env, expr: &Expr, ty: &Type) -> Result<Value> {
         // A union of the arm intervals could hide a statically impossible
         // assignment in one branch. Fit each result at its own source site.
@@ -428,20 +448,31 @@ impl Checker<'_> {
                 ))
             }
             E::List(items) => {
-                let Some(List(item)) = expected else {
-                    return Err(pos.error("list literal requires an explicit list type"));
-                };
-                let mut code = String::from(if **item == Type::BYTE {
-                    "Str::owned(vec!["
+                let mut elements = String::new();
+                let (item, rest) = if let Some(List(item)) = expected {
+                    (item.clone(), items.as_slice())
                 } else {
-                    "Rc::new(vec!["
-                });
-                for expr in items {
-                    let value = self.typed(env, expr, item)?;
-                    write!(code, "{},", value.code).unwrap();
+                    let Some((head, tail)) = items.split_first() else {
+                        return Err(pos.error(
+                            "cannot infer the element type of an empty list, add a type annotation",
+                        ));
+                    };
+                    let value = self.inferred_value(env, head)?;
+                    write!(elements, "{},", value.code).unwrap();
+                    (Box::new(value.ty), tail)
+                };
+                for expr in rest {
+                    let value = self.typed(env, expr, &item)?;
+                    write!(elements, "{},", value.code).unwrap();
                 }
-                code.push_str("])");
-                Value::new(code, List(item.clone()))
+                let ty = List(item);
+                self.types.validate(pos, &ty)?;
+                let constructor = if ty.is_bytes() {
+                    "Str::owned"
+                } else {
+                    "Rc::new"
+                };
+                Value::new(format!("{constructor}(vec![{elements}])"), ty)
             }
             E::New(ty, fields) => {
                 let Record(name) = ty else {
@@ -1012,6 +1043,7 @@ impl Checker<'_> {
                 return Err(pos.error(format!("invalid conversion from {} to {target}", v.ty)));
             }
             v.ty = target;
+            v.refinement = None;
             return Ok(v);
         }
         if matches!(name, "slice" | "contains_byte" | "find_byte") {
@@ -1449,13 +1481,22 @@ impl Checker<'_> {
             }
             match &stmt.kind {
                 S::Unpack(names, expr) => code.push_str(&self.unpack(env, pos, names, expr)?),
-                S::Bind(mutable, name, ty, init) => {
-                    self.types.validate(pos, ty)?;
-                    self.validate_refinement(env, ty)?;
-                    if *mutable && self.types.resource(ty) {
-                        return Err(pos.issue("E0705", "linear bindings require let"));
-                    }
-                    let value = self.typed(env, init, ty)?;
+                S::Bind(mutable, name, annotation, init) => {
+                    let value = if let Some(ty) = annotation {
+                        self.validate_local(pos, ty, *mutable)?;
+                        self.validate_refinement(env, ty)?;
+                        self.typed(env, init, ty)?
+                    } else {
+                        let inferred = self.inferred_value(env, init)?;
+                        self.validate_local(pos, &inferred.ty, *mutable)?;
+                        self.inferred(name, &inferred.ty);
+                        self.effects
+                            .routes
+                            .unpacked
+                            .insert(pos.clone(), vec![inferred.ty.clone()]);
+                        inferred
+                    };
+                    let ty = &value.ty;
                     define(env, pos, name, ty.clone(), *mutable)?;
                     self.facts.bind(name, ty, init);
                     self.assume_binding(ty, name, pos)?;

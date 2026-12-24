@@ -137,6 +137,9 @@ fn declarations_and_lexical_boundaries() {
         "fn f<F:fn(T,T)->T>()->T{}",
         "fn f()->borrow T{}",
         "struct S{x:borrow T}",
+        "struct S{x}",
+        "fn f(x)->T{return x;}",
+        "fn f(x:T){return x;}",
         "fn f(x:T,,)->T{}",
         "fn f()->T throws E{}",
         "fn f()->Result<T,E|>{}",
@@ -170,6 +173,8 @@ fn declarations_and_lexical_boundaries() {
 #[test]
 fn statements_and_expressions() {
     for body in [
+        "let x=1; var y=f(x); y+=x;",
+        "let x=try f()+1; var ys=[x,2];",
         "if let a:T=x{} else if y{} else{} let a:T=x else{return;}",
         "for i,x in xs{continue;} for x in 0..=5{break;} while a{a-=1;}",
         "try f() match {(_:E)=>return, (f:F)=>return err(f)};",
@@ -203,7 +208,11 @@ fn statements_and_expressions() {
         }
     }
     for body in [
-        "let x=1;",
+        "let x;",
+        "var x;",
+        "let x=;",
+        "var x=;",
+        "let x=y else{}",
         "var x:T=y else{}",
         "let x:T=y else{};",
         "push(a,b,);",
