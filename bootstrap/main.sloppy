@@ -39,7 +39,7 @@ struct Sources {
     adapters: [bytes],
 }
 
-fn adapter(canonical: bytes, standard: bytes) -> Result<bytes, Failure | fs.FileError> {
+fn adapter(canonical: bytes, standard: bytes, at: lexer.Cursor) -> Result<bytes, Failure | fs.FileError> {
     var end = len(canonical);
     while end > 0 {
         end -= 1;
@@ -62,7 +62,9 @@ fn adapter(canonical: bytes, standard: bytes) -> Result<bytes, Failure | fs.File
         if info.file || info.link {
             let target = try compiler_host.canonical(file);
             if !loader.inside(base: standard, file: target) {
-                return err(failed("native adapter outside the standard library"));
+                return err(
+                    untrusted(.at, file: canonical, message: "native adapter outside the standard library")
+                );
             }
             if try fs.info(target).file {
                 return target;
@@ -254,7 +256,7 @@ fn execute(command: cli.Command) -> Result<uint8, Failure | fs.FileError | proce
     let files = try pair(input);
     let suite = input == files.suite;
     if op == "fmt" {
-        let source = try fs.read(input);
+        let source = try read_source(file: input, target: input);
         let formatted = try fmt.format(.source, tests: suite) match {
             (e: parser.ParseError) => {
                 return err(syntax(.e, file: input));
@@ -359,18 +361,19 @@ fn load(source: bytes, suite: bytes) -> Result<Sources, Failure | fs.FileError> 
                         return err(syntax(.e, .file));
                     },
                 };
-                let first = try read(.file, tests: false, has_module: false);
+                let first = try read(.file, target: canonical, tests: false, has_module: false);
                 var paths = [file];
                 var images = [first];
                 if request.name == "" && suite != "" {
-                    if loader.inside(base: standard, file: canonical) && !loader.inside(base: standard, file: try compiler_host.canonical(suite)) {
-                        return err(failed("standard library tests must be inside the trusted directory"));
+                    let suite_target = try compiler_host.canonical(suite);
+                    if loader.inside(base: standard, file: canonical) && !loader.inside(base: standard, file: suite_target) {
+                        return err(untrusted(at: lexer.start(), file: suite, message: "standard library tests must be inside the trusted directory"));
                     }
                     var header = false;
                     if let _: ast.Header = first.file.header {
                         header = true;
                     }
-                    let extra = try read(file: suite, tests: true, has_module: header);
+                    let extra = try read(file: suite, target: suite_target, tests: true, has_module: header);
                     push(paths, suite);
                     push(images, extra);
                 }
@@ -380,7 +383,7 @@ fn load(source: bytes, suite: bytes) -> Result<Sources, Failure | fs.FileError> 
                     },
                 };
                 if external.file != "" {
-                    let native = try adapter(.canonical, .standard);
+                    let native = try adapter(.canonical, .standard, at: external);
                     if native != "" {
                         push(out.adapters, native);
                     }
@@ -476,12 +479,8 @@ fn product_for(files: cli.Pair, suite: bool, keep: bool) -> Result<Product, Fail
     return try analyze(source: files.source, suite: "", .keep);
 }
 
-fn read(file: bytes, tests: bool, has_module: bool) -> Result<trees.Tree, Failure> {
-    let source = try fs.read(file) match {
-        (e: fs.FileError) => {
-            return err(failed(file + ": " + bytes(e.message)));
-        },
-    };
+fn read(file: bytes, target: bytes, tests: bool, has_module: bool) -> Result<trees.Tree, Failure> {
+    let source = try read_source(.file, .target);
     let parsed = try parser.parse(.source, .tests, .has_module, formatting: false) match {
         (parse_failure: parser.ParseError) => {
             return err(syntax(e: parse_failure, .file));
@@ -493,6 +492,21 @@ fn read(file: bytes, tests: bool, has_module: bool) -> Result<trees.Tree, Failur
         },
     };
     return trees.plain(parsed.file);
+}
+
+// Read the checked canonical target, keeping the user's spelling for errors.
+fn read_source(file: bytes, target: bytes) -> Result<bytes, Failure> {
+    let data = try fs.read(target) match {
+        (e: fs.FileError) => {
+            return err(failed(file + ": " + bytes(e.message)));
+        },
+    };
+    let source = try utf8(data) match {
+        (_: Utf8Error) => {
+            return err(failed(file + ": stream did not contain valid UTF-8"));
+        },
+    };
+    return bytes(source);
 }
 
 fn report(failure: Failure, machine: bool) -> uint8 {
@@ -582,5 +596,11 @@ fn syntax(e: parser.ParseError, file: bytes) -> Failure {
         errors: [
             detail(code: e.code, message: e.message, .file, at: e.at, owner: "")
         ],
+    };
+}
+
+fn untrusted(at: lexer.Cursor, file: bytes, message: bytes) -> Failure {
+    return new Failure {
+        errors: [detail(code: "E0801", .message, .file, .at, owner: "")],
     };
 }
