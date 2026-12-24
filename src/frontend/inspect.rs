@@ -10,34 +10,42 @@ fn number(n: crate::integer::Int) -> sM7_inspect_Number {
 }
 
 fn expr(e: &Expr) -> sM7_inspect_Expr {
+    contract(&e.tree.0)
+}
+
+fn contract(e: &sM3_ast_Expr) -> sM7_inspect_Expr {
+    use sM3_ast_Expression as E;
+    use sM3_ast_Literal as L;
     use sM7_inspect_Expr::*;
-    use Expression::*;
-    match &e.kind {
-        Bool(b) => V0(*b),
-        Int(i) | Constant(_, i) => V1(number(*i)),
-        Byte(b) => V2(*b),
-        Str(data) => V3(super::Str::owned(data.clone())),
-        Bytes(data) => V4(super::Str::owned(data.clone())),
-        Var(n) => V5(sM7_inspect_Variable {
-            m_name: n.as_str().into(),
+    match &e.m_kind {
+        E::V0(lit) => match lit {
+            L::V0(n) => V1(number(fM4_keys_decode(n.clone()).into())),
+            L::V1(b) => V0(*b),
+            L::V2(s) => V3(s.clone()),
+            L::V3(b) => V4(b.clone()),
+            L::V4(b) => V2(*b),
+        },
+        E::V13(c) => V1(number(fM4_keys_decode(c.m_value.clone()).into())),
+        E::V1(v) => V5(sM7_inspect_Variable {
+            m_name: v.m_name.clone(),
         }),
-        Field(a, k) => V6(Rc::new(sM7_inspect_Field {
-            m_base: expr(a),
-            m_name: k.as_str().into(),
+        E::V7(f) => V6(Rc::new(sM7_inspect_Field {
+            m_base: contract(&f.m_base),
+            m_name: f.m_name.clone(),
         })),
-        Unary(op, a) => V7(Rc::new(sM7_inspect_Unary {
-            m_op: op.as_str().into(),
-            m_operand: expr(a),
+        E::V9(u) => V7(Rc::new(sM7_inspect_Unary {
+            m_op: u.m_op.clone(),
+            m_operand: contract(&u.m_value),
         })),
-        Binary(op, a, b) => V8(Rc::new(sM7_inspect_Binary {
-            m_left: expr(a),
-            m_op: op.as_str().into(),
-            m_right: expr(b),
+        E::V10(b) => V8(Rc::new(sM7_inspect_Binary {
+            m_left: contract(&b.m_left),
+            m_op: b.m_op.clone(),
+            m_right: contract(&b.m_right),
         })),
-        Call(name, args, _) => V9(sM7_inspect_Invocation {
-            m_name: name.as_str().into(),
-            m_labels: list(args.iter().map(|a| a.label.as_deref().unwrap_or("").into())),
-            m_arguments_list: list(args.iter().map(|a| expr(&a.value))),
+        E::V6(c) => V9(sM7_inspect_Invocation {
+            m_name: c.m_name.clone(),
+            m_labels: list(c.m_arguments_list.iter().map(|a| a.m_label.clone())),
+            m_arguments_list: list(c.m_arguments_list.iter().map(|a| contract(&a.m_value))),
         }),
         _ => unreachable!("contract already validated"),
     }

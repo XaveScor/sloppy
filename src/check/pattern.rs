@@ -50,7 +50,7 @@ impl Checker<'_> {
         subject: &Expr,
         cases: &[Case<T>],
     ) -> Result<(String, &'static str, Vec<super::product::Header>)> {
-        let value = self.expr(env, subject, None)?;
+        let value = self.expr(env, subject)?;
         if self.types.resource(&value.ty)
             || matches!(&value.ty,Type::Tuple(items) if items.iter().any(|t|self.types.resource(t)))
         {
@@ -70,73 +70,6 @@ impl Checker<'_> {
             "}"
         };
         Ok((format!("match ({}) {{", value.code), tail, headers))
-    }
-
-    pub(super) fn choice(
-        &mut self,
-        env: &Env,
-        pos: &Pos,
-        subject: &Expr,
-        cases: &[Case<Expr>],
-        expected: Option<&Type>,
-        destination: bool,
-    ) -> Result<Value> {
-        if let E::Call(n, args, _) = &subject.kind {
-            if n == "$try" {
-                return self.attempt(env, pos, args, cases);
-            }
-        }
-        let (mut code, tail, headers) = self.prepare_match(env, pos, subject, cases)?;
-        let initial = self.facts.clone();
-        let mut after = None;
-        let mut result: Option<Type> = None;
-        let mut range: Option<Interval> = None;
-        for (case, header) in cases.iter().zip(headers) {
-            self.facts.clone_from(&initial);
-            let mut inner = env.clone();
-            for (name, ty) in &header.bindings {
-                self.bind_pattern(&mut inner, &case.pos, name, ty)?;
-            }
-            if let E::Block(body) = &case.action.kind {
-                let (body, falls) = self.block(&mut inner, body, self.depth)?;
-                if falls {
-                    return Err(case.pos.error("match expression block must exit"));
-                }
-                writeln!(code, "{} {body} }},", header.code).unwrap();
-                continue;
-            }
-            let branch = match expected {
-                Some(ty) if destination => self.typed(&inner, &case.action, ty)?,
-                _ => self.expr(&inner, &case.action, expected.or(result.as_ref()))?,
-            };
-            if let Some(ty) = &result {
-                branch.expect_base(&case.action.pos, ty)?;
-            } else {
-                result = Some(branch.ty.base());
-            }
-            if let Some(bounds) = branch.range {
-                range = Some(match range {
-                    Some(old) => Interval {
-                        lo: old.lo.min(bounds.lo),
-                        hi: old.hi.max(bounds.hi),
-                    },
-                    None => bounds,
-                });
-            }
-            for (name, _) in &header.bindings {
-                self.facts.forget(name);
-            }
-            self.join_facts(&mut after);
-            writeln!(code, "{} {} }},", header.code, branch.code).unwrap();
-        }
-        code.push_str(tail);
-        self.facts = after.ok_or_else(|| pos.error("match expression has no value"))?;
-        Ok(Value {
-            refinement: None,
-            code,
-            ty: result.unwrap(),
-            range,
-        })
     }
 
     pub(super) fn select(

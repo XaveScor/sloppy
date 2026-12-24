@@ -1,0 +1,188 @@
+module alternatives;
+import actions;
+import ast;
+import integer;
+import ir;
+import keys;
+import lexer;
+import operators;
+import predicate;
+import symbols;
+
+// Decide whether a contextual literal selects a tag without evaluating it.
+// Absence means a typed value must be inspected instead.
+type Fit = ast.Absent | bool;
+
+pub fn compatible(sum: symbols.Sum, ty: ir.Type, at: lexer.Cursor) -> Result<uint64, predicate.Problem> {
+    var index: uint64 = 0;
+    var count: uint64 = 0;
+    for i, alt in sum.variants {
+        if ir.same(a: alt.ty, b: ty) {
+            return i;
+        }
+        if ir.same(a: ir.base(alt.ty), b: ir.base(ty)) {
+            index = i;
+            count += 1;
+        }
+    }
+    if count != 1 {
+        return err(
+            symbols.error(
+                .at,
+                message: b"'" + ir.display(ty) + "' is not a unique alternative of '" + sum.name + "'"
+            )
+        );
+    }
+    return index;
+}
+
+fn fits(item: ast.Expr, ty: ir.Type) -> Fit {
+    if let lit: ast.Literal = item.kind {
+        if let n: ast.Integer = lit {
+            if !ir.numeric(ty) {
+                return Fit(false);
+            }
+            let v = keys.decode(n);
+            let range = ir.limits(ty);
+            return Fit(
+                !integer.less(a: v, b: range.lo) && !integer.less(a: range.hi, b: v)
+            );
+        }
+        if let _: str = lit {
+            return Fit(ir.string(ty));
+        }
+    }
+    if let items: [ast.Expr] = item.kind {
+        let l: ir.List = ty else {
+            return Fit(false);
+        }
+        for e in items {
+            if let value: ast.Literal = e.kind {
+                if let _: bool = value {
+                    if !ir.is(ty: l.item, name: "bool") {
+                        return Fit(false);
+                    }
+                }
+                if let _: bytes = value {
+                    if !ir.raw(l.item) {
+                        return Fit(false);
+                    }
+                }
+                if let _: byte = value {
+                    if !ir.is(ty: ir.base(l.item), name: "uint8") {
+                        return Fit(false);
+                    }
+                }
+            }
+            if let rec: ast.Construct = e.kind {
+                if let named: ast.Named = rec.ty {
+                    let t: ir.Name = l.item else {
+                        return Fit(false);
+                    }
+                    if named.name != t.name || named.parameter != t.parameter {
+                        return Fit(false);
+                    }
+                }
+            }
+            if let known: bool = fits(item: e, ty: l.item) {
+                if !known {
+                    return Fit(false);
+                }
+            }
+        }
+        return Fit(true);
+    }
+    if let choice: ast.Choice = item.kind {
+        var result = true;
+        for arm in choice.cases {
+            let expr: ast.Expr = arm.action else {
+                return Fit(new ast.Absent {});
+            }
+            let ok: bool = fits(item: expr, .ty) else {
+                return Fit(new ast.Absent {});
+            }
+            result = result && ok;
+        }
+        return Fit(result);
+    }
+    if let b: ast.Binary = item.kind {
+        if operators.arithmetic(b.op) || operators.bitwise(b.op) {
+            let x: bool = fits(item: b.left, ty: ir.base(ty)) else {
+                return Fit(new ast.Absent {});
+            }
+            let y: bool = fits(item: b.right, ty: ir.base(ty)) else {
+                return Fit(new ast.Absent {});
+            }
+            return Fit(x && y);
+        }
+    }
+    return Fit(new ast.Absent {});
+}
+
+fn matches_label(ty: ir.Type, label: bytes, caller: bytes) -> bool {
+    if let n: ir.Name = ty {
+        if n.parameter || !symbols.local(a: n.name, b: caller) {
+            return false;
+        }
+        var start: uint64 = 0;
+        for i, b in n.name {
+            if b == '.' {
+                start = i + 1;
+            }
+        }
+        assert(start <= len(n.name));
+        return n.name[start..] == label;
+    }
+    if label == "bytes" {
+        return ir.raw(ty);
+    }
+    return (label == "str" || label == "bool" || actions.maximum(label) != "") && ir.same(a: ty, b: ir.primitive(label));
+}
+
+// len(variants) means this expression needs independent inference.
+pub fn select(sum: symbols.Sum, arg: ast.Arg, caller: bytes) -> Result<uint64, predicate.Problem> {
+    let label = arg.label;
+    let at = arg.value.at;
+    let count = len(sum.variants);
+    if label != "" && label != "value" {
+        for i, alt in sum.variants {
+            if matches_label(ty: alt.ty, .label, .caller) {
+                return i;
+            }
+        }
+        return err(
+            symbols.error(.at, message: b"'" + label + "' is not an alternative of '" + sum.name + "'")
+        );
+    }
+    if count == 1 {
+        return 0;
+    }
+    var selected = count;
+    var numeric = false;
+    for j, variant in sum.variants {
+        numeric = numeric || ir.numeric(variant.ty);
+        if let known: bool = fits(item: arg.value, ty: variant.ty) {
+            if known {
+                if selected != count {
+                    return err(
+                        symbols.error(
+                            .at,
+                            message: b"ambiguous literal for '" + sum.name + "', select an alternative explicitly or use a typed value"
+                        )
+                    );
+                }
+                selected = j;
+            }
+        }
+    }
+    if selected == count && numeric {
+        if let literal: ast.Literal = arg.value.kind {
+            if let _: ast.Integer = literal {
+                return err(
+                    symbols.issue(.at, code: "E0101", message: b"integer out of range for '" + sum.name + "'")
+                );
+            }
+        }
+    }
+    return selected;
+}

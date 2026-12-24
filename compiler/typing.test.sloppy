@@ -1,0 +1,278 @@
+import generics;
+import parser;
+
+fn fixture() -> Scope {
+    let program = try generics.expand([]) match {
+        (failure: generics.Failure) => panic(failure.error.message),
+    };
+    let ctx = try contracts.prepare(.program, paths: []) match {
+        (e: predicate.Problem) => panic(e.message),
+    };
+    let u8 = ir.primitive("uint8");
+    let u64 = ir.primitive("uint64");
+    let flag = ir.primitive("bool");
+    let signature = new symbols.Signature {
+        name: "pair",
+        labels: ["left", "right"],
+        params: [flag, u8],
+        output: flag,
+        asynchronous: false,
+        failures: [],
+    };
+    let fallible = new symbols.Signature {
+        name: "fetch",
+        labels: [],
+        params: [],
+        output: u8,
+        asynchronous: false,
+        failures: ["Bad"],
+    };
+    let touch = new symbols.Signature {
+        name: "touch",
+        labels: ["data"],
+        params: [ir.Type(new ir.Loan { target: ir.primitive("bytes") })],
+        output: flag,
+        asynchronous: false,
+        failures: [],
+    };
+    let sum = new symbols.Sum {
+        name: "Alt",
+        variants: [
+            new symbols.Alternative { ty: flag, indirect: false },
+            new symbols.Alternative { ty: u8, indirect: true }
+        ],
+    };
+    let table = symbols.collect(records: [], sums: [sum], functions: [signature, fallible, touch], refinements: []);
+    let locals = [
+        fixture_local(name: "x", ty: u8),
+        fixture_local(name: "n", ty: u64),
+        fixture_local(name: "b", ty: flag),
+        fixture_local(name: "xs", ty: ir.primitive("bytes"))
+    ];
+    return new Scope {
+        .table,
+        .ctx,
+        .locals,
+        caller: "test_fn",
+        declared: ["Bad"],
+        file: "unit.sloppy",
+        pure_fn: false,
+        asynchronous: false,
+        strict: false,
+        in_attempt: false,
+        in_group: false,
+    };
+}
+
+fn fixture_local(name: bytes, ty: ir.Type) -> symbols.Local {
+    return new symbols.Local { .name, .ty, mutable: true };
+}
+
+fn rejects(source: bytes, code: str, message: bytes) -> void {
+    var s = facts.empty();
+    let value = try inferred(scope: fixture(), borrow .s, item: syntax(source)) match {
+        (e: predicate.Problem) => {
+            assert(e.code == code && e.message == message);
+            return;
+        },
+    };
+    panic(ir.display(value.ty));
+}
+
+fn syntax(source: bytes) -> ast.Expr {
+    let parsed = try parser.parse(
+        source: b"fn f()->bool{return " + source + ";}",
+        tests: false,
+        has_module: false,
+        formatting: false
+    ) match {
+        (e: parser.ParseError) => panic(e.message),
+    };
+    assert(len(parsed.file.functions) == 1);
+    let body = parsed.file.functions[0].body;
+    assert(len(body) == 1);
+    let returned: ast.Return = body[0].kind else {
+        panic("return");
+    }
+    let item: ast.Expr = returned.value else {
+        panic("value");
+    }
+    return item;
+}
+
+fn tree(source: bytes) -> ir.Node {
+    var s = facts.empty();
+    return try analyze(scope: fixture(), borrow .s, item: syntax(source), request: Request(new Infer {})) match {
+        (e: predicate.Problem) => panic(e.message),
+    };
+}
+
+test call_arguments_keep_source_order_and_their_formal_types {
+    let call = tree("pair(right: 7, left: b)");
+    let invoked: ir.Invoke = call.op else {
+        panic("invoke");
+    }
+    assert(len(invoked.order) == 2 && invoked.order[0] == 1 && invoked.order[1] == 0);
+    assert(len(call.inputs) == 2 && ir.is(ty: call.inputs[0].ty, name: "uint8") && ir.is(ty: call.inputs[1].ty, name: "bool"));
+    assert(call.inputs[0].at.column < call.inputs[1].at.column);
+    let out = tree("try fetch()");
+    let propagated: ir.Invoke = out.op else {
+        panic("result call");
+    }
+    assert(propagated.propagate && len(propagated.failures) == 1 && propagated.failures[0] == "Bad");
+    rejects(
+        source: "fetch().field",
+        code: "E0201",
+        message: "call to 'fetch' requires try for Bad"
+    );
+}
+
+test contextual_literals_and_explicit_wrap_modes {
+    let sum = tree("1 + x");
+    let checked: ir.Binary = sum.op else {
+        panic("addition");
+    }
+    assert(checked.op == "+" && !checked.wrapping && len(sum.inputs) == 2);
+    assert(ir.is(ty: sum.inputs[0].ty, name: "uint8") && ir.same(a: sum.inputs[1].ty, b: sum.ty));
+    assert(sum.range.known && sum.range.bounds.lo.magnitude == 1 && sum.range.bounds.hi.magnitude == 255);
+    let wrapped = tree("number_overflow((x + 1) * 2)");
+    let product: ir.Binary = wrapped.op else {
+        panic("multiply");
+    }
+    assert(product.wrapping && len(wrapped.inputs) == 2);
+    let inner: ir.Binary = wrapped.inputs[0].op else {
+        panic("nested addition");
+    }
+    assert(!inner.wrapping && inner.op == "+");
+    rejects(source: "256 + x", code: "E0101", message: "literal out of range for uint8");
+}
+
+test lists_tuples_and_indexed_places -> Result<void, predicate.Problem> {
+    let pair = tree("([x, 4], [true, b])");
+    let parts: [ir.Type] = pair.ty else {
+        panic("tuple");
+    }
+    assert(len(parts) == 2 && ir.raw(parts[0]) && ir.display(parts[1]) == "[bool]");
+    var s = facts.empty();
+    facts.assume(borrow .s, item: syntax("n < len(xs)"), value: true);
+    let scope = fixture();
+    let item = syntax("xs[n]");
+    let target = try analyze(.scope, borrow .s, .item, request: Request(new Target {}));
+    let path: ir.Place = target.op else {
+        panic("place");
+    }
+    assert(path.root == "xs" && len(path.steps) == 1 && len(target.inputs) == 1);
+    assert(ir.is(ty: target.ty, name: "uint8"));
+    let read = try inferred(.scope, borrow .s, .item);
+    let _: ir.Index = read.op else {
+        panic("indexed read");
+    }
+    assert(ir.same(a: target.ty, b: read.ty));
+    rejects(
+        source: "xs[n]",
+        code: "E0103",
+        message: "cannot prove index bounds, use a guard or let else"
+    );
+}
+
+test narrowing_and_shift_guards_precede_the_operation {
+    let cast = tree("uint8(n)");
+    let _: ir.Convert = cast.op else {
+        panic("conversion");
+    }
+    assert(len(cast.inputs) == 1 && ir.is(ty: cast.ty, name: "uint8"));
+    let bound = cast.inputs[0];
+    let _: ir.Bounded = bound.op else {
+        panic("missing narrowing check");
+    }
+    assert(
+        ir.is(ty: bound.ty, name: "uint64") && bound.range.bounds.hi.magnitude == 255
+    );
+    let shift = tree("x << x");
+    assert(len(shift.inputs) == 2);
+    let guard: ir.Bounded = shift.inputs[1].op else {
+        panic("missing shift guard");
+    }
+    assert(guard.limits.hi.magnitude == 7);
+    let wide = tree("uint64(x)");
+    assert(len(wide.inputs) == 1);
+    let _: ir.Read = wide.inputs[0].op else {
+        panic("redundant guard");
+    }
+    rejects(source: "x << 8", code: "E0101", message: "integer out of range 0..=7");
+}
+
+test proofs_require_safe_arithmetic_before_lowering -> Result<void, predicate.Problem> {
+    var scope = fixture();
+    scope.strict = true;
+    var s = facts.empty();
+    let item = syntax("8 / x");
+    let bad = try inferred(.scope, borrow .s, .item) match {
+        (e: predicate.Problem) => {
+            assert(e.code == "E0501" && e.message == "possible division by zero in satisfies");
+            facts.assume(borrow .s, item: syntax("x > 0"), value: true);
+            let safe = try inferred(.scope, borrow .s, .item);
+            let op: ir.Binary = safe.op else {
+                panic("division");
+            }
+            assert(!op.guard_zero);
+            return;
+        },
+    };
+    panic(ir.display(bad.ty));
+}
+
+test short_circuit_facts_do_not_escape {
+    var s = facts.empty();
+    let item = syntax("x != 0 && 8 / x > 1");
+    let node = try inferred(scope: fixture(), borrow .s, .item) match {
+        (e: predicate.Problem) => panic(e.message),
+    };
+    assert(len(node.inputs) == 2 && len(node.inputs[1].inputs) == 2);
+    let division: ir.Binary = node.inputs[1].inputs[0].op else {
+        panic("division");
+    }
+    assert(
+        !division.guard_zero && !facts.known(.s, item: syntax("x != 0"), value: true)
+    );
+    let plain: ir.Binary = tree("8 / x").op else {
+        panic("division");
+    }
+    assert(plain.guard_zero);
+}
+
+test short_circuit_loans_invalidate_proofs_on_both_paths -> Result<void, predicate.Problem> {
+    for source in [b"b && touch(borrow xs)", b"b || touch(borrow xs)"] {
+        var s = facts.empty();
+        let condition = syntax("n < len(xs)");
+        facts.assume(borrow .s, item: condition, value: true);
+        assert(facts.known(.s, item: condition, value: true));
+        let value = try inferred(scope: fixture(), borrow .s, item: syntax(source));
+        assert(!facts.known(.s, item: condition, value: true));
+        assert(len(value.inputs) == 2 && len(value.inputs[1].inputs) == 1);
+        let loan: ir.Place = value.inputs[1].inputs[0].op else {
+            panic("expected loan");
+        }
+        assert(loan.root == "xs");
+    }
+}
+
+test tag_selection_and_match_result_intervals {
+    let alt = tree("Alt(42)");
+    let tag: ir.Inject = alt.op else {
+        panic("tag");
+    }
+    assert(tag.tag == 1 && tag.indirect && len(alt.inputs) == 1);
+    assert(ir.is(ty: alt.inputs[0].ty, name: "uint8"));
+    let selected = tree("match b {true => 3, false => 8}");
+    let choice: ir.Branch = selected.op else {
+        panic("branch");
+    }
+    assert(choice.count == 1 && len(selected.inputs) == 3 && len(choice.cases) == 2);
+    assert(selected.range.bounds.lo.magnitude == 3 && selected.range.bounds.hi.magnitude == 8);
+    rejects(
+        source: "match b {true => x, false => 256}",
+        code: "E0101",
+        message: "literal out of range for uint8"
+    );
+}

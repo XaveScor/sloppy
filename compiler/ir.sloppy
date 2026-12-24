@@ -1,0 +1,358 @@
+module ir;
+import ast;
+import contracts;
+import facts;
+import integer;
+import lexer;
+import std.byteops;
+
+// A branch has count subjects followed by one action per selector.
+// Ordinary matches have one subject. Grouped attempts have one per call.
+pub struct Arm {
+    at: lexer.Cursor,
+    selector: ast.Selector,
+}
+
+pub struct Array {
+}
+
+pub struct Binary {
+    op: bytes,
+    wrapping: bool,
+    guard_zero: bool,
+}
+
+pub struct Block {
+    body: [ast.Stmt],
+    entry: facts.State,
+    in_attempt: bool,
+    in_group: bool,
+}
+
+pub struct Bounded {
+    limits: integer.Interval,
+}
+
+pub struct Branch {
+    cases: [Arm],
+    status: Type,
+    count: uint64,
+}
+
+pub struct Builtin {
+    name: bytes,
+}
+
+pub struct Convert {
+}
+
+pub struct Data {
+    name: bytes,
+    labels: [bytes],
+    inclusive: bool,
+}
+
+pub struct Extract {
+}
+
+pub struct Field {
+    root: bytes,
+    name: bytes,
+}
+
+pub struct Index {
+}
+
+pub struct Inject {
+    tag: uint64,
+    indirect: bool,
+}
+
+pub struct Invoke {
+    name: bytes,
+    order: [uint64],
+    asynchronous: bool,
+    propagate: bool,
+    failures: [bytes],
+}
+
+pub struct List {
+    item: Type,
+}
+
+pub struct Loan {
+    target: Type,
+}
+
+// Concrete types after specialization. Absence is only an inference hint
+// or an absent refinement. Every expression has a concrete result type.
+pub struct Name {
+    name: bytes,
+    parameter: bool,
+}
+
+pub struct Node {
+    at: lexer.Cursor,
+    ty: Type,
+    refinement: Type,
+    range: contracts.Range,
+    op: Operation,
+    inputs: [Node],
+}
+
+pub type Operation = ast.Literal | Read | Take | Array | Tuple | Record | Field | Index | Unary | Binary | Bounded | Convert | Inject | Extract | Remap | Invoke | Builtin | Data | Test | Saved | Place | Branch | Block;
+
+pub struct Place {
+    root: bytes,
+    through_loan: bool,
+    steps: [Projection],
+}
+
+pub struct Projection {
+    at: lexer.Cursor,
+    field: bytes,
+    ty: Type,
+}
+
+// Children are always in evaluation order, including named arguments.
+// A call's order vector maps formal positions to those children.
+pub struct Read {
+    name: bytes,
+    through_loan: bool,
+}
+
+pub struct Record {
+    fields: [bytes],
+}
+
+pub struct Refined {
+    base: Type,
+    layer: contracts.Layer,
+    local: bool,
+}
+
+pub struct Remap {
+    tags: [uint64],
+}
+
+pub struct Saved {
+}
+
+pub struct Take {
+    name: bytes,
+}
+
+pub struct Test {
+    binder: bytes,
+}
+
+pub struct Tuple {
+}
+
+pub type Type = ast.Absent | ast.Primitive | Name | List | [Type] | Loan | Refined;
+
+pub struct Unary {
+    op: bytes,
+    wrapping: bool,
+}
+
+pub fn absent() -> Type {
+    return Type(new ast.Absent {});
+}
+
+pub fn base(ty: Type) -> Type {
+    if let ref: Refined = ty {
+        return base(ref.base);
+    }
+    return ty;
+}
+
+pub fn display(ty: Type) -> bytes {
+    match ty {
+        (_: ast.Absent) => {
+            return b"";
+        },
+        (p: ast.Primitive) => {
+            return p.name;
+        },
+        (n: Name) => {
+            if len(n.name) >= 9 && n.name[..8] == "$status<" {
+                return n.name[8..len(n.name) - 1];
+            }
+            return n.name;
+        },
+        (l: List) => {
+            return b"[" + display(l.item) + "]";
+        },
+        (items: [Type]) => {
+            var parts: [bytes] = [];
+            for t in items {
+                push(parts, display(t));
+            }
+            return b"(" + byteops.join(.parts, separator: ", ") + ")";
+        },
+        (loan: Loan) => {
+            return b"borrow " + display(loan.target);
+        },
+        (r: Refined) => {
+            return r.layer.name;
+        },
+    }
+}
+
+pub fn is(ty: Type, name: bytes) -> bool {
+    let p: ast.Primitive = ty else {
+        return false;
+    }
+    return p.name == name;
+}
+
+pub fn layers(ty: Type) -> [contracts.Layer] {
+    if let r: Refined = ty {
+        var items = layers(r.base);
+        push(items, r.layer);
+        return items;
+    }
+    return [];
+}
+
+pub fn leaf(at: lexer.Cursor, ty: Type, op: Operation) -> Node {
+    return node(.at, .ty, .op, inputs: []);
+}
+
+pub fn limits(ty: Type) -> integer.Interval {
+    let bits = width(ty);
+    assert(bits >= 1 && bits <= 128);
+    let p: ast.Primitive = base(ty) else {
+        panic("integer expected");
+    }
+    assert(len(p.name) > 0);
+    return integer.domain(width: bits, signed: p.name[0] == 'i');
+}
+
+pub fn named(name: bytes) -> Type {
+    return Type(new Name { .name, parameter: false });
+}
+
+pub fn node(at: lexer.Cursor, ty: Type, op: Operation, inputs: [Node]) -> Node {
+    return new Node {
+        .at,
+        .ty,
+        refinement: absent(),
+        range: range(ty),
+        .op,
+        .inputs,
+    };
+}
+
+pub fn numeric(ty: Type) -> bool {
+    return width(ty) != 0;
+}
+
+pub fn primitive(name: bytes) -> Type {
+    if name == "byte" {
+        return primitive("uint8");
+    }
+    if name == "bytes" {
+        return sequence(primitive("uint8"));
+    }
+    return Type(new ast.Primitive { .name });
+}
+
+pub fn range(ty: Type) -> contracts.Range {
+    if numeric(ty) {
+        return new contracts.Range { known: true, bounds: limits(ty) };
+    }
+    return new contracts.Range { known: false, bounds: integer.point(integer.natural(0)) };
+}
+
+pub fn raw(ty: Type) -> bool {
+    let l: List = ty else {
+        return false;
+    }
+    return is(ty: l.item, name: "uint8");
+}
+
+pub fn same(a: Type, b: Type) -> bool {
+    match a {
+        (_: ast.Absent) => {
+            if let _: ast.Absent = b {
+                return true;
+            }
+            return false;
+        },
+        (p: ast.Primitive) => {
+            let q: ast.Primitive = b else {
+                return false;
+            }
+            return p.name == q.name;
+        },
+        (n: Name) => {
+            let m: Name = b else {
+                return false;
+            }
+            return n.parameter == m.parameter && n.name == m.name;
+        },
+        (l: List) => {
+            let other: List = b else {
+                return false;
+            }
+            return same(a: l.item, b: other.item);
+        },
+        (items: [Type]) => {
+            let parts: [Type] = b else {
+                return false;
+            }
+            if len(items) != len(parts) {
+                return false;
+            }
+            for i, t in items {
+                assert(i < len(parts));
+                if !same(a: t, b: parts[i]) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        (loan: Loan) => {
+            let target: Loan = b else {
+                return false;
+            }
+            return same(a: loan.target, b: target.target);
+        },
+        (x: Refined) => {
+            let y: Refined = b else {
+                return false;
+            }
+            if x.layer.name != y.layer.name || x.layer.file != y.layer.file {
+                return false;
+            }
+            assert(len(x.layer.conditions) > 0 && len(y.layer.conditions) > 0);
+            let left = x.layer.conditions[0].at;
+            let right = y.layer.conditions[0].at;
+            return left.line == right.line && left.column == right.column && same(a: x.base, b: y.base);
+        },
+    }
+}
+
+pub fn sequence(item: Type) -> Type {
+    return Type(new List { .item });
+}
+
+pub fn string(ty: Type) -> bool {
+    return is(.ty, name: "str") || raw(ty);
+}
+
+pub fn width(ty: Type) -> uint32 {
+    let p: ast.Primitive = base(ty) else {
+        return 0;
+    }
+    return match p.name {
+        "int8", "uint8" => 8,
+        "int16", "uint16" => 16,
+        "int32", "uint32" => 32,
+        "int64", "uint64" => 64,
+        "int128", "uint128" => 128,
+        else => 0,
+    };
+}

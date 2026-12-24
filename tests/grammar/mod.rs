@@ -40,7 +40,8 @@ fn repository_sources() {
 
 #[test]
 fn operator_precedence_and_associativity() {
-    use crate::ast::{Expression::Binary, Statement::Return};
+    use super::sM3_ast_Expression::V10 as Binary;
+    use crate::ast::Statement::Return;
     let levels = [
         "||",
         "&&",
@@ -66,17 +67,17 @@ fn operator_precedence_and_associativity() {
             let Return(Some(expr)) = &program.functions[0].body[0].kind else {
                 panic!("{source}")
             };
-            let Binary(root, lhs, rhs) = &expr.kind else {
+            let Binary(root) = &expr.tree.0.m_kind else {
                 panic!("{source}")
             };
             let (outer, inner, nested) = if left < right {
-                (a, b, rhs)
+                (a, b, &root.m_right)
             } else {
-                (b, a, lhs)
+                (b, a, &root.m_left)
             };
-            assert_eq!(root, outer, "{source}");
+            assert_eq!(root.m_op.text(), outer, "{source}");
             assert!(
-                matches!(&nested.kind, Binary(op,_,_) if op == inner),
+                matches!(&nested.m_kind, Binary(op) if op.m_op.text() == inner),
                 "{source}"
             );
         }

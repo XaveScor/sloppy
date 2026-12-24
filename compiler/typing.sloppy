@@ -1,0 +1,1536 @@
+module typing;
+import actions;
+import alternatives;
+import ast;
+import contracts;
+import effects;
+import facts;
+import integer;
+import ir;
+import keys;
+import lexer;
+import operators;
+import places;
+import predicate;
+import std.byteops;
+import std.map;
+import std.optional;
+import std.set;
+import symbols;
+
+pub struct Destination {
+    ty: ir.Type,
+}
+
+pub struct Discard {
+}
+
+pub struct Exit {
+    at: lexer.Cursor,
+    ty: ir.Type,
+}
+
+pub struct Guard {
+    at: lexer.Cursor,
+    ty: ir.Type,
+}
+
+pub struct Infer {
+}
+
+pub struct Integer {
+}
+
+type OptionalBound = ast.Absent | facts.Bound;
+
+pub struct Plain {
+}
+
+pub type Request = Plain | Destination | Infer | Integer | Unpack | Target | Update | Exit | Discard | Guard;
+
+pub struct Scope {
+    table: symbols.Table,
+    ctx: contracts.Context,
+    locals: [symbols.Local],
+    caller: bytes,
+    declared: [bytes],
+    file: bytes,
+    pure_fn: bool,
+    asynchronous: bool,
+    strict: bool,
+    in_attempt: bool,
+    in_group: bool,
+}
+
+struct Subject {
+    inputs: [ir.Node],
+    domain: ir.Type,
+    output: ir.Type,
+    handled: bool,
+}
+
+pub struct Target {
+}
+
+pub struct Unpack {
+}
+
+pub struct Update {
+    lhs: ast.Expr,
+    op: bytes,
+    ty: ir.Type,
+}
+
+// A statement arm is a boundary of expression IR. Retain its entry facts
+// so checking the block later cannot consume evidence from another arm.
+fn action_body(action: ast.Consequence) -> ast.Consequence {
+    if let e: ast.Expr = action {
+        if let c: ast.Call = e.kind {
+            if c.name == "panic" {
+                let stmt = new ast.Stmt {
+                    at: e.at,
+                    kind: ast.Statement(new ast.Invoke { value: e }),
+                };
+                return ast.Consequence([stmt]);
+            }
+        }
+    }
+    return action;
+}
+
+pub fn analyze(scope: Scope, s: borrow facts.State, item: ast.Expr, request: Request) -> Result<ir.Node, predicate.Problem> {
+    match request {
+        (_: Discard) => {
+            if let _: ast.Choice = item.kind {
+                return try expr(.scope, borrow .s, .item, hint: ir.absent());
+            }
+            let call: ast.Call = item.kind else {
+                return err(symbols.error(at: item.at, message: "expected a call or assignment"));
+            }
+            let result = try typed(.scope, borrow .s, .item, ty: ir.primitive("void"));
+            if call.name == "assert" {
+                assert(len(call.arguments_list) == 1);
+                try contracts.assume(
+                    ctx: scope.ctx,
+                    borrow .s,
+                    item: call.arguments_list[0].value,
+                    value: true
+                );
+            }
+            try contracts.after(ctx: scope.ctx, borrow .s, .item, outputs: []);
+            return result;
+        },
+        (_: Plain) => {
+            return try expr(.scope, borrow .s, .item, hint: ir.absent());
+        },
+        (g: Guard) => {
+            // A failed numeric conversion takes the let-else path.
+            let candidate = try expr(.scope, borrow .s, .item, hint: ir.base(g.ty));
+            if !ir.numeric(candidate.ty) || !ir.numeric(g.ty) {
+                try operators.expect(at: g.at, actual: candidate.ty, expected: g.ty);
+            }
+            return candidate;
+        },
+        (d: Destination) => {
+            return try typed(.scope, borrow .s, .item, ty: d.ty);
+        },
+        (_: Infer) => {
+            return try inferred(.scope, borrow .s, .item);
+        },
+        (_: Integer) => {
+            return try number(.scope, borrow .s, .item);
+        },
+        (_: Unpack) => {
+            if let c: ast.Call = item.kind {
+                if c.name == "$tuple" {
+                    return try tuple(
+                        .scope,
+                        borrow .s,
+                        at: item.at,
+                        items: c.arguments_list,
+                        hint: ir.absent(),
+                        unpack: true
+                    );
+                }
+            }
+            return try expr(.scope, borrow .s, .item, hint: ir.absent());
+        },
+        (_: Target) => {
+            return try place(.scope, borrow .s, .item, loan: false);
+        },
+        (u: Update) => {
+            return try compound(.scope, borrow .s, .item, update: u);
+        },
+        (exit: Exit) => {
+            let value = try typed(.scope, borrow .s, .item, ty: exit.ty);
+            return try operators.restrict(at: exit.at, .value, limits: ir.limits(ir.primitive("uint8"))) match {
+                (_: predicate.Problem) => {
+                    return err(
+                        symbols.issue(at: exit.at, code: "E0101", message: "exit code must be in 0..=255")
+                    );
+                },
+            };
+        },
+    }
+}
+
+fn array(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    items: [ast.Expr],
+    hint: ir.Type
+) -> Result<ir.Node, predicate.Problem> {
+    var inputs: [ir.Node] = [];
+    var element = ir.absent();
+    if let l: ir.List = hint {
+        element = l.item;
+    }
+    for e in items {
+        if let _: ast.Absent = element {
+            let head = try inferred(.scope, borrow .s, item: e);
+            element = head.ty;
+            push(inputs, head);
+        } else {
+            push(inputs, try typed(.scope, borrow .s, item: e, ty: element));
+        }
+    }
+    if let _: ast.Absent = element {
+        return err(
+            symbols.error(
+                .at,
+                message: "cannot infer the element type of an empty list, add a type annotation"
+            )
+        );
+    }
+    let ty = ir.sequence(element);
+    try symbols.validate(table: scope.table, .at, .ty);
+    return ir.node(.at, .ty, op: ir.Operation(new ir.Array {}), .inputs);
+}
+
+fn attempt(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    items: [ast.Arg]
+) -> Result<Subject, predicate.Problem> {
+    let group = len(items) > 1;
+    var inputs: [ir.Node] = [];
+    var statuses: [ir.Type] = [];
+    var outputs: [ir.Type] = [];
+    var all_void = true;
+    var inner = scope;
+    inner.in_group = group;
+    for arg in items {
+        let site = arg.value.at;
+        let call: ast.Call = arg.value.kind else {
+            return err(symbols.error(at: site, message: "expected a Result call"));
+        }
+        if group && call.propagate {
+            return err(symbols.issue(at: site, code: "E0202", message: "nested try"));
+        }
+        let hit: optional.Some<symbols.Signature> = map.get<symbols.Signature>(m: scope.table.functions, key: call.name) else {
+            return err(
+                symbols.issue(at: site, code: "E0202", message: "try requires a Result call")
+            );
+        }
+        let sig = hit.value;
+        if len(sig.failures) == 0 {
+            return err(
+                symbols.issue(at: site, code: "E0202", message: "try requires a Result call")
+            );
+        }
+        if call.awaited != sig.asynchronous || call.awaited && !scope.asynchronous {
+            return err(
+                symbols.issue(at: site, code: "E0301", message: "invalid await in try match")
+            );
+        }
+        let value = try invoke(
+            scope: inner,
+            borrow .s,
+            at: site,
+            .call,
+            hint: ir.absent(),
+            handled: true
+        );
+        push(inputs, value);
+        push(outputs, value.ty);
+        all_void = all_void && ir.is(ty: value.ty, name: "void");
+        let prefix = match group {
+            true => b"Success | ",
+            false => b"",
+        };
+        push(
+            statuses,
+            ir.named(
+                b"$status<" + prefix + byteops.join(parts: sig.failures, separator: " | ") + ">"
+            )
+        );
+    }
+    if len(outputs) == 0 {
+        return err(symbols.issue(.at, code: "E0202", message: "try requires a Result call"));
+    }
+    assert(len(statuses) > 0);
+    if !group {
+        return new Subject {
+            .inputs,
+            domain: statuses[0],
+            output: outputs[0],
+            handled: true,
+        };
+    }
+    var output = ir.Type(outputs);
+    if all_void {
+        output = ir.primitive("void");
+    }
+    return new Subject {
+        .inputs,
+        domain: ir.Type(statuses),
+        .output,
+        handled: true,
+    };
+}
+
+fn binary(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    b: ast.Binary,
+    hint: ir.Type,
+    wrapping: bool
+) -> Result<ir.Node, predicate.Problem> {
+    let op = b.op;
+    var expected = ir.absent();
+    if operators.arithmetic(op) || operators.bitwise(op) {
+        expected = hint;
+    }
+    if contextual(b.left) && !contextual(b.right) {
+        let y = try expr(.scope, borrow .s, item: b.right, hint: expected);
+        let x = try typed(.scope, borrow .s, item: b.left, ty: ir.base(y.ty));
+        return try operators.binary(
+            table: scope.table,
+            .at,
+            .op,
+            a: x,
+            b: y,
+            .wrapping,
+            strict: scope.strict
+        );
+    }
+    let a = try expr(.scope, borrow .s, item: b.left, hint: expected);
+    let saved = s;
+    let short = op == "&&" || op == "||";
+    if short {
+        try contracts.assume(ctx: scope.ctx, borrow .s, item: b.left, value: op == "&&");
+    }
+    let rhs = try expr(.scope, borrow .s, item: b.right, hint: a.ty);
+    if short {
+        s = saved;
+        facts.forget_borrows(borrow .s, item: b.right);
+    }
+    return try operators.binary(
+        table: scope.table,
+        .at,
+        .op,
+        .a,
+        b: rhs,
+        .wrapping,
+        strict: scope.strict
+    );
+}
+
+fn bind_arm(
+    scope: borrow Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    selector: ast.Selector,
+    ty: ir.Type
+) -> Result<void, predicate.Problem> {
+    var name = b"";
+    var target = ty;
+    match selector {
+        (binding: ast.Binding) => {
+            name = binding.name;
+            target = symbols.resolve(table: scope.table, item: binding.ty, file: scope.file);
+            var found = false;
+            if let n: ir.Name = ty {
+                if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: scope.table.sums, key: n.name) {
+                    for alt in sum.value.variants {
+                        found = found || ir.same(a: alt.ty, b: target);
+                    }
+                }
+            }
+            if !found {
+                return err(
+                    symbols.error(
+                        .at,
+                        message: b"'" + ir.display(target) + "' is not an alternative of '" + ir.display(ty) + "'"
+                    )
+                );
+            }
+        },
+        (patterns: [ast.Pattern]) => {
+            if len(patterns) == 1 {
+                if let v: ast.Variable = patterns[0].start.kind {
+                    if let _: ast.Absent = patterns[0].end {
+                        name = v.name;
+                    }
+                }
+            }
+        },
+        (product: ast.Product) => {
+            let parts: [ir.Type] = ty else {
+                return err(symbols.error(.at, message: b"expected tuple, got " + ir.display(ty)));
+            }
+            if len(parts) != len(product.items) {
+                return err(symbols.error(.at, message: "tuple pattern arity mismatch"));
+            }
+            for i, part in product.items {
+                assert(i < len(parts));
+                try bind_arm(borrow .scope, borrow .s, .at, selector: part, ty: parts[i]);
+            }
+        },
+    }
+    if name != "" && name != "_" {
+        for local in scope.locals {
+            if local.name == name {
+                return err(symbols.error(.at, message: b"duplicate binding '" + name + "'"));
+            }
+        }
+        push(scope.locals, new symbols.Local { .name, ty: target, mutable: false });
+        if ir.numeric(target) {
+            facts.restrict(borrow .s, .name, range: ir.limits(target));
+        }
+        if let _: ir.Refined = target {
+            try contracts.assume_type(
+                ctx: scope.ctx,
+                borrow .s,
+                layers: ir.layers(target),
+                actual: predicate.variable(.at, .name)
+            );
+        }
+    }
+}
+
+fn brackets(scope: Scope, s: borrow facts.State, at: lexer.Cursor, part: ast.Slice) -> Result<ir.Node, predicate.Problem> {
+    var items = [new ast.Arg { label: "data", value: part.base }];
+    if let start: ast.Expr = part.start {
+        push(items, new ast.Arg { label: "start", value: start });
+    }
+    if let end: ast.Expr = part.end {
+        push(items, new ast.Arg { label: "end", value: end });
+    }
+    return try data_operation(.scope, borrow .s, .at, name: "slice", .items, inclusive: part.inclusive);
+}
+
+fn branch(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    choice: ast.Choice,
+    hint: ir.Type,
+    destination: bool
+) -> Result<ir.Node, predicate.Problem> {
+    let subject = try subject_value(.scope, borrow .s, .at, .choice);
+    var inputs = subject.inputs;
+    var output = subject.output;
+    var range = ir.range(output);
+    var after = s;
+    var falls = subject.handled;
+    var cases: [ir.Arm] = [];
+    for arm in choice.cases {
+        push(cases, new ir.Arm { at: arm.at, selector: arm.selector });
+        var inner = scope;
+        var state = s;
+        try bind_arm(
+            scope: borrow inner,
+            s: borrow state,
+            at: arm.at,
+            selector: arm.selector,
+            ty: subject.domain
+        );
+        let action = action_body(arm.action);
+        if let body: [ast.Stmt] = action {
+            let block = new ir.Block {
+                .body,
+                entry: state,
+                in_attempt: scope.in_attempt,
+                in_group: scope.in_group,
+            };
+            push(
+                inputs,
+                ir.leaf(at: arm.at, ty: ir.primitive("void"), op: ir.Operation(block))
+            );
+            // The enclosing statement checker joins only handlers that
+            // actually fall through. An exiting block cannot kill facts.
+            continue;
+        }
+        let item: ast.Expr = action else {
+            panic("expression arm");
+        }
+        var expected = hint;
+        if let _: ast.Absent = expected {
+            expected = output;
+        }
+        if subject.handled {
+            expected = output;
+        }
+        let value = try check(
+            scope: inner,
+            s: borrow state,
+            .item,
+            .expected,
+            destination: subject.handled || destination
+        );
+        push(inputs, value);
+        if !subject.handled {
+            if let _: ast.Absent = output {
+                output = ir.base(value.ty);
+            } else {
+                try operators.expect(at: item.at, actual: value.ty, expected: output);
+            }
+            if value.range.known {
+                if !range.known {
+                    range = value.range;
+                }
+                if integer.less(a: value.range.bounds.lo, b: range.bounds.lo) {
+                    range.bounds.lo = value.range.bounds.lo;
+                }
+                if integer.less(a: range.bounds.hi, b: value.range.bounds.hi) {
+                    range.bounds.hi = value.range.bounds.hi;
+                }
+            }
+        }
+        for i, binding in inner.locals {
+            if i >= len(scope.locals) {
+                facts.forget(s: borrow state, name: binding.name);
+            }
+        }
+        if falls {
+            facts.intersect(s: borrow after, other: state);
+        } else {
+            after = state;
+            falls = true;
+        }
+    }
+    if !falls {
+        return err(symbols.error(.at, message: "match expression has no value"));
+    }
+    s = after;
+    var status = ir.absent();
+    if subject.handled {
+        status = subject.domain;
+    }
+    let op = ir.Operation(new ir.Branch { .cases, .status, count: len(subject.inputs) });
+    var out = ir.node(.at, ty: output, .op, .inputs);
+    out.range = range;
+    return out;
+}
+
+fn builtin(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    call: ast.Call,
+    hint: ir.Type
+) -> Result<ir.Node, predicate.Problem> {
+    let name = call.name;
+    let items = call.arguments_list;
+    if name == "number_overflow" {
+        return try overflow(.scope, borrow .s, .at, .call, .hint);
+    }
+    if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: scope.table.sums, key: name) {
+        if len(items) != 1 {
+            return err(
+                symbols.issue(.at, code: "E0102", message: b"'" + name + "' takes one value")
+            );
+        }
+        return try inject(.scope, borrow .s, .at, sum: sum.value, arg: items[0]);
+    }
+    if name == "bytes" || name == "str" || name == "bool" || actions.maximum(name) != "" {
+        let target = ir.primitive(name);
+        let arg = try one(.at, .call, label: "value");
+        var expected = ir.absent();
+        if ir.numeric(target) || ir.raw(target) {
+            expected = target;
+        }
+        let child = try expr(.scope, borrow .s, item: arg, hint: expected);
+        return try operators.convert(table: scope.table, .at, .target, value: child);
+    }
+    if name == "slice" || name == "find_byte" || name == "contains_byte" {
+        var labels: [bytes] = ["data", "needle"];
+        if name == "slice" {
+            labels = ["data", "start", "end"];
+        }
+        if name == "find_byte" {
+            push(labels, "start");
+        }
+        let order = try predicate.order(.at, .name, .items, .labels);
+        assert(len(order) == len(items));
+        return try data_operation(.scope, borrow .s, .at, .name, .items, inclusive: false);
+    }
+    let op = ir.Operation(new ir.Builtin { .name });
+    if name == "text" {
+        let input = try one(.at, .call, label: "value");
+        let n = try number(.scope, borrow .s, item: input);
+        return ir.node(.at, ty: ir.primitive("str"), .op, inputs: [n]);
+    }
+    if name == "release" {
+        let owned = try one(.at, .call, label: "resource");
+        let v = try expr(.scope, borrow .s, item: owned, hint: ir.absent());
+        if !symbols.linear(table: scope.table, ty: v.ty) {
+            return err(
+                symbols.issue(.at, code: "E0703", message: "release requires an owned resource")
+            );
+        }
+        if let rec: ir.Name = v.ty {
+            if !symbols.local(a: rec.name, b: scope.caller) {
+                return err(
+                    symbols.issue(.at, code: "E0601", message: "only the defining module may release a resource")
+                );
+            }
+        }
+        return ir.node(.at, ty: ir.primitive("void"), .op, inputs: [v]);
+    }
+    if name == "len" || name == "lower" || name == "panic" {
+        let label = match name {
+            "panic" => b"message",
+            else => b"data",
+        };
+        let item = try one(.at, .call, .label);
+        let data = try expr(.scope, borrow .s, .item, hint: ir.absent());
+        if !ir.string(data.ty) {
+            let _: ir.List = data.ty else {
+                return err(symbols.error(.at, message: b"'" + name + "' requires str or bytes"));
+            }
+            if name != "len" {
+                return err(symbols.error(.at, message: b"'" + name + "' requires str or bytes"));
+            }
+        }
+        let ty = match name {
+            "len" => ir.primitive("uint64"),
+            "panic" => ir.primitive("void"),
+            else => data.ty,
+        };
+        return ir.node(.at, .ty, .op, inputs: [data]);
+    }
+    return err(symbols.error(.at, message: b"unknown function '" + name + "'"));
+}
+
+// A hint guides literals. A destination also requires a proof at the
+// assignment site, including each value-producing arm of a match.
+fn check(
+    scope: Scope,
+    s: borrow facts.State,
+    item: ast.Expr,
+    expected: ir.Type,
+    destination: bool
+) -> Result<ir.Node, predicate.Problem> {
+    let hint = ir.base(expected);
+    var result = try evaluate(.scope, borrow .s, .item, .hint, .destination, wrapping: false);
+    if destination {
+        result = try operators.fit(
+            table: scope.table,
+            ctx: scope.ctx,
+            .s,
+            .item,
+            value: result,
+            target: expected
+        );
+    }
+    return result;
+}
+
+// Discarding a result is a statement rule. For a try match, check it only
+// after checking the argument blocks and coverage of the handlers.
+pub fn check_discard(at: lexer.Cursor, ty: ir.Type) -> Result<void, predicate.Problem> {
+    if !ir.is(.ty, name: "void") {
+        return err(symbols.error(.at, message: "expected void"));
+    }
+}
+
+fn compound(scope: Scope, s: borrow facts.State, item: ast.Expr, update: Update) -> Result<ir.Node, predicate.Problem> {
+    let at = update.lhs.at;
+    let target = update.ty;
+    let ty = ir.base(target);
+    var saved = ir.leaf(.at, .ty, op: ir.Operation(new ir.Saved {}));
+    if saved.range.known {
+        let bounds = facts.read(borrow .s, item: update.lhs, declared: saved.range.bounds);
+        saved = operators.constrain(value: saved, .bounds);
+    }
+    let rhs = try typed(.scope, borrow .s, .item, .ty);
+    if !ir.numeric(ty) && !(update.op == "+" && ir.string(ty)) {
+        return err(
+            symbols.error(.at, message: b"invalid compound assignment for " + ir.display(target))
+        );
+    }
+    let value = try operators.binary(
+        table: scope.table,
+        .at,
+        op: update.op,
+        a: saved,
+        b: rhs,
+        wrapping: false,
+        strict: scope.strict
+    );
+    let computed = predicate.binary(.at, left: update.lhs, op: update.op, right: item);
+    return try operators.fit(
+        table: scope.table,
+        ctx: scope.ctx,
+        .s,
+        item: computed,
+        .value,
+        .target
+    );
+}
+
+fn contextual(item: ast.Expr) -> bool {
+    if let lit: ast.Literal = item.kind {
+        if let _: ast.Integer = lit {
+            return true;
+        }
+        if let _: str = lit {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn data_operation(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    name: bytes,
+    items: [ast.Arg],
+    inclusive: bool
+) -> Result<ir.Node, predicate.Problem> {
+    var stable = true;
+    for a in items {
+        stable = stable && !places.has_borrow(a.value);
+    }
+    var inputs: [ir.Node] = [];
+    var labels: [bytes] = [];
+    var ty = ir.primitive("bytes");
+    var length = OptionalBound(new ast.Absent {});
+    var start = OptionalBound(new ast.Absent {});
+    var end = OptionalBound(new ast.Absent {});
+    for arg in items {
+        let item = arg.value;
+        push(labels, arg.label);
+        if arg.label == "data" {
+            let data = try expr(.scope, borrow .s, .item, hint: ir.absent());
+            if !ir.string(data.ty) {
+                let _: ir.List = data.ty else {
+                    return err(symbols.error(.at, message: b"'" + name + "' requires str or bytes"));
+                }
+                if name != "slice" {
+                    return err(symbols.error(.at, message: b"'" + name + "' requires str or bytes"));
+                }
+                ty = data.ty;
+            }
+            length = OptionalBound(contracts.collection(ctx: scope.ctx, .s, .item, .stable));
+            push(inputs, data);
+        } else if arg.label == "needle" {
+            push(
+                inputs,
+                try typed(.scope, borrow .s, .item, ty: ir.primitive("uint8"))
+            );
+        } else {
+            let n = try offset(.scope, borrow .s, .item);
+            var bound = facts.bound(.item, range: n.range.bounds);
+            if !stable {
+                bound = facts.unstable(bound);
+            }
+            if arg.label == "start" {
+                start = OptionalBound(bound);
+            } else {
+                end = OptionalBound(bound);
+            }
+            push(inputs, n);
+        }
+    }
+    let limit: facts.Bound = length else {
+        panic("missing collection");
+    }
+    if let lo: facts.Bound = start {
+        var upper = limit;
+        if let high: facts.Bound = end {
+            upper = high;
+        }
+        try require_bound(.s, .at, a: lo, op: "<=", b: upper);
+    }
+    if let hi: facts.Bound = end {
+        let op = match inclusive {
+            true => b"<",
+            false => b"<=",
+        };
+        try require_bound(.s, .at, a: hi, .op, b: limit);
+    }
+    if name == "contains_byte" {
+        ty = ir.primitive("bool");
+    }
+    if name == "find_byte" {
+        ty = ir.primitive("int64");
+    }
+    return ir.node(
+        .at,
+        .ty,
+        op: ir.Operation(new ir.Data { .name, .labels, .inclusive }),
+        .inputs
+    );
+}
+
+fn dispatch(
+    scope: Scope,
+    s: borrow facts.State,
+    item: ast.Expr,
+    hint: ir.Type,
+    destination: bool,
+    wrapping: bool
+) -> Result<ir.Node, predicate.Problem> {
+    let at = item.at;
+    match item.kind {
+        (lit: ast.Literal) => {
+            return try operators.literal(.at, .lit, expected: hint);
+        },
+        (c: ast.Constant) => {
+            return ir.leaf(
+                .at,
+                ty: ir.primitive(c.base),
+                op: ir.Operation(ast.Literal(c.value))
+            );
+        },
+        (v: ast.Variable) => {
+            return try read_local(.scope, .at, name: v.name);
+        },
+        (m: ast.Move) => {
+            return try take(.scope, .at, item: m.value);
+        },
+        (_: ast.Borrow) => {
+            return err(
+                symbols.issue(
+                    .at,
+                    code: "E0704",
+                    message: "borrow is only valid as an argument to a borrowing parameter"
+                )
+            );
+        },
+        (items: [ast.Expr]) => {
+            return try array(.scope, borrow .s, .at, .items, .hint);
+        },
+        (rec: ast.Construct) => {
+            return try record(.scope, borrow .s, .at, .rec);
+        },
+        (field: ast.Field) => {
+            return try member(.scope, borrow .s, .at, .field);
+        },
+        (idx: ast.Subscript) => {
+            return try index(.scope, borrow .s, .at, .idx);
+        },
+        (part: ast.Slice) => {
+            return try brackets(.scope, borrow .s, .at, .part);
+        },
+        (u: ast.Unary) => {
+            if u.op == "!" {
+                let flag = try typed(.scope, borrow .s, item: u.value, ty: ir.primitive("bool"));
+                return try operators.unary(.at, op: u.op, arg: flag, .wrapping);
+            }
+            let arg = try expr(.scope, borrow .s, item: u.value, .hint);
+            return try operators.unary(.at, op: u.op, .arg, .wrapping);
+        },
+        (b: ast.Binary) => {
+            if b.op == "satisfies" {
+                return try probe(.scope, borrow .s, .at, .b);
+            }
+            return try binary(.scope, borrow .s, .at, .b, .hint, .wrapping);
+        },
+        (call: ast.Call) => {
+            if call.name == "$tuple" {
+                return try tuple(.scope, borrow .s, .at, items: call.arguments_list, .hint, unpack: false);
+            }
+            return try invoke(.scope, borrow .s, .at, .call, .hint, handled: false);
+        },
+        (choice: ast.Choice) => {
+            return try branch(.scope, borrow .s, .at, .choice, .hint, .destination);
+        },
+    }
+}
+
+fn evaluate(
+    scope: Scope,
+    s: borrow facts.State,
+    item: ast.Expr,
+    hint: ir.Type,
+    destination: bool,
+    wrapping: bool
+) -> Result<ir.Node, predicate.Problem> {
+    var out = try dispatch(.scope, borrow .s, .item, .hint, .destination, .wrapping);
+    if let r: ir.Refined = out.ty {
+        if !r.local {
+            if keys.path(item) != "" {
+                try contracts.assume_type(ctx: scope.ctx, borrow .s, layers: ir.layers(out.ty), actual: item);
+            }
+            out.refinement = out.ty;
+        }
+        out.ty = ir.base(out.ty);
+    }
+    if !wrapping && out.range.known {
+        let bounds = facts.read(borrow .s, .item, declared: out.range.bounds);
+        out = operators.constrain(value: out, .bounds);
+    }
+    return out;
+}
+
+fn expr(scope: Scope, s: borrow facts.State, item: ast.Expr, hint: ir.Type) -> Result<ir.Node, predicate.Problem> {
+    return try evaluate(.scope, borrow .s, .item, .hint, destination: false, wrapping: false);
+}
+
+fn function_call(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    call: ast.Call,
+    sig: symbols.Signature,
+    handled: bool
+) -> Result<ir.Node, predicate.Problem> {
+    let name = call.name;
+    let items = call.arguments_list;
+    let order = try predicate.order(.at, .name, .items, labels: sig.labels);
+    var formals = order;
+    var ranges: [contracts.Range] = [];
+    for i, j in order {
+        assert(j < len(formals));
+        formals[j] = i;
+        push(ranges, ir.range(ir.absent()));
+    }
+    var inputs: [ir.Node] = [];
+    for source_index, arg in items {
+        assert(source_index < len(formals));
+        let k = formals[source_index];
+        assert(k < len(sig.params) && k < len(ranges));
+        let child = try parameter(.scope, borrow .s, item: arg.value, target: sig.params[k]);
+        ranges[k] = child.range;
+        push(inputs, child);
+    }
+    try contracts.before(ctx: scope.ctx, borrow .s, .at, .name, .items, indices: order, .ranges);
+    let op = ir.Operation(
+        new ir.Invoke {
+            .name,
+            .order,
+            asynchronous: sig.asynchronous,
+            propagate: call.propagate && !handled,
+            failures: sig.failures,
+        }
+    );
+    let value = ir.node(.at, ty: sig.output, .op, .inputs);
+    if value.range.known {
+        return operators.constrain(
+            .value,
+            bounds: contracts.result_bounds(ctx: scope.ctx, .name, length: false)
+        );
+    }
+    return value;
+}
+
+fn index(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    idx: ast.Subscript
+) -> Result<ir.Node, predicate.Problem> {
+    let list = try expr(.scope, borrow .s, item: idx.base, hint: ir.absent());
+    var ty = ir.primitive("uint8");
+    if let l: ir.List = list.ty {
+        ty = l.item;
+    } else if !ir.string(list.ty) {
+        return err(symbols.error(.at, message: "only lists and strings can be indexed"));
+    }
+    let i = try subscript(.scope, borrow .s, .at, .idx);
+    return ir.node(.at, .ty, op: ir.Operation(new ir.Index {}), inputs: [list, i]);
+}
+
+fn inferred(scope: Scope, s: borrow facts.State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+    var result = try expr(.scope, borrow .s, .item, hint: ir.absent());
+    if let r: ir.Refined = result.refinement {
+        if r.layer.name != "<element>" {
+            result.ty = result.refinement;
+        }
+    }
+    return result;
+}
+
+fn inject(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    sum: symbols.Sum,
+    arg: ast.Arg
+) -> Result<ir.Node, predicate.Problem> {
+    var tag = try alternatives.select(.sum, .arg, caller: scope.caller);
+    let item = arg.value;
+    var inputs: [ir.Node] = [];
+    if tag < len(sum.variants) {
+        push(
+            inputs,
+            try typed(.scope, borrow .s, .item, ty: sum.variants[tag].ty)
+        );
+    } else {
+        let v = try expr(.scope, borrow .s, .item, hint: ir.absent());
+        tag = try alternatives.compatible(.sum, ty: v.ty, at: item.at);
+        assert(tag < len(sum.variants));
+        push(
+            inputs,
+            try operators.fit(
+                table: scope.table,
+                ctx: scope.ctx,
+                .s,
+                .item,
+                value: v,
+                target: sum.variants[tag].ty
+            )
+        );
+    }
+    assert(tag < len(sum.variants));
+    let op = ir.Operation(new ir.Inject { .tag, indirect: sum.variants[tag].indirect });
+    var out = ir.node(.at, ty: ir.named(sum.name), .op, .inputs);
+    if len(sum.variants) == 1 {
+        assert(len(inputs) == 1);
+        out.range = inputs[0].range;
+    }
+    return out;
+}
+
+fn invoke(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    call: ast.Call,
+    hint: ir.Type,
+    handled: bool
+) -> Result<ir.Node, predicate.Problem> {
+    let name = call.name;
+    if scope.pure_fn {
+        try contracts.pure_call(ctx: scope.ctx, .name, .at);
+    }
+    if call.awaited && !scope.asynchronous {
+        return err(
+            symbols.issue(.at, code: "E0301", message: "await requires an async function or test")
+        );
+    }
+    if set.contains(s: scope.table.cleanup_fn, key: name) {
+        return err(
+            symbols.issue(
+                .at,
+                code: "E0705",
+                message: "cleanup functions are invoked only by resource release"
+            )
+        );
+    }
+    var inner = scope;
+    if call.propagate || handled {
+        if scope.in_attempt {
+            return err(symbols.issue(.at, code: "E0202", message: "nested try is not allowed"));
+        }
+        inner.in_attempt = true;
+    }
+    if let hit: optional.Some<symbols.Signature> = map.get<symbols.Signature>(m: scope.table.functions, key: name) {
+        let sig = hit.value;
+        if sig.asynchronous && !call.awaited {
+            return err(
+                symbols.issue(.at, code: "E0301", message: b"async call to '" + name + "' requires await")
+            );
+        }
+        let out = try function_call(scope: inner, borrow .s, .at, .call, .sig, .handled);
+        if call.awaited && !sig.asynchronous {
+            return err(
+                symbols.issue(.at, code: "E0301", message: b"cannot await synchronous call to '" + name + "'")
+            );
+        }
+        if !handled {
+            try effects.validate_call(
+                owner: scope.caller,
+                declared: scope.declared,
+                callee: name,
+                explicit: call.propagate,
+                errors: sig.failures
+            ) match {
+                (e: effects.Problem) => {
+                    var problem = symbols.issue(.at, code: e.code, message: e.message);
+                    if e.code == "E0201" {
+                        problem.via = [scope.caller, name];
+                    }
+                    return err(problem);
+                },
+            };
+        }
+        return out;
+    }
+    let result = try builtin(scope: inner, borrow .s, .at, .call, .hint);
+    if call.awaited {
+        return err(
+            symbols.issue(.at, code: "E0301", message: b"cannot await synchronous call to '" + name + "'")
+        );
+    }
+    if call.propagate {
+        return err(
+            symbols.issue(.at, code: "E0202", message: b"'" + name + "' does not return Result")
+        );
+    }
+    return result;
+}
+
+fn member(scope: Scope, s: borrow facts.State, at: lexer.Cursor, field: ast.Field) -> Result<ir.Node, predicate.Problem> {
+    if let v: ast.Variable = field.base.kind {
+        let binding = try symbols.lookup(locals: scope.locals, at: field.base.at, name: v.name);
+        var owner = binding.ty;
+        if let ref: ir.Loan = owner {
+            owner = ref.target;
+        }
+        let member_ty = try symbols.field(
+            table: scope.table,
+            caller: scope.caller,
+            .at,
+            ty: owner,
+            name: field.name
+        );
+        return ir.leaf(
+            .at,
+            ty: member_ty,
+            op: ir.Operation(new ir.Field { root: v.name, name: field.name })
+        );
+    }
+    let value = try expr(.scope, borrow .s, item: field.base, hint: ir.absent());
+    if symbols.linear(table: scope.table, ty: value.ty) {
+        return err(
+            symbols.issue(.at, code: "E0702", message: "bind the resource before accessing its fields")
+        );
+    }
+    let ty = try symbols.field(
+        table: scope.table,
+        caller: scope.caller,
+        .at,
+        ty: value.ty,
+        name: field.name
+    );
+    return ir.node(
+        .at,
+        .ty,
+        op: ir.Operation(new ir.Field { root: "", name: field.name }),
+        inputs: [value]
+    );
+}
+
+fn number(scope: Scope, s: borrow facts.State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+    let out = try expr(.scope, borrow .s, .item, hint: ir.absent());
+    if !ir.numeric(out.ty) {
+        return err(
+            symbols.error(at: item.at, message: b"expected integer, got " + ir.display(out.ty))
+        );
+    }
+    return out;
+}
+
+fn offset(scope: Scope, s: borrow facts.State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+    let n = try number(.scope, borrow .s, .item);
+    if n.range.bounds.hi.negative {
+        return err(symbols.issue(at: item.at, code: "E0101", message: "index out of bounds"));
+    }
+    if n.range.bounds.lo.negative || facts.underflow(.s, .item) {
+        return err(
+            symbols.issue(at: item.at, code: "E0103", message: "cannot prove index is nonnegative")
+        );
+    }
+    return n;
+}
+
+fn one(at: lexer.Cursor, call: ast.Call, label: bytes) -> Result<ast.Expr, predicate.Problem> {
+    let order = try predicate.order(.at, name: call.name, items: call.arguments_list, labels: [label]);
+    assert(len(order) == 1 && len(call.arguments_list) == 1);
+    return call.arguments_list[0].value;
+}
+
+fn overflow(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    call: ast.Call,
+    hint: ir.Type
+) -> Result<ir.Node, predicate.Problem> {
+    let item = try one(.at, .call, label: "operation");
+    if let u: ast.Unary = item.kind {
+        if u.op == "-" {
+            return try evaluate(.scope, borrow .s, .item, .hint, destination: false, wrapping: true);
+        }
+    }
+    if let b: ast.Binary = item.kind {
+        if operators.arithmetic(b.op) {
+            return try evaluate(.scope, borrow .s, .item, .hint, destination: false, wrapping: true);
+        }
+    }
+    return err(
+        symbols.error(.at, message: "number_overflow requires an integer arithmetic operation")
+    );
+}
+
+fn parameter(scope: Scope, s: borrow facts.State, item: ast.Expr, target: ir.Type) -> Result<ir.Node, predicate.Problem> {
+    if let _: ir.Loan = target {
+        let ref: ast.Borrow = item.kind else {
+            return err(
+                symbols.issue(at: item.at, code: "E0704", message: "expected an explicit borrow argument")
+            );
+        }
+        let value = try place(.scope, borrow .s, item: ref.value, loan: true);
+        return try operators.fit(table: scope.table, ctx: scope.ctx, .s, .item, .value, .target);
+    }
+    return try typed(.scope, borrow .s, .item, ty: target);
+}
+
+// An indexed destination keeps the indices as separate operands. They
+// must be evaluated once, before the right hand side of an assignment.
+fn place(scope: Scope, s: borrow facts.State, item: ast.Expr, loan: bool) -> Result<ir.Node, predicate.Problem> {
+    let at = item.at;
+    var path: [ast.Expr] = [];
+    var base = item;
+    while true {
+        if let field: ast.Field = base.kind {
+            push(path, base);
+            base = field.base;
+        } else if let idx: ast.Subscript = base.kind {
+            push(path, base);
+            base = idx.base;
+        } else {
+            break;
+        }
+    }
+    let root: ast.Variable = base.kind else {
+        if loan {
+            return err(
+                symbols.issue(.at, code: "E0704", message: "borrow requires a binding or writable path")
+            );
+        }
+        return err(symbols.error(.at, message: "assignment requires a mutable local"));
+    }
+    let binding = try symbols.lookup(locals: scope.locals, .at, name: root.name);
+    let table = scope.table;
+    var ty = binding.ty;
+    var through_loan = false;
+    if let ref: ir.Loan = ty {
+        ty = ref.target;
+        through_loan = true;
+    }
+    if let _: ir.Refined = ty {
+        try contracts.mutation(.at, .loan, projected: false);
+    }
+    if !binding.mutable && !(loan && len(path) == 0 && symbols.linear(.table, .ty)) {
+        if loan {
+            return err(
+                symbols.issue(.at, code: "E0704", message: b"cannot borrow immutable '" + root.name + "'")
+            );
+        }
+        return err(symbols.error(.at, message: b"cannot modify immutable '" + root.name + "'"));
+    }
+    var steps: [ir.Projection] = [];
+    var inputs: [ir.Node] = [];
+    var i = len(path);
+    while i > 0 {
+        i -= 1;
+        assert(i < len(path));
+        let e = path[i];
+        if let _: ir.Refined = ty {
+            try contracts.mutation(.at, loan: false, projected: true);
+        }
+        var name = b"";
+        if let f: ast.Field = e.kind {
+            name = f.name;
+            ty = try symbols.field(.table, caller: scope.caller, at: e.at, .ty, .name);
+        } else if let sub: ast.Subscript = e.kind {
+            let l: ir.List = ty else {
+                return err(symbols.error(at: e.at, message: "index assignment requires a list"));
+            }
+            push(inputs, try subscript(.scope, borrow .s, at: e.at, idx: sub));
+            ty = l.item;
+        }
+        push(steps, new ir.Projection { at: e.at, field: name, .ty });
+    }
+    if let _: ir.Refined = ty {
+        try contracts.mutation(.at, .loan, projected: false);
+    }
+    if loan {
+        if !symbols.linear(.table, .ty) && !symbols.aggregate(.table, .ty) {
+            return err(
+                symbols.issue(
+                    .at,
+                    code: "E0704",
+                    message: "borrow requires a resource, struct, list or aggregate nominal type"
+                )
+            );
+        }
+        ty = ir.Type(new ir.Loan { target: ty });
+    }
+    return ir.node(
+        .at,
+        .ty,
+        op: ir.Operation(new ir.Place { root: root.name, .through_loan, .steps }),
+        .inputs
+    );
+}
+
+fn probe(scope: Scope, s: borrow facts.State, at: lexer.Cursor, b: ast.Binary) -> Result<ir.Node, predicate.Problem> {
+    let ctx = scope.ctx;
+    let name = try contracts.tested_type(.ctx, item: b.right);
+    let hit: optional.Some<ir.Type> = map.get<ir.Type>(m: scope.table.refinements, key: name) else {
+        return err(symbols.error(.at, message: b"unknown refinement '" + name + "'"));
+    }
+    let base = ir.base(hit.value);
+    let subject = try typed(.scope, borrow .s, item: b.left, ty: base);
+    let layers = ir.layers(hit.value);
+    let ty = ir.primitive("bool");
+    if try contracts.proven(.ctx, .s, .layers, actual: b.left) {
+        return ir.leaf(.at, .ty, op: ir.Operation(ast.Literal(true)));
+    }
+    let binder = b"__checked_value";
+    let actual = predicate.variable(at: b.left.at, name: binder);
+    var inner = scope;
+    push(inner.locals, new symbols.Local { name: binder, ty: base, mutable: false });
+    var evidence = s;
+    var inputs = [subject];
+    for guard in try contracts.guards(.ctx, .layers, .actual) {
+        push(
+            inputs,
+            try typed(scope: inner, s: borrow evidence, item: guard.original, .ty)
+        );
+        try contracts.accept(s: borrow evidence, check: guard);
+    }
+    return ir.node(.at, .ty, op: ir.Operation(new ir.Test { .binder }), .inputs);
+}
+
+fn read_local(scope: Scope, at: lexer.Cursor, name: bytes) -> Result<ir.Node, predicate.Problem> {
+    let binding = try symbols.lookup(locals: scope.locals, .at, .name);
+    let ty = binding.ty;
+    if let ref: ir.Loan = ty {
+        if symbols.aggregate(table: scope.table, ty: ref.target) {
+            return ir.leaf(
+                .at,
+                ty: ref.target,
+                op: ir.Operation(new ir.Read { .name, through_loan: true })
+            );
+        }
+    } else if !symbols.linear(table: scope.table, .ty) {
+        return ir.leaf(.at, .ty, op: ir.Operation(new ir.Read { .name, through_loan: false }));
+    }
+    return err(
+        symbols.issue(.at, code: "E0703", message: b"cannot copy '" + name + "', use move or borrow")
+    );
+}
+
+fn record(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    rec: ast.Construct
+) -> Result<ir.Node, predicate.Problem> {
+    let table = scope.table;
+    let ty = symbols.resolve(.table, item: rec.ty, file: scope.file);
+    let n: ir.Name = ty else {
+        return err(
+            symbols.issue(
+                .at,
+                code: "E0901",
+                message: b"cannot construct generic parameter '" + ir.display(ty) + "'"
+            )
+        );
+    }
+    if n.parameter {
+        return err(
+            symbols.issue(
+                .at,
+                code: "E0901",
+                message: b"cannot construct generic parameter '" + n.name + "'"
+            )
+        );
+    }
+    try symbols.validate(.table, .at, .ty);
+    let def: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: n.name) else {
+        return err(symbols.error(.at, message: "use an explicit conversion for nominal types"));
+    }
+    if !symbols.local(a: n.name, b: scope.caller) {
+        var opaque = def.value.linear;
+        for field in def.value.fields {
+            opaque = opaque || field.hidden;
+        }
+        if opaque {
+            return err(
+                symbols.issue(
+                    .at,
+                    code: "E0601",
+                    message: b"cannot construct opaque type '" + n.name + "' outside its module"
+                )
+            );
+        }
+    }
+    var seen = set.empty();
+    var fields: [bytes] = [];
+    var inputs: [ir.Node] = [];
+    for arg in rec.fields {
+        let name = arg.label;
+        if !set.insert(s: borrow seen, key: name) {
+            return err(
+                symbols.error(at: arg.value.at, message: b"duplicate field '" + name + "'")
+            );
+        }
+        let target = try symbols.field(.table, caller: scope.caller, at: arg.value.at, .ty, .name);
+        push(fields, name);
+        push(inputs, try typed(.scope, borrow .s, item: arg.value, ty: target));
+    }
+    for required in def.value.fields {
+        if !set.contains(s: seen, key: required.name) {
+            return err(symbols.error(.at, message: b"missing field '" + required.name + "'"));
+        }
+    }
+    return ir.node(.at, .ty, op: ir.Operation(new ir.Record { .fields }), .inputs);
+}
+
+fn require_bound(
+    s: facts.State,
+    at: lexer.Cursor,
+    a: facts.Bound,
+    op: bytes,
+    b: facts.Bound
+) -> Result<void, predicate.Problem> {
+    let ok: bool = facts.compare_bounds(.s, .a, .op, .b) else {
+        return err(
+            symbols.issue(
+                .at,
+                code: "E0103",
+                message: "cannot prove index bounds, use a guard or let else"
+            )
+        );
+    }
+    if !ok {
+        return err(symbols.issue(.at, code: "E0101", message: "index out of bounds"));
+    }
+}
+
+fn subject_value(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    choice: ast.Choice
+) -> Result<Subject, predicate.Problem> {
+    if let c: ast.Call = choice.value.kind {
+        if c.name == "$try" {
+            if len(choice.cases) == 0 {
+                return err(symbols.issue(.at, code: "E0202", message: "grouped try requires match"));
+            }
+            return try attempt(.scope, borrow .s, .at, items: c.arguments_list);
+        }
+    }
+    let subject = try expr(.scope, borrow .s, item: choice.value, hint: ir.absent());
+    if symbols.linear(table: scope.table, ty: subject.ty) {
+        return err(symbols.error(.at, message: "cannot match on a resource"));
+    }
+    if let parts: [ir.Type] = subject.ty {
+        for part in parts {
+            if symbols.linear(table: scope.table, ty: part) {
+                return err(symbols.error(.at, message: "cannot match on a resource"));
+            }
+        }
+    }
+    return new Subject {
+        inputs: [subject],
+        domain: subject.ty,
+        output: ir.absent(),
+        handled: false,
+    };
+}
+
+fn subscript(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    idx: ast.Subscript
+) -> Result<ir.Node, predicate.Problem> {
+    let i = try offset(.scope, borrow .s, item: idx.index);
+    let limit = contracts.collection(
+        ctx: scope.ctx,
+        .s,
+        item: idx.base,
+        stable: !keys.changes(item: idx.index, base: idx.base)
+    );
+    try require_bound(
+        .s,
+        .at,
+        a: facts.bound(item: idx.index, range: i.range.bounds),
+        op: "<",
+        b: limit
+    );
+    return i;
+}
+
+fn take(scope: Scope, at: lexer.Cursor, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+    if let v: ast.Variable = item.kind {
+        let binding = try symbols.lookup(locals: scope.locals, at: item.at, name: v.name);
+        if let _: ir.Loan = binding.ty {
+            return err(
+                symbols.issue(
+                    at: item.at,
+                    code: "E0704",
+                    message: b"cannot move borrowed parameter '" + v.name + "'"
+                )
+            );
+        }
+        if symbols.linear(table: scope.table, ty: binding.ty) {
+            return ir.leaf(.at, ty: binding.ty, op: ir.Operation(new ir.Take { name: v.name }));
+        }
+    }
+    return err(
+        symbols.issue(at: item.at, code: "E0703", message: "move requires a linear binding")
+    );
+}
+
+fn tuple(
+    scope: Scope,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    items: [ast.Arg],
+    hint: ir.Type,
+    unpack: bool
+) -> Result<ir.Node, predicate.Problem> {
+    var parts: [ir.Type] = [];
+    var inputs: [ir.Node] = [];
+    if let context: [ir.Type] = hint {
+        if len(context) != len(items) {
+            return err(symbols.error(.at, message: "tuple arity mismatch"));
+        }
+    }
+    for i, arg in items {
+        let e = arg.value;
+        if let target: [ir.Type] = hint {
+            assert(i < len(target));
+            push(inputs, try typed(.scope, borrow .s, item: e, ty: target[i]));
+            push(parts, target[i]);
+        } else {
+            let child = try expr(.scope, borrow .s, item: e, hint: ir.absent());
+            push(inputs, child);
+            push(parts, ir.base(child.ty));
+        }
+        assert(i < len(inputs));
+        let t = inputs[i].ty;
+        if ir.is(ty: t, name: "void") || !unpack && symbols.linear(table: scope.table, ty: t) {
+            return err(symbols.issue(at: e.at, code: "E0705", message: "invalid tuple element"));
+        }
+        if let _: ir.Loan = t {
+            return err(symbols.issue(at: e.at, code: "E0705", message: "invalid tuple element"));
+        }
+    }
+    return ir.node(
+        .at,
+        ty: ir.Type(parts),
+        op: ir.Operation(new ir.Tuple {}),
+        .inputs
+    );
+}
+
+fn typed(scope: Scope, s: borrow facts.State, item: ast.Expr, ty: ir.Type) -> Result<ir.Node, predicate.Problem> {
+    return try check(.scope, borrow .s, .item, expected: ty, destination: true);
+}

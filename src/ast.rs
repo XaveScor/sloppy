@@ -263,46 +263,19 @@ pub enum Statement {
     Continue,
 }
 
-#[derive(Clone)]
-pub struct Arg {
-    pub label: Option<String>,
-    pub value: Expr,
-}
-
+// Expressions stay in the Sloppy AST until they are lowered into typed IR.
 #[derive(Clone)]
 pub struct Expr {
-    // The host adds synthetic block nodes for match arms. All actual
-    // expressions keep their expanded Sloppy tree for the proof passes.
-    pub tree: Option<Rc<crate::frontend::facts::Tree>>,
+    pub tree: Rc<crate::frontend::facts::Tree>,
     pub pos: Pos,
-    pub kind: Expression,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct CallMode {
-    pub propagate: bool,
-    pub awaited: bool,
-}
-
-#[derive(Clone)]
-pub enum Expression {
-    Block(Block),
+// The pattern matrix needs only literal endpoints.
+pub enum Literal {
     Int(Int),
     Constant(IntKind, Int),
     Bool(bool),
     Str(Vec<u8>),
     Bytes(Vec<u8>),
     Byte(u8),
-    List(Vec<Expr>),
-    Var(String),
-    Move(Box<Expr>),
-    Borrow(Box<Expr>),
-    New(Type, Vec<(String, Expr)>),
-    Call(String, Vec<Arg>, CallMode),
-    Field(Box<Expr>, String),
-    Index(Box<Expr>, Box<Expr>),
-    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>, bool),
-    Choice(Box<Expr>, Vec<Case<Expr>>),
-    Unary(String, Box<Expr>),
-    Binary(String, Box<Expr>, Box<Expr>),
 }

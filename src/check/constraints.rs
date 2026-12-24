@@ -40,6 +40,7 @@ pub(super) fn validate_declarations(
             test: false,
         };
         let mut checker = Checker {
+            emit: false,
             types,
             f: &f,
             effects: Effects::new(context, &f, 0),
@@ -71,10 +72,12 @@ pub(super) fn validate_declarations(
 
 impl Checker<'_> {
     fn type_clause(&mut self, env: &Env, check: Check) -> Result<()> {
+        let emit = std::mem::replace(&mut self.emit, false);
         self.typed(env, &check.original, &Type::Bool)?;
         self.checking_constraint = true;
         let result = self.typed(env, &check.expanded, &Type::Bool);
         self.checking_constraint = false;
+        self.emit = emit;
         result?;
         check.accept(&mut self.facts)
     }
@@ -139,32 +142,5 @@ impl Checker<'_> {
             _ => {}
         }
         Ok(())
-    }
-
-    pub(super) fn test_type(&mut self, env: &Env, expr: &Expr, rhs: &Expr) -> Result<Value> {
-        let name = self.types.contracts.tested_type(rhs)?;
-        let ty = &self.types.refinements[&name];
-        let v = self.typed(env, expr, ty.storage())?;
-        let mut scope = env.clone();
-        let temp = "__checked_value";
-        define(&mut scope, &expr.pos, temp, ty.storage().clone(), false)?;
-        if self.types.contracts.proven(&self.facts, ty, expr)? {
-            return Ok(Value::new("true".into(), Type::Bool));
-        }
-        let mut tests = vec![];
-        let saved = self.facts.clone();
-        for check in self
-            .types
-            .contracts
-            .guards(ty, &variable(&expr.pos, temp))?
-        {
-            tests.push(self.typed(&scope, &check.original, &Type::Bool)?.code);
-            check.accept(&mut self.facts)?;
-        }
-        self.facts = saved;
-        Ok(Value::new(
-            format!("{{let v_{temp}={}; {}}}", v.code, tests.join(" && ")),
-            Type::Bool,
-        ))
     }
 }

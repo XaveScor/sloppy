@@ -32,7 +32,7 @@ fn subtract(row: &Row, mask: &Row, out: &mut Vec<Row>) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct Header {
+pub(crate) struct Header {
     pub code: String,
     pub bindings: Vec<(String, Type)>,
     guards: Vec<String>,
@@ -51,9 +51,9 @@ impl Matrix<'_> {
         let pos = &pattern.start.pos;
         let invalid = || pos.error(format!("expected a literal pattern for {ty}"));
         if ty.string() {
-            let s = match &pattern.start.kind {
-                E::Str(s) => s,
-                E::Bytes(s) if ty.is_bytes() => s,
+            let s = match pattern.start.literal() {
+                Some(Literal::Str(s)) => s,
+                Some(Literal::Bytes(s)) if ty.is_bytes() => s,
                 _ => return Err(invalid()),
             };
             if pattern.end.is_some() {
@@ -64,7 +64,7 @@ impl Matrix<'_> {
             return Ok((format!("{s:?}"), Interval::point(key)));
         }
         if ty == &Type::Bool {
-            let E::Bool(b) = pattern.start.kind else {
+            let Some(Literal::Bool(b)) = pattern.start.literal() else {
                 return Err(invalid());
             };
             if pattern.end.is_some() {
@@ -73,10 +73,10 @@ impl Matrix<'_> {
             return Ok((b.to_string(), Interval::point(Int::from(b as u128))));
         }
         let domain = ty.bounds().ok_or_else(invalid)?;
-        let endpoint = |e: &Expr| match e.kind {
-            E::Int(n) => Ok(n),
-            E::Byte(b) if ty.base() == Type::BYTE => Ok(Int::from(b as u128)),
-            E::Constant(kind, n) if ty.base() == kind.ty() => Ok(n),
+        let endpoint = |e: &Expr| match e.literal() {
+            Some(Literal::Int(n)) => Ok(n),
+            Some(Literal::Byte(b)) if ty.base() == Type::BYTE => Ok(Int::from(b as u128)),
+            Some(Literal::Constant(kind, n)) if ty.base() == kind.ty() => Ok(n),
             _ => Err(e
                 .pos
                 .error(format!("expected an integer literal of type {ty}"))),
@@ -200,7 +200,7 @@ impl Matrix<'_> {
 }
 
 impl Checker<'_> {
-    pub(super) fn product_headers<T>(
+    pub(crate) fn product_headers<T>(
         &self,
         pos: &Pos,
         ty: &Type,

@@ -18,12 +18,14 @@ pub mod cache;
 pub mod contracts;
 pub mod diagnostic;
 pub mod effects;
+mod emit;
 pub mod facts;
 pub mod flow;
 pub mod inspect;
 pub mod integer;
 pub mod parser;
 pub mod query;
+pub(crate) mod typed;
 
 impl From<&str> for Str {
     fn from(value: &str) -> Self {

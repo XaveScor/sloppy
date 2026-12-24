@@ -1,0 +1,335 @@
+module operators;
+import ast;
+import contracts;
+import facts;
+import integer;
+import ir;
+import keys;
+import lexer;
+import predicate;
+import std.map;
+import std.optional;
+import symbols;
+
+pub fn arithmetic(op: bytes) -> bool {
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "%";
+}
+
+pub fn binary(
+    table: symbols.Table,
+    at: lexer.Cursor,
+    op: bytes,
+    a: ir.Node,
+    b: ir.Node,
+    wrapping: bool,
+    strict: bool
+) -> Result<ir.Node, predicate.Problem> {
+    let ty = ir.base(a.ty);
+    try expect(at: b.at, actual: b.ty, expected: ty);
+    if strict {
+        try contracts.operation(.at, string: ir.string(ty));
+    }
+    var operation = new ir.Binary { .op, .wrapping, guard_zero: false };
+    if op == "+" && ir.string(ty) && !wrapping {
+        return ir.node(.at, .ty, op: ir.Operation(operation), inputs: [a, b]);
+    }
+    if bitwise(op) {
+        if !ir.numeric(ty) {
+            return err(
+                symbols.error(.at, message: "bitwise operations require fixed-width integers")
+            );
+        }
+        var rhs = b;
+        if op == "<<" || op == ">>" {
+            let limits = new integer.Interval {
+                lo: integer.natural(0),
+                hi: integer.natural(uint128(ir.width(ty) - 1)),
+            };
+            rhs = try restrict(at: b.at, value: b, .limits);
+        }
+        return ir.node(.at, .ty, op: ir.Operation(operation), inputs: [a, rhs]);
+    }
+    if arithmetic(op) && ir.numeric(ty) {
+        assert(len(op) == 1);
+        let x = a.range.bounds;
+        let y = b.range.bounds;
+        let bounds = try integer.arithmetic(.x, op: op[0], .y, limits: ir.limits(ty), .wrapping, .strict) match {
+            (problem: integer.Problem) => {
+                return err(
+                    symbols.issue(.at, code: problem.code, message: bytes(problem.message))
+                );
+            },
+        };
+        operation.guard_zero = integer.may_divide_by_zero(op: op[0], .y);
+        var out = ir.node(.at, .ty, op: ir.Operation(operation), inputs: [a, b]);
+        out.range.bounds = bounds;
+        return out;
+    }
+    let boolean = ir.is(.ty, name: "bool");
+    let equality = op == "==" || op == "!=";
+    let scalar = symbols.scalar(.table, .ty);
+    var nominal = true;
+    if let _: ast.Absent = scalar {
+        nominal = false;
+    }
+    if facts.comparison(op) && ir.numeric(ty) || equality && (ir.string(ty) || boolean || nominal) || (op == "&&" || op == "||") && boolean {
+        return ir.node(
+            .at,
+            ty: ir.primitive("bool"),
+            op: ir.Operation(operation),
+            inputs: [a, b]
+        );
+    }
+    return err(
+        symbols.error(.at, message: b"operator '" + op + "' is not defined for " + ir.display(ty))
+    );
+}
+
+pub fn bitwise(op: bytes) -> bool {
+    return op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>";
+}
+
+pub fn constrain(value: ir.Node, bounds: integer.Interval) -> ir.Node {
+    var out = value;
+    let valid = narrow(a: value.range.bounds, b: bounds);
+    if !integer.less(a: valid.hi, b: valid.lo) {
+        out.range.bounds = valid;
+    }
+    return out;
+}
+
+pub fn convert(
+    table: symbols.Table,
+    at: lexer.Cursor,
+    target: ir.Type,
+    value: ir.Node
+) -> Result<ir.Node, predicate.Problem> {
+    let scalar = symbols.scalar(.table, ty: value.ty);
+    if ir.same(a: ir.base(scalar), b: target) {
+        var unboxed = ir.node(
+            .at,
+            ty: scalar,
+            op: ir.Operation(new ir.Extract {}),
+            inputs: [value]
+        );
+        if value.range.known {
+            unboxed.range = value.range;
+        }
+        return unboxed;
+    }
+    var input = value;
+    if ir.numeric(target) && ir.numeric(value.ty) {
+        input = try restrict(.at, .value, limits: ir.limits(target));
+    } else if !ir.raw(target) || !ir.string(value.ty) {
+        return err(
+            symbols.error(
+                .at,
+                message: b"invalid conversion from " + ir.display(value.ty) + " to " + ir.display(target)
+            )
+        );
+    }
+    var out = ir.node(
+        .at,
+        ty: target,
+        op: ir.Operation(new ir.Convert {}),
+        inputs: [input]
+    );
+    out.range = input.range;
+    return out;
+}
+
+fn decimal(n: integer.Int) -> bytes {
+    if n.negative {
+        return b"-" + bytes(text(n.magnitude));
+    }
+    return bytes(text(n.magnitude));
+}
+
+pub fn expect(at: lexer.Cursor, actual: ir.Type, expected: ir.Type) -> Result<void, predicate.Problem> {
+    if !ir.same(a: ir.base(actual), b: ir.base(expected)) {
+        return err(
+            symbols.error(
+                .at,
+                message: b"expected " + ir.display(expected) + ", got " + ir.display(actual)
+            )
+        );
+    }
+}
+
+pub fn fit(
+    table: symbols.Table,
+    ctx: contracts.Context,
+    s: facts.State,
+    item: ast.Expr,
+    value: ir.Node,
+    target: ir.Type
+) -> Result<ir.Node, predicate.Problem> {
+    let at = item.at;
+    var out = try status(.table, .at, .value, .target);
+    try expect(.at, actual: out.ty, expected: target);
+    if let _: ir.Refined = target {
+        try contracts.prove(
+            .ctx,
+            .s,
+            layers: ir.layers(target),
+            .item,
+            source: ir.layers(out.refinement),
+            range: out.range
+        );
+    }
+    if ir.numeric(target) {
+        out = try restrict(.at, value: out, limits: ir.limits(target));
+    }
+    out.ty = target;
+    return out;
+}
+
+pub fn literal(at: lexer.Cursor, lit: ast.Literal, expected: ir.Type) -> Result<ir.Node, predicate.Problem> {
+    var ty = ir.primitive("int64");
+    match lit {
+        (n: ast.Integer) => {
+            if ir.numeric(expected) {
+                ty = ir.base(expected);
+            }
+            let limits = ir.limits(ty);
+            let v = keys.decode(n);
+            if integer.less(a: v, b: limits.lo) || integer.less(a: limits.hi, b: v) {
+                return err(
+                    symbols.issue(.at, code: "E0101", message: b"literal out of range for " + ir.display(ty))
+                );
+            }
+        },
+        (_: byte) => {
+            ty = ir.primitive("uint8");
+        },
+        (_: bool) => {
+            ty = ir.primitive("bool");
+        },
+        (_: bytes) => {
+            ty = ir.primitive("bytes");
+        },
+        (_: str) => {
+            if ir.raw(expected) {
+                ty = expected;
+            } else {
+                ty = ir.primitive("str");
+            }
+        },
+    }
+    return ir.leaf(.at, .ty, op: ir.Operation(lit));
+}
+
+pub fn narrow(a: integer.Interval, b: integer.Interval) -> integer.Interval {
+    var result = a;
+    if integer.less(a: a.lo, b: b.lo) {
+        result.lo = b.lo;
+    }
+    if integer.less(a: b.hi, b: a.hi) {
+        result.hi = b.hi;
+    }
+    return result;
+}
+
+// Only insert a runtime check if a nonempty proper part of the inferred
+// interval is representable. The comparison takes place before conversion.
+pub fn restrict(at: lexer.Cursor, value: ir.Node, limits: integer.Interval) -> Result<ir.Node, predicate.Problem> {
+    assert(value.range.known);
+    let current = value.range.bounds;
+    let valid = narrow(a: current, b: limits);
+    if integer.less(a: valid.hi, b: valid.lo) {
+        return err(
+            symbols.issue(
+                .at,
+                code: "E0101",
+                message: b"integer out of range " + decimal(limits.lo) + "..=" + decimal(limits.hi)
+            )
+        );
+    }
+    if integer.same(a: valid.lo, b: current.lo) && integer.same(a: valid.hi, b: current.hi) {
+        return value;
+    }
+    var out = ir.node(
+        .at,
+        ty: value.ty,
+        op: ir.Operation(new ir.Bounded { .limits }),
+        inputs: [value]
+    );
+    out.range.bounds = valid;
+    out.refinement = value.refinement;
+    return out;
+}
+
+fn status(
+    table: symbols.Table,
+    at: lexer.Cursor,
+    value: ir.Node,
+    target: ir.Type
+) -> Result<ir.Node, predicate.Problem> {
+    let src: ir.Name = value.ty else {
+        return value;
+    }
+    let dst: ir.Name = target else {
+        return value;
+    }
+    if len(src.name) < 8 || src.name[..8] != "$status<" || src.name == dst.name {
+        return value;
+    }
+    let source: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: src.name) else {
+        return value;
+    }
+    let destination: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: dst.name) else {
+        return value;
+    }
+    if len(source.value.variants) != len(destination.value.variants) {
+        return value;
+    }
+    var tags: [uint64] = [];
+    for i, v in source.value.variants {
+        for j, t in destination.value.variants {
+            if ir.same(a: v.ty, b: t.ty) {
+                push(tags, j);
+                break;
+            }
+        }
+        if len(tags) == i {
+            return err(
+                symbols.error(.at, message: b"incompatible status type " + ir.display(target))
+            );
+        }
+    }
+    return ir.node(
+        .at,
+        ty: target,
+        op: ir.Operation(new ir.Remap { .tags }),
+        inputs: [value]
+    );
+}
+
+pub fn unary(at: lexer.Cursor, op: bytes, arg: ir.Node, wrapping: bool) -> Result<ir.Node, predicate.Problem> {
+    let ty = ir.base(arg.ty);
+    var out = ir.node(
+        .at,
+        .ty,
+        op: ir.Operation(new ir.Unary { .op, .wrapping }),
+        inputs: [arg]
+    );
+    if op == "!" {
+        try expect(at: arg.at, actual: arg.ty, expected: ir.primitive("bool"));
+    } else if op == "~" {
+        if !ir.numeric(ty) {
+            return err(
+                symbols.error(.at, message: "bitwise complement requires a fixed-width integer")
+            );
+        }
+    } else {
+        if !ir.numeric(ty) {
+            return err(symbols.error(.at, message: "negation requires a signed integer"));
+        }
+        out.range.bounds = try integer.negate(x: arg.range.bounds, limits: ir.limits(ty), .wrapping) match {
+            (e: integer.Problem) => {
+                return err(symbols.issue(.at, code: e.code, message: bytes(e.message)));
+            },
+        };
+    }
+    return out;
+}

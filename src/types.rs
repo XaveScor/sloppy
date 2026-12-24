@@ -25,7 +25,6 @@ pub fn rust_id(prefix: &str, name: &str) -> String {
 }
 
 impl Type {
-    pub const INT64: Self = IntKind::I64.ty();
     pub const BYTE: Self = IntKind::U8.ty();
     pub const UINT64: Self = IntKind::U64.ty();
 
@@ -105,8 +104,9 @@ pub struct Signature {
 type Fields = Vec<(String, Type)>;
 
 pub struct Types {
+    pub(crate) symbols: std::cell::OnceCell<crate::frontend::typed::Table>,
     pub contracts: crate::frontend::contracts::Context,
-    pub refinements: BTreeMap<String, Type>,
+    pub refinements: std::rc::Rc<BTreeMap<String, Type>>,
     pub resources: BTreeMap<String, Option<String>>,
     pub private: BTreeMap<String, BTreeSet<String>>,
     pub nominal: BTreeMap<String, Vec<Variant>>,
@@ -118,8 +118,9 @@ impl Types {
     fn prelude(contracts: crate::frontend::contracts::Context) -> Self {
         use Type::*;
         let mut types = Self {
+            symbols: Default::default(),
             contracts,
-            refinements: BTreeMap::new(),
+            refinements: Default::default(),
             resources: BTreeMap::new(),
             private: BTreeMap::new(),
             nominal: BTreeMap::new(),
@@ -190,7 +191,7 @@ impl Types {
         let mut types = Self::prelude(contracts);
         for n in &program.nominal {
             if let Some(ty) = &n.refinement {
-                types.refinements.insert(n.name.clone(), ty.clone());
+                std::rc::Rc::make_mut(&mut types.refinements).insert(n.name.clone(), ty.clone());
             } else {
                 types.nominal.insert(n.name.clone(), n.variants.clone());
             }
@@ -297,41 +298,6 @@ impl Types {
             Type::Record(n) => self.records.contains_key(n) && !self.resources.contains_key(n),
             _ => false,
         }
-    }
-
-    pub fn validate(&self, pos: &Pos, ty: &Type) -> Result<()> {
-        match ty {
-            Type::Refined(r) => self.validate(pos, &r.base),
-            Type::Tuple(items) => {
-                for t in items {
-                    self.validate(pos, t)?;
-                    if self.resource(t) {
-                        return Err(pos.issue("E0705", "cannot store linear values in a tuple"));
-                    }
-                }
-                Ok(())
-            }
-            Type::List(inner) if self.resource(inner) => {
-                Err(pos.issue("E0705", "a list cannot contain linear values"))
-            }
-            Type::List(inner) => self.validate(pos, inner),
-            Type::Record(n) if !self.records.contains_key(n) && !self.nominal.contains_key(n) => {
-                Err(pos.error(format!("unknown type '{n}'")))
-            }
-            Type::Void => Err(pos.error("void is only allowed as a function result")),
-            _ => Ok(()),
-        }
-    }
-
-    pub fn field(&self, pos: &Pos, ty: &Type, name: &str) -> Result<Type> {
-        if let Type::Record(n) = ty {
-            for (field, t) in self.records.get(n).into_iter().flatten() {
-                if field == name {
-                    return Ok(t.clone());
-                }
-            }
-        }
-        Err(pos.error(format!("no field '{name}' on {ty}")))
     }
 
     pub fn emit_records(&self, code: &mut String) {

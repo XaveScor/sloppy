@@ -1,0 +1,251 @@
+module symbols;
+import ast;
+import contracts;
+import ir;
+import lexer;
+import predicate;
+import std.map;
+import std.optional;
+import std.set;
+
+pub struct Alternative {
+    ty: ir.Type,
+    indirect: bool,
+}
+
+pub struct Local {
+    name: bytes,
+    ty: ir.Type,
+    mutable: bool,
+}
+
+pub struct Member {
+    name: bytes,
+    ty: ir.Type,
+    hidden: bool,
+}
+
+pub struct Record {
+    name: bytes,
+    fields: [Member],
+    linear: bool,
+    cleanup_fn: bytes,
+}
+
+pub struct Signature {
+    name: bytes,
+    labels: [bytes],
+    params: [ir.Type],
+    output: ir.Type,
+    asynchronous: bool,
+    failures: [bytes],
+}
+
+pub struct Sum {
+    name: bytes,
+    variants: [Alternative],
+}
+
+pub struct Table {
+    records: map.Map<Record>,
+    sums: map.Map<Sum>,
+    functions: map.Map<Signature>,
+    refinements: map.Map<ir.Type>,
+    cleanup_fn: set.Set,
+}
+
+pub fn aggregate(table: Table, ty: ir.Type) -> bool {
+    if let _: ir.List = ty {
+        return true;
+    }
+    let n: ir.Name = ty else {
+        return false;
+    }
+    if n.parameter {
+        return true;
+    }
+    if let sum: optional.Some<Sum> = map.get<Sum>(m: table.sums, key: n.name) {
+        let items = sum.value.variants;
+        if len(items) == 1 {
+            return aggregate(.table, ty: items[0].ty);
+        }
+        return true;
+    }
+    return map.contains<Record>(m: table.records, key: n.name) && !linear(.table, .ty);
+}
+
+pub fn collect(records: [Record], sums: [Sum], functions: [Signature], refinements: [ir.Type]) -> Table {
+    var table = new Table {
+        records: map.empty<Record>(),
+        sums: map.empty<Sum>(),
+        functions: map.empty<Signature>(),
+        refinements: map.empty<ir.Type>(),
+        cleanup_fn: set.empty(),
+    };
+    for r in records {
+        assert(map.put<Record>(m: borrow table.records, key: r.name, value: r));
+        if r.cleanup_fn != "" && !set.contains(s: table.cleanup_fn, key: r.cleanup_fn) {
+            assert(set.insert(s: borrow table.cleanup_fn, key: r.cleanup_fn));
+        }
+    }
+    for s in sums {
+        assert(map.put<Sum>(m: borrow table.sums, key: s.name, value: s));
+    }
+    for f in functions {
+        assert(map.put<Signature>(m: borrow table.functions, key: f.name, value: f));
+    }
+    for t in refinements {
+        assert(
+            map.put<ir.Type>(m: borrow table.refinements, key: ir.display(t), value: t)
+        );
+    }
+    return table;
+}
+
+pub fn error(at: lexer.Cursor, message: bytes) -> predicate.Problem {
+    return issue(.at, code: "E0100", .message);
+}
+
+pub fn field(table: Table, caller: bytes, at: lexer.Cursor, ty: ir.Type, name: bytes) -> Result<ir.Type, predicate.Problem> {
+    if let n: ir.Name = ty {
+        if !n.parameter {
+            if let rec: optional.Some<Record> = map.get<Record>(m: table.records, key: n.name) {
+                for member in rec.value.fields {
+                    if member.name == name {
+                        if member.hidden && !local(a: caller, b: n.name) {
+                            return err(
+                                issue(.at, code: "E0601", message: b"private field '" + n.name + "." + name + "'")
+                            );
+                        }
+                        return member.ty;
+                    }
+                }
+            }
+        }
+    }
+    return err(error(.at, message: b"no field '" + name + "' on " + ir.display(ty)));
+}
+
+pub fn issue(at: lexer.Cursor, code: str, message: bytes) -> predicate.Problem {
+    return new predicate.Problem { .at, .code, .message, via: [], related: [] };
+}
+
+pub fn linear(table: Table, ty: ir.Type) -> bool {
+    if ir.is(.ty, name: "Buffer") {
+        return true;
+    }
+    let n: ir.Name = ty else {
+        return false;
+    }
+    let rec: optional.Some<Record> = map.get<Record>(m: table.records, key: n.name) else {
+        return false;
+    }
+    return !n.parameter && rec.value.linear;
+}
+
+pub fn local(a: bytes, b: bytes) -> bool {
+    return owner(a) == owner(b);
+}
+
+pub fn lookup(locals: [Local], at: lexer.Cursor, name: bytes) -> Result<Local, predicate.Problem> {
+    for binding in locals {
+        if binding.name == name {
+            return binding;
+        }
+    }
+    return err(error(.at, message: b"unknown variable '" + name + "'"));
+}
+
+fn owner(name: bytes) -> bytes {
+    var end: uint64 = 0;
+    for i, b in name {
+        if b == '<' {
+            break;
+        }
+        if b == '.' {
+            end = i + 1;
+        }
+    }
+    assert(end <= len(name));
+    return name[..end];
+}
+
+pub fn resolve(table: Table, item: ast.Type, file: bytes) -> ir.Type {
+    match item {
+        (p: ast.Primitive) => {
+            return ir.primitive(p.name);
+        },
+        (l: ast.List) => {
+            let element = resolve(.table, item: l.item, .file);
+            if len(l.conditions) == 0 {
+                return ir.sequence(element);
+            }
+            let layer = new contracts.Layer {
+                .file,
+                name: "<element>",
+                binder: l.binder,
+                conditions: l.conditions,
+            };
+            return ir.sequence(ir.Type(new ir.Refined { base: element, .layer, local: false }));
+        },
+        (n: ast.Named) => {
+            if n.name == "$tuple" {
+                var parts: [ir.Type] = [];
+                for part in n.arguments_list {
+                    push(parts, resolve(.table, item: part, .file));
+                }
+                return ir.Type(parts);
+            }
+            if !n.parameter {
+                if let ref: optional.Some<ir.Type> = map.get<ir.Type>(m: table.refinements, key: n.name) {
+                    return ref.value;
+                }
+            }
+            return ir.Type(new ir.Name { name: n.name, parameter: n.parameter });
+        },
+        (loan: ast.Loan) => {
+            return ir.Type(new ir.Loan { target: resolve(.table, item: loan.target, .file) });
+        },
+    }
+}
+
+pub fn scalar(table: Table, ty: ir.Type) -> ir.Type {
+    if let n: ir.Name = ty {
+        if !n.parameter {
+            if let sum: optional.Some<Sum> = map.get<Sum>(m: table.sums, key: n.name) {
+                let items = sum.value.variants;
+                if len(items) == 1 {
+                    let t = items[0].ty;
+                    if ir.numeric(t) || ir.string(t) || ir.is(ty: t, name: "bool") {
+                        return t;
+                    }
+                }
+            }
+        }
+    }
+    return ir.absent();
+}
+
+pub fn validate(table: Table, at: lexer.Cursor, ty: ir.Type) -> Result<void, predicate.Problem> {
+    if let r: ir.Refined = ty {
+        try validate(.table, .at, ty: r.base);
+    } else if let items: [ir.Type] = ty {
+        for item in items {
+            try validate(.table, .at, ty: item);
+            if linear(.table, ty: item) {
+                return err(issue(.at, code: "E0705", message: "cannot store linear values in a tuple"));
+            }
+        }
+    } else if let l: ir.List = ty {
+        if linear(.table, ty: l.item) {
+            return err(issue(.at, code: "E0705", message: "a list cannot contain linear values"));
+        }
+        try validate(.table, .at, ty: l.item);
+    } else if let n: ir.Name = ty {
+        if !n.parameter && !map.contains<Record>(m: table.records, key: n.name) && !map.contains<Sum>(m: table.sums, key: n.name) {
+            return err(error(.at, message: b"unknown type '" + n.name + "'"));
+        }
+    } else if ir.is(.ty, name: "void") {
+        return err(error(.at, message: "void is only allowed as a function result"));
+    }
+}

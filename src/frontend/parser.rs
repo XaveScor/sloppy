@@ -68,14 +68,31 @@ impl Source {
         }))
     }
 }
-fn literal(lit: &sM3_ast_Literal) -> Expression {
-    use sM3_ast_Literal::*;
-    match lit {
-        V0(n) => Expression::Int(integer(n)),
-        V1(b) => Expression::Bool(*b),
-        V2(s) => Expression::Str(s.to_vec()),
-        V3(b) => Expression::Bytes(b.to_vec()),
-        V4(b) => Expression::Byte(*b),
+impl Expr {
+    pub(crate) fn literal(&self) -> Option<Literal> {
+        use sM3_ast_Literal::*;
+        Some(match &self.tree.0.m_kind {
+            sM3_ast_Expression::V0(lit) => match lit {
+                V0(n) => Literal::Int(integer(n)),
+                V1(b) => Literal::Bool(*b),
+                V2(s) => Literal::Str(s.to_vec()),
+                V3(s) => Literal::Bytes(s.to_vec()),
+                V4(b) => Literal::Byte(*b),
+            },
+            sM3_ast_Expression::V13(c) => Literal::Constant(
+                IntKind::parse(c.m_base.text()).unwrap(),
+                integer(&c.m_value),
+            ),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn is_variable(&self) -> bool {
+        matches!(self.tree.0.m_kind, sM3_ast_Expression::V1(_))
+    }
+
+    pub(crate) fn calls(&self, name: &str) -> bool {
+        fM4_flow_calls(self.original(), name.into())
     }
 }
 
@@ -138,81 +155,9 @@ impl Source {
     }
 
     fn expr(&self, e: &sM3_ast_Expr) -> Expr {
-        use sM3_ast_Expression::*;
-        use Expression as E;
-        let boxed = |v| Box::new(self.expr(v));
-        let kind = match &e.m_kind {
-            V0(lit) => literal(lit),
-            V13(c) => E::Constant(
-                IntKind::parse(c.m_base.text()).unwrap(),
-                integer(&c.m_value),
-            ),
-            V1(v) => E::Var(v.m_name.text().into()),
-            V2(items) => E::List(items.iter().map(|item| self.expr(item)).collect()),
-            V3(m) => E::Move(boxed(&m.m_value)),
-            V4(b) => E::Borrow(boxed(&b.m_value)),
-            V5(n) => E::New(
-                self.ty(&n.m_ty),
-                n.m_fields
-                    .iter()
-                    .map(|f| (f.m_label.text().into(), self.expr(&f.m_value)))
-                    .collect(),
-            ),
-            V6(c) => E::Call(
-                c.m_name.text().into(),
-                c.m_arguments_list
-                    .iter()
-                    .map(|a| Arg {
-                        label: a.m_label.optional(),
-                        value: self.expr(&a.m_value),
-                    })
-                    .collect(),
-                CallMode {
-                    propagate: c.m_propagate,
-                    awaited: c.m_awaited,
-                },
-            ),
-            V7(f) => E::Field(boxed(&f.m_base), f.m_name.text().into()),
-            V8(i) => E::Index(boxed(&i.m_base), boxed(&i.m_index)),
-            V9(u) => E::Unary(u.m_op.text().into(), boxed(&u.m_value)),
-            V10(b) => E::Binary(b.m_op.text().into(), boxed(&b.m_left), boxed(&b.m_right)),
-            V11(s) => E::Slice(
-                boxed(&s.m_base),
-                self.optional_expr(&s.m_start).map(Box::new),
-                self.optional_expr(&s.m_end).map(Box::new),
-                s.m_inclusive,
-            ),
-            V12(c) => E::Choice(
-                boxed(&c.m_value),
-                self.cases(&c.m_cases, |case| match &case.m_action {
-                    sM3_ast_Consequence::V0(e) => {
-                        let action = self.expr(e);
-                        if matches!(&action.kind,E::Call(name,..) if name=="panic") {
-                            let pos = action.pos.clone();
-                            Expr {
-                                tree: None,
-                                pos: pos.clone(),
-                                kind: E::Block(vec![Stmt {
-                                    pos,
-                                    kind: Statement::Call(action),
-                                }]),
-                            }
-                        } else {
-                            action
-                        }
-                    }
-                    sM3_ast_Consequence::V1(body) => Expr {
-                        tree: None,
-                        pos: self.pos(&case.m_at),
-                        kind: E::Block(self.block(body)),
-                    },
-                }),
-            ),
-        };
         Expr {
-            tree: Some(Rc::new(facts::Tree(e.clone()))),
+            tree: Rc::new(facts::Tree(e.clone())),
             pos: self.pos(&e.m_at),
-            kind,
         }
     }
 
@@ -757,4 +702,24 @@ mod grammar;
 // are resolved by the host expression checker in the declaration's scope.
 pub(super) fn predicate(file: &Rc<str>, tree: &sM3_ast_Expr) -> Expr {
     Source(file.clone(), Default::default()).expr(tree)
+}
+
+pub(super) fn branch_cases(
+    file: &Rc<str>,
+    types: &crate::types::Types,
+    items: &[sM2_ir_Arm],
+) -> Vec<Case<()>> {
+    let source = Source(file.clone(), types.refinements.clone());
+    items
+        .iter()
+        .map(|arm| Case {
+            pos: source.pos(&arm.m_at),
+            selector: source.selector(&arm.m_selector),
+            action: (),
+        })
+        .collect()
+}
+
+pub(super) fn block(file: &Rc<str>, types: &crate::types::Types, body: &[sM3_ast_Stmt]) -> Block {
+    Source(file.clone(), types.refinements.clone()).block(body)
 }

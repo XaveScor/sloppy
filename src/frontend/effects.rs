@@ -36,7 +36,7 @@ pub struct Context(
 );
 
 pub struct Effects {
-    flow: sM7_effects_Flow,
+    pub(super) flow: sM7_effects_Flow,
     pub(super) index: usize,
     pub routes: Routes,
 }
@@ -149,39 +149,28 @@ impl Effects {
         Ok(self.jump(f, pos, error, "error"))
     }
 
-    pub fn call(
+    pub(super) fn record_call(&mut self, pos: &Pos, op: &sM2_ir_Invoke) {
+        fM7_effects_record_call(&mut self.flow, op.m_name.clone(), op.m_failures.clone());
+        self.routes.escapes.insert(pos.clone());
+    }
+
+    pub(super) fn propagate(
         &mut self,
         f: &Function,
         pos: &Pos,
-        name: &str,
-        explicit: bool,
-        failures: &[String],
+        op: &sM2_ir_Invoke,
         code: String,
-    ) -> Result<String> {
-        if failures.is_empty() && !explicit {
-            return Ok(code);
-        }
-        let errors = list(failures.iter().map(|n| n.as_str().into()));
-        match fM7_effects_call(&mut self.flow, name.into(), explicit, errors) {
-            outM7_effects_call::Done(()) => (),
-            outM7_effects_call::errM7_effects_Problem(e) => {
-                let chained = e.m_code.text() == "E0201";
-                let error = problem(pos, e);
-                return Err(if chained {
-                    error.via(vec![f.name.clone(), name.into()])
-                } else {
-                    error
-                });
-            }
-        };
-        let out = rust_id("out", name);
+    ) -> String {
+        self.record_call(pos, op);
+        let out = rust_id("out", op.m_name.text());
         let mut result = format!("match {code} {{ {out}::Done(value) => value,");
-        for ty in failures {
+        for error in op.m_failures.iter() {
+            let ty = error.text();
             let jump = self.jump(f, pos, ty, "error");
             write!(result, "{out}::{}(error) => {jump},", rust_id("err", ty)).unwrap();
         }
         result.push('}');
-        Ok(format!("({result})"))
+        format!("({result})")
     }
 }
 

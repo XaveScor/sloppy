@@ -1,20 +1,19 @@
 mod constraints;
 mod pattern;
-mod product;
+pub(crate) mod product;
 mod result;
 
 use crate::ast::*;
 use crate::frontend::{
-    contracts::{self, labelled_order},
-    facts::{self, Bound, Facts},
+    contracts,
+    facts::{self, Facts},
 };
-use crate::integer::{Int, IntKind, Interval};
+use crate::integer::{Int, Interval};
 use crate::types::{rust_id, Types};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
 
-use Expression as E;
 use Statement as S;
 
 use crate::effects::{self, Effects};
@@ -24,7 +23,7 @@ use crate::frontend::query;
 // A body may serve clients in different directories. The path is the only
 // relocatable part of a runtime diagnostic. Generated string literals escape
 // NUL, and paths cannot contain it, so user data cannot introduce a site.
-fn runtime_site(pos: &Pos, message: &str) -> String {
+pub(crate) fn runtime_site(pos: &Pos, message: &str) -> String {
     let suffix = if message.is_empty() {
         String::new()
     } else {
@@ -52,48 +51,28 @@ pub fn render(code: &str, paths: Option<(&Path, &Path)>) -> String {
     out
 }
 
-struct Value {
-    refinement: Option<Type>,
-    code: String,
-    ty: Type,
-    range: Option<Interval>,
+// A rendered expression at a statement boundary. Semantic decisions
+// and runtime checks have already been recorded in the typed tree.
+pub(crate) struct Value {
+    pub code: String,
+    pub ty: Type,
+    pub range: Option<Interval>,
 }
 
 impl Value {
-    fn new(code: String, ty: Type) -> Self {
-        Self {
-            code,
-            refinement: None,
-            range: ty.bounds(),
-            ty,
-        }
-    }
-
     fn bounds(&self) -> Interval {
         self.range.expect("integer value")
-    }
-
-    fn bound(&self, expr: &Expr) -> Bound {
-        Bound::new(expr, self.bounds())
-    }
-
-    fn expect_base(&self, pos: &Pos, ty: &Type) -> Result<()> {
-        if self.ty.base() != ty.base() {
-            Err(pos.error(format!("expected {ty}, got {}", self.ty)))
-        } else {
-            Ok(())
-        }
     }
 }
 
 #[derive(Clone)]
-struct Local {
-    name: String,
-    ty: Type,
-    mutable: bool,
+pub(crate) struct Local {
+    pub name: String,
+    pub ty: Type,
+    pub mutable: bool,
 }
 
-type Env = Vec<Local>;
+pub(crate) type Env = Vec<Local>;
 
 fn define(env: &mut Env, pos: &Pos, name: &str, ty: Type, mutable: bool) -> Result<()> {
     if env.iter().any(|v| v.name == name) {
@@ -113,47 +92,10 @@ fn lookup<'a>(env: &'a Env, pos: &Pos, name: &str) -> Result<&'a Local> {
         .ok_or_else(|| pos.error(format!("unknown variable '{name}'")))
 }
 
-struct Place {
-    setup: String,
-    target: String,
-    ty: Type,
-}
-
-// Only contextual expressions need a candidate type. Do not evaluate
-// any branch or argument speculatively while selecting a constructor.
-fn literal_fits(expr: &Expr, ty: &Type) -> Option<bool> {
-    Some(match &expr.kind {
-        E::Int(n) => ty.bounds().is_some_and(|r| r.includes(Interval::point(*n))),
-        E::Str(_) => ty.string(),
-        E::List(items) => {
-            let Type::List(item) = ty else {
-                return Some(false);
-            };
-            items.iter().all(|e| match &e.kind {
-                E::Bool(_) => **item == Type::Bool,
-                E::Bytes(_) => item.is_bytes(),
-                E::Byte(_) => item.base() == Type::BYTE,
-                E::New(t, _) => **item == *t,
-                _ => literal_fits(e, item).unwrap_or(true),
-            })
-        }
-        E::Choice(_, cases) => {
-            let mut fits = true;
-            for case in cases {
-                fits &= literal_fits(&case.action, ty)?;
-            }
-            fits
-        }
-        E::Binary(op, a, b)
-            if matches!(
-                op.as_str(),
-                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
-            ) =>
-        {
-            literal_fits(a, &ty.base())? & literal_fits(b, &ty.base())?
-        }
-        _ => return None,
-    })
+pub(crate) struct Place {
+    pub setup: String,
+    pub target: String,
+    pub ty: Type,
 }
 
 fn arm_binding(arm: &Arm) -> String {
@@ -164,1043 +106,26 @@ fn arm_binding(arm: &Arm) -> String {
     }
 }
 
-struct Checker<'a> {
-    types: &'a Types,
-    f: &'a Function,
-    effects: Effects,
-    in_attempt: bool,
-    in_group: bool,
-    checking_constraint: bool,
-    depth: usize,
-    facts: Facts,
-    bindings: Option<&'a mut query::Bindings>,
+pub(crate) struct Checker<'a> {
+    pub(crate) emit: bool,
+    pub(crate) types: &'a Types,
+    pub(crate) f: &'a Function,
+    pub(crate) effects: Effects,
+    pub(crate) in_attempt: bool,
+    pub(crate) in_group: bool,
+    pub(crate) checking_constraint: bool,
+    pub(crate) depth: usize,
+    pub(crate) facts: Facts,
+    pub(crate) bindings: Option<&'a mut query::Bindings>,
 }
 
 impl Checker<'_> {
-    // Check the initializer once, in source order. Reads use the storage
-    // type for operators, but a named refinement is part of the value's type.
-    fn inferred_value(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
-        let mut value = self.expr(env, expr, None)?;
-        if let Some(Type::Refined(r)) = &value.refinement {
-            if r.name != "<element>" {
-                value.ty = Type::Refined(r.clone());
-            }
-        }
-        Ok(value)
-    }
-
     fn validate_local(&self, pos: &Pos, ty: &Type, mutable: bool) -> Result<()> {
-        self.types.validate(pos, ty)?;
+        self.types.validate_local_type(pos, ty)?;
         if mutable && self.types.resource(ty) {
             return Err(pos.issue("E0705", "linear bindings require let"));
         }
         Ok(())
-    }
-
-    fn typed(&mut self, env: &Env, expr: &Expr, ty: &Type) -> Result<Value> {
-        // A union of the arm intervals could hide a statically impossible
-        // assignment in one branch. Fit each result at its own source site.
-        let value = if let E::Choice(subject, cases) = &expr.kind {
-            self.choice(env, &expr.pos, subject, cases, Some(ty.storage()), true)?
-        } else {
-            self.expr(env, expr, Some(ty.storage()))?
-        };
-        self.fit(expr, value, ty)
-    }
-
-    // Every destination, including list elements and function arguments, uses
-    // the same check. Only an explicit conversion can change the integer kind.
-    fn fit(&mut self, expr: &Expr, mut value: Value, ty: &Type) -> Result<Value> {
-        let pos = &expr.pos;
-        // An anonymous status can be consumed by a helper with the same
-        // closed set of alternatives. Named sums remain nominal.
-        if let (Type::Record(from), Type::Record(to)) = (&value.ty, ty) {
-            if from.starts_with("$status<") && from != to {
-                if let Some(target) = self.types.nominal.get(to) {
-                    let variants = &self.types.nominal[from];
-                    if variants.len() == target.len() {
-                        let mut code = format!("match {} {{", value.code);
-                        for (i, v) in variants.iter().enumerate() {
-                            let j =
-                                target
-                                    .iter()
-                                    .position(|alt| alt.ty == v.ty)
-                                    .ok_or_else(|| {
-                                        pos.error(format!("incompatible status type {ty}"))
-                                    })?;
-                            write!(
-                                code,
-                                "{}::V{i}(v)=>{}::V{j}(v),",
-                                value.ty.rust(),
-                                ty.rust()
-                            )
-                            .unwrap();
-                        }
-                        code.push('}');
-                        value = Value::new(code, ty.clone());
-                    }
-                }
-            }
-        }
-        value.expect_base(pos, ty)?;
-        if matches!(ty, Type::Refined(_)) {
-            self.types.contracts.prove(
-                &self.facts,
-                ty,
-                expr,
-                value.refinement.as_ref(),
-                value.range,
-            )?;
-        }
-        if let Some(bounds) = ty.bounds() {
-            self.restrict(pos, &mut value, bounds)?;
-        }
-        value.ty = ty.clone();
-        Ok(value)
-    }
-
-    fn restrict(&mut self, pos: &Pos, value: &mut Value, bounds: Interval) -> Result<()> {
-        let Interval { lo, hi } = bounds;
-        let Some(valid) = value.bounds().intersect(bounds) else {
-            return Err(pos.issue("E0101", format!("integer out of range {lo}..={hi}")));
-        };
-        if valid != value.bounds() {
-            // Compare in the source type. The intersection fits even when the
-            // destination has a different signedness or a wider domain.
-            let message = runtime_site(pos, &format!("integer out of range {lo}..={hi}"));
-            value.code = format!(
-                "bounded({}, {}, {}, {message})",
-                value.code, valid.lo, valid.hi
-            );
-            value.range = Some(valid);
-        }
-        Ok(())
-    }
-
-    fn integer_value(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
-        let v = self.expr(env, expr, None)?;
-        if !v.ty.numeric() {
-            return Err(expr.pos.error(format!("expected integer, got {}", v.ty)));
-        }
-        Ok(v)
-    }
-
-    fn index_value(&mut self, env: &Env, expr: &Expr) -> Result<(String, Bound)> {
-        let v = self.integer_value(env, expr)?;
-        let range = v.bounds();
-        if range.hi < Int::ZERO {
-            return Err(expr.pos.issue("E0101", "index out of bounds"));
-        }
-        if range.lo < Int::ZERO || self.facts.underflow(expr) {
-            return Err(expr.pos.issue("E0103", "cannot prove index is nonnegative"));
-        }
-        let code = format!(
-            "usize::try_from({}).expect({})",
-            v.code,
-            runtime_site(&expr.pos, "index out of bounds")
-        );
-        Ok((code, v.bound(expr)))
-    }
-
-    fn collection_bound(&self, expr: &Expr, stable: bool) -> Bound {
-        self.types.contracts.collection(&self.facts, expr, stable)
-    }
-
-    fn require_bound(&mut self, pos: &Pos, a: &Bound, op: &str, b: &Bound) -> Result<()> {
-        match self.facts.compare_bounds(a, op, b) {
-            Some(false) => Err(pos.issue("E0101", "index out of bounds")),
-            Some(true) => Ok(()),
-            None => Err(pos.issue(
-                "E0103",
-                "cannot prove index bounds, use a guard or let else",
-            )),
-        }
-    }
-
-    fn index(&mut self, env: &Env, pos: &Pos, base: &Expr, idx: &Expr) -> Result<String> {
-        let (code, i) = self.index_value(env, idx)?;
-        let limit = self.collection_bound(base, !facts::changes(idx, base));
-        self.require_bound(pos, &i, "<", &limit)?;
-        Ok(code)
-    }
-
-    fn local_type(&self, name: &str) -> bool {
-        fn module(name: &str) -> Option<&str> {
-            name.split('<').next()?.rsplit_once('.').map(|(m, _)| m)
-        }
-        module(name) == module(&self.f.name)
-    }
-
-    fn field(&self, pos: &Pos, ty: &Type, name: &str) -> Result<Type> {
-        if let Type::Record(n) = ty {
-            if !self.local_type(n)
-                && self
-                    .types
-                    .private
-                    .get(n)
-                    .is_some_and(|fields| fields.contains(name))
-            {
-                return Err(pos.issue("E0601", format!("private field '{n}.{name}'")));
-            }
-        }
-        self.types.field(pos, ty, name)
-    }
-
-    fn move_resource(&self, env: &Env, place: &Expr) -> Result<Value> {
-        let pos = &place.pos;
-        let invalid = || pos.issue("E0703", "move requires a linear binding");
-        let E::Var(name) = &place.kind else {
-            return Err(invalid());
-        };
-        let ty = &lookup(env, pos, name)?.ty;
-        if matches!(ty, Type::Borrow(_)) {
-            return Err(pos.issue("E0704", format!("cannot move borrowed parameter '{name}'")));
-        }
-        if !self.types.resource(ty) {
-            return Err(invalid());
-        }
-        Ok(Value::new(format!("v_{name}"), ty.clone()))
-    }
-
-    fn borrow(&mut self, env: &Env, place: &Expr) -> Result<Value> {
-        let Place { setup, target, ty } = self.place(env, place, true)?;
-        if !self.types.resource(&ty) && !self.types.aggregate(&ty) {
-            return Err(place.pos.issue(
-                "E0704",
-                "borrow requires a resource, struct, list or aggregate nominal type",
-            ));
-        }
-        Ok(Value::new(
-            format!("{{ {setup} {target} }}"),
-            Type::Borrow(Box::new(ty)),
-        ))
-    }
-
-    fn expr(&mut self, env: &Env, expr: &Expr, expected: Option<&Type>) -> Result<Value> {
-        self.expression(env, expr, expected, false)
-    }
-
-    // Only the outer operation can wrap. Operands re-enter through expr.
-    fn expression(
-        &mut self,
-        env: &Env,
-        expr: &Expr,
-        expected: Option<&Type>,
-        wrapping: bool,
-    ) -> Result<Value> {
-        use Type::*;
-        let pos = &expr.pos;
-        let mut value = match &expr.kind {
-            E::Block(_) => return Err(pos.error("block outside match")),
-            E::Call(name, args, _) if name == "$tuple" => {
-                self.tuple(env, pos, args, expected, false)?
-            }
-            E::Int(n) => {
-                let ty = expected
-                    .filter(|t| t.numeric())
-                    .map(Type::base)
-                    .unwrap_or(Type::INT64);
-                if !ty.bounds().unwrap().includes(Interval::point(*n)) {
-                    return Err(pos.issue("E0101", format!("literal out of range for {ty}")));
-                }
-                Value::new(format!("{n}{}", ty.rust()), ty)
-            }
-            E::Constant(kind, n) => Value::new(format!("{n}{}", kind.rust()), kind.ty()),
-            E::Byte(n) => Value::new(format!("{n}u8"), Type::BYTE),
-            E::Bool(b) => Value::new(b.to_string(), Bool),
-            E::Str(s) | E::Bytes(s) => Value::new(
-                format!("Str::literal(&{s:?})"),
-                if matches!(expr.kind, E::Bytes(_)) || expected.is_some_and(Type::is_bytes) {
-                    Type::bytes()
-                } else {
-                    Str
-                },
-            ),
-            E::Var(name) => {
-                let l = lookup(env, pos, name)?;
-                if let Borrow(inner) = &l.ty {
-                    if self.types.aggregate(inner) {
-                        // An ordinary read copies the value, never the loan.
-                        return Ok(Value::new(format!("(*v_{name}).clone()"), *inner.clone()));
-                    }
-                }
-                if self.types.resource(&l.ty) || matches!(l.ty, Borrow(_)) {
-                    return Err(
-                        pos.issue("E0703", format!("cannot copy '{name}', use move or borrow"))
-                    );
-                }
-                Value::new(format!("v_{name}.clone()"), l.ty.clone())
-            }
-            E::Move(place) => self.move_resource(env, place)?,
-            E::Borrow(_) => {
-                return Err(pos.issue(
-                    "E0704",
-                    "borrow is only valid as an argument to a borrowing parameter",
-                ))
-            }
-            E::List(items) => {
-                let mut elements = String::new();
-                let (item, rest) = if let Some(List(item)) = expected {
-                    (item.clone(), items.as_slice())
-                } else {
-                    let Some((head, tail)) = items.split_first() else {
-                        return Err(pos.error(
-                            "cannot infer the element type of an empty list, add a type annotation",
-                        ));
-                    };
-                    let value = self.inferred_value(env, head)?;
-                    write!(elements, "{},", value.code).unwrap();
-                    (Box::new(value.ty), tail)
-                };
-                for expr in rest {
-                    let value = self.typed(env, expr, &item)?;
-                    write!(elements, "{},", value.code).unwrap();
-                }
-                let ty = List(item);
-                self.types.validate(pos, &ty)?;
-                let constructor = if ty.is_bytes() {
-                    "Str::owned"
-                } else {
-                    "Rc::new"
-                };
-                Value::new(format!("{constructor}(vec![{elements}])"), ty)
-            }
-            E::New(ty, fields) => {
-                let Record(name) = ty else {
-                    return Err(pos.issue(
-                        "E0901",
-                        format!("cannot construct generic parameter '{ty}'"),
-                    ));
-                };
-                self.types.validate(pos, ty)?;
-                let Some(decl) = self.types.records.get(name) else {
-                    return Err(pos.error("use an explicit conversion for nominal types"));
-                };
-                if !self.local_type(name)
-                    && (self.types.resource(ty) || self.types.private.contains_key(name))
-                {
-                    return Err(pos.issue(
-                        "E0601",
-                        format!("cannot construct opaque type '{name}' outside its module"),
-                    ));
-                }
-                let mut seen = BTreeSet::new();
-                let mut code = format!("{} {{", rust_id("s", name));
-                for (key, expr) in fields {
-                    if !seen.insert(key) {
-                        return Err(expr.pos.error(format!("duplicate field '{key}'")));
-                    }
-                    let field = self.types.field(&expr.pos, ty, key)?;
-                    let v = self.typed(env, expr, &field)?;
-                    write!(code, "m_{key}: {},", v.code).unwrap();
-                }
-                for (key, _) in decl {
-                    if !seen.contains(key) {
-                        return Err(pos.error(format!("missing field '{key}'")));
-                    }
-                }
-                code.push('}');
-                Value::new(code, ty.clone())
-            }
-            E::Field(base, name) => {
-                if let E::Var(n) = &base.kind {
-                    let ty = &lookup(env, &base.pos, n)?.ty;
-                    let ty = if let Borrow(inner) = ty { inner } else { ty };
-                    let field = self.field(pos, ty, name)?;
-                    Value::new(format!("v_{n}.m_{name}.clone()"), field)
-                } else {
-                    let v = self.expr(env, base, None)?;
-                    if self.types.resource(&v.ty) {
-                        return Err(
-                            pos.issue("E0702", "bind the resource before accessing its fields")
-                        );
-                    }
-                    let ty = self.field(pos, &v.ty, name)?;
-                    Value::new(format!("({}).m_{name}", v.code), ty)
-                }
-            }
-            E::Choice(subject, cases) => self.choice(env, pos, subject, cases, expected, false)?,
-            E::Slice(base, start, end, inclusive) => {
-                let mut operands = vec![("data", base.as_ref())];
-                if let Some(start) = start {
-                    operands.push(("start", start));
-                }
-                if let Some(end) = end {
-                    operands.push(("end", end));
-                }
-                self.data_operation(env, pos, "slice", operands, *inclusive)?
-            }
-            E::Index(base, idx) => {
-                let v = self.expr(env, base, None)?;
-                if !v.ty.indexable() {
-                    return Err(pos.error("only lists and strings can be indexed"));
-                }
-                let i = self.index(env, pos, base, idx)?;
-                let error = runtime_site(pos, "index out of bounds");
-                match v.ty {
-                    ref t if t.string() => Value::new(
-                        format!("({}).bytes().get({i}).copied().expect({error})", v.code),
-                        Type::BYTE,
-                    ),
-                    List(inner) => Value::new(
-                        format!("({}).get({i}).cloned().expect({error})", v.code),
-                        *inner,
-                    ),
-                    _ => unreachable!(),
-                }
-            }
-            E::Unary(op, arg) if op == "!" => {
-                let v = self.typed(env, arg, &Bool)?;
-                Value::new(format!("(!({}))", v.code), Bool)
-            }
-            E::Unary(op, arg) if op == "~" => {
-                let v = self.expr(env, arg, expected)?;
-                if !v.ty.numeric() {
-                    return Err(pos.error("bitwise complement requires a fixed-width integer"));
-                }
-                Value::new(format!("(!({}))", v.code), v.ty.base())
-            }
-            E::Unary(_, arg) => {
-                let v = self.expr(env, arg, expected)?;
-                let Number(kind) = v.ty.base() else {
-                    return Err(pos.error("negation requires a signed integer"));
-                };
-                let range = v.bounds().negate(pos, kind, wrapping)?;
-                let code = if wrapping {
-                    format!("({}).wrapping_neg()", v.code)
-                } else {
-                    format!(
-                        "({}).checked_neg().expect({})",
-                        v.code,
-                        runtime_site(pos, "integer overflow")
-                    )
-                };
-                Value {
-                    refinement: None,
-                    code,
-                    ty: kind.ty(),
-                    range: Some(range),
-                }
-            }
-            E::Binary(op, lhs, rhs) if op == "satisfies" => self.test_type(env, lhs, rhs)?,
-            E::Binary(op, lhs, rhs) => {
-                let bitwise = matches!(op.as_str(), "&" | "|" | "^" | "<<" | ">>");
-                let arith = bitwise || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
-                let (a, b) = if matches!(lhs.kind, E::Int(_) | E::Str(_))
-                    && !matches!(rhs.kind, E::Int(_) | E::Str(_))
-                {
-                    let b = self.expr(env, rhs, if arith { expected } else { None })?;
-                    let a = self.typed(env, lhs, &b.ty.base())?;
-                    (a, b)
-                } else {
-                    let a = self.expr(env, lhs, if arith { expected } else { None })?;
-                    let b = if op == "&&" || op == "||" {
-                        let old = self.facts.clone();
-                        self.assume_condition(lhs, op == "&&")?;
-                        let b = self.expr(env, rhs, Some(&a.ty))?;
-                        self.facts = old;
-                        self.facts.forget_borrows(rhs);
-                        b
-                    } else {
-                        self.expr(env, rhs, Some(&a.ty))?
-                    };
-                    b.expect_base(&rhs.pos, &a.ty)?;
-                    (a, b)
-                };
-                if self.checking_constraint {
-                    contracts::operation(pos, a.ty.string())?;
-                }
-                match op.as_str() {
-                    "+" if a.ty.string() && !wrapping => {
-                        Value::new(format!("concat({}, {})", a.code, b.code), a.ty)
-                    }
-                    _ if bitwise => {
-                        if !a.ty.numeric() {
-                            return Err(
-                                pos.error("bitwise operations require fixed-width integers")
-                            );
-                        }
-                        let mut b = b;
-                        if matches!(op.as_str(), "<<" | ">>") {
-                            let Type::Number(kind) = a.ty.base() else {
-                                unreachable!()
-                            };
-                            let width = kind.width();
-                            self.restrict(
-                                &rhs.pos,
-                                &mut b,
-                                Interval {
-                                    lo: Int::ZERO,
-                                    hi: Int::from(u128::from(width - 1)),
-                                },
-                            )?;
-                        }
-                        Value::new(format!("(({}) {op} ({}))", a.code, b.code), a.ty.base())
-                    }
-                    _ if arith && a.ty.numeric() => self.arithmetic(pos, op, a, b, wrapping)?,
-                    "<" | "<=" | ">" | ">=" if a.ty.numeric() => {
-                        Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
-                    }
-                    "==" | "!="
-                        if a.ty.numeric()
-                            || a.ty.string()
-                            || a.ty == Bool
-                            || matches!(&a.ty, Record(n) if self.types.scalar_base(n).is_some()) =>
-                    {
-                        Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
-                    }
-                    "&&" | "||" if a.ty == Bool => {
-                        Value::new(format!("(({}) {op} ({}))", a.code, b.code), Bool)
-                    }
-                    _ => {
-                        return Err(
-                            pos.error(format!("operator '{op}' is not defined for {}", a.ty))
-                        )
-                    }
-                }
-            }
-            E::Call(name, args, mode) => {
-                let sig = self.types.signatures.get(name);
-                if self.f.pure {
-                    self.types.contracts.pure_call(pos, name)?;
-                }
-                let asynchronous = sig.is_some_and(|s| s.asynchronous);
-                if mode.awaited && !self.f.asynchronous {
-                    return Err(pos.issue("E0301", "await requires an async function or test"));
-                }
-                if asynchronous && !mode.awaited {
-                    return Err(
-                        pos.issue("E0301", format!("async call to '{name}' requires await"))
-                    );
-                }
-                let mut v = if mode.propagate {
-                    self.result_call(env, pos, name, args)?
-                } else if name == "number_overflow" {
-                    labelled_order(pos, name, args, &["operation"])?;
-                    let operation = &args[0].value;
-                    let arithmetic = match &operation.kind {
-                        E::Unary(op, _) => op == "-",
-                        E::Binary(op, _, _) => matches!(op.as_str(), "+" | "-" | "*" | "/" | "%"),
-                        _ => false,
-                    };
-                    if !arithmetic {
-                        return Err(
-                            pos.error("number_overflow requires an integer arithmetic operation")
-                        );
-                    }
-                    self.expression(env, operation, expected, true)?
-                } else {
-                    self.call(env, pos, name, args)?
-                };
-                if mode.awaited && !asynchronous {
-                    return Err(pos.issue(
-                        "E0301",
-                        format!("cannot await synchronous call to '{name}'"),
-                    ));
-                }
-                let failures = sig.map_or(&[][..], |sig| &sig.failures[..]);
-                v.code = self
-                    .effects
-                    .call(self.f, pos, name, mode.propagate, failures, v.code)?;
-                v
-            }
-        };
-        if let Type::Refined(r) = &value.ty {
-            if !r.local {
-                if facts::path(expr).is_some() {
-                    self.types
-                        .contracts
-                        .assume_type(&mut self.facts, &value.ty, expr)?;
-                }
-                value.refinement = Some(value.ty.clone());
-            }
-            value.ty = value.ty.storage().clone();
-        }
-        // Facts about a checked offset such as x + 1 do not hold after wrapping.
-        if wrapping {
-            return Ok(value);
-        }
-        if let Some(bounds) = value.range {
-            value.range = Some(self.facts.read(expr, bounds));
-        }
-        Ok(value)
-    }
-
-    fn arithmetic(&self, pos: &Pos, op: &str, a: Value, b: Value, wrapping: bool) -> Result<Value> {
-        let Type::Number(kind) = a.ty.base() else {
-            unreachable!()
-        };
-        let method = match op {
-            "+" => "add",
-            "-" => "sub",
-            "*" => "mul",
-            "/" => "div",
-            "%" => "rem",
-            _ => unreachable!(),
-        };
-        let (range, guard_zero) = a.bounds().arithmetic(
-            pos,
-            op.as_bytes()[0],
-            b.bounds(),
-            kind,
-            wrapping,
-            self.checking_constraint,
-        )?;
-        let mode = if wrapping { "wrapping" } else { "checked" };
-        let rhs = if guard_zero {
-            format!(
-                "{{ let divisor = {}; assert!(divisor != 0, {}); divisor }}",
-                b.code,
-                runtime_site(pos, "division by zero")
-            )
-        } else {
-            b.code
-        };
-        let mut code = format!("({}).{mode}_{method}({rhs})", a.code);
-        if !wrapping {
-            write!(code, ".expect({})", runtime_site(pos, "integer overflow")).unwrap();
-        }
-        Ok(Value {
-            refinement: None,
-            code,
-            ty: kind.ty(),
-            range: Some(range),
-        })
-    }
-
-    // Bracket slices and named built-ins share byte offsets and source-order
-    // evaluation. Save the collection before evaluating any subsequent bound.
-    fn data_operation(
-        &mut self,
-        env: &Env,
-        pos: &Pos,
-        name: &str,
-        operands: Vec<(&str, &Expr)>,
-        inclusive: bool,
-    ) -> Result<Value> {
-        let mut setup = String::new();
-        let mut ty = Type::Void;
-        let mut start = None;
-        let mut end = None;
-        let mut len = None;
-        let effects = operands.iter().any(|(_, e)| facts::has_borrow(e));
-        for (label, expr) in operands {
-            let code = match label {
-                "data" => {
-                    let v = self.expr(env, expr, None)?;
-                    if !v.ty.string() && !(name == "slice" && matches!(v.ty, Type::List(_))) {
-                        return Err(pos.error(format!("'{name}' requires str or bytes")));
-                    }
-                    ty = v.ty;
-                    len = Some(self.collection_bound(expr, !effects));
-                    v.code
-                }
-                "needle" => self.typed(env, expr, &Type::BYTE)?.code,
-                "start" | "end" => {
-                    let (code, mut bound) = self.index_value(env, expr)?;
-                    if effects {
-                        bound = bound.unstable();
-                    }
-                    if label == "start" {
-                        start = Some(bound);
-                    } else {
-                        end = Some(bound);
-                    }
-                    code
-                }
-                _ => unreachable!(),
-            };
-            write!(setup, "let part_{label} = {code};").unwrap();
-        }
-        let length = len.expect("validated data argument");
-        let site = runtime_site(pos, "");
-        if let Some(lo) = &start {
-            self.require_bound(pos, lo, "<=", end.as_ref().unwrap_or(&length))?;
-        }
-        if let Some(hi) = &end {
-            self.require_bound(pos, hi, if inclusive { "<" } else { "<=" }, &length)?;
-        }
-        let (result, code) = match name {
-            "contains_byte" => (
-                Type::Bool,
-                "part_data.bytes().contains(&part_needle)".into(),
-            ),
-            "find_byte" => (
-                Type::INT64,
-                format!("f_find_byte(part_data, part_needle, part_start, {site})"),
-            ),
-            "slice" => {
-                if start.is_none() {
-                    setup.push_str("let part_start = 0;");
-                }
-                if end.is_none() {
-                    setup.push_str("let part_end = part_data.len();");
-                }
-                if inclusive {
-                    write!(setup, "assert!(part_start <= part_end && part_end < part_data.len(), {}); let part_end = part_end + 1;", runtime_site(pos, "slice out of bounds")).unwrap();
-                }
-                if ty.string() {
-                    (
-                        Type::bytes(),
-                        format!("f_slice(part_data, part_start, part_end, {site})"),
-                    )
-                } else {
-                    (
-                        ty,
-                        format!(
-                            "Rc::new(part_data.get(part_start..part_end).expect({}).to_vec())",
-                            runtime_site(pos, "slice out of bounds")
-                        ),
-                    )
-                }
-            }
-            _ => unreachable!(),
-        };
-        Ok(Value::new(format!("{{ {setup} {code} }}"), result))
-    }
-
-    fn construct(
-        &mut self,
-        env: &Env,
-        name: &str,
-        variants: &[Variant],
-        arg: &Arg,
-    ) -> Result<Value> {
-        let expr = &arg.value;
-        let pos = &expr.pos;
-        // Select the tag before checking a contextual literal. Defaulting
-        // to str or int64 here would let a new variant silently change it.
-        let selected = if let Some(label) = arg.label.as_deref().filter(|l| *l != "value") {
-            let index = variants.iter().position(|v| match &v.ty {
-                Type::Str => label == "str",
-                Type::Bool => label == "bool",
-                Type::Number(kind) => IntKind::parse(label) == Some(*kind),
-                Type::Record(n) => self.local_type(n) && n.rsplit('.').next() == Some(label),
-                ty => ty.is_bytes() && label == "bytes",
-            });
-            Some(
-                index.ok_or_else(|| {
-                    pos.error(format!("'{label}' is not an alternative of '{name}'"))
-                })?,
-            )
-        } else if variants.len() == 1 {
-            Some(0)
-        } else {
-            let mut candidates = variants
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| literal_fits(expr, &v.ty) == Some(true));
-            let first = candidates.next().map(|(i, _)| i);
-            if candidates.next().is_some() {
-                return Err(pos.error(format!(
-                    "ambiguous literal for '{name}', select an alternative explicitly or use a typed value"
-                )));
-            }
-            if first.is_none()
-                && matches!(expr.kind, E::Int(_))
-                && variants.iter().any(|v| v.ty.numeric())
-            {
-                return Err(pos.issue("E0101", format!("integer out of range for '{name}'")));
-            }
-            first
-        };
-        let (index, value) = if let Some(i) = selected {
-            (i, self.typed(env, expr, &variants[i].ty)?)
-        } else {
-            let value = self.expr(env, expr, None)?;
-            let mut compatible = variants
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.ty.base() == value.ty.base());
-            let index = variants
-                .iter()
-                .position(|v| v.ty == value.ty)
-                .or_else(|| {
-                    compatible
-                        .next()
-                        .filter(|_| compatible.next().is_none())
-                        .map(|(i, _)| i)
-                })
-                .ok_or_else(|| {
-                    pos.error(format!(
-                        "'{}' is not a unique alternative of '{name}'",
-                        value.ty
-                    ))
-                })?;
-            (index, self.fit(expr, value, &variants[index].ty)?)
-        };
-        let payload = if variants[index].indirect {
-            format!("Rc::new({})", value.code)
-        } else {
-            value.code
-        };
-        let ty = Type::Record(name.into());
-        Ok(Value {
-            refinement: None,
-            code: format!("{}::V{index}({payload})", ty.rust()),
-            ty,
-            range: if variants.len() == 1 {
-                value.range
-            } else {
-                None
-            },
-        })
-    }
-
-    fn call(&mut self, env: &Env, pos: &Pos, name: &str, args: &[Arg]) -> Result<Value> {
-        use Type::*;
-        let site = runtime_site(pos, "");
-        let unary = |label: &str| labelled_order(pos, name, args, &[label]).map(|_| ());
-        if name == "release" {
-            unary("resource")?;
-            let v = self.expr(env, &args[0].value, None)?;
-            if !self.types.resource(&v.ty) {
-                return Err(pos.issue("E0703", "release requires an owned resource"));
-            }
-            if let Record(n) = &v.ty {
-                if !self.local_type(n) {
-                    return Err(
-                        pos.issue("E0601", "only the defining module may release a resource")
-                    );
-                }
-            }
-            return Ok(Value::new(format!("drop({})", v.code), Void));
-        }
-        if self
-            .types
-            .resources
-            .values()
-            .flatten()
-            .any(|cleanup| cleanup == name)
-        {
-            return Err(pos.issue(
-                "E0705",
-                "cleanup functions are invoked only by resource release",
-            ));
-        }
-        if name == "text" {
-            unary("value")?;
-            let v = self.integer_value(env, &args[0].value)?;
-            return Ok(Value::new(format!("f_text({})", v.code), Str));
-        }
-        if let Some(variants) = self.types.nominal.get(name) {
-            let [arg] = args else {
-                return Err(pos.issue("E0102", format!("'{name}' takes one value")));
-            };
-            return self.construct(env, name, variants, arg);
-        }
-        let conversion = match name {
-            "bytes" => Some(Type::bytes()),
-            "str" => Some(Str),
-            "bool" => Some(Bool),
-            _ => IntKind::parse(name).map(IntKind::ty),
-        };
-        if let Some(target) = conversion {
-            unary("value")?;
-            let e = &args[0].value;
-            let mut v = self.expr(
-                env,
-                e,
-                (target.numeric() || target.is_bytes()).then_some(&target),
-            )?;
-            if let Record(n) = &v.ty {
-                if let Some(base) = self.types.scalar_base(n) {
-                    if base.base() == target {
-                        v.code =
-                            format!("{{ let {}::V0(value) = {}; value }}", v.ty.rust(), v.code);
-                        v.ty = base.clone();
-                        v.range = v.range.or_else(|| base.bounds());
-                        return Ok(v);
-                    }
-                }
-            }
-            if target.numeric() && v.ty.numeric() {
-                self.restrict(pos, &mut v, target.bounds().unwrap())?;
-                if v.ty.base() != target {
-                    v.code = format!("(({}) as {})", v.code, target.rust());
-                }
-            } else if !(target.is_bytes() && v.ty.string()) {
-                return Err(pos.error(format!("invalid conversion from {} to {target}", v.ty)));
-            }
-            v.ty = target;
-            v.refinement = None;
-            return Ok(v);
-        }
-        if matches!(name, "slice" | "contains_byte" | "find_byte") {
-            let labels: &[&str] = match name {
-                "slice" => &["data", "start", "end"],
-                "find_byte" => &["data", "needle", "start"],
-                _ => &["data", "needle"],
-            };
-            labelled_order(pos, name, args, labels)?;
-            let operands = args
-                .iter()
-                .map(|a| (a.label.as_deref().unwrap(), &a.value))
-                .collect();
-            return self.data_operation(env, pos, name, operands, false);
-        }
-        if matches!(name, "len" | "lower" | "panic") {
-            unary(if name == "panic" { "message" } else { "data" })?;
-            let v = self.expr(env, &args[0].value, None)?;
-            if name == "len" && v.ty.indexable() {
-                return Ok(Value::new(
-                    format!("(({}).len() as u64)", v.code),
-                    Type::UINT64,
-                ));
-            }
-            if !v.ty.string() {
-                return Err(pos.error(format!("'{name}' requires str or bytes")));
-            }
-            return Ok(if name == "panic" {
-                Value::new(
-                    format!(
-                        "panic!(\"{{}}: {{}}\", {site}, String::from_utf8_lossy(({}).bytes()))",
-                        v.code
-                    ),
-                    Void,
-                )
-            } else {
-                Value::new(format!("f_lower({})", v.code), v.ty)
-            });
-        }
-        let sig = self
-            .types
-            .signatures
-            .get(name)
-            .ok_or_else(|| pos.error(format!("unknown function '{name}'")))?;
-        let order = labelled_order(pos, name, args, &sig.labels)?;
-        // Both type/range analysis and evaluation follow source order, even
-        // when named arguments are given out of declaration order.
-        let mut formals = vec![0; args.len()];
-        for (i, &j) in order.iter().enumerate() {
-            formals[j] = i;
-        }
-        let mut values = vec![String::new(); args.len()];
-        let mut ranges = vec![None; args.len()];
-        let mut temporaries = vec![String::new(); args.len()];
-
-        for (j, i) in formals.into_iter().enumerate() {
-            let e = &args[j].value;
-            let param = &sig.params[i];
-            let v = match param {
-                Borrow(_) => {
-                    let E::Borrow(place) = &e.kind else {
-                        return Err(e.pos.issue("E0704", "expected an explicit borrow argument"));
-                    };
-                    let value = self.borrow(env, place)?;
-                    self.fit(e, value, param)?
-                }
-                _ => self.typed(env, e, param)?,
-            };
-            if args.len() > 1 {
-                temporaries[j] = format!("let arg_{j} = {};", v.code);
-                values[i] = format!("arg_{j}");
-            } else {
-                values[i] = v.code;
-            }
-            ranges[i] = v.range;
-        }
-        self.types
-            .contracts
-            .before(&mut self.facts, pos, name, args, &order, &ranges)?;
-        let mut code = if sig.asynchronous {
-            // Keep the loan and any argument temporaries alive until completion.
-            // Indirection also permits recursive and mutually recursive calls.
-            format!(
-                "Box::pin({}(events, {})).await",
-                rust_id("f", name),
-                values.join(", ")
-            )
-        } else if name == "assert" {
-            format!(
-                "assert!({}, \"{{}}\", {})",
-                values[0],
-                runtime_site(pos, "assertion failed")
-            )
-        } else {
-            format!("{}({})", rust_id("f", name), values.join(", "))
-        };
-        if args.len() > 1 {
-            code = format!("{{ {} {code} }}", temporaries.join(" "));
-        }
-        let mut result = Value::new(code, sig.result.clone());
-        // A numeric result can carry unconditional bounds even when a call
-        // has side effects and cannot itself be used as a stable key.
-        if let Some(bounds) = result.range {
-            result.range = bounds
-                .intersect(self.types.contracts.result_bounds(name))
-                .or(Some(bounds));
-        }
-        Ok(result)
-    }
-
-    // Resolve the same writable paths for assignments, push and loans. Evaluate
-    // indices exactly once before taking a mutable reference into a list.
-    fn place(&mut self, env: &Env, lhs: &Expr, loan: bool) -> Result<Place> {
-        let pos = &lhs.pos;
-        let mut projections = vec![];
-        let mut base = lhs;
-        let name = loop {
-            match &base.kind {
-                E::Var(n) => break n,
-                E::Field(x, _) | E::Index(x, _) => {
-                    projections.push(base);
-                    base = x;
-                }
-                _ if loan => {
-                    return Err(pos.issue("E0704", "borrow requires a binding or writable path"))
-                }
-                _ => return Err(pos.error("assignment requires a mutable local")),
-            }
-        };
-        let local = lookup(env, pos, name)?;
-        let (mut ty, mut target) = match &local.ty {
-            Type::Borrow(inner) => (*inner.clone(), format!("&mut *v_{name}")),
-            ty => (ty.clone(), format!("&mut v_{name}")),
-        };
-        if matches!(ty, Type::Refined(_)) {
-            contracts::mutation(pos, loan, false)?;
-        }
-        if !local.mutable && !(loan && projections.is_empty() && self.types.resource(&ty)) {
-            if loan {
-                return Err(pos.issue("E0704", format!("cannot borrow immutable '{name}'")));
-            }
-            return Err(pos.error(format!("cannot modify immutable '{name}'")));
-        }
-        let mut setup = String::new();
-        for (k, e) in projections.iter().rev().enumerate() {
-            if matches!(ty, Type::Refined(_)) {
-                contracts::mutation(pos, false, true)?;
-            }
-            match &e.kind {
-                E::Field(_, field) => {
-                    ty = self.field(&e.pos, &ty, field)?;
-                    target = format!("&mut (*({target})).m_{field}");
-                }
-                E::Index(base, index) => {
-                    let Type::List(item) = ty else {
-                        return Err(e.pos.error("index assignment requires a list"));
-                    };
-                    let i = self.index(env, &e.pos, base, index)?;
-                    write!(setup, "let idx_{k} = {i};").unwrap();
-                    let make_mut = if *item == Type::BYTE {
-                        "Str::make_mut"
-                    } else {
-                        "Rc::make_mut"
-                    };
-                    target = format!(
-                        "{make_mut}({target}).get_mut(idx_{k}).expect({})",
-                        runtime_site(&e.pos, "index out of bounds")
-                    );
-                    ty = *item;
-                }
-                _ => unreachable!(),
-            }
-        }
-        if matches!(ty, Type::Refined(_)) {
-            contracts::mutation(pos, loan, false)?;
-        }
-        Ok(Place { setup, target, ty })
     }
 
     fn assign(&mut self, env: &Env, lhs: &Expr, rhs: &Expr, op: Assignment) -> Result<String> {
@@ -1210,7 +135,7 @@ impl Checker<'_> {
             setup,
             target,
             mut ty,
-        } = self.place(env, lhs, false)?;
+        } = self.destination(env, lhs)?;
         // We evaluate the subscripts first, but only perform the write
         // after the RHS has run. It must not invalidate the checked place.
         if !facts::local(lhs) && facts::changes(rhs, lhs) {
@@ -1218,7 +143,7 @@ impl Checker<'_> {
         }
         let root = facts::root(lhs);
         let name = root.as_str();
-        let whole = matches!(lhs.kind, E::Var(_));
+        let whole = lhs.is_variable();
         if push {
             let Type::List(item) = ty else {
                 return Err(pos.error("push requires a mutable list"));
@@ -1231,28 +156,13 @@ impl Checker<'_> {
         let append =
             op == Assignment::Add && ty.string() && facts::local(lhs) && !facts::changes(rhs, lhs);
         let v = if compound && !append {
-            let mut old = Value::new("old".into(), ty.clone());
-            if let Some(bounds) = old.range {
-                old.range = Some(self.facts.read(lhs, bounds));
-            }
-            let rhs_value = self.typed(env, rhs, &ty.base())?;
-            let result = if op == Assignment::Add && ty.string() {
-                Value::new(format!("concat(old, {})", rhs_value.code), ty.clone())
-            } else if ty.numeric() {
-                self.arithmetic(
-                    pos,
-                    if op == Assignment::Add { "+" } else { "-" },
-                    old,
-                    rhs_value,
-                    false,
-                )?
-            } else {
-                return Err(pos.error(format!("invalid compound assignment for {ty}")));
-            };
-            // Neither operand alone is a proof about the updated value.
-            let computed =
-                contracts::binary(pos, lhs, if op == Assignment::Add { "+" } else { "-" }, rhs);
-            self.fit(&computed, result, &ty)?
+            self.update(
+                env,
+                lhs,
+                if op == Assignment::Add { "+" } else { "-" },
+                rhs,
+                &ty,
+            )?
         } else {
             self.typed(env, rhs, &ty)?
         };
@@ -1308,7 +218,13 @@ impl Checker<'_> {
         }
     }
 
-    fn bind_pattern(&mut self, env: &mut Env, pos: &Pos, name: &str, ty: &Type) -> Result<()> {
+    pub(crate) fn bind_pattern(
+        &mut self,
+        env: &mut Env,
+        pos: &Pos,
+        name: &str,
+        ty: &Type,
+    ) -> Result<()> {
         if name != "_" {
             define(env, pos, name, ty.clone(), false)?;
             self.inferred(name, ty);
@@ -1345,7 +261,12 @@ impl Checker<'_> {
         }
     }
 
-    fn block(&mut self, env: &mut Env, block: &Block, depth: usize) -> Result<(String, bool)> {
+    pub(crate) fn block(
+        &mut self,
+        env: &mut Env,
+        block: &Block,
+        depth: usize,
+    ) -> Result<(String, bool)> {
         let previous = std::mem::replace(&mut self.depth, depth);
         let size = env.len();
         let mut code = String::from("{\n");
@@ -1411,27 +332,13 @@ impl Checker<'_> {
                 S::Assign(lhs, op, rhs) => {
                     writeln!(code, "{}", self.assign(env, lhs, rhs, *op)?).unwrap()
                 }
-                S::Call(expr) if matches!(expr.kind, E::Choice(..)) => {
-                    let v = self.expr(env, expr, None)?;
-                    if v.ty != Type::Void {
-                        return Err(pos.error("expected void"));
-                    }
-                    writeln!(code, "{};", v.code).unwrap();
-                }
                 S::Call(expr) => {
-                    let E::Call(name, args, _) = &expr.kind else {
-                        return Err(pos.error("expected a call or assignment"));
-                    };
-                    let v = self.typed(env, expr, &Type::Void)?;
-                    falls = name != "panic";
-                    if name == "assert" {
-                        self.assume_condition(&args[0].value, true)?;
-                    }
-                    self.types.contracts.after(&mut self.facts, expr, &[])?;
-                    writeln!(code, "{};", v.code).unwrap();
+                    let call = self.discard(env, expr)?;
+                    falls = !expr.calls("panic");
+                    writeln!(code, "{call};").unwrap();
                 }
                 S::ReturnError(e) => {
-                    let v = self.expr(env, e, None)?;
+                    let v = self.expr(env, e)?;
                     let jump = self
                         .effects
                         .return_error(self.types, self.f, pos, &v.ty, &v.code)?;
@@ -1445,7 +352,7 @@ impl Checker<'_> {
                 }
                 S::Guard(name, ty @ Type::Refined(_), expr, failure) => {
                     self.validate_refinement(env, ty)?;
-                    let v = self.expr(env, expr, Some(ty.storage()))?;
+                    let v = self.guarded_value(env, pos, expr, ty)?;
                     let success = self.facts.clone();
                     let (body, continues) = self.block(env, failure, depth)?;
                     if continues {
@@ -1453,14 +360,13 @@ impl Checker<'_> {
                     }
                     self.facts = success;
                     define(env, pos, name, ty.clone(), false)?;
-                    let init = if v.ty.numeric() && ty.numeric() && v.ty.base() != ty.base() {
+                    let init = if v.ty.base() != ty.base() {
                         format!(
                             "match {}::try_from({}) {{ Ok(n)=>n, Err(_)=>{body} }}",
                             ty.rust(),
                             v.code
                         )
                     } else {
-                        v.expect_base(pos, ty)?;
                         v.code
                     };
                     writeln!(code, "let v_{name}: {} = {init};", ty.rust()).unwrap();
@@ -1474,7 +380,7 @@ impl Checker<'_> {
                     }
                 }
                 S::Guard(name, ty, expr, failure) => {
-                    let value = self.expr(env, expr, None)?;
+                    let value = self.expr(env, expr)?;
                     let (pattern, payload) = self.checked_pattern(pos, &value.ty, ty)?;
                     let success = self.facts.clone();
                     let (body, continues) = self.block(env, failure, depth)?;
@@ -1491,7 +397,7 @@ impl Checker<'_> {
                     .unwrap();
                 }
                 S::IfLet(expr, arm, other) => {
-                    let value = self.expr(env, expr, None)?;
+                    let value = self.expr(env, expr)?;
                     let (pattern, payload) = self.checked_pattern(&arm.pos, &value.ty, &arm.ty)?;
                     let initial = self.facts.clone();
                     let mut after = None;
@@ -1517,13 +423,11 @@ impl Checker<'_> {
                             writeln!(code, "return {};", self.success("()")).unwrap();
                         }
                         Some(e) if self.f.result != Type::Void => {
-                            let mut v = self.typed(env, e, &self.f.result)?;
-                            if self.f.name == "main" {
-                                self.restrict(pos, &mut v, IntKind::U8.bounds())
-                                    .map_err(|_| {
-                                        pos.issue("E0101", "exit code must be in 0..=255")
-                                    })?;
-                            }
+                            let v = if self.f.name == "main" {
+                                self.exit_value(env, pos, e)?
+                            } else {
+                                self.typed(env, e, &self.f.result)?
+                            };
                             self.types
                                 .contracts
                                 .returned(&self.facts, self.f, e, v.range)?;
@@ -1594,16 +498,17 @@ impl Checker<'_> {
                         if index.is_some() {
                             return Err(pos.error("range loops take exactly one binding"));
                         }
-                        let (a, b) =
-                            if matches!(end.kind, E::Int(_)) && !matches!(start.kind, E::Int(_)) {
-                                let a = self.integer_value(env, start)?;
-                                let b = self.typed(env, end, &a.ty.base())?;
-                                (a, b)
-                            } else {
-                                let b = self.integer_value(env, end)?;
-                                let a = self.typed(env, start, &b.ty.base())?;
-                                (a, b)
-                            };
+                        let (a, b) = if matches!(end.literal(), Some(Literal::Int(_)))
+                            && !matches!(start.literal(), Some(Literal::Int(_)))
+                        {
+                            let a = self.integer_value(env, start)?;
+                            let b = self.typed(env, end, &a.ty.base())?;
+                            (a, b)
+                        } else {
+                            let b = self.integer_value(env, end)?;
+                            let a = self.typed(env, start, &b.ty.base())?;
+                            (a, b)
+                        };
                         define(env, pos, item, b.ty.base(), false)?;
                         self.inferred(item, &b.ty.base());
                         inner.declare(item, &b.ty.base());
@@ -1622,7 +527,7 @@ impl Checker<'_> {
                             b.code
                         )
                     } else {
-                        let list = self.expr(env, start, None)?;
+                        let list = self.expr(env, start)?;
                         let (ty, iter) = match list.ty {
                             ref t if t.string() => (
                                 Type::BYTE,
@@ -1900,6 +805,7 @@ fn check_instances(
             }
         }
         let mut checker = Checker {
+            emit,
             types: &types,
             f,
             effects: Effects::new(context, f, index),

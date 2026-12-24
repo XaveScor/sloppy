@@ -60,19 +60,14 @@ pub fn begin(ctx: Context, owner: bytes, declared: [bytes]) -> Flow {
 }
 
 pub fn call(flow: borrow Flow, callee: bytes, explicit: bool, errors: [bytes]) -> Result<void, Problem> {
-    if len(errors) == 0 && explicit {
-        return err(invalid(message: b"'" + callee + "' does not return Result"));
-    }
-    if !explicit && len(errors) > 0 {
-        return err(
-            unhandled(
-                b"call to '" + callee + "' requires try for " + byteops.join(parts: errors, separator: ", ")
-            )
-        );
-    }
-    for name in errors {
-        try route(borrow .flow, .name, .callee);
-    }
+    try validate_call(
+        owner: flow.summary.owner,
+        declared: flow.summary.declared,
+        .callee,
+        .explicit,
+        .errors
+    );
+    record_call(borrow .flow, .callee, .errors);
 }
 
 // Visit in declaration order, including the first invalid alternative.
@@ -116,6 +111,15 @@ fn cases(ctx: Context, ty: Payload) -> Result<[bytes], Problem> {
         }
     }
     return leaves;
+}
+
+fn declared_error(owner: bytes, declared: [bytes], name: bytes) -> Result<void, Problem> {
+    for alternative in declared {
+        if name == alternative {
+            return;
+        }
+    }
+    return err(unhandled(b"unhandled error '" + name + "' in '" + owner + "'"));
 }
 
 fn flatten(ctx: Context, file: uint64, items: [ast.ErrorType]) -> Result<Declaration, generics.Failure> {
@@ -215,7 +219,14 @@ pub fn prepare(program: borrow generics.Output, registry: types.Registry) -> Res
 pub fn raise(flow: borrow Flow, ty: Payload) -> Result<void, Problem> {
     let leaves = try cases(ctx: flow.ctx, .ty);
     for leaf in leaves {
-        try route(borrow .flow, name: leaf, callee: "");
+        try declared_error(owner: flow.summary.owner, declared: flow.summary.declared, name: leaf);
+        push(flow.summary.sources, new Source { name: leaf, callee: "" });
+    }
+}
+
+pub fn record_call(flow: borrow Flow, callee: bytes, errors: [bytes]) -> void {
+    for name in errors {
+        push(flow.summary.sources, new Source { .name, .callee });
     }
 }
 
@@ -232,16 +243,6 @@ pub fn restore_sources(flow: borrow Flow, data: bytes) -> Result<void, cache.Inv
         return err(new cache.Invalid {});
     }
     flow.summary.sources = sources;
-}
-
-fn route(flow: borrow Flow, name: bytes, callee: bytes) -> Result<void, Problem> {
-    for declared in flow.summary.declared {
-        if name == declared {
-            push(flow.summary.sources, new Source { .name, .callee });
-            return;
-        }
-    }
-    return err(unhandled(b"unhandled error '" + name + "' in '" + flow.summary.owner + "'"));
 }
 
 fn same(expected: set.Set, actual: set.Set) -> bool {
@@ -306,4 +307,28 @@ pub fn unused(ctx: Context, functions: [Summary]) -> [Unused] {
         }
     }
     return out;
+}
+
+// Validate the effect at the call site, before its result is consumed.
+// Recording uses is separate so expression typing never emits backend code.
+pub fn validate_call(
+    owner: bytes,
+    declared: [bytes],
+    callee: bytes,
+    explicit: bool,
+    errors: [bytes]
+) -> Result<void, Problem> {
+    if len(errors) == 0 && explicit {
+        return err(invalid(message: b"'" + callee + "' does not return Result"));
+    }
+    if !explicit && len(errors) > 0 {
+        return err(
+            unhandled(
+                b"call to '" + callee + "' requires try for " + byteops.join(parts: errors, separator: ", ")
+            )
+        );
+    }
+    for name in errors {
+        try declared_error(.owner, .declared, .name);
+    }
 }

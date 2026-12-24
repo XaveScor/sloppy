@@ -7,17 +7,12 @@ use crate::integer::{Int, Interval};
 pub struct Tree(pub(super) sM3_ast_Expr);
 #[derive(Clone)]
 pub struct Statements(pub(super) Rc<Vec<sM3_ast_Stmt>>);
-pub struct Bound(pub(super) sM5_facts_Bound);
 #[derive(Clone)]
 pub struct Facts(pub(super) sM5_facts_State);
 
 impl Expr {
     pub(super) fn original(&self) -> sM3_ast_Expr {
-        self.tree
-            .as_deref()
-            .expect("expression, not a match arm block")
-            .0
-            .clone()
+        self.tree.0.clone()
     }
 }
 
@@ -40,22 +35,8 @@ pub fn local(e: &Expr) -> bool {
     !fM4_flow_local_path(e.original()).bytes().is_empty()
 }
 
-pub fn has_borrow(e: &Expr) -> bool {
-    fM6_places_has_borrow(e.original())
-}
-
 pub fn changes(e: &Expr, base: &Expr) -> bool {
     fM4_keys_changes(e.original(), base.original())
-}
-
-impl Bound {
-    pub fn new(e: &Expr, range: Interval) -> Self {
-        Self(fM5_facts_bound(e.original(), range.into()))
-    }
-
-    pub fn unstable(self) -> Self {
-        Self(fM5_facts_unstable(self.0))
-    }
 }
 
 pub(super) fn aggregate(ty: &Type) -> bool {
@@ -71,24 +52,6 @@ impl Default for Facts {
 impl Facts {
     pub fn truth(&self, e: &Expr) -> Option<bool> {
         truth(fM5_facts_truth(self.0.clone(), e.original()))
-    }
-
-    pub fn compare_bounds(&self, a: &Bound, op: &str, b: &Bound) -> Option<bool> {
-        truth(fM5_facts_compare_bounds(
-            self.0.clone(),
-            a.0.clone(),
-            op.into(),
-            b.0.clone(),
-        ))
-    }
-
-    pub fn underflow(&self, e: &Expr) -> bool {
-        fM5_facts_underflow(self.0.clone(), e.original())
-    }
-
-    pub fn read(&mut self, e: &Expr, range: Interval) -> Interval {
-        let inferred = fM5_facts_read(&mut self.0, e.original(), range.into());
-        range.intersect(inferred.into()).unwrap_or(range)
     }
 
     pub fn declare(&mut self, name: &str, ty: &Type) {
