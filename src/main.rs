@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage:
+  sloppy --version
   sloppy check FILE.sloppy [--json] [--no-cache] [--cache-stats]
   sloppy inspect FILE.sloppy
   sloppy explain CODE
@@ -226,6 +227,13 @@ fn cli() -> Result<u8> {
     let cmd = args.next().ok_or(HELP)?;
     if cmd == "--help" || cmd == "-h" {
         println!("{HELP}");
+        return Ok(0);
+    }
+    if cmd == "--version" {
+        if args.next().is_some() {
+            return Err(HELP.into());
+        }
+        println!("sloppy {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     if cmd == "test" {

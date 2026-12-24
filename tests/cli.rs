@@ -33,6 +33,19 @@ impl Drop for Project {
 }
 
 #[test]
+fn version_matches_the_package() {
+    let project = Project::new();
+    let out = project.cmd(&["--version"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        out.stdout,
+        concat!("sloppy ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(project.cmd(&["--version", "extra"]).status.code(), Some(2));
+}
+
+#[test]
 fn type_system_and_validation() {
     let cache = Project::new();
     let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))

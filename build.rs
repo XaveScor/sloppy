@@ -164,7 +164,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", previous.display());
     let previous = previous
         .canonicalize()
-        .expect("place a Sloppy v0.7.0 compiler in bootstrap/sloppy or set SLOPPY_STAGE0");
+        .expect("place a Sloppy v0.8.0 compiler in bootstrap/sloppy or set SLOPPY_STAGE0");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let seed = out.join("seed");
     fs::create_dir_all(&seed).unwrap();
