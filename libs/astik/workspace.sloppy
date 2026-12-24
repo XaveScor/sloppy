@@ -224,8 +224,8 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     }
     if op == "convert" {
         let paths = try git.command(repo: root, argv: ["ls-files", "-z"]);
-        for name in store.split(data: paths, sep: 0) {
-            track(names: borrow tracked, .name);
+        for path_name in store.split(data: paths, sep: 0) {
+            track(names: borrow tracked, name: path_name);
         }
     }
     let disk = try checkout.working(.root, .tracked);
@@ -249,10 +249,10 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         wire.set(t: borrow meta, k: "message", v: message);
     }
     if op == "restore" && (count == 1 || count == 2) {
-        let base = try snapshots.materialize(borrow .db, rev: tip);
+        let restore_base = try snapshots.materialize(borrow .db, rev: tip);
         var selected: set.Set = set.empty();
         var files: [checkout.File] = [];
-        for item in base {
+        for item in restore_base {
             if len(argv) == 2 && argv[1] != item.name {
                 continue;
             }
@@ -263,9 +263,9 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
             return err(store.error("unknown tracked path"));
         }
         var managed: [checkout.File] = [];
-        for item in disk {
-            if set.contains(s: selected, key: item.name) {
-                push(managed, item);
+        for disk_item in disk {
+            if set.contains(s: selected, key: disk_item.name) {
+                push(managed, disk_item);
             }
         }
         try transaction.install(
@@ -309,8 +309,8 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         }
     } else if op == "branch" && (len(argv) == 2 || len(argv) == 3) {
         assert(len(argv) >= 2);
-        let name: bytes = argv[1];
-        if len(name) == 0 || contains_byte(data: name, needle: '\n') || len(try objects.lookup(borrow .db, key: b"r" + name)) > 0 {
+        let branch_name: bytes = argv[1];
+        if len(branch_name) == 0 || contains_byte(data: branch_name, needle: '\n') || len(try objects.lookup(borrow .db, key: b"r" + branch_name)) > 0 {
             return err(store.error("invalid or existing branch"));
         }
         var start: bytes = tip;
@@ -318,8 +318,8 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
             start = try revision(borrow .db, name: argv[2]);
         }
         start_rev = start;
-        try objects.update(borrow .db, key: b"r" + name, value: start);
-        outcome = name;
+        try objects.update(borrow .db, key: b"r" + branch_name, value: start);
+        outcome = branch_name;
     } else if !creating {
         if dirty {
             return err(store.error("uncommitted changes"));
@@ -337,18 +337,18 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
             try objects.update(borrow .db, key: ref, value: rev);
             outcome = rev;
         } else if op == "rename" && len(argv) == 3 {
-            let base = try snapshots.materialize(borrow .db, rev: tip);
-            let files = try rename.apply(files: base, .entries, key: argv[1], to: argv[2], borrow .meta);
+            let rename_base = try snapshots.materialize(borrow .db, rev: tip);
+            let renamed = try rename.apply(files: rename_base, .entries, key: argv[1], to: argv[2], borrow .meta);
             wire.set(t: borrow meta, k: "message", v: b"rename " + argv[1] + " -> " + argv[2]);
-            rev = try snapshots.ingest(borrow .db, .files, .meta, archive: false);
+            rev = try snapshots.ingest(borrow .db, files: renamed, .meta, archive: false);
             try objects.update(borrow .db, key: ref, value: rev);
             outcome = rev;
         } else {
             return err(store.error("invalid command or arguments"));
         }
     }
-    var files: [checkout.File] = try snapshots.materialize(borrow .db, .rev);
-    var old: [checkout.File] = disk;
+    var restored_files: [checkout.File] = try snapshots.materialize(borrow .db, .rev);
+    var prior_files: [checkout.File] = disk;
     if internal {
         var change: bare.Change = bare.none();
         if op == "branch" {
@@ -362,9 +362,24 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
                 sources: []
             );
         } else if rev != tip || op == "switch" {
-            change = try bare.plan(borrow .db, .root, .branch, .op, target: outcome, .rev, sources: files);
+            change = try bare.plan(
+                borrow .db,
+                .root,
+                .branch,
+                .op,
+                target: outcome,
+                .rev,
+                sources: restored_files
+            );
         }
-        try transaction.install(borrow .db, .root, .old, .files, message: "", .change);
+        try transaction.install(
+            borrow .db,
+            .root,
+            old: prior_files,
+            files: restored_files,
+            message: "",
+            .change
+        );
         try io.println(outcome);
         return;
     }
@@ -377,13 +392,13 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         }
     }
     for f in prior {
-        push(old, f);
+        push(prior_files, f);
     }
     var snapshot: bytes = rev;
     if creating || op == "branch" {
         snapshot = tip;
     }
-    var sources: [checkout.File] = files;
+    var sources: [checkout.File] = restored_files;
     if snapshot != rev {
         sources = try snapshots.materialize(borrow .db, rev: snapshot);
     }
@@ -391,8 +406,8 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     if creating && len(prior) > 0 && (op == "init" || portable.digest(files: prior) != portable.digest(files: metadata) && portable.digest(files: prior) != try objects.lookup(borrow .db, key: b"v" + tip)) {
         return err(store.error("existing snapshot metadata does not match history"));
     }
-    for f in metadata {
-        push(files, f);
+    for metadata_file in metadata {
+        push(restored_files, metadata_file);
     }
     var git_message: bytes = "";
     if op == "commit" && dirty && try store.exists(path.join(base: root, name: ".git")) {
@@ -401,8 +416,8 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     try transaction.install(
         borrow .db,
         .root,
-        .old,
-        .files,
+        old: prior_files,
+        files: restored_files,
         message: git_message,
         change: bare.none()
     );

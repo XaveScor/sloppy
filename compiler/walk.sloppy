@@ -3,9 +3,18 @@ import ast;
 import lexer;
 import parser;
 
+// Keep each name paired with its declaration, including individual names
+// introduced by a single loop, product pattern or destructuring statement.
+pub struct Local {
+    name: bytes,
+    origin: Origin,
+}
+
+pub type Origin = ast.Bind | ast.Guard | ast.Type | ast.Unpack | ast.For | ast.Variable;
+
 // Both passes rewrite a call before descending into its arguments.
 // A rewritten field may become a constant, in which case its base is not visited.
-fn arguments<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, items: [ast.Arg]) -> Result<[ast.Arg], parser.ParseError> {
+fn arguments<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, items: [ast.Arg]) -> Result<[ast.Arg], parser.ParseError> {
     var out: [ast.Arg] = [];
     for original in items {
         var v: ast.Arg = original;
@@ -15,17 +24,21 @@ fn arguments<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<
     return out;
 }
 
-fn arm<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.Arm) -> Result<ast.Arm, parser.ParseError> {
+fn arm<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.Arm) -> Result<ast.Arm, parser.ParseError> {
     var v: ast.Arm = item;
     if v.name != "_" {
-        try binding(.s, at: v.at, name: v.name);
+        try binding(
+            borrow .s,
+            at: v.at,
+            local: new Local { name: v.name, origin: Origin(v.ty) }
+        );
     }
     v.ty = try ty(borrow .s, at: v.at, item: v.ty);
     v.body = try block<S, ty, head, binding>(borrow .s, items: v.body);
     return v;
 }
 
-pub fn block<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, items: [ast.Stmt]) -> Result<[ast.Stmt], parser.ParseError> {
+pub fn block<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, items: [ast.Stmt]) -> Result<[ast.Stmt], parser.ParseError> {
     var out: [ast.Stmt] = [];
     for original in items {
         var v: ast.Stmt = original;
@@ -35,7 +48,7 @@ pub fn block<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<
     return out;
 }
 
-fn choice<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.Choice) -> Result<ast.Choice, parser.ParseError> {
+fn choice<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.Choice) -> Result<ast.Choice, parser.ParseError> {
     let value: ast.Expr = try expr<S, ty, head, binding>(borrow .s, item: item.value);
     var cases: [ast.Case] = [];
     for original in item.cases {
@@ -54,7 +67,7 @@ fn choice<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast
     return new ast.Choice { .value, .cases };
 }
 
-pub fn expr<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.Expr) -> Result<ast.Expr, parser.ParseError> {
+pub fn expr<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.Expr) -> Result<ast.Expr, parser.ParseError> {
     let kind: ast.Expression = try head(borrow .s, at: item.at, kind: item.kind);
     return new ast.Expr {
         at: item.at,
@@ -62,7 +75,7 @@ pub fn expr<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<a
     };
 }
 
-fn expression<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
+fn expression<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
     match kind {
         (_: ast.Literal) => {
             return kind;
@@ -85,57 +98,57 @@ fn expression<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result
             );
         },
         (original: ast.Call) => {
-            var v: ast.Call = original;
-            v.arguments_list = try arguments<S, ty, head, binding>(borrow .s, items: v.arguments_list);
-            return ast.Expression(v);
+            var call: ast.Call = original;
+            call.arguments_list = try arguments<S, ty, head, binding>(borrow .s, items: call.arguments_list);
+            return ast.Expression(call);
         },
-        (original: ast.Construct) => {
-            var v: ast.Construct = original;
-            v.ty = try ty(borrow .s, .at, item: v.ty);
-            v.fields = try arguments<S, ty, head, binding>(borrow .s, items: v.fields);
-            return ast.Expression(v);
+        (original_construct: ast.Construct) => {
+            var construct: ast.Construct = original_construct;
+            construct.ty = try ty(borrow .s, .at, item: construct.ty);
+            construct.fields = try arguments<S, ty, head, binding>(borrow .s, items: construct.fields);
+            return ast.Expression(construct);
         },
-        (original: ast.Move) => {
-            var v: ast.Move = original;
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Expression(v);
+        (original_move: ast.Move) => {
+            var moved: ast.Move = original_move;
+            moved.value = try expr<S, ty, head, binding>(borrow .s, item: moved.value);
+            return ast.Expression(moved);
         },
-        (original: ast.Borrow) => {
-            var v: ast.Borrow = original;
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Expression(v);
+        (original_borrow: ast.Borrow) => {
+            var loan: ast.Borrow = original_borrow;
+            loan.value = try expr<S, ty, head, binding>(borrow .s, item: loan.value);
+            return ast.Expression(loan);
         },
-        (original: ast.Unary) => {
-            var v: ast.Unary = original;
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Expression(v);
+        (original_unary: ast.Unary) => {
+            var unary: ast.Unary = original_unary;
+            unary.value = try expr<S, ty, head, binding>(borrow .s, item: unary.value);
+            return ast.Expression(unary);
         },
-        (original: ast.Binary) => {
-            var v: ast.Binary = original;
-            v.left = try expr<S, ty, head, binding>(borrow .s, item: v.left);
-            v.right = try expr<S, ty, head, binding>(borrow .s, item: v.right);
-            return ast.Expression(v);
+        (original_binary: ast.Binary) => {
+            var binary: ast.Binary = original_binary;
+            binary.left = try expr<S, ty, head, binding>(borrow .s, item: binary.left);
+            binary.right = try expr<S, ty, head, binding>(borrow .s, item: binary.right);
+            return ast.Expression(binary);
         },
-        (original: ast.Subscript) => {
-            var v: ast.Subscript = original;
-            v.base = try expr<S, ty, head, binding>(borrow .s, item: v.base);
-            v.index = try expr<S, ty, head, binding>(borrow .s, item: v.index);
-            return ast.Expression(v);
+        (original_subscript: ast.Subscript) => {
+            var subscript: ast.Subscript = original_subscript;
+            subscript.base = try expr<S, ty, head, binding>(borrow .s, item: subscript.base);
+            subscript.index = try expr<S, ty, head, binding>(borrow .s, item: subscript.index);
+            return ast.Expression(subscript);
         },
-        (original: ast.Slice) => {
-            var v: ast.Slice = original;
-            v.base = try expr<S, ty, head, binding>(borrow .s, item: v.base);
-            v.start = try maybe<S, ty, head, binding>(borrow .s, item: v.start);
-            v.end = try maybe<S, ty, head, binding>(borrow .s, item: v.end);
-            return ast.Expression(v);
+        (original_slice: ast.Slice) => {
+            var section: ast.Slice = original_slice;
+            section.base = try expr<S, ty, head, binding>(borrow .s, item: section.base);
+            section.start = try maybe<S, ty, head, binding>(borrow .s, item: section.start);
+            section.end = try maybe<S, ty, head, binding>(borrow .s, item: section.end);
+            return ast.Expression(section);
         },
-        (v: ast.Choice) => {
-            return ast.Expression(try choice<S, ty, head, binding>(borrow .s, item: v));
+        (selection: ast.Choice) => {
+            return ast.Expression(try choice<S, ty, head, binding>(borrow .s, item: selection));
         },
     }
 }
 
-pub fn expressions<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, items: [ast.Expr]) -> Result<[ast.Expr], parser.ParseError> {
+pub fn expressions<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, items: [ast.Expr]) -> Result<[ast.Expr], parser.ParseError> {
     var out: [ast.Expr] = [];
     for item in items {
         let e: ast.Expr = try expr<S, ty, head, binding>(borrow .s, .item);
@@ -144,14 +157,14 @@ pub fn expressions<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> R
     return out;
 }
 
-fn maybe<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.OptionalExpr) -> Result<ast.OptionalExpr, parser.ParseError> {
+fn maybe<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, item: ast.OptionalExpr) -> Result<ast.OptionalExpr, parser.ParseError> {
     if let e: ast.Expr = item {
         return ast.OptionalExpr(try expr<S, ty, head, binding>(borrow .s, item: e));
     }
     return item;
 }
 
-fn patterns<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, items: [ast.Pattern]) -> Result<[ast.Pattern], parser.ParseError> {
+fn patterns<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, items: [ast.Pattern]) -> Result<[ast.Pattern], parser.ParseError> {
     var out: [ast.Pattern] = [];
     for original in items {
         var v: ast.Pattern = original;
@@ -162,23 +175,27 @@ fn patterns<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<a
     return out;
 }
 
-fn selector<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, at: lexer.Cursor, item: ast.Selector) -> Result<ast.Selector, parser.ParseError> {
+fn selector<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, at: lexer.Cursor, item: ast.Selector) -> Result<ast.Selector, parser.ParseError> {
     match item {
         (original: ast.Binding) => {
             var v: ast.Binding = original;
             if v.name != "_" {
-                try binding(.s, .at, name: v.name);
+                try binding(
+                    borrow .s,
+                    .at,
+                    local: new Local { name: v.name, origin: Origin(v.ty) }
+                );
             }
             v.ty = try ty(borrow .s, .at, item: v.ty);
             return ast.Selector(v);
         },
         (p: ast.Product) => {
-            var items: [ast.Selector] = [];
+            var children: [ast.Selector] = [];
             for child in p.items {
                 let sub: ast.Selector = try selector<S, ty, head, binding>(borrow .s, .at, item: child);
-                push(items, sub);
+                push(children, sub);
             }
-            return ast.Selector(new ast.Product { .items });
+            return ast.Selector(new ast.Product { items: children });
         },
         (items: [ast.Pattern]) => {
             // A single bare name left after constant resolution captures the value.
@@ -187,7 +204,11 @@ fn selector<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<a
                 if let _: ast.Absent = resolved[0].end {
                     if let capture: ast.Variable = resolved[0].start.kind {
                         if capture.name != "_" {
-                            try binding(.s, .at, name: capture.name);
+                            try binding(
+                                borrow .s,
+                                .at,
+                                local: new Local { name: capture.name, origin: Origin(capture) }
+                            );
                         }
                     }
                 }
@@ -197,7 +218,7 @@ fn selector<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<a
     }
 }
 
-fn statement<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: S, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError>>(s: borrow S, at: lexer.Cursor, kind: ast.Statement) -> Result<ast.Statement, parser.ParseError> {
+fn statement<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, at: lexer.Cursor, kind: ast.Statement) -> Result<ast.Statement, parser.ParseError> {
     match kind {
         (_: ast.Break) => {
             return kind;
@@ -209,17 +230,17 @@ fn statement<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<
             return ast.Statement(try choice<S, ty, head, binding>(borrow .s, item: v));
         },
         (original: ast.ReturnError) => {
-            var v: ast.ReturnError = original;
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Statement(v);
+            var failure: ast.ReturnError = original;
+            failure.value = try expr<S, ty, head, binding>(borrow .s, item: failure.value);
+            return ast.Statement(failure);
         },
-        (original: ast.Unpack) => {
-            var v: ast.Unpack = original;
+        (original_unpack: ast.Unpack) => {
+            var unpacked: ast.Unpack = original_unpack;
             var named: bool = false;
-            for name in v.names {
+            for name in unpacked.names {
                 if name != "_" {
                     named = true;
-                    try binding(.s, .at, .name);
+                    try binding(borrow .s, .at, local: new Local { .name, origin: Origin(unpacked) });
                 }
             }
             if !named {
@@ -231,80 +252,96 @@ fn statement<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<
                     }
                 );
             }
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Statement(v);
+            unpacked.value = try expr<S, ty, head, binding>(borrow .s, item: unpacked.value);
+            return ast.Statement(unpacked);
         },
-        (original: ast.Bind) => {
-            var v: ast.Bind = original;
-            v.conditions = try expressions<S, ty, head, binding>(borrow .s, items: v.conditions);
-            try binding(.s, .at, name: v.name);
-            v.ty = try ty(borrow .s, .at, item: v.ty);
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Statement(v);
+        (original_bind: ast.Bind) => {
+            var bound: ast.Bind = original_bind;
+            bound.conditions = try expressions<S, ty, head, binding>(borrow .s, items: bound.conditions);
+            try binding(
+                borrow .s,
+                .at,
+                local: new Local { name: bound.name, origin: Origin(bound) }
+            );
+            bound.ty = try ty(borrow .s, .at, item: bound.ty);
+            bound.value = try expr<S, ty, head, binding>(borrow .s, item: bound.value);
+            return ast.Statement(bound);
         },
-        (original: ast.Guard) => {
-            var v: ast.Guard = original;
-            v.conditions = try expressions<S, ty, head, binding>(borrow .s, items: v.conditions);
-            if v.binding.name != "_" {
-                try binding(.s, .at, name: v.binding.name);
+        (original_guard: ast.Guard) => {
+            var guarded: ast.Guard = original_guard;
+            guarded.conditions = try expressions<S, ty, head, binding>(borrow .s, items: guarded.conditions);
+            if guarded.binding.name != "_" {
+                try binding(
+                    borrow .s,
+                    .at,
+                    local: new Local { name: guarded.binding.name, origin: Origin(guarded) }
+                );
             }
-            v.binding.ty = try ty(borrow .s, .at, item: v.binding.ty);
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            v.failure = try block<S, ty, head, binding>(borrow .s, items: v.failure);
-            return ast.Statement(v);
+            guarded.binding.ty = try ty(borrow .s, .at, item: guarded.binding.ty);
+            guarded.value = try expr<S, ty, head, binding>(borrow .s, item: guarded.value);
+            guarded.failure = try block<S, ty, head, binding>(borrow .s, items: guarded.failure);
+            return ast.Statement(guarded);
         },
-        (original: ast.Assign) => {
-            var v: ast.Assign = original;
-            v.target = try expr<S, ty, head, binding>(borrow .s, item: v.target);
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Statement(v);
+        (original_assign: ast.Assign) => {
+            var assignment: ast.Assign = original_assign;
+            assignment.target = try expr<S, ty, head, binding>(borrow .s, item: assignment.target);
+            assignment.value = try expr<S, ty, head, binding>(borrow .s, item: assignment.value);
+            return ast.Statement(assignment);
         },
-        (original: ast.Push) => {
-            var v: ast.Push = original;
-            v.target = try expr<S, ty, head, binding>(borrow .s, item: v.target);
-            v.item = try expr<S, ty, head, binding>(borrow .s, item: v.item);
-            return ast.Statement(v);
+        (original_push: ast.Push) => {
+            var appended: ast.Push = original_push;
+            appended.target = try expr<S, ty, head, binding>(borrow .s, item: appended.target);
+            appended.item = try expr<S, ty, head, binding>(borrow .s, item: appended.item);
+            return ast.Statement(appended);
         },
-        (original: ast.Invoke) => {
-            var v: ast.Invoke = original;
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Statement(v);
+        (original_invoke: ast.Invoke) => {
+            var invocation: ast.Invoke = original_invoke;
+            invocation.value = try expr<S, ty, head, binding>(borrow .s, item: invocation.value);
+            return ast.Statement(invocation);
         },
-        (original: ast.If) => {
-            var v: ast.If = original;
-            v.condition = try expr<S, ty, head, binding>(borrow .s, item: v.condition);
-            v.yes = try block<S, ty, head, binding>(borrow .s, items: v.yes);
-            v.no = try block<S, ty, head, binding>(borrow .s, items: v.no);
-            return ast.Statement(v);
+        (original_if: ast.If) => {
+            var conditional: ast.If = original_if;
+            conditional.condition = try expr<S, ty, head, binding>(borrow .s, item: conditional.condition);
+            conditional.yes = try block<S, ty, head, binding>(borrow .s, items: conditional.yes);
+            conditional.no = try block<S, ty, head, binding>(borrow .s, items: conditional.no);
+            return ast.Statement(conditional);
         },
-        (original: ast.IfLet) => {
-            var v: ast.IfLet = original;
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            v.yes = try arm<S, ty, head, binding>(borrow .s, item: v.yes);
-            v.no = try block<S, ty, head, binding>(borrow .s, items: v.no);
-            return ast.Statement(v);
+        (original_if_let: ast.IfLet) => {
+            var narrowed: ast.IfLet = original_if_let;
+            narrowed.value = try expr<S, ty, head, binding>(borrow .s, item: narrowed.value);
+            narrowed.yes = try arm<S, ty, head, binding>(borrow .s, item: narrowed.yes);
+            narrowed.no = try block<S, ty, head, binding>(borrow .s, items: narrowed.no);
+            return ast.Statement(narrowed);
         },
-        (original: ast.While) => {
-            var v: ast.While = original;
-            v.condition = try expr<S, ty, head, binding>(borrow .s, item: v.condition);
-            v.body = try block<S, ty, head, binding>(borrow .s, items: v.body);
-            return ast.Statement(v);
+        (original_while: ast.While) => {
+            var while_loop: ast.While = original_while;
+            while_loop.condition = try expr<S, ty, head, binding>(borrow .s, item: while_loop.condition);
+            while_loop.body = try block<S, ty, head, binding>(borrow .s, items: while_loop.body);
+            return ast.Statement(while_loop);
         },
-        (original: ast.For) => {
-            var v: ast.For = original;
-            try binding(.s, .at, name: v.name);
-            if len(v.index) > 0 {
-                try binding(.s, .at, name: v.index);
+        (original_for: ast.For) => {
+            var for_loop: ast.For = original_for;
+            if len(for_loop.index) > 0 {
+                try binding(
+                    borrow .s,
+                    .at,
+                    local: new Local { name: for_loop.index, origin: Origin(for_loop) }
+                );
             }
-            v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
-            v.end = try maybe<S, ty, head, binding>(borrow .s, item: v.end);
-            v.body = try block<S, ty, head, binding>(borrow .s, items: v.body);
-            return ast.Statement(v);
+            try binding(
+                borrow .s,
+                .at,
+                local: new Local { name: for_loop.name, origin: Origin(for_loop) }
+            );
+            for_loop.value = try expr<S, ty, head, binding>(borrow .s, item: for_loop.value);
+            for_loop.end = try maybe<S, ty, head, binding>(borrow .s, item: for_loop.end);
+            for_loop.body = try block<S, ty, head, binding>(borrow .s, items: for_loop.body);
+            return ast.Statement(for_loop);
         },
-        (original: ast.Return) => {
-            var v: ast.Return = original;
-            v.value = try maybe<S, ty, head, binding>(borrow .s, item: v.value);
-            return ast.Statement(v);
+        (original_return: ast.Return) => {
+            var returned: ast.Return = original_return;
+            returned.value = try maybe<S, ty, head, binding>(borrow .s, item: returned.value);
+            return ast.Statement(returned);
         },
     }
 }

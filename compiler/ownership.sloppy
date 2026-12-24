@@ -118,69 +118,81 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
                     }
                 }
             },
-            (v: ast.Bind) => {
-                try expr(borrow .s, item: v.value);
-                let kind: flow.Kind = flow.classify(input: s.input, item: v.ty);
-                bind(borrow .s, .at, name: v.name, .kind);
+            (bound: ast.Bind) => {
+                try expr(borrow .s, item: bound.value);
+                let kind: flow.Kind = flow.classify(input: s.input, item: bound.ty);
+                bind(borrow .s, .at, name: bound.name, .kind);
             },
-            (v: ast.Assign) => {
-                write(borrow .s, place: v.target);
-                try expr(borrow .s, item: v.target);
-                try expr(borrow .s, item: v.value);
+            (assignment: ast.Assign) => {
+                write(borrow .s, place: assignment.target);
+                try expr(borrow .s, item: assignment.target);
+                try expr(borrow .s, item: assignment.value);
             },
-            (v: ast.Push) => {
-                write(borrow .s, place: v.target);
-                try expr(borrow .s, item: v.target);
-                try expr(borrow .s, item: v.item);
+            (appended: ast.Push) => {
+                write(borrow .s, place: appended.target);
+                try expr(borrow .s, item: appended.target);
+                try expr(borrow .s, item: appended.item);
             },
-            (v: ast.Invoke) => {
-                try expr(borrow .s, item: v.value);
-                if flow.calls(item: v.value, name: "panic") {
+            (invocation: ast.Invoke) => {
+                try expr(borrow .s, item: invocation.value);
+                if flow.calls(item: invocation.value, name: "panic") {
                     return false;
                 }
             },
-            (v: ast.Return) => {
-                try maybe(borrow .s, item: v.value);
+            (returned: ast.Return) => {
+                try maybe(borrow .s, item: returned.value);
                 try finish(borrow .s, .at);
                 return false;
             },
-            (v: ast.ReturnError) => {
-                try expr(borrow .s, item: v.value);
+            (failure: ast.ReturnError) => {
+                try expr(borrow .s, item: failure.value);
                 return false;
             },
-            (v: ast.Guard) => {
-                try expr(borrow .s, item: v.value);
+            (guarded: ast.Guard) => {
+                try expr(borrow .s, item: guarded.value);
                 let success: [Slot] = s.slots;
-                assert(!try block(borrow .s, body: v.failure));
+                assert(!try block(borrow .s, body: guarded.failure));
                 s.slots = success;
-                let kind: flow.Kind = flow.classify(input: s.input, item: v.binding.ty);
-                bind(borrow .s, .at, name: v.binding.name, .kind);
+                let guard_kind: flow.Kind = flow.classify(input: s.input, item: guarded.binding.ty);
+                bind(borrow .s, .at, name: guarded.binding.name, kind: guard_kind);
             },
-            (v: ast.Choice) => {
-                if !try choice(borrow .s, .v, .at, expression: false) {
+            (selection: ast.Choice) => {
+                if !try choice(borrow .s, v: selection, .at, expression: false) {
                     return false;
                 }
             },
-            (v: ast.IfLet) => {
-                if !try branches(borrow .s, condition: v.value, yes: v.yes.body, no: v.no, .at) {
+            (narrowed: ast.IfLet) => {
+                if !try branches(
+                    borrow .s,
+                    condition: narrowed.value,
+                    yes: narrowed.yes.body,
+                    no: narrowed.no,
+                    .at
+                ) {
                     return false;
                 }
             },
-            (v: ast.If) => {
-                if !try branches(borrow .s, condition: v.condition, yes: v.yes, no: v.no, .at) {
+            (conditional: ast.If) => {
+                if !try branches(
+                    borrow .s,
+                    condition: conditional.condition,
+                    yes: conditional.yes,
+                    no: conditional.no,
+                    .at
+                ) {
                     return false;
                 }
             },
-            (v: ast.While) => {
+            (while_loop: ast.While) => {
                 let next: [Slot] = s.slots;
-                try expr(borrow .s, item: v.condition);
-                try loop_body(borrow .s, body: v.body, .at, .next);
+                try expr(borrow .s, item: while_loop.condition);
+                try loop_body(borrow .s, body: while_loop.body, .at, .next);
             },
-            (v: ast.For) => {
-                try expr(borrow .s, item: v.value);
-                try maybe(borrow .s, item: v.end);
-                let next: [Slot] = s.slots;
-                try loop_body(borrow .s, body: v.body, .at, .next);
+            (for_loop: ast.For) => {
+                try expr(borrow .s, item: for_loop.value);
+                try maybe(borrow .s, item: for_loop.end);
+                let loop_slots: [Slot] = s.slots;
+                try loop_body(borrow .s, body: for_loop.body, .at, next: loop_slots);
             },
             (_: ast.Break) => {
                 assert(len(s.loops) > 0);
@@ -194,8 +206,8 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
             },
         }
     }
-    for i in outer..len(s.slots) {
-        try consumed(slot: s.slots[i], at: s.slots[i].origin);
+    for slot_index in outer..len(s.slots) {
+        try consumed(slot: s.slots[slot_index], at: s.slots[slot_index].origin);
     }
     if outer < len(s.slots) {
         s.slots = s.slots[..outer];
@@ -338,23 +350,23 @@ fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
                 }
             }
         },
-        (v: ast.Move) => {
-            try access(borrow .s, place: v.value, at: item.at, moving: true);
+        (moved: ast.Move) => {
+            try access(borrow .s, place: moved.value, at: item.at, moving: true);
         },
-        (v: ast.Borrow) => {
-            write(borrow .s, place: v.value);
-            try access(borrow .s, place: v.value, at: item.at, moving: false);
+        (loan: ast.Borrow) => {
+            write(borrow .s, place: loan.value);
+            try access(borrow .s, place: loan.value, at: item.at, moving: false);
         },
-        (v: ast.Call) => {
+        (call: ast.Call) => {
             // Direct loans survive nested calls in later arguments.
-            for arg in v.arguments_list {
+            for arg in call.arguments_list {
                 try expr(borrow .s, item: arg.value);
             }
-            for arg in v.arguments_list {
-                if let loan: ast.Borrow = arg.value.kind {
-                    let name: bytes = flow.root(loan.value);
-                    for i, slot in s.slots {
-                        if slot.name == name {
+            for argument in call.arguments_list {
+                if let argument_loan: ast.Borrow = argument.value.kind {
+                    let name: bytes = flow.root(argument_loan.value);
+                    for i, active_slot in s.slots {
+                        if active_slot.name == name {
                             s.slots[i].loan = optional.none<lexer.Cursor>();
                             break;
                         }
@@ -362,34 +374,34 @@ fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
                 }
             }
         },
-        (v: ast.Binary) => {
-            try expr(borrow .s, item: v.left);
+        (binary: ast.Binary) => {
+            try expr(borrow .s, item: binary.left);
             let before: [Slot] = s.slots;
-            try expr(borrow .s, item: v.right);
-            if v.op == "&&" || v.op == "||" {
+            try expr(borrow .s, item: binary.right);
+            if binary.op == "&&" || binary.op == "||" {
                 try merge(.before, after: s.slots, at: item.at, looping: false);
             }
         },
-        (v: ast.Choice) => {
-            assert(try choice(borrow .s, .v, at: item.at, expression: true));
+        (selection: ast.Choice) => {
+            assert(try choice(borrow .s, v: selection, at: item.at, expression: true));
         },
-        (v: ast.Slice) => {
-            try expr(borrow .s, item: v.base);
-            try maybe(borrow .s, item: v.start);
-            try maybe(borrow .s, item: v.end);
+        (part: ast.Slice) => {
+            try expr(borrow .s, item: part.base);
+            try maybe(borrow .s, item: part.start);
+            try maybe(borrow .s, item: part.end);
         },
-        (v: ast.Field) => {
-            try expr(borrow .s, item: v.base);
+        (accessed: ast.Field) => {
+            try expr(borrow .s, item: accessed.base);
         },
-        (v: ast.Unary) => {
-            try expr(borrow .s, item: v.value);
+        (unary: ast.Unary) => {
+            try expr(borrow .s, item: unary.value);
         },
-        (v: ast.Subscript) => {
-            try expr(borrow .s, item: v.base);
-            try expr(borrow .s, item: v.index);
+        (subscript: ast.Subscript) => {
+            try expr(borrow .s, item: subscript.base);
+            try expr(borrow .s, item: subscript.index);
         },
-        (v: ast.Construct) => {
-            for field in v.fields {
+        (construct: ast.Construct) => {
+            for field in construct.fields {
                 try expr(borrow .s, item: field.value);
             }
         },

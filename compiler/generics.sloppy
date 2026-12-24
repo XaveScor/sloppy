@@ -167,8 +167,10 @@ fn bind(
     for i, p in params {
         assert(i < len(items));
         if let _: ast.Prototype = p.callback {
-            let value: bytes = try target(env: s.env, .at, name: p.name, item: items[i]);
-            assert(map.put<bytes>(m: borrow env.functions, key: p.name, .value));
+            let target_name: bytes = try target(env: s.env, .at, name: p.name, item: items[i]);
+            assert(
+                map.put<bytes>(m: borrow env.functions, key: p.name, value: target_name)
+            );
         } else {
             let value: ast.Type = try ty(borrow .s, .at, item: items[i]);
             try value_type(.s, .at, item: value);
@@ -176,13 +178,13 @@ fn bind(
         }
     }
     // A callback can refer to a type parameter declared later.
-    for p in params {
-        if let proto: ast.Prototype = p.callback {
-            let expected: Located<ast.Prototype> = try prototype(borrow .s, at: p.at, item: proto, .env, .file);
+    for param in params {
+        if let proto: ast.Prototype = param.callback {
+            let expected: Located<ast.Prototype> = try prototype(borrow .s, at: param.at, item: proto, .env, .file);
             try resolve_callback(
                 borrow .s,
                 .at,
-                name: lookup<bytes>(m: env.functions, key: p.name),
+                name: lookup<bytes>(m: env.functions, key: param.name),
                 .expected
             );
         }
@@ -190,7 +192,8 @@ fn bind(
     return env;
 }
 
-fn binding(s: State, at: lexer.Cursor, name: bytes) -> Result<void, parser.ParseError> {
+fn binding(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void, parser.ParseError> {
+    let name: bytes = local.name;
     if map.contains<ast.Type>(m: s.env.types, key: name) || map.contains<bytes>(m: s.env.functions, key: name) {
         return err(issue(.at, message: b"binding shadows generic parameter '" + name + "'"));
     }
@@ -235,16 +238,16 @@ fn called(s: borrow State, at: lexer.Cursor, name: bytes, items: [ast.Type]) -> 
     if map.contains<ast.Type>(m: s.env.types, key: name) {
         return err(issue(.at, message: b"'" + name + "' is not a function parameter"));
     }
-    if let def: optional.Some<Located<ast.Nominal>> = map.get<Located<ast.Nominal>>(m: s.nominal, key: name) {
-        let env: Bindings = try bind(
+    if let nominal_def: optional.Some<Located<ast.Nominal>> = map.get<Located<ast.Nominal>>(m: s.nominal, key: name) {
+        let nominal_env: Bindings = try bind(
             borrow .s,
             .at,
             .name,
-            params: def.value.item.generics,
+            params: nominal_def.value.item.generics,
             .items,
-            file: def.value.file
+            file: nominal_def.value.file
         );
-        return try nominal(borrow .s, .at, def: def.value, .env);
+        return try nominal(borrow .s, .at, def: nominal_def.value, env: nominal_env);
     }
     if let def: optional.Some<Located<ast.Function>> = map.get<Located<ast.Function>>(m: s.functions, key: name) {
         if len(def.value.item.generics) > 0 {
@@ -352,8 +355,8 @@ pub fn expand(files: [ast.File]) -> Result<Output, Failure> {
     };
     for file, unit in files {
         try functions(borrow .s, .file, .unit) match {
-            (error: parser.ParseError) => {
-                return err(new Failure { file: s.file, .error });
+            (function_error: parser.ParseError) => {
+                return err(new Failure { file: s.file, error: function_error });
             },
         };
     }
@@ -381,12 +384,12 @@ pub fn expand_cached(files: [ast.File], images: [trees.Tree], data: bytes) -> Re
         }
         cache.write_bytes(borrow .w, v: input);
         if reuse && i < len(prior) && prior[i].input == input {
-            let part: Output = try unpack(data: prior[i].output, borrow .bodies) match {
+            let cached_part: Output = try unpack(data: prior[i].output, borrow .bodies) match {
                 (_: cache.Invalid) => {
                     return try expand_cached(.files, .images, data: "");
                 },
             };
-            append(borrow .s, borrow .all, .part, restored: true);
+            append(borrow .s, borrow .all, part: cached_part, restored: true);
             cache.write_bytes(borrow .w, v: prior[i].names);
             cache.write_bytes(borrow .w, v: prior[i].output);
             continue;
@@ -403,8 +406,8 @@ pub fn expand_cached(files: [ast.File], images: [trees.Tree], data: bytes) -> Re
             assert(file < len(images));
             let unit = try trees.complete(images[file]);
             try functions(borrow .s, .file, .unit) match {
-                (error: parser.ParseError) => {
-                    return err(new Failure { file: s.file, .error });
+                (function_error: parser.ParseError) => {
+                    return err(new Failure { file: s.file, error: function_error });
                 },
             };
             expanded += 1;
@@ -469,11 +472,11 @@ fn functions(s: borrow State, file: uint64, unit: ast.File) -> Result<void, pars
         for p in item.generics {
             if let original: ast.Prototype = p.callback {
                 let proto: Located<ast.Prototype> = try prototype(borrow .s, at: p.at, item: original, .env, .file);
-                let name: bytes = lookup<bytes>(m: env.functions, key: p.name);
+                let callback_name: bytes = lookup<bytes>(m: env.functions, key: p.name);
                 assert(
-                    map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: name, value: proto)
+                    map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: callback_name, value: proto)
                 );
-                push(s.out.callbacks, new Callback { .name, .proto });
+                push(s.out.callbacks, new Callback { name: callback_name, .proto });
             }
         }
         let def: Located<ast.Function> = new Located<ast.Function> { .file, .item };
@@ -511,16 +514,16 @@ fn index(files: [ast.File]) -> State {
                 map.put<Located<ast.Nominal>>(m: borrow s.nominal, key: item.name, .value)
             );
         }
-        for item in unit.records {
-            let value: Located<ast.Record> = new Located<ast.Record> { .file, .item };
+        for rec in unit.records {
+            let record_value: Located<ast.Record> = new Located<ast.Record> { .file, item: rec };
             assert(
-                map.put<Located<ast.Record>>(m: borrow s.records, key: item.name, .value)
+                map.put<Located<ast.Record>>(m: borrow s.records, key: rec.name, value: record_value)
             );
         }
-        for item in unit.functions {
-            let value: Located<ast.Function> = new Located<ast.Function> { .file, .item };
+        for func in unit.functions {
+            let function_value: Located<ast.Function> = new Located<ast.Function> { .file, item: func };
             assert(
-                map.put<Located<ast.Function>>(m: borrow s.functions, key: item.name, .value)
+                map.put<Located<ast.Function>>(m: borrow s.functions, key: func.name, value: function_value)
             );
         }
     }
@@ -720,6 +723,18 @@ fn resolve_callback(
     }
 }
 
+pub fn result_type(item: ast.Type, errors: [ast.ErrorType]) -> bytes {
+    let output: bytes = spelling(.item, key: false);
+    if len(errors) == 0 {
+        return output;
+    }
+    var names: [bytes] = [];
+    for e in errors {
+        push(names, spelling(item: e.ty, key: false));
+    }
+    return b"Result<" + output + ", " + byteops.join(parts: names, separator: " | ") + ">";
+}
+
 pub fn signature(p: ast.Prototype) -> bytes {
     var parts: [bytes] = [];
     for param in p.params {
@@ -729,15 +744,7 @@ pub fn signature(p: ast.Prototype) -> bytes {
         }
         push(parts, part);
     }
-    var output: bytes = spelling(item: p.output, key: false);
-    if len(p.failures) > 0 {
-        var errors: [bytes] = [];
-        for e in p.failures {
-            push(errors, spelling(item: e.ty, key: false));
-        }
-        output = b"Result<" + output + ", " + byteops.join(parts: errors, separator: " | ") + ">";
-    }
-    return b"fn(" + byteops.join(.parts, separator: ", ") + ") -> " + output;
+    return b"fn(" + byteops.join(.parts, separator: ", ") + ") -> " + result_type(item: p.output, errors: p.failures);
 }
 
 pub fn source_names(data: bytes) -> bytes {
@@ -767,8 +774,8 @@ pub fn spelling(item: ast.Type, key: bool) -> bytes {
         (l: ast.List) => {
             return b"[" + spelling(item: l.item, .key) + "]";
         },
-        (l: ast.Loan) => {
-            return b"borrow " + spelling(item: l.target, .key);
+        (loan: ast.Loan) => {
+            return b"borrow " + spelling(item: loan.target, .key);
         },
         (n: ast.Named) => {
             if n.name == "$tuple" {
@@ -805,6 +812,10 @@ fn target(env: Bindings, at: lexer.Cursor, name: bytes, item: ast.Type) -> Resul
     return err(issue(.at, message: b"expected a function for '" + name + "'"));
 }
 
+pub fn template(name: bytes, params: [ast.Generic]) -> bytes {
+    return instance(env: opaque(.name, .params), .name, .params);
+}
+
 fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
     if let l: ast.List = item {
         var list: ast.List = l;
@@ -812,8 +823,8 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, par
         list.conditions = try walk.expressions<State, ty, head, binding>(borrow .s, items: l.conditions);
         return ast.Type(list);
     }
-    if let l: ast.Loan = item {
-        return ast.Type(new ast.Loan { target: try ty(borrow .s, .at, item: l.target) });
+    if let loan: ast.Loan = item {
+        return ast.Type(new ast.Loan { target: try ty(borrow .s, .at, item: loan.target) });
     }
     let n: ast.Named = item else {
         return item;
@@ -853,20 +864,25 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, par
         );
         return reference(try nominal(borrow .s, .at, def: def.value, .env));
     }
-    if let def: optional.Some<Located<ast.Record>> = map.get<Located<ast.Record>>(m: s.records, key: n.name) {
+    if let record_def: optional.Some<Located<ast.Record>> = map.get<Located<ast.Record>>(m: s.records, key: n.name) {
         if len(n.arguments_list) == 0 {
-            try arity(.at, name: n.name, expected: len(def.value.item.generics), got: 0);
+            try arity(
+                .at,
+                name: n.name,
+                expected: len(record_def.value.item.generics),
+                got: 0
+            );
             return item;
         }
-        let env: Bindings = try bind(
+        let record_env: Bindings = try bind(
             borrow .s,
             .at,
             name: n.name,
-            params: def.value.item.generics,
+            params: record_def.value.item.generics,
             items: n.arguments_list,
-            file: def.value.file
+            file: record_def.value.file
         );
-        return reference(try record(borrow .s, .at, def: def.value, .env));
+        return reference(try record(borrow .s, .at, def: record_def.value, env: record_env));
     }
     if len(n.arguments_list) > 0 {
         return err(issue(.at, message: b"unknown generic struct '" + n.name + "'"));
@@ -885,13 +901,13 @@ fn type_templates(s: borrow State, files: [ast.File]) -> Result<void, parser.Par
             assert(len(name) > 0);
         }
     }
-    for file, unit in files {
-        s.file = file;
-        for item in unit.records {
-            let env: Bindings = opaque(name: item.name, params: item.generics);
-            let def: Located<ast.Record> = new Located<ast.Record> { .file, .item };
-            let name: bytes = try record(borrow .s, at: item.at, .def, .env);
-            assert(len(name) > 0);
+    for record_file, record_unit in files {
+        s.file = record_file;
+        for rec in record_unit.records {
+            let record_env: Bindings = opaque(name: rec.name, params: rec.generics);
+            let record_def: Located<ast.Record> = new Located<ast.Record> { file: record_file, item: rec };
+            let record_name: bytes = try record(borrow .s, at: rec.at, def: record_def, env: record_env);
+            assert(len(record_name) > 0);
         }
     }
 }
@@ -907,24 +923,27 @@ fn unpack(data: bytes, bodies: borrow [trees.Body]) -> Result<Output, cache.Inva
     }
     let rs = try cache.read_number(borrow r);
     while len(part.records) < rs {
-        let file = try cache.read_number(borrow r);
-        let item = try codec.read_record(borrow r);
-        push(part.records, new Located<ast.Record> { .file, .item });
+        let record_file = try cache.read_number(borrow r);
+        let rec = try codec.read_record(borrow r);
+        push(part.records, new Located<ast.Record> { file: record_file, item: rec });
     }
     let fs = try cache.read_number(borrow r);
     while len(part.functions) < fs {
-        let file = try cache.read_number(borrow r);
-        let item = try codec.read_function(borrow r);
-        let body = try trees.read_body(borrow .r, f: item);
+        let function_file = try cache.read_number(borrow r);
+        let func = try codec.read_function(borrow r);
+        let body = try trees.read_body(borrow .r, f: func);
         push(bodies, body);
-        push(part.functions, new Located<ast.Function> { .file, .item });
+        push(
+            part.functions,
+            new Located<ast.Function> { file: function_file, item: func }
+        );
     }
     let cs = try cache.read_number(borrow r);
     while len(part.callbacks) < cs {
         let name = try cache.read_bytes(borrow r);
-        let file = try cache.read_number(borrow r);
-        let item = try codec.read_prototype(borrow r);
-        let proto: Located<ast.Prototype> = new Located<ast.Prototype> { .file, .item };
+        let callback_file = try cache.read_number(borrow r);
+        let prototype_item = try codec.read_prototype(borrow r);
+        let proto: Located<ast.Prototype> = new Located<ast.Prototype> { file: callback_file, item: prototype_item };
         push(part.callbacks, new Callback { .name, .proto });
     }
     if r.pos != len(data) {

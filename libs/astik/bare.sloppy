@@ -50,9 +50,9 @@ pub fn adopt(db: borrow sqlite.Database, root: bytes, branch: bytes, tip: bytes)
             "rebase-merge",
             "BISECT_START"
         ];
-        for name in unsafe {
-            if try store.exists(path.join(base: original, .name)) {
-                return err(store.error(b"cannot adopt Git repository with " + name));
+        for unsafe_name in unsafe {
+            if try store.exists(path.join(base: original, name: unsafe_name)) {
+                return err(store.error(b"cannot adopt Git repository with " + unsafe_name));
             }
         }
         if len(
@@ -93,15 +93,15 @@ pub fn adopt(db: borrow sqlite.Database, root: bytes, branch: bytes, tip: bytes)
     );
     for name in names {
         let rev = try objects.lookup(borrow .db, key: b"r" + name);
-        var sha: bytes = try gitwork.pointer(.repo, ref: b"refs/heads/" + name);
+        var branch_sha: bytes = try gitwork.pointer(.repo, ref: b"refs/heads/" + name);
         if !existing {
-            sha = try git.publish(borrow .db, .repo, .rev, branch: name, native: true);
+            branch_sha = try git.publish(borrow .db, .repo, .rev, branch: name, native: true);
         }
-        if len(sha) > 0 {
-            if name != branch && existing && try objects.lookup(borrow .db, key: b"g" + sha) != rev {
+        if len(branch_sha) > 0 {
+            if name != branch && existing && try objects.lookup(borrow .db, key: b"g" + branch_sha) != rev {
                 return err(store.error(b"branch mismatch: " + name));
             }
-            try bind(borrow .db, branch: name, .rev, .sha);
+            try bind(borrow .db, branch: name, .rev, sha: branch_sha);
         }
     }
     if !existing {
@@ -242,12 +242,12 @@ pub fn plan(
     var parent_ids: [bytes] = [];
     var parents: [bytes] = [];
     for i, parent in snapshots.parents(c) {
-        let sha = try objects.lookup(borrow .db, key: b"B" + parent);
-        if len(sha) == 0 || i == 0 && sha != old {
+        let parent_sha = try objects.lookup(borrow .db, key: b"B" + parent);
+        if len(parent_sha) == 0 || i == 0 && parent_sha != old {
             return err(store.error("missing or mismatched Git parent"));
         }
-        push(parents, sha);
-        let original = try objects.lookup(borrow .db, key: b"u" + sha);
+        push(parents, parent_sha);
+        let original = try objects.lookup(borrow .db, key: b"u" + parent_sha);
         if len(original) > 0 {
             push(parent_ids, original);
         } else {
@@ -273,9 +273,9 @@ pub fn plan(
     }
     let tree = try write_tree(.repo, previous: old, files: entries);
     var argv: [bytes] = ["commit-tree", tree];
-    for sha in parents {
+    for ancestor in parents {
         push(argv, "-p");
-        push(argv, sha);
+        push(argv, ancestor);
     }
     let fresh = try gitwork.run(.repo, .argv, input: wire.get(t: c, k: "message") + "\n", env: []);
     try bind(borrow .db, .branch, .rev, sha: fresh);
@@ -368,17 +368,20 @@ pub fn rebuild(db: borrow sqlite.Database, root: bytes, branch: bytes) -> Result
         params: []
     );
     for name in branches {
-        let sha = try objects.lookup(borrow .db, key: b"R" + name);
-        try quiet(.repo, argv: ["update-ref", b"refs/heads/" + name, sha]);
+        let branch_sha = try objects.lookup(borrow .db, key: b"R" + name);
+        try quiet(.repo, argv: ["update-ref", b"refs/heads/" + name, branch_sha]);
     }
     let tracking = try sqlite.query(
         borrow .db,
         sql: "SELECT substr(k,2) FROM kv WHERE k>=x'54' AND k<x'55' ORDER BY k",
         params: []
     );
-    for name in tracking {
-        let sha = try objects.lookup(borrow .db, key: b"T" + name);
-        try quiet(.repo, argv: ["update-ref", "--no-deref", b"refs/remotes/" + name, sha]);
+    for tracking_name in tracking {
+        let tracking_sha = try objects.lookup(borrow .db, key: b"T" + tracking_name);
+        try quiet(
+            .repo,
+            argv: ["update-ref", "--no-deref", b"refs/remotes/" + tracking_name, tracking_sha]
+        );
     }
     try quiet(.repo, argv: ["symbolic-ref", "HEAD", b"refs/heads/" + branch]);
     try quiet(.repo, argv: ["fsck", "--full", "--no-dangling"]);
@@ -419,9 +422,9 @@ pub fn verify(db: borrow sqlite.Database, root: bytes, branch: bytes, rev: bytes
             }
             if portable.digest(files: expected) != portable.digest(files) {
                 var published: [checkout.File] = [];
-                for item in files {
-                    if portable.managed(name: item.name) {
-                        push(published, item);
+                for disk_item in files {
+                    if portable.managed(name: disk_item.name) {
+                        push(published, disk_item);
                     }
                 }
                 if portable.digest(files: published) != try objects.lookup(borrow .db, key: b"v" + rev) {

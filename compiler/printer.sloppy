@@ -116,81 +116,72 @@ fn expression(x: ast.Expr) -> bytes {
         (v: ast.Literal) => {
             return literal(v);
         },
-        (v: ast.Variable) => {
-            return v.name;
+        (variable: ast.Variable) => {
+            return variable.name;
         },
-        (v: ast.Constant) => {
-            return v.name;
+        (const_ref: ast.Constant) => {
+            return const_ref.name;
         },
-        (v: ast.Move) => {
-            return b"move " + operand(x: v.value, level: 12);
+        (moved: ast.Move) => {
+            return b"move " + operand(x: moved.value, level: 12);
         },
-        (v: ast.Borrow) => {
-            return b"borrow " + operand(x: v.value, level: 12);
+        (loan: ast.Borrow) => {
+            return b"borrow " + operand(x: loan.value, level: 12);
         },
-        (v: ast.Unary) => {
-            if v.op == "-" {
-                if let lit: ast.Literal = v.value.kind {
+        (unary: ast.Unary) => {
+            if unary.op == "-" {
+                if let lit: ast.Literal = unary.value.kind {
                     if let i: ast.Integer = lit {
                         return b"-(" + actions.decimal(i) + ")";
                     }
                 }
             }
-            return v.op + operand(x: v.value, level: 12);
+            return unary.op + operand(x: unary.value, level: 12);
         },
-        (v: ast.Binary) => {
-            let level: uint64 = precedence(v.op);
-            return operand(x: v.left, .level) + " " + v.op + " " + operand(x: v.right, level: level + 1);
+        (binary: ast.Binary) => {
+            let level: uint64 = precedence(binary.op);
+            return operand(x: binary.left, .level) + " " + binary.op + " " + operand(x: binary.right, level: level + 1);
         },
-        (v: ast.Field) => {
-            return operand(x: v.base, level: 13) + "." + v.name;
+        (field: ast.Field) => {
+            return operand(x: field.base, level: 13) + "." + field.name;
         },
-        (v: ast.Subscript) => {
-            return operand(x: v.base, level: 13) + "[" + expression(v.index) + "]";
+        (subscript: ast.Subscript) => {
+            return operand(x: subscript.base, level: 13) + "[" + expression(subscript.index) + "]";
         },
-        (v: ast.Slice) => {
-            return operand(x: v.base, level: 13) + "[" + optional_expr(v.start) + ".." + when(flag: v.inclusive, value: "=") + optional_expr(v.end) + "]";
+        (section: ast.Slice) => {
+            return operand(x: section.base, level: 13) + "[" + optional_expr(section.start) + ".." + when(flag: section.inclusive, value: "=") + optional_expr(section.end) + "]";
         },
-        (v: ast.Choice) => {
-            return choice(v);
+        (selection: ast.Choice) => {
+            return choice(selection);
         },
-        (v: [ast.Expr]) => {
+        (elements: [ast.Expr]) => {
             var parts: [bytes] = [];
-            for item in v {
+            for item in elements {
                 push(parts, expression(item));
             }
             return b"[" + comma(parts) + "]";
         },
-        (v: ast.Construct) => {
-            return b"new " + ty(v.ty) + "{" + args_text(xs: v.fields, fields: true) + "}";
+        (construct: ast.Construct) => {
+            return b"new " + ty(construct.ty) + "{" + args_text(xs: construct.fields, fields: true) + "}";
         },
-        (v: ast.Call) => {
-            let parameters_text: bytes = b"(" + args_text(xs: v.arguments_list, fields: false) + ")";
-            if v.name == "$tuple" {
+        (call: ast.Call) => {
+            let parameters_text: bytes = b"(" + args_text(xs: call.arguments_list, fields: false) + ")";
+            if call.name == "$tuple" {
                 return parameters_text;
             }
-            if v.name == "$try" {
-                if len(v.arguments_list) == 1 {
-                    return expression(v.arguments_list[0].value);
+            if call.name == "$try" {
+                if len(call.arguments_list) == 1 {
+                    return expression(call.arguments_list[0].value);
                 }
                 return b"try " + parameters_text;
             }
-            return when(flag: v.propagate, value: "try ") + when(flag: v.awaited, value: "await ") + v.name + parameters(v.types) + parameters_text;
+            return when(flag: call.propagate, value: "try ") + when(flag: call.awaited, value: "await ") + call.name + parameters(call.types) + parameters_text;
         },
     }
 }
 
 fn function(f: ast.Function) -> bytes {
-    var head: bytes = when(flag: f.public, value: "pub ") + when(flag: f.external, value: "extern \"C\" ") + when(flag: f.is_pure, value: "pure ") + when(flag: f.asynchronous, value: "async ");
-    if f.testing {
-        head += "test " + f.name;
-    } else {
-        head += "fn " + f.name + generics(f.generics) + "(" + bindings(f.params) + ")";
-    }
-    if !f.testing || len(f.failures) > 0 {
-        head += output(t: f.output, names: f.outputs, failures: f.failures);
-    }
-    head += restrictions(f.pre);
+    let head: bytes = signature(f);
     if f.external {
         return head + ";";
     }
@@ -230,8 +221,8 @@ fn literal(v: ast.Literal) -> bytes {
         (s: str) => {
             return quote(data: bytes(s), delimiter: '"', binary: false);
         },
-        (s: bytes) => {
-            return b"b" + quote(data: s, delimiter: '"', binary: true);
+        (raw: bytes) => {
+            return b"b" + quote(data: raw, delimiter: '"', binary: true);
         },
         (c: byte) => {
             return quote(data: [c], delimiter: '\'', binary: true);
@@ -361,7 +352,7 @@ fn quote(data: bytes, delimiter: byte, binary: bool) -> bytes {
     return out;
 }
 
-fn restrictions(xs: [ast.Expr]) -> bytes {
+pub fn restrictions(xs: [ast.Expr]) -> bytes {
     var out: bytes = "";
     for x in xs {
         out += " satisfies " + expression(x);
@@ -385,15 +376,28 @@ fn selector(s: ast.Selector) -> bytes {
             if len(ps) == 0 {
                 return "else";
             }
-            for p in ps {
+            for pattern_item in ps {
                 push(
                     parts,
-                    expression(p.start) + bounds(end: p.end, inclusive: p.inclusive)
+                    expression(pattern_item.start) + bounds(end: pattern_item.end, inclusive: pattern_item.inclusive)
                 );
             }
             return comma(parts);
         },
     }
+}
+
+pub fn signature(f: ast.Function) -> bytes {
+    var head: bytes = when(flag: f.public, value: "pub ") + when(flag: f.external, value: "extern \"C\" ") + when(flag: f.is_pure, value: "pure ") + when(flag: f.asynchronous, value: "async ");
+    if f.testing {
+        head += "test " + f.name;
+    } else {
+        head += "fn " + f.name + generics(f.generics) + "(" + bindings(f.params) + ")";
+    }
+    if !f.testing || len(f.failures) > 0 {
+        head += output(t: f.output, names: f.outputs, failures: f.failures);
+    }
+    return head + restrictions(f.pre) + restrictions(f.post);
 }
 
 pub fn source(file: ast.File) -> bytes {
@@ -404,13 +408,13 @@ pub fn source(file: ast.File) -> bytes {
             new Item { key: "0", at: h.at.offset, data: b"module " + h.name + ";" }
         );
     }
-    for h in file.imports {
+    for imported in file.imports {
         push(
             items,
             new Item {
-                key: b"1" + h.name,
-                at: h.at.offset,
-                data: b"import " + h.name + ";",
+                key: b"1" + imported.name,
+                at: imported.at.offset,
+                data: b"import " + imported.name + ";",
             }
         );
     }
@@ -425,16 +429,16 @@ pub fn source(file: ast.File) -> bytes {
         );
     }
     for n in file.nominal {
-        var parts: [bytes] = [];
+        var variant_parts: [bytes] = [];
         for v in n.variants {
-            push(parts, ty(v));
+            push(variant_parts, ty(v));
         }
         push(
             items,
             new Item {
                 key: b"2" + n.name,
                 at: n.at.offset,
-                data: when(flag: n.public, value: "pub ") + "type " + n.name + generics(n.generics) + " = " + label(n.binder) + byteops.join(.parts, separator: " | ") + restrictions(n.conditions) + ";",
+                data: when(flag: n.public, value: "pub ") + "type " + n.name + generics(n.generics) + " = " + label(n.binder) + byteops.join(parts: variant_parts, separator: " | ") + restrictions(n.conditions) + ";",
             }
         );
     }
@@ -482,8 +486,8 @@ fn statement(s: ast.Statement) -> bytes {
         (r: ast.Return) => {
             return b"return " + optional_expr(r.value) + ";";
         },
-        (r: ast.ReturnError) => {
-            return b"return err(" + expression(r.value) + ");";
+        (failure: ast.ReturnError) => {
+            return b"return err(" + expression(failure.value) + ");";
         },
         (a: ast.Assign) => {
             return expression(a.target) + a.op + expression(a.value) + ";";
@@ -514,8 +518,8 @@ fn statement(s: ast.Statement) -> bytes {
         (c: ast.If) => {
             return b"if " + expression(c.condition) + block(c.yes) + alternative(c.no);
         },
-        (c: ast.IfLet) => {
-            return b"if let " + label(c.yes.name) + ty(c.yes.ty) + " = " + expression(c.value) + block(c.yes.body) + alternative(c.no);
+        (narrowed: ast.IfLet) => {
+            return b"if let " + label(narrowed.yes.name) + ty(narrowed.yes.ty) + " = " + expression(narrowed.value) + block(narrowed.yes.body) + alternative(narrowed.no);
         },
         (w: ast.While) => {
             return b"while " + expression(w.condition) + block(w.body);
@@ -523,13 +527,13 @@ fn statement(s: ast.Statement) -> bytes {
         (f: ast.For) => {
             return b"for " + when(flag: len(f.index) > 0, value: f.index + ", ") + f.name + " in " + expression(f.value) + bounds(end: f.end, inclusive: f.inclusive) + block(f.body);
         },
-        (c: ast.Choice) => {
-            return choice(c);
+        (selection: ast.Choice) => {
+            return choice(selection);
         },
     }
 }
 
-fn ty(t: ast.Type) -> bytes {
+pub fn ty(t: ast.Type) -> bytes {
     match t {
         (p: ast.Primitive) => {
             return p.name;
@@ -537,8 +541,8 @@ fn ty(t: ast.Type) -> bytes {
         (l: ast.Loan) => {
             return b"borrow " + ty(l.target);
         },
-        (l: ast.List) => {
-            return b"[" + label(l.binder) + ty(l.item) + restrictions(l.conditions) + "]";
+        (list_type: ast.List) => {
+            return b"[" + label(list_type.binder) + ty(list_type.item) + restrictions(list_type.conditions) + "]";
         },
         (n: ast.Named) => {
             if n.name == "$tuple" {

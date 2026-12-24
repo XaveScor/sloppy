@@ -67,9 +67,9 @@ fn decoder(file: ast.File, lists: set.Set) -> bytes {
         code += "return err(store.error(\"invalid " + t.name + "\"));\n}\n";
     }
     for name in set.values(lists) {
-        let ty: bytes = b"[" + native(name) + "]";
-        code += b"fn read_many_" + snake(name) + "(n: reader.Node) -> Result<" + ty + ", vault.Error> {\n";
-        code += "var out: " + ty + " = [];\nfor child in try reader.children(n) { push(out, " + read_value(.name, value: "child") + "); }\nreturn out;\n}\n";
+        let list_type: bytes = b"[" + native(name) + "]";
+        code += b"fn read_many_" + snake(name) + "(n: reader.Node) -> Result<" + list_type + ", vault.Error> {\n";
+        code += "var out: " + list_type + " = [];\nfor child in try reader.children(n) { push(out, " + read_value(.name, value: "child") + "); }\nreturn out;\n}\n";
     }
     return code;
 }
@@ -106,7 +106,7 @@ fn finish(tag: bytes) -> bytes {
     return b"return pack.node(borrow .s, tag: \"" + tag + "\", .parts);\n}\n";
 }
 
-fn generate(file: ast.File) -> bytes {
+fn generate(file: ast.File, fingerprint: bool) -> bytes {
     var code: bytes = "module tree;\nimport ast;\nimport pack;\nimport lexer;\nimport vault;\nimport store;\nimport reader;\n";
     var lists: set.Set = set.empty();
     var empty: set.Set = set.empty();
@@ -132,10 +132,16 @@ fn generate(file: ast.File) -> bytes {
     }
     for t in file.nominal {
         code += signature(name: snake(t.name), ty: native(t.name)) + "match item {\n";
-        for variant in t.variants {
+        for index, variant in t.variants {
+            // Local names have no effect on the stored tree format. Keep
+            // the canonical spelling for the v4 schema fingerprint.
+            var part: bytes = "part";
+            if !fingerprint {
+                part += "_" + bytes(text(index));
+            }
             if let l: ast.List = variant {
-                let ty: bytes = b"[" + native(base(l.item)) + "]";
-                code += b"(part: " + ty + ") => return " + emit_field(borrow .lists, ty: variant, expr: "part") + ",\n";
+                let list_type: bytes = b"[" + native(base(l.item)) + "]";
+                code += b"(" + part + ": " + list_type + ") => return " + emit_field(borrow .lists, ty: variant, expr: part) + ",\n";
                 continue;
             }
             let tag: bytes = base(variant);
@@ -144,7 +150,7 @@ fn generate(file: ast.File) -> bytes {
                 code += b"(_: " + ty + ") => return pack.node(borrow .s, tag: \"" + tag + "\", parts: []),\n";
                 continue;
             }
-            code += b"(part: " + ty + ") => return " + emit_field(borrow .lists, ty: variant, expr: "part") + ",\n";
+            code += b"(" + part + ": " + ty + ") => return " + emit_field(borrow .lists, ty: variant, expr: part) + ",\n";
         }
         code += "}\n}\n";
     }
@@ -197,7 +203,7 @@ fn read_value(name: bytes, value: bytes) -> bytes {
 fn run() -> Result<void, fs.FileError | parser.ParseError | io.WriteError> {
     let source = try fs.read("compiler/ast.sloppy");
     let p = try parser.parse(.source, tests: false, has_module: false, formatting: false);
-    let code: bytes = generate(p.file);
+    let code: bytes = generate(file: p.file, fingerprint: len(args()) > 0);
     if len(args()) > 0 {
         let id: bytes = sha256.hex(b"astik-project-v4" + code);
         try io.println(b"module version; pub fn schema() -> bytes { return \"" + id + "\"; }");

@@ -144,7 +144,7 @@ test error_identity_and_visibility_across_modules {
                 "fn main()->uint8{",
                 "try choose(false) match {",
                 "(e:left.Fault)=>panic(e.origin),",
-                "(e:right.Fault)=>{assert(e.origin==\"right\");return 0;}};return 1;",
+                "(right_fault:right.Fault)=>{assert(right_fault.origin==\"right\");return 0;}};return 1;",
                 "}"
             ]
         )
@@ -247,7 +247,7 @@ test linear_interfaces_across_modules_and_adjacent_tests {
                 "}",
                 "test failure{",
                 "    let file=try open(\"absent\") match {(e:fs.FileError)=>{assert(e.missing && len(e.message)>0);return;}};",
-                "    panic(try finish(move file) match {(e:fs.FileError)=>panic(e.message)});",
+                "    panic(try finish(move file) match {(finish_error:fs.FileError)=>panic(finish_error.message)});",
                 "}"
             ]
         )
@@ -506,6 +506,137 @@ test ownership_diagnostics_include_original_locations {
     for name in names {
         check.accepts("fn " + name + "()->void{}");
     }
+}
+
+test type_queries_preserve_contracts_and_respect_module_privacy {
+    check.put(
+        name: "dep.sloppy",
+        src: "module dep;pub struct Info{size:uint32,private token:bool}"
+    );
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import dep;",
+                "struct Box<T>{private value:T}",
+                "struct E{}",
+                "fn size(box:borrow Box<dep.Info>)->uint32{return box.value.size;}",
+                "fn source(b:bool)->Result<[n:uint8 satisfies n<5],E>{if b{return err(new E{});}return [1,2];}",
+                "fn small(b:bool)->Result<uint8,E>{let xs=try source(b);for value in xs{return value;}return 0;}",
+                "fn guard(i:int64)->answer:uint8 satisfies answer<5{let v:uint8 satisfies v<5=i else{return 0;}return v;}"
+            ]
+        )
+    );
+    assert(
+        success(["type", "app.sloppy", "source.n"]) == "element n: uint8 satisfies n < 5\n"
+    );
+    assert(success(["type", "app.sloppy", "small.xs"]) == "let xs: [uint8]\n");
+    assert(success(["type", "app.sloppy", "guard.answer"]) == "output answer: uint8\n");
+    assert(success(["type", "app.sloppy", "guard.v"]) == "let v: uint8 satisfies v < 5\n");
+    assert(success(["type", "app.sloppy", "size.box.value.size"]) == "uint32\n");
+    includes(
+        data: invoke(
+            argv: ["type", "app.sloppy", "size.box.value.token", "--json"],
+            code: 2,
+            custom_std: false
+        ),
+        parts: ["unknown field 'token'"]
+    );
+}
+
+test type_queries_use_the_checked_function_and_its_fields {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "struct Missing {}",
+                "struct Size { width: uint16 }",
+                "struct Box<T> { value: T }",
+                "const TOP: uint16 = 7;",
+                "fn load(b: bool) -> Result<Box<Size>, Missing> {",
+                "    if b { return err(new Missing {}); }",
+                "    return new Box<Size> { value: new Size { width: TOP } };",
+                "}",
+                "fn measure(b: bool) -> Result<uint16, Missing> {",
+                "    let box = try load(b);",
+                "    let (width, _) = (box.value.width, true);",
+                "    var total: uint16 = width;",
+                "    let sizes: [Size] = [box.value];",
+                "    for i, size in sizes { if i == 0 { total = size.width; } }",
+                "    return total;",
+                "}",
+                "fn pick<T>(box: Box<T>) -> T { let (item, _) = (box.value, true); return item; }",
+                "fn concrete(box: Box<Size>) -> Size {return pick<Size>(box);}",
+                "fn choose(n: uint16) -> uint16 { return match n { 0 => 1, other => other }; }",
+                "fn snapshot() -> bytes {let output:Buffer=buffer(0);return freeze(move output);}"
+            ]
+        )
+    );
+    assert(
+        success(["type", "app.sloppy", "measure"]) == "fn measure(b: bool) -> Result<uint16, Missing>\n"
+    );
+    assert(success(["type", "app.sloppy", "measure.total"]) == "var total: uint16\n");
+    assert(success(["type", "app.sloppy", "measure.box.value.width"]) == "uint16\n");
+    assert(success(["type", "app.sloppy", "Size.width"]) == "uint16\n");
+    assert(success(["type", "app.sloppy", "TOP"]) == "const TOP: uint16\n");
+    assert(success(["type", "app.sloppy", "pick.box.value"]) == "T\n");
+    assert(success(["type", "app.sloppy", "pick.item"]) == "let item: T\n");
+    assert(success(["type", "app.sloppy", "choose.other"]) == "pattern other: uint16\n");
+    assert(
+        success(["type", "--locals", "app.sloppy", "measure"]) == "param b: bool\nlet box: Box<Size>\nlet width: uint16\nvar total: uint16\nlet sizes: [Size]\nfor i: uint64\nfor size: Size\n"
+    );
+    let data: bytes = success(["type", "app.sloppy", "measure", "--locals", "--json"]);
+    includes(
+        .data,
+        parts: [
+            "\"return\":\"Result<uint16, Missing>\"",
+            "\"params\":[{\"name\":\"b\"",
+            "\"locals\":[{\"name\":\"box\",\"kind\":\"let\",\"type\":\"Box<Size>\",\"mutable\":false,\"inferred\":true",
+            "\"name\":\"total\",\"kind\":\"var\",\"type\":\"uint16\",\"mutable\":true,\"inferred\":false",
+            "\"name\":\"i\",\"kind\":\"for\",\"type\":\"uint64\""
+        ]
+    );
+    assert(!contains(.data, part: "\"name\":\"_\""));
+    assert(
+        !contains(
+            data: success(["type", "app.sloppy", "pick", "--json"]),
+            part: "\"locals\""
+        )
+    );
+    includes(
+        data: success(["type", "--json", "app.sloppy", "snapshot.output"]),
+        parts: ["\"resource\":true", "\"type\":\"Buffer\""]
+    );
+    check.put(
+        name: "app.test.sloppy",
+        src: "test sample {let box:Size=new Size{width:TOP};assert(box.width==7);}"
+    );
+    assert(success(["type", "app.test.sloppy", "sample.box.width"]) == "uint16\n");
+}
+
+test type_query_failures_are_diagnostics {
+    check.put(name: "app.sloppy", src: "struct S{n:uint8}fn f(x:S)->uint8{return x.n;}");
+    let symbols: [bytes] = ["unknown", "f.y", "f.x.nope", "f..n", "f."];
+    for symbol in symbols {
+        let data: bytes = invoke(argv: ["type", "app.sloppy", symbol, "--json"], code: 2, custom_std: false);
+        includes(.data, parts: ["\"severity\":\"error\"", "\"message\":"]);
+    }
+    includes(
+        data: invoke(
+            argv: ["type", "app.sloppy", "f.x", "--json", "--locals"],
+            code: 2,
+            custom_std: false
+        ),
+        parts: ["--locals requires a function name"]
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "fn f(b:bool)->bool{if b{let x:bool=b;return x;}else{let x:bool=false;return x;}}"
+    );
+    includes(
+        data: invoke(argv: ["type", "app.sloppy", "f.x", "--json"], code: 2, custom_std: false),
+        parts: ["\"code\":\"E0100\"", "duplicate binding 'x'"]
+    );
 }
 
 test unexpected_error_fails_the_test {

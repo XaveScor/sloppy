@@ -36,3 +36,31 @@ The following names are reserved for specific contexts.
 - `_` discards a value, for example in `let (_, b) = (false, true);`.
 
 See [`reserved_names_are_not_bindings`](../tests/check/check.test.sloppy).
+
+## Names within a function
+
+Every parameter, named output and local binding has a unique name within
+its function or test. This includes element binders, loop indices and
+captures in separate `match` arms. Two branches cannot declare the same
+name (`E0100`). A binding is still visible only in its lexical scope.
+Fields and argument labels do not introduce local names.
+
+`sloppy type FILE.sloppy SYMBOL` checks the module and prints the signature
+of a function or the type of a binding or field. Paths start at a declaration
+in the given module. A generic function is queried with its type parameters.
+
+```sh
+sloppy type compiler/integer.sloppy arithmetic
+sloppy type compiler/integer.sloppy arithmetic.result
+sloppy type compiler/integer.sloppy arithmetic.result.lo.magnitude
+sloppy type compiler/integer.sloppy arithmetic --locals --json
+```
+
+`--locals` lists the function's bindings in declaration order, including
+those in nested blocks. In JSON, parameters appear in `params` and other
+bindings in `locals`. A binding's `inferred` flag indicates that its type
+was determined without a local annotation. Failed JSON queries use the
+diagnostic array returned by `sloppy check --json` and exit with status 2.
+
+See [binding tests](../tests/check/check.test.sloppy) and
+[query tests](../tests/check/cli.test.sloppy).

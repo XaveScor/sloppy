@@ -1,0 +1,419 @@
+module query;
+import ast;
+import generics;
+import lexer;
+import parser;
+import printer;
+import std.byteops;
+import std.json;
+import types;
+import walk;
+
+struct Entry {
+    name: bytes,
+    kind: bytes,
+    ty: bytes,
+    inferred: bool,
+    linear: bool,
+}
+
+pub struct Inferred {
+    name: bytes,
+    ty: bytes,
+    linear: bool,
+}
+
+pub struct Input {
+    files: [ast.File],
+    program: generics.Output,
+    registry: types.Registry,
+    symbol: bytes,
+    target: bytes,
+    inferred: [Inferred],
+    locals: bool,
+    machine: bool,
+}
+
+pub struct Problem {
+    message: bytes,
+}
+
+struct State {
+    start: uint64,
+    input: Input,
+    entries: [Entry],
+}
+
+fn bindings(input: Input, f: ast.Function) -> Result<[Entry], Problem> {
+    var s: State = new State { .input, start: f.at.offset, entries: [] };
+    for p in f.params {
+        push(
+            s.entries,
+            declared(registry: input.registry, name: p.name, kind: "param", item: p.ty)
+        );
+        elements(borrow .s, item: p.ty);
+    }
+    for i, output in f.outputs {
+        var item: ast.Type = f.output;
+        if len(f.outputs) > 1 {
+            let tuple: ast.Named = f.output else {
+                panic("tuple output");
+            }
+            assert(i < len(tuple.arguments_list));
+            item = tuple.arguments_list[i];
+        }
+        push(
+            s.entries,
+            declared(registry: input.registry, name: output, kind: "output", .item)
+        );
+    }
+    elements(borrow .s, item: f.output);
+    let body = try walk.block<State, keep_type, keep_expr, collect>(borrow .s, items: f.body) match {
+        (problem: parser.ParseError) => {
+            return err(new Problem { message: problem.message });
+        },
+    };
+    assert(len(body) == len(f.body));
+    return s.entries;
+}
+
+fn collect(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void, parser.ParseError> {
+    let entry = try describe(input: s.input, .local) match {
+        (e: Problem) => {
+            return err(new parser.ParseError { .at, code: "E0100", message: e.message });
+        },
+    };
+    push(s.entries, entry);
+}
+
+fn declared(registry: types.Registry, name: bytes, kind: bytes, item: ast.Type) -> Entry {
+    return new Entry {
+        .name,
+        .kind,
+        ty: spelling(item),
+        inferred: false,
+        linear: types.is_resource(.registry, .item),
+    };
+}
+
+fn describe(input: Input, local: walk.Local) -> Result<Entry, Problem> {
+    let name: bytes = local.name;
+    let registry: types.Registry = input.registry;
+    match local.origin {
+        (b: ast.Bind) => {
+            var kind: bytes = "let";
+            if b.mutable {
+                kind = "var";
+            }
+            var value: Entry = declared(.registry, .name, .kind, item: b.ty);
+            value.ty += printer.restrictions(b.conditions);
+            return value;
+        },
+        (g: ast.Guard) => {
+            var guarded: Entry = declared(.registry, .name, kind: "let", item: g.binding.ty);
+            guarded.ty += printer.restrictions(g.conditions);
+            return guarded;
+        },
+        (t: ast.Type) => {
+            return declared(.registry, .name, kind: "pattern", item: t);
+        },
+        (_: ast.Unpack) => {
+            return try inferred(.input, .name, kind: "let");
+        },
+        (_: ast.For) => {
+            return try inferred(.input, .name, kind: "for");
+        },
+        (_: ast.Variable) => {
+            return try inferred(.input, .name, kind: "pattern");
+        },
+    }
+}
+
+fn elements(s: borrow State, item: ast.Type) -> void {
+    if let l: ast.List = item {
+        if len(l.binder) > 0 {
+            var entry: Entry = declared(
+                registry: s.input.registry,
+                name: l.binder,
+                kind: "element",
+                item: l.item
+            );
+            entry.ty += printer.restrictions(l.conditions);
+            push(s.entries, entry);
+        }
+        elements(borrow .s, item: l.item);
+    } else if let loan: ast.Loan = item {
+        elements(borrow .s, item: loan.target);
+    } else if let n: ast.Named = item {
+        for arg in n.arguments_list {
+            elements(borrow .s, item: arg);
+        }
+    }
+}
+
+fn encode(entry: Entry) -> json.Value {
+    return json.object(
+        [
+            json.member(key: "name", value: string(entry.name)),
+            json.member(key: "kind", value: string(entry.kind)),
+            json.member(key: "type", value: string(generics.source_names(entry.ty))),
+            json.member(key: "mutable", value: json.boolean(entry.kind == "var")),
+            json.member(key: "inferred", value: json.boolean(entry.inferred)),
+            json.member(key: "resource", value: json.boolean(entry.linear))
+        ]
+    );
+}
+
+fn fields(input: Input, root: Entry, path: [bytes]) -> Result<bytes, Problem> {
+    var current: Entry = root;
+    for name in path {
+        var base: bytes = current.ty;
+        if len(base) >= 7 && base[..7] == "borrow " {
+            base = base[7..];
+        }
+        var found: bool = false;
+        for rec in input.program.records {
+            if rec.item.name == base {
+                for field in rec.item.fields {
+                    if field.name == name && !(field.hidden && imported(base)) {
+                        current = declared(registry: input.registry, .name, kind: "field", item: field.ty);
+                        found = true;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if !found {
+            return err(new Problem {
+                message: b"unknown field '" + name + "' on '" + generics.source_names(base) + "'",
+            });
+        }
+    }
+    if input.machine {
+        return json.encode(encode(current));
+    }
+    return line(current);
+}
+
+fn function(input: Input, source: ast.Function, f: ast.Function, path: [bytes]) -> Result<bytes, Problem> {
+    let signature: bytes = printer.signature(source);
+    if len(path) == 0 && !input.locals && !input.machine {
+        return signature;
+    }
+    let entries = try bindings(.input, .f);
+    if len(path) > 0 {
+        for entry in entries {
+            if entry.name == path[0] {
+                return try fields(.input, root: entry, path: path[1..]);
+            }
+        }
+        return err(new Problem {
+            message: b"unknown binding '" + path[0] + "' in '" + source.name + "'",
+        });
+    }
+    var lines: [bytes] = [];
+    var params: [json.Value] = [];
+    var locals: [json.Value] = [];
+    for value in entries {
+        if input.machine {
+            if value.kind == "param" {
+                push(params, encode(value));
+            } else {
+                push(locals, encode(value));
+            }
+        } else {
+            push(lines, line(value));
+        }
+    }
+    if !input.machine {
+        return byteops.join(parts: lines, separator: "\n");
+    }
+    var members: [json.Member] = [
+        json.member(key: "name", value: string(source.name)),
+        json.member(key: "kind", value: json.string("function")),
+        json.member(key: "type", value: string(signature)),
+        json.member(key: "params", value: json.array(params)),
+        json.member(
+            key: "return",
+            value: string(
+                generics.source_names(generics.result_type(item: f.output, errors: f.failures))
+            )
+        )
+    ];
+    if input.locals {
+        push(members, json.member(key: "locals", value: json.array(locals)));
+    }
+    return json.encode(json.object(members));
+}
+
+fn imported(name: bytes) -> bool {
+    for b in name {
+        if b == '<' {
+            break;
+        }
+        if b == '.' {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn inferred(input: Input, name: bytes, kind: bytes) -> Result<Entry, Problem> {
+    for value in input.inferred {
+        if value.name == name {
+            return new Entry {
+                .name,
+                .kind,
+                ty: value.ty,
+                linear: value.linear,
+                inferred: true,
+            };
+        }
+    }
+    return err(new Problem { message: b"missing checked type for '" + name + "'" });
+}
+
+fn keep_expr(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
+    try position(borrow .s, .at);
+    return kind;
+}
+
+fn keep_type(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
+    try position(borrow .s, .at);
+    elements(borrow .s, .item);
+    return item;
+}
+
+fn line(entry: Entry) -> bytes {
+    let ty: bytes = generics.source_names(entry.ty);
+    if entry.kind == "field" {
+        return ty;
+    }
+    if entry.kind == "struct" || entry.kind == "type" {
+        return entry.kind + " " + ty;
+    }
+    return entry.kind + " " + entry.name + ": " + ty;
+}
+
+fn parts(symbol: bytes) -> [bytes] {
+    var out: [bytes] = [];
+    var part: bytes = "";
+    for b in symbol {
+        if b == '.' {
+            push(out, part);
+            part = "";
+        } else {
+            push(part, b);
+        }
+    }
+    push(out, part);
+    return out;
+}
+
+fn position(s: borrow State, at: lexer.Cursor) -> Result<void, parser.ParseError> {
+    if at.offset < s.start {
+        return err(
+            new parser.ParseError { .at, code: "E0100", message: "node outside queried function" }
+        );
+    }
+}
+
+pub fn render(input: Input) -> Result<bytes, Problem> {
+    let path: [bytes] = parts(input.symbol);
+    assert(len(path) > 0);
+    for part in path {
+        if len(part) == 0 {
+            return err(new Problem { message: "expected a non-empty symbol path" });
+        }
+    }
+    if input.locals && (len(path) != 1 || len(input.target) == 0) {
+        return err(new Problem { message: "--locals requires a function name" });
+    }
+    let name: bytes = path[0];
+    for file in input.files {
+        for source in file.functions {
+            if source.name == name {
+                for checked in input.program.functions {
+                    if checked.item.name == input.target {
+                        return try function(.input, .source, f: checked.item, path: path[1..]);
+                    }
+                }
+            }
+        }
+        for rec in file.records {
+            if rec.name == name {
+                let record: Entry = new Entry {
+                    .name,
+                    kind: "struct",
+                    ty: generics.template(.name, params: rec.generics),
+                    linear: rec.linear,
+                    inferred: false,
+                };
+                return try fields(.input, root: record, path: path[1..]);
+            }
+        }
+        for n in file.nominal {
+            if n.name == name {
+                let nominal: Entry = new Entry {
+                    .name,
+                    kind: "type",
+                    ty: generics.template(.name, params: n.generics),
+                    linear: false,
+                    inferred: false,
+                };
+                return try fields(.input, root: nominal, path: path[1..]);
+            }
+        }
+        for c in file.constants {
+            if c.name == name {
+                let constant: Entry = new Entry {
+                    .name,
+                    kind: "const",
+                    ty: c.base,
+                    linear: false,
+                    inferred: false,
+                };
+                return try fields(.input, root: constant, path: path[1..]);
+            }
+        }
+    }
+    return err(new Problem { message: b"unknown symbol '" + name + "'" });
+}
+
+// Keep element refinements in annotated lists. Expanded record names are
+// also the keys used by the checker, including opaque template parameters.
+fn spelling(item: ast.Type) -> bytes {
+    if let l: ast.List = item {
+        if len(l.binder) > 0 {
+            return printer.ty(item);
+        }
+        return b"[" + spelling(l.item) + "]";
+    }
+    if let loan: ast.Loan = item {
+        return b"borrow " + spelling(loan.target);
+    }
+    return generics.spelling(.item, key: true);
+}
+
+fn string(data: bytes) -> json.Value {
+    return json.string(try utf8(data) match {
+        (_: Utf8Error) => {
+            panic("invalid symbol spelling");
+        },
+    });
+}
+
+// Ask for the opaque template even if there are several concrete instances.
+pub fn target(files: [ast.File], symbol: bytes) -> bytes {
+    let path: [bytes] = parts(symbol);
+    assert(len(path) > 0);
+    for file in files {
+        for f in file.functions {
+            if f.name == path[0] {
+                return generics.template(name: f.name, params: f.generics);
+            }
+        }
+    }
+    return "";
+}

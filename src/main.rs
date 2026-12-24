@@ -18,6 +18,7 @@ const HELP: &str = "Usage:
   sloppy --version
   sloppy check FILE.sloppy [--json] [--no-cache] [--cache-stats]
   sloppy inspect FILE.sloppy
+  sloppy type FILE.sloppy SYMBOL [--locals] [--json]
   sloppy explain CODE
   sloppy fmt FILE.sloppy [--check]
   sloppy build FILE.sloppy [-o OUTPUT]
@@ -259,6 +260,34 @@ fn cli() -> Result<u8> {
         let explanation = diagnostic::explain(&code).ok_or("unknown diagnostic code")?;
         println!("{explanation}");
         return Ok(0);
+    }
+    if cmd == "type" {
+        let args: Vec<_> = args.collect();
+        let json = args.iter().any(|s| s == "--json");
+        let run = || -> Result<String> {
+            let locals = args.iter().any(|s| s == "--locals");
+            let mut positional = args
+                .iter()
+                .filter(|s| !s.as_encoded_bytes().starts_with(b"-"));
+            let input = Path::new(positional.next().ok_or(HELP)?);
+            let symbol = positional.next().and_then(|s| s.to_str()).ok_or(HELP)?;
+            if args.len() != 2 + usize::from(json) + usize::from(locals) {
+                return Err(HELP.into());
+            }
+            let (_, suite) = source_pair(input)?;
+            check::type_query(&program(input, input == suite, None)?, symbol, locals, json)
+        };
+        return match run() {
+            Ok(data) => {
+                println!("{data}");
+                Ok(0)
+            }
+            Err(e) if json => {
+                println!("{}", e.json());
+                Ok(2)
+            }
+            Err(e) => Err(e),
+        };
     }
     if cmd == "check" || cmd == "fmt" || cmd == "inspect" {
         let args: Vec<_> = args.collect();

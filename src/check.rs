@@ -147,6 +147,7 @@ struct Checker<'a> {
     checking_constraint: bool,
     depth: usize,
     facts: Facts,
+    query: Option<&'a mut crate::frontend::query::Request>,
 }
 
 impl Checker<'_> {
@@ -1382,9 +1383,16 @@ impl Checker<'_> {
         Ok(value.code)
     }
 
+    fn inferred(&mut self, name: &str, ty: &Type) {
+        if let Some(query) = &mut self.query {
+            query.record(name, ty, self.types.resource(ty));
+        }
+    }
+
     fn bind_pattern(&mut self, env: &mut Env, pos: &Pos, name: &str, ty: &Type) -> Result<()> {
         if name != "_" {
             define(env, pos, name, ty.clone(), false)?;
+            self.inferred(name, ty);
             self.facts.declare(name, ty);
             self.assume_binding(ty, name, pos)?;
         }
@@ -1700,6 +1708,7 @@ impl Checker<'_> {
                                 (a, b)
                             };
                         define(env, pos, item, b.ty.base(), false)?;
+                        self.inferred(item, &b.ty.base());
                         inner.declare(item, &b.ty.base());
                         inner.restrict(
                             item,
@@ -1738,10 +1747,12 @@ impl Checker<'_> {
                             Type::List(t) => (*t, format!("({}).iter().cloned()", list.code)),
                             _ => return Err(pos.error("for requires a list, bytes, str or range")),
                         };
+                        self.inferred(item, &ty);
                         inner.declare(item, &ty);
                         define(env, pos, item, ty, false)?;
                         if let Some(i) = index {
                             define(env, pos, i, Type::UINT64, false)?;
+                            self.inferred(i, &Type::UINT64);
                             inner.declare(i, &Type::UINT64);
                             if let Some(hi) = length(start) {
                                 inner.add(Key::Path(i.clone()), "<", hi);
@@ -1942,7 +1953,23 @@ pub fn checked(program: &crate::parser::Resolved, executable: bool) -> Result<(S
     program
         .expand(None, false)
         .and_then(|(expanded, context, plan)| {
-            check_instances(&expanded, &context, executable, plan, None)
+            check_instances(&expanded, &context, executable, plan, None, None)
+        })
+        .map_err(Errors::source_names)
+}
+
+pub fn type_query(
+    program: &crate::parser::Resolved,
+    symbol: &str,
+    locals: bool,
+    json: bool,
+) -> Result<String> {
+    program
+        .expand(None, false)
+        .and_then(|(expanded, context, plan)| {
+            let mut query = crate::frontend::query::Request::new(program, symbol);
+            check_instances(&expanded, &context, false, plan, None, Some(&mut query))?;
+            query.render(&context, locals, json)
         })
         .map_err(Errors::source_names)
 }
@@ -1955,7 +1982,8 @@ pub fn compile_tests<'a>(
         .expand(None, true)
         .and_then(|(expanded, context, _)| {
             let tests = cache.map(|c| c.tests(&context));
-            let (code, _) = check_instances(&expanded, &context, false, None, tests.as_ref())?;
+            let (code, _) =
+                check_instances(&expanded, &context, false, None, tests.as_ref(), None)?;
             Ok((code, tests))
         })
         .map_err(Errors::source_names)
@@ -1970,7 +1998,7 @@ pub fn validate(
     program
         .expand(cache, tests)
         .and_then(|(expanded, context, plan)| {
-            check_instances(&expanded, &context, false, plan, None).map(|_| ())
+            check_instances(&expanded, &context, false, plan, None, None).map(|_| ())
         })
         .map_err(Errors::source_names)
 }
@@ -1981,6 +2009,7 @@ fn check_instances(
     executable: bool,
     mut plan: Option<Plan<'_>>,
     tests: Option<&TestPlan<'_>>,
+    mut query: Option<&mut crate::frontend::query::Request>,
 ) -> Result<(String, Types)> {
     let mut types = Types::collect(program);
     constraints::prepare(&mut types, program)?;
@@ -2029,6 +2058,7 @@ fn check_instances(
             checking_constraint: false,
             depth: 0,
             facts: Facts::default(),
+            query: query.as_deref_mut().filter(|q| q.target() == f.name),
         };
         for binding in &f.params {
             checker.validate_refinement(&vec![], &binding.ty)?;

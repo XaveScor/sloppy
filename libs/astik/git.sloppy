@@ -82,8 +82,8 @@ pub fn commit(repo: bytes, files: [checkout.File], message: bytes, generation: b
     }
     var changes: set.Set = set.empty();
     let pending = try command(.repo, argv: ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
-    for name in store.split(data: pending, sep: 0) {
-        if len(name) > 0 && !set.insert(s: borrow changes, key: name) {
+    for pending_name in store.split(data: pending, sep: 0) {
+        if len(pending_name) > 0 && !set.insert(s: borrow changes, key: pending_name) {
             return err(store.error("duplicate staged path"));
         }
     }
@@ -91,9 +91,9 @@ pub fn commit(repo: bytes, files: [checkout.File], message: bytes, generation: b
         .repo,
         argv: ["diff", "--cached", "--no-renames", "--name-only", "-z", tree_id]
     );
-    for name in store.split(data: overwritten, sep: 0) {
-        if set.contains(s: changes, key: name) {
-            return err(store.error(b"staged Git changes differ from Astik snapshot: " + name));
+    for overwritten_name in store.split(data: overwritten, sep: 0) {
+        if set.contains(s: changes, key: overwritten_name) {
+            return err(store.error(b"staged Git changes differ from Astik snapshot: " + overwritten_name));
         }
     }
     var journal: wire.Table = wire.empty();
@@ -136,8 +136,8 @@ pub fn publish(
     }
     var previous: bytes = "";
     let refs = try command(.repo, argv: ["for-each-ref", "--format=%(refname) %(objectname)", ref]);
-    for line in store.split(data: refs, sep: '\n') {
-        let parts: [bytes] = store.split(data: line, sep: ' ');
+    for ref_line in store.split(data: refs, sep: '\n') {
+        let parts: [bytes] = store.split(data: ref_line, sep: ' ');
         if len(parts) == 2 && parts[0] == ref {
             previous = parts[1];
         }
@@ -308,19 +308,19 @@ pub fn receive(
                 if len(declared) != len(parents) {
                     return err(store.error("snapshot parent count differs from Git"));
                 }
-                for i, parent in declared {
-                    assert(i + 1 < len(ids) && i < len(parents));
-                    let expected = try objects.lookup(borrow .db, key: b"u" + ids[i + 1]);
-                    if !store.hash(parent) || len(expected) > 0 && parent != expected && parent != parents[i] {
+                for parent_index, declared_parent in declared {
+                    assert(parent_index + 1 < len(ids) && parent_index < len(parents));
+                    let expected = try objects.lookup(borrow .db, key: b"u" + ids[parent_index + 1]);
+                    if !store.hash(declared_parent) || len(expected) > 0 && declared_parent != expected && declared_parent != parents[parent_index] {
                         return err(store.error("snapshot parents do not match Git history"));
                     }
                 }
                 wire.set(t: borrow record, k: "parents", v: wire.get(t: meta, k: "parents"));
                 rev = try objects.put(borrow .db, kind: "commit", data: wire.encode(record), base: "");
                 var published: [checkout.File] = [];
-                for f in items {
-                    if portable.managed(name: f.name) {
-                        push(published, f);
+                for source_file in items {
+                    if portable.managed(name: source_file.name) {
+                        push(published, source_file);
                     }
                 }
                 try objects.update(borrow .db, key: b"v" + rev, value: portable.digest(files: published));
@@ -342,27 +342,27 @@ pub fn receive(
             if len(exclude) > 0 {
                 return err(store.error("remote commit has no Astik snapshot"));
             }
-            let rev = try snapshots.ingest(borrow .db, files: items, .meta, archive: archive && key != tip);
-            try remember(borrow .db, .key, .rev);
+            let imported_rev = try snapshots.ingest(borrow .db, files: items, .meta, archive: archive && key != tip);
+            try remember(borrow .db, .key, rev: imported_rev);
         }
     }
-    let rev = try objects.lookup(borrow .db, key: b"g" + tip);
-    let entries = try snapshots.snapshot(borrow .db, .rev);
-    for id in wire.keys(entries) {
-        let e = try wire.decode(wire.get(t: entries, k: id));
+    let mapped_rev = try objects.lookup(borrow .db, key: b"g" + tip);
+    let entries = try snapshots.snapshot(borrow .db, rev: mapped_rev);
+    for entry_id in wire.keys(entries) {
+        let e = try wire.decode(wire.get(t: entries, k: entry_id));
         if wire.get(t: e, k: "kind") == "archive" {
             return err(store.error("legacy Sloppy at branch tip"));
         }
     }
     if len(previous) > 0 {
-        for ancestor in try snapshots.history(borrow .db, .rev) {
+        for ancestor in try snapshots.history(borrow .db, rev: mapped_rev) {
             if ancestor == previous {
-                return rev;
+                return mapped_rev;
             }
         }
         return err(store.error("divergent history"));
     }
-    return rev;
+    return mapped_rev;
 }
 
 fn remember(db: borrow sqlite.Database, key: bytes, rev: bytes) -> Result<void, sqlite.Error> {
@@ -394,20 +394,20 @@ pub fn tree(repo: bytes, entries: [checkout.File], written: borrow wire.Table) -
     for folder in set.values(folders) {
         let prefix: bytes = folder + "/";
         var children: [checkout.File] = [];
-        for e in entries {
-            if len(e.name) > len(prefix) && e.name[..len(prefix)] == prefix {
+        for child_entry in entries {
+            if len(child_entry.name) > len(prefix) && child_entry.name[..len(prefix)] == prefix {
                 push(
                     children,
                     new checkout.File {
-                        name: e.name[len(prefix)..],
-                        mode: e.mode,
-                        data: e.data,
+                        name: child_entry.name[len(prefix)..],
+                        mode: child_entry.mode,
+                        data: child_entry.data,
                     }
                 );
             }
         }
-        let id = try tree(.repo, entries: children, borrow .written);
-        push(rows, b"040000 tree " + id + "\t" + folder + b"\x00");
+        let subtree_id = try tree(.repo, entries: children, borrow .written);
+        push(rows, b"040000 tree " + subtree_id + "\t" + folder + b"\x00");
     }
     return try gitwork.run(
         .repo,

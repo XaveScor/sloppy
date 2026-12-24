@@ -104,7 +104,7 @@ async fn main()->uint8 {
     let argv:[bytes]=args();
     assert(len(argv)==1);
     let url:str=try utf8(argv[0]) match {(e:Utf8Error)=>{panic(e.message);}};
-    let res:http.Response=try await http.get(url) match {(e:http.Error)=>{panic(e.message);}};
+    let res:http.Response=try await http.get(url) match {(http_error:http.Error)=>{panic(http_error.message);}};
     assert(res.status==404 && res.body==b"a\0\xff200");
     return 0;
 }"#,

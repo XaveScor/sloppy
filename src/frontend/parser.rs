@@ -518,6 +518,10 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    pub(super) fn files(&self) -> Rc<Vec<sM3_ast_File>> {
+        list(self.files.iter().map(|(_, tree)| tree.m_file.clone()))
+    }
+
     // Inspect describes the original templates, independent of instantiation.
     pub fn interface(&self) -> Program {
         let mut out = Program {

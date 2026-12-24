@@ -130,23 +130,23 @@ pub fn ingest(
             text_rules = rules.parse(data: file.data, attributes: true);
         }
     }
-    for file in files {
-        try checkout.validate(file.name);
+    for source_file in files {
+        try checkout.validate(source_file.name);
         var kind: bytes = "blob";
-        if suffix(name: file.name, tail: ".sloppy") && !rules.matches(rules: text_rules, name: file.name, dir: false) {
-            let tests: bool = suffix(name: file.name, tail: ".test.sloppy");
+        if suffix(name: source_file.name, tail: ".sloppy") && !rules.matches(rules: text_rules, name: source_file.name, dir: false) {
+            let tests: bool = suffix(name: source_file.name, tail: ".test.sloppy");
             kind = "module";
             if tests {
                 kind = "tests";
             }
-            let prior_file = try wire.decode(wire.get(t: prior, k: file.name));
-            if compatible && wire.get(t: prior_file, k: "kind") == kind && wire.get(t: prior_file, k: "source") == vault.digest(b"source\x00" + file.data) {
+            let prior_file = try wire.decode(wire.get(t: prior, k: source_file.name));
+            if compatible && wire.get(t: prior_file, k: "kind") == kind && wire.get(t: prior_file, k: "source") == vault.digest(b"source\x00" + source_file.data) {
                 let saved = try load(borrow .db, kind: "unit", id: wire.get(t: prior_file, k: "content"));
                 var items: wire.Table = wire.empty();
-                for id in wire.keys(saved) {
-                    let value: bytes = wire.get(t: saved, k: id);
-                    if id == "4" {
-                        wire.set(t: borrow items, k: id, v: value);
+                for saved_id in wire.keys(saved) {
+                    let value: bytes = wire.get(t: saved, k: saved_id);
+                    if saved_id == "4" {
+                        wire.set(t: borrow items, k: saved_id, v: value);
                     } else {
                         let item = try wire.decode(value);
                         wire.set(t: borrow items, k: wire.get(t: item, k: "key"), v: value);
@@ -154,82 +154,92 @@ pub fn ingest(
                 }
                 push(
                     fragments,
-                    new Fragment { target: file.name, .kind, mode: file.mode, .items }
+                    new Fragment {
+                        target: source_file.name,
+                        .kind,
+                        mode: source_file.mode,
+                        .items,
+                    }
                 );
                 continue;
             }
-            let unit = try projection.parse(source: file.data, .tests) match {
-                (e: vault.Error) => {
-                    return err(store.error(file.name + ": " + e.message));
+            let unit = try projection.parse(source: source_file.data, .tests) match {
+                (vault_error: vault.Error) => {
+                    return err(store.error(source_file.name + ": " + vault_error.message));
                 },
-                (e: parser.ParseError) => {
+                (parse_error: parser.ParseError) => {
                     if !archive {
-                        return err(store.error(file.name + ":" + bytes(text(e.at.line)) + ": " + e.message));
+                        return err(store.error(source_file.name + ":" + bytes(text(parse_error.at.line)) + ": " + parse_error.message));
                     }
-                    let raw = try objects.put(borrow .db, kind: "archive", data: file.data, base: "");
+                    let raw = try objects.put(borrow .db, kind: "archive", data: source_file.data, base: "");
                     wire.set(
                         t: borrow fresh,
-                        k: file.name,
-                        v: entry(name: file.name, mode: file.mode, kind: "archive", content: raw)
+                        k: source_file.name,
+                        v: entry(
+                            name: source_file.name,
+                            mode: source_file.mode,
+                            kind: "archive",
+                            content: raw
+                        )
                     );
                     continue;
                 },
             };
-            var target: bytes = file.name;
+            var target: bytes = source_file.name;
             if !tests && len(unit.name) > 0 {
-                target = path.join(base: path.parent(file.name), name: unit.name + ".sloppy");
-                wire.set(t: borrow aliases, k: test_path(file.name), v: test_path(target));
+                target = path.join(base: path.parent(source_file.name), name: unit.name + ".sloppy");
+                wire.set(t: borrow aliases, k: test_path(source_file.name), v: test_path(target));
             }
             push(
                 fragments,
-                new Fragment { .target, .kind, mode: file.mode, items: unit.items }
+                new Fragment { .target, .kind, mode: source_file.mode, items: unit.items }
             );
             continue;
         }
-        let prior_file = try wire.decode(wire.get(t: prior, k: file.name));
+        let original_file = try wire.decode(wire.get(t: prior, k: source_file.name));
         let content = try objects.put(
             borrow .db,
             .kind,
-            data: file.data,
-            base: wire.get(t: prior_file, k: "content")
+            data: source_file.data,
+            base: wire.get(t: original_file, k: "content")
         );
         wire.set(
             t: borrow fresh,
-            k: file.name,
-            v: entry(name: file.name, mode: file.mode, .kind, .content)
+            k: source_file.name,
+            v: entry(name: source_file.name, mode: source_file.mode, .kind, .content)
         );
     }
     var groups: wire.Table = wire.empty();
     var modes: wire.Table = wire.empty();
     var kinds: wire.Table = wire.empty();
     for f in fragments {
-        var target: bytes = f.target;
-        if f.kind == "tests" && len(wire.get(t: aliases, k: target)) > 0 {
-            target = wire.get(t: aliases, k: target);
+        var file_target: bytes = f.target;
+        if f.kind == "tests" && len(wire.get(t: aliases, k: file_target)) > 0 {
+            file_target = wire.get(t: aliases, k: file_target);
         }
-        if rules.matches(rules: text_rules, name: target, dir: false) {
-            return err(store.error(b"module would overwrite a text path: " + target));
+        if rules.matches(rules: text_rules, name: file_target, dir: false) {
+            return err(store.error(b"module would overwrite a text path: " + file_target));
         }
-        if len(wire.get(t: fresh, k: target)) > 0 || len(wire.get(t: modes, k: target)) > 0 && (
-            wire.get(t: modes, k: target) != f.mode || wire.get(t: kinds, k: target) != f.kind
+        if len(wire.get(t: fresh, k: file_target)) > 0 || len(wire.get(t: modes, k: file_target)) > 0 && (
+            wire.get(t: modes, k: file_target) != f.mode || wire.get(t: kinds, k: file_target) != f.kind
         ) {
-            return err(store.error(b"conflicting output " + target));
+            return err(store.error(b"conflicting output " + file_target));
         }
-        var items: wire.Table = try wire.decode(wire.get(t: groups, k: target));
-        try projection.combine(borrow .items, fragment: f.items);
-        wire.set(t: borrow groups, k: target, v: wire.encode(items));
-        wire.set(t: borrow modes, k: target, v: f.mode);
-        wire.set(t: borrow kinds, k: target, v: f.kind);
+        var module_items: wire.Table = try wire.decode(wire.get(t: groups, k: file_target));
+        try projection.combine(items: borrow module_items, fragment: f.items);
+        wire.set(t: borrow groups, k: file_target, v: wire.encode(module_items));
+        wire.set(t: borrow modes, k: file_target, v: f.mode);
+        wire.set(t: borrow kinds, k: file_target, v: f.kind);
     }
     for name in wire.keys(groups) {
         let before = try wire.decode(wire.get(t: prior, k: name));
-        let kind: bytes = wire.get(t: kinds, k: name);
+        let saved_kind: bytes = wire.get(t: kinds, k: name);
         var base: bytes = "";
-        if wire.get(t: before, k: "kind") == kind {
+        if wire.get(t: before, k: "kind") == saved_kind {
             base = wire.get(t: before, k: "content");
         }
         let prior_items = try load(borrow .db, kind: "unit", id: base);
-        let items = try wire.decode(wire.get(t: groups, k: name));
+        let file_items = try wire.decode(wire.get(t: groups, k: name));
         var from: bytes = "";
         var to: bytes = "";
         if wire.get(t: meta, k: "rename_path") == name {
@@ -238,7 +248,7 @@ pub fn ingest(
         }
         let stable = try reconcile.assign(
             old: prior_items,
-            fresh: items,
+            fresh: file_items,
             seed: wire.frame(parent) + name,
             files: false,
             .from,
@@ -248,11 +258,16 @@ pub fn ingest(
             wire.set(t: borrow fresh, k: name, v: wire.get(t: prior, k: name));
             continue;
         }
-        let content = try objects.put(borrow .db, kind: "unit", data: wire.encode(stable), .base);
+        let file_content = try objects.put(borrow .db, kind: "unit", data: wire.encode(stable), .base);
         wire.set(
             t: borrow fresh,
             k: name,
-            v: entry(.name, mode: wire.get(t: modes, k: name), .kind, .content)
+            v: entry(
+                .name,
+                mode: wire.get(t: modes, k: name),
+                kind: saved_kind,
+                content: file_content
+            )
         );
     }
     let entries = try reconcile.assign(
@@ -321,9 +336,9 @@ pub fn merge(db: borrow sqlite.Database, left: bytes, right: bytes) -> Result<by
         assert(set.insert(s: borrow seen, .key));
     }
     var common: bytes = "";
-    for key in try history(borrow .db, rev: right) {
-        if set.contains(s: seen, .key) {
-            common = key;
+    for candidate in try history(borrow .db, rev: right) {
+        if set.contains(s: seen, key: candidate) {
+            common = candidate;
             break;
         }
     }
@@ -404,12 +419,12 @@ fn merge_entry(db: borrow sqlite.Database, a: bytes, b: bytes, c: bytes) -> Resu
         );
         return entry(.name, .mode, .kind, .content);
     }
-    let content = try reconcile.choose(
+    let chosen = try reconcile.choose(
         base: wire.get(t: base, k: "content"),
         left: wire.get(t: left, k: "content"),
         right: wire.get(t: right, k: "content")
     );
-    return entry(.name, .mode, .kind, .content);
+    return entry(.name, .mode, .kind, content: chosen);
 }
 
 pub fn parents(c: wire.Table) -> [bytes] {
@@ -449,8 +464,8 @@ fn validate(entries: wire.Table) -> Result<void, vault.Error> {
             return err(store.error(b"duplicate or invalid entry " + name));
         }
     }
-    for name in set.values(paths) {
-        var folder: bytes = path.parent(name);
+    for path_name in set.values(paths) {
+        var folder: bytes = path.parent(path_name);
         while len(folder) > 0 {
             if set.contains(s: paths, key: folder) {
                 return err(store.error("file shadows directory"));

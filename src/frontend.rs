@@ -21,6 +21,7 @@ pub mod flow;
 pub mod inspect;
 pub mod integer;
 pub mod parser;
+pub mod query;
 
 impl From<&str> for Str {
     fn from(value: &str) -> Self {

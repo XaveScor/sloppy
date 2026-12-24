@@ -21,7 +21,7 @@ fn redirected_files_preserve_bytes_offsets_and_eof() {
 fn main()->uint8 {
     return try run() match {
         (e:io.ReadError)=>{panic(e.message);},
-        (e:io.WriteError)=>{panic(e.message);},
+        (write_error:io.WriteError)=>{panic(write_error.message);},
     };
 }
 fn reject_empty_chunk()->bool {
@@ -70,7 +70,7 @@ fn a_short_read_and_an_unterminated_write_do_not_wait_for_eof() {
 fn main()->uint8 {
     return try run() match {
         (e:io.ReadError)=>{panic(e.message);},
-        (e:io.WriteError)=>{panic(e.message);},
+        (write_error:io.WriteError)=>{panic(write_error.message);},
     };
 }
 fn run()->Result<uint8,io.ReadError|io.WriteError> {

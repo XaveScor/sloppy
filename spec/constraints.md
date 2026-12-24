@@ -46,8 +46,11 @@ A binder in a result, including `Result<port: uint16, Error>` or
 `(lo: int64, hi: int64)`, names a successful result only in contracts.
 All clauses follow the complete signature. A clause referencing an output
 is a postcondition. Other clauses are preconditions. Constraints referencing
-a mutable loan are ambiguous and rejected. Output names must be distinct
-from parameters and from one another.
+a mutable loan are ambiguous and rejected. Output names share the function's
+namespace with parameters, element binders and local bindings. Each name
+can be declared only once, including in disjoint branches. This rule does
+not extend the lexical scope of a binding. The discard pattern `_` does
+not declare a name.
 
 ## Predicate checking
 

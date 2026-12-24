@@ -72,8 +72,8 @@ fn check_action(t: grammar.Term, required: bool, name: bytes) -> Result<void, gr
     if !required && yields {
         return err(new grammar.Error { message: b"unexpected result in " + name });
     }
-    for c in t.children {
-        try check_action(t: c, required: false, .name);
+    for child in t.children {
+        try check_action(t: child, required: false, .name);
     }
 }
 
@@ -86,8 +86,8 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
     }
     if t.op == '&' {
         var code: bytes = "";
-        for c in t.children {
-            code += try emit(.g, t: c, borrow .e, .abort);
+        for child in t.children {
+            code += try emit(.g, t: child, borrow .e, .abort);
         }
         return code;
     }
@@ -120,22 +120,28 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
             assert(len(values) > 0);
             return b"match $peg.word(borrow s) {" + byteops.join(parts: values, separator: ", ") + "=>{$peg.consume(borrow s);},else=>{$peg.failure(borrow .s,key:" + values[0] + ",context:" + grammar.quote(e.context) + ");" + abort + "},}\n";
         }
-        let id: bytes = unique(borrow e);
-        var code: bytes = b"var hit_" + id + ":bool=false;\n";
-        for c in t.children {
-            code += "while !hit_" + id + " && (" + try guard(.g, t: c) + ") {let " + id + ":$peg.Mark=$peg.mark(borrow s);\n";
-            code += try emit(.g, t: c, borrow .e, abort: b"$peg.restore(borrow .s,m:" + id + ");break;");
-            code += "hit_" + id + "=true;break;}\n";
+        let choice_id: bytes = unique(borrow e);
+        var choices: bytes = b"var hit_" + choice_id + ":bool=false;\n";
+        for option in t.children {
+            let mark: bytes = unique(borrow e);
+            choices += "while !hit_" + choice_id + " && (" + try guard(.g, t: option) + ") {let " + mark + ":$peg.Mark=$peg.mark(borrow s);\n";
+            choices += try emit(
+                .g,
+                t: option,
+                borrow .e,
+                abort: b"$peg.restore(borrow .s,m:" + mark + ");break;"
+            );
+            choices += "hit_" + choice_id + "=true;break;}\n";
         }
-        return code + "if !hit_" + id + " {" + abort + "}\n";
+        return choices + "if !hit_" + choice_id + " {" + abort + "}\n";
     }
     assert(len(t.children) == 1);
     let c: grammar.Term = t.children[0];
     let id: bytes = unique(borrow e);
     if t.op == '!' {
-        var values: [bytes] = [];
-        if try vocabulary(.g, t: c, borrow .values) {
-            return b"match $peg.word(borrow s){" + byteops.join(parts: values, separator: ", ") + "=>{" + abort + "},else=>{},}\n";
+        var excluded: [bytes] = [];
+        if try vocabulary(.g, t: c, values: borrow excluded) {
+            return b"match $peg.word(borrow s){" + byteops.join(parts: excluded, separator: ", ") + "=>{" + abort + "},else=>{},}\n";
         }
         if c.op != '@' {
             return err(new grammar.Error { message: "expected a rule or vocabulary in predicate" });
@@ -258,8 +264,8 @@ pub fn production(g: grammar.Grammar, name: bytes, t: grammar.Term, public: bool
     var has_word: bool = false;
     var has_kind: bool = false;
     if len(options) > 1 {
-        for option in options {
-            let f: First = try first(.g, t: option);
+        for candidate in options {
+            let f: First = try first(.g, t: candidate);
             if !f.empty {
                 has_word = has_word || len(f.literals) > 0;
                 has_kind = has_kind || len(f.classes) > 0;

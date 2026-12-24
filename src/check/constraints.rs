@@ -294,6 +294,7 @@ pub(super) fn validate_declarations(
             checking_constraint: false,
             depth: 0,
             facts: Facts::default(),
+            query: None,
         };
         checker.validate_refinement(&Vec::new(), ty)
     }

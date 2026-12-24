@@ -145,14 +145,14 @@ block : [ast.Stmt] = '{' {{ var items: [ast.Stmt] = []; }} { @item statement {{ 
 statement : ast.Stmt = @kind statement_kind {{ = new ast.Stmt { at: peg.location(borrow .s, pos: m.pos), .kind } }} ;
 statement_kind : ast.Statement =
       @cond conditional {{ = cond }}
-    | 'while' @condition expr @body block {{ = ast.Statement(new ast.While { .condition, .body }) }}
+    | 'while' @condition expr @while_body block {{ = ast.Statement(new ast.While { .condition, body: while_body }) }}
     | 'for' @id name {{ var second: bytes = ""; }} [ ',' @n name {{ second = n; }} ] 'in' @bounds pattern @body block
       {{ = actions.loop_stmt(.id, .second, .bounds, .body) }}
     | @choice match_expr {{ = ast.Statement(choice) }}
-    | 'let' @id name '=' @value attempt ';'
-      {{ let names: [bytes] = [id]; }} {{ = ast.Statement(new ast.Unpack { .names, .value }) }}
-    | 'let' @names unpack '=' @value expr ';'
-      {{ = ast.Statement(new ast.Unpack { .names, .value }) }}
+    | 'let' @result_name name '=' @attempted attempt ';'
+      {{ let single: [bytes] = [result_name]; }} {{ = ast.Statement(new ast.Unpack { names: single, value: attempted }) }}
+    | 'let' @names unpack '=' @tuple_value expr ';'
+      {{ = ast.Statement(new ast.Unpack { .names, value: tuple_value }) }}
     | 'let' @b binding {{ var conditions: [ast.Expr] = []; }} [ @cs restrictions {{ conditions = cs; }} ] '=' @value expr {{ var computed: ast.Statement = actions.bind(.b, .value, mutable: false, .conditions); }}
       ( 'else' @failure block {{ computed = ast.Statement(new ast.Guard { .conditions, binding: b, .value, .failure }); }} | ';' ) {{ = computed }}
     | @item simple ';' {{ = item }} ;
@@ -168,9 +168,9 @@ simple : ast.Statement =
     | @ret returning {{ = ret }}
     | 'break' {{ = ast.Statement(new ast.Break {}) }}
     | 'continue' {{ = ast.Statement(new ast.Continue {}) }}
-    | 'push' '(' @target expr ',' @item expr ')' {{ = ast.Statement(new ast.Push { .target, .item }) }}
+    | 'push' '(' @list expr ',' @item expr ')' {{ = ast.Statement(new ast.Push { target: list, .item }) }}
     | ! 'match' @target expr {{ var computed: ast.Statement = ast.Statement(new ast.Invoke { value: target }); }}
-      [ @op assign @value expr {{ computed = ast.Statement(new ast.Assign { .op, .target, .value }); }} ] {{ = computed }} ;
+      [ @op assign @rhs expr {{ computed = ast.Statement(new ast.Assign { .op, .target, value: rhs }); }} ] {{ = computed }} ;
 returning : ast.Statement = 'return' 'err' '(' @error expr ')' {{ = ast.Statement(new ast.ReturnError { value: error }) }}
     | 'return' {{ var value: ast.OptionalExpr = ast.OptionalExpr(new ast.Absent {}); }}
       [ @v expr {{ value = ast.OptionalExpr(v); }} ] {{ = ast.Statement(new ast.Return { .value }) }} ;
@@ -182,13 +182,13 @@ branches : [ast.Case] = '{' @head case {{ var cases: [ast.Case] = [head]; }}
 case : ast.Case = @key case_key '=>' @action consequence
     {{ = new ast.Case { at: peg.location(borrow .s, pos: m.pos), selector: key, .action } }} ;
 consequence : ast.Consequence = @body block {{ = ast.Consequence(body) }}
-    | @ret returning {{ let body: [ast.Stmt] = [new ast.Stmt { at: peg.location(borrow .s, pos: m.pos), kind: ret }]; }} {{ = ast.Consequence(body) }}
+    | @ret returning {{ let returned_body: [ast.Stmt] = [new ast.Stmt { at: peg.location(borrow .s, pos: m.pos), kind: ret }]; }} {{ = ast.Consequence(returned_body) }}
     | @value expr {{ = ast.Consequence(value) }} ;
 case_key : ast.Selector = @p product {{ = p }} | @b typed {{ = ast.Selector(b) }} | @key selector {{ = key }} ;
 product : ast.Selector = '(' @a element ',' @b element {{ var items: [ast.Selector] = [a, b]; }}
     { ',' @p element {{ push(items, p); }} } [ ',' ] ')' {{ = ast.Selector(new ast.Product { .items }) }} ;
 element : ast.Selector = @p product {{ = p }} | @b typed {{ = ast.Selector(b) }}
-    | @p pattern {{ let items: [ast.Pattern] = [p]; }} {{ = ast.Selector(items) }} ;
+    | @pat pattern {{ let items: [ast.Pattern] = [pat]; }} {{ = ast.Selector(items) }} ;
 selector : ast.Selector = 'else' {{ let empty: [ast.Pattern] = []; }} {{ = ast.Selector(empty) }}
     | @head pattern {{ var patterns: [ast.Pattern] = [head]; }} { ',' @p pattern {{ push(patterns, p); }} } {{ = ast.Selector(patterns) }} ;
 typed : ast.Binding = '(' @b binding ')' {{ = b }} ;
@@ -234,40 +234,40 @@ prefix : ast.Expr =
         ( '.' @id name ! call_start {{ current = new ast.Expr { .at, kind: ast.Expression(new ast.Field { base: current, name: id }) }; }}
         | '[' @item subscript ']' {{ current = actions.index_expr(.at, base: current, .item); }} ) } {{ = current }} ;
 unary = 'move' | 'borrow' | '-' | '!' | '~' ;
-subscript : actions.Index = @tail slice {{ = new actions.Index { start: ast.OptionalExpr(new ast.Absent {}), bounds: tail, single: false } }}
+subscript : actions.Index = @prefix_slice slice {{ = new actions.Index { start: ast.OptionalExpr(new ast.Absent {}), bounds: prefix_slice, single: false } }}
     | @e expr {{ var tail: actions.Slice = new actions.Slice { end: ast.OptionalExpr(new ast.Absent {}), inclusive: false }; var single: bool = true; }}
       [ @part slice {{ tail = part; single = false; }} ]
       {{ = new actions.Index { start: ast.OptionalExpr(e), bounds: tail, .single } }} ;
 slice : actions.Slice =
       '..' {{ var end: ast.OptionalExpr = ast.OptionalExpr(new ast.Absent {}); }} [ @e expr {{ end = ast.OptionalExpr(e); }} ]
       {{ = new actions.Slice { .end, inclusive: false } }}
-    | '..=' @e expr {{ = new actions.Slice { end: ast.OptionalExpr(e), inclusive: true } }} ;
+    | '..=' @upper expr {{ = new actions.Slice { end: ast.OptionalExpr(upper), inclusive: true } }} ;
 primary : ast.Expr =
       @choice match_expr {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(choice) } }}
     | @computed attempt {{ = computed }}
-    | 'await' @id qualified @suffix call {{ = actions.invoke(at: peg.location(borrow .s, pos: m.pos), .id, call: suffix, propagate: false, awaited: true) }}
-    | @arguments_list tuple {{ = actions.product(at: peg.location(borrow .s, pos: m.pos), name: "$tuple", .arguments_list) }}
+    | 'await' @awaited_name qualified @awaited_call call {{ = actions.invoke(at: peg.location(borrow .s, pos: m.pos), id: awaited_name, call: awaited_call, propagate: false, awaited: true) }}
+    | @parts tuple {{ = actions.product(at: peg.location(borrow .s, pos: m.pos), name: "$tuple", arguments_list: parts) }}
     | @flag boolean {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(ast.Literal(flag == "true")) } }}
     | ( ?integer? | ?string? | ?binary? | ?character? ) {{ = actions.literal_expr(borrow .s, pos: m.pos, negative: false) }}
     | '[' {{ var items: [ast.Expr] = []; }}
       [ @head expr {{ push(items, head); }} { ',' @item expr {{ push(items, item); }} } [ ',' ] ] ']'
       {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(items) } }}
     | 'new' @ty named '{' {{ var fields: [ast.Arg] = []; }}
-      [ @head initializer {{ push(fields, head); }} { ',' @a initializer {{ push(fields, a); }} } [ ',' ] ] '}'
+      [ @first_field initializer {{ push(fields, first_field); }} { ',' @a initializer {{ push(fields, a); }} } [ ',' ] ] '}'
       {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(new ast.Construct { ty: ast.Type(ty), .fields }) } }}
-    | @id conversion @arguments_list arguments
-      {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(new ast.Call { name: id, types: [], .arguments_list, propagate: false, awaited: false }) } }}
+    | @conversion_name conversion @arguments_list arguments
+      {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(new ast.Call { name: conversion_name, types: [], .arguments_list, propagate: false, awaited: false }) } }}
     | @id name {{ let at: lexer.Cursor = peg.location(borrow .s, pos: m.pos); var value: ast.Expr = actions.variable(.at, .id); }}
       ( @suffix call {{ value = actions.invoke(.at, .id, call: suffix, propagate: false, awaited: false); }}
-      | {{ let dot: lexer.Cursor = peg.here(borrow s); }} '.' @member name @suffix call
-        {{ value = actions.invoke(at: dot, id: id + "." + member, call: suffix, propagate: false, awaited: false); }}
+      | {{ let dot: lexer.Cursor = peg.here(borrow s); }} '.' @member name @member_call call
+        {{ value = actions.invoke(at: dot, id: id + "." + member, call: member_call, propagate: false, awaited: false); }}
       | ! call_start ) {{ = value }}
-    | '(' @base module_base ')' {{ let at: lexer.Cursor = peg.here(borrow s); }} '.' @id name @suffix call
-      {{ = actions.invoke(.at, id: base + "." + id, call: suffix, propagate: false, awaited: false) }}
-    | '(' @value expr ')' {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: value.kind } }} ;
+    | '(' @base module_base ')' {{ let site: lexer.Cursor = peg.here(borrow s); }} '.' @method name @qualified_call call
+      {{ = actions.invoke(at: site, id: base + "." + method, call: qualified_call, propagate: false, awaited: false) }}
+    | '(' @inner expr ')' {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: inner.kind } }} ;
 attempt : ast.Expr = 'try' @arguments_list attempts {{ let at: lexer.Cursor = peg.location(borrow .s, pos: m.pos); var cases: [ast.Case] = []; }}
       [ 'match' @arms branches {{ cases = arms; }} ] {{ = actions.attempt(.at, .arguments_list, .cases) }} ;
-attempts : [ast.Arg] = @items tuple {{ = items }}
+attempts : [ast.Arg] = @group tuple {{ = group }}
     | {{ var awaited: bool = false; }} [ 'await' {{ awaited = true; }} ] @id qualified @suffix call
       {{ let value: ast.Expr = actions.invoke(at: peg.location(borrow .s, pos: m.pos), .id, call: suffix, propagate: true, .awaited); let items: [ast.Arg] = [new ast.Arg { label: "", .value }]; }} {{ = items }} ;
 tuple : [ast.Arg] = '(' @a expr ',' @b expr {{ var arguments_list: [ast.Arg] = [new ast.Arg { label: "", value: a }, new ast.Arg { label: "", value: b }]; }}
@@ -280,10 +280,10 @@ call : ast.Call = {{ var types: [ast.Type] = []; }} [ @params type_args {{ types
 arguments : [ast.Arg] = '(' {{ var arguments_list: [ast.Arg] = []; }}
     [ @head argument {{ push(arguments_list, head); }} { ',' @a argument {{ push(arguments_list, a); }} } [ ',' ] ] ')' {{ = arguments_list }} ;
 argument : ast.Arg = @init initializer {{ = init }}
-    | @label conversion ':' @value expr {{ = new ast.Arg { .label, .value } }}
+    | @label conversion ':' @converted expr {{ = new ast.Arg { .label, value: converted } }}
     | @op transfer {{ let dot: lexer.Cursor = peg.here(borrow s); }} '.' @id name
-      {{ let value: ast.Expr = actions.variable(at: dot, .id); }}
-      {{ = new ast.Arg { label: id, value: actions.unary(at: peg.location(borrow .s, pos: m.pos), .op, .value) } }}
+      {{ let place: ast.Expr = actions.variable(at: dot, .id); }}
+      {{ = new ast.Arg { label: id, value: actions.unary(at: peg.location(borrow .s, pos: m.pos), .op, value: place) } }}
     | @value expr {{ = new ast.Arg { label: "", .value } }} ;
 transfer = 'borrow' | 'move' ;
 initializer : ast.Arg = '.' @id name {{ = new ast.Arg { label: id, value: actions.variable(at: peg.location(borrow .s, pos: m.pos), .id) } }}
