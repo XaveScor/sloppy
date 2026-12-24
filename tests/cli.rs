@@ -92,6 +92,9 @@ mod io;
 #[path = "cli/library.rs"]
 mod library;
 
+#[path = "cli/llvm.rs"]
+mod llvm;
+
 #[path = "cli/session.rs"]
 mod session;
 
@@ -156,8 +159,7 @@ fn independent_ebnf_generator() {
     assert!(status.success());
 }
 
-#[test]
-fn bootstrap_frontend_suites() {
+fn compiler_project() -> Project {
     let project = Project::new();
     for file in fs::read_dir("compiler").unwrap() {
         let file = file.unwrap();
@@ -175,6 +177,12 @@ fn bootstrap_frontend_suites() {
         )
         .unwrap();
     }
+    project
+}
+
+#[test]
+fn bootstrap_frontend_suites() {
+    let project = compiler_project();
     let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
         .arg("test")
         .arg(&project.0)

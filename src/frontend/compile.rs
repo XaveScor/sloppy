@@ -49,11 +49,31 @@ fn entry(program: &Program) -> Option<&Function> {
         .find(|f| !f.test && f.name == "main")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Rust,
+    Llvm,
+}
+
+// Daemon translations are Rust fragments. LLVM needs the checked bodies
+// together, including the callee graph and the module's type declarations.
+pub fn llvm(program: &crate::parser::Resolved, suite: bool) -> Result<String> {
+    program
+        .expand(None, suite)
+        .and_then(|(expanded, context, _)| {
+            if suite && !expanded.functions.iter().any(|f| f.test) {
+                return Err("no tests found".into());
+            }
+            check_instances(&expanded, &context, Backend::Llvm, None, None)
+        })
+        .map_err(Errors::source_names)
+}
+
 pub fn compile(program: &crate::parser::Resolved, executable: bool) -> Result<String> {
     program
         .expand(None, false)
         .and_then(|(expanded, context, _)| {
-            let mut code = check_instances(&expanded, &context, None, None)?;
+            let mut code = check_instances(&expanded, &context, Backend::Rust, None, None)?;
             if executable {
                 let main = entry(&expanded).ok_or("expected fn main() with an integer result")?;
                 code.push_str(fM4_rust_executable(main.asynchronous).text());
@@ -71,7 +91,7 @@ pub fn compile_tests(
         .expand(None, true)
         .and_then(|(expanded, context, _)| {
             let tests = cache.map(|c| c.tests(&context));
-            let code = check_instances(&expanded, &context, tests.as_ref(), None)?;
+            let code = check_instances(&expanded, &context, Backend::Rust, tests.as_ref(), None)?;
             Ok((render(&code, None), tests))
         })
         .map_err(Errors::source_names)
@@ -101,7 +121,13 @@ pub fn analyze(
                 entries: vec![],
                 bindings: vec![query::Bindings::default(); expanded.functions.len()],
             };
-            let mut code = check_instances(&expanded, &context, None, Some(&mut analysis))?;
+            let mut code = check_instances(
+                &expanded,
+                &context,
+                Backend::Rust,
+                None,
+                Some(&mut analysis),
+            )?;
             let main = entry(&expanded);
             if let Some(f) = main.filter(|_| emit && !tests) {
                 code.push_str(fM4_rust_executable(f.asynchronous).text());
@@ -124,6 +150,7 @@ pub fn analyze(
 fn check_instances(
     program: &Program,
     context: &effects::Context,
+    backend: Backend,
     tests: Option<&TestPlan>,
     mut analysis: Option<&mut Analysis<'_>>,
 ) -> Result<String> {
@@ -139,7 +166,9 @@ fn check_instances(
             return Err(contracts::problem("", e))
         }
     };
-    let emit = analysis.as_ref().is_none_or(|a| a.emit);
+    let emit = backend == Backend::Rust && analysis.as_ref().is_none_or(|a| a.emit);
+    let mut functions = Vec::new();
+    let mut externals = Vec::new();
     let mut code = String::new();
     if emit {
         code.push_str("#![allow(warnings)]\n");
@@ -154,7 +183,9 @@ fn check_instances(
     let mut flow = vec![];
     for (index, f) in program.functions.iter().enumerate() {
         if f.external {
-            if emit {
+            if backend == Backend::Llvm {
+                externals.push(f.name.as_str().into());
+            } else if emit {
                 code.push_str(fM4_rust_foreign(table.clone(), f.name.as_str().into()).text());
             }
             continue;
@@ -210,7 +241,9 @@ fn check_instances(
             inferred: checked.m_inferred,
             code: String::new(),
         };
-        if emit && !symbolic(&f.name) {
+        if backend == Backend::Llvm && !symbolic(&f.name) {
+            functions.push(checked.m_function);
+        } else if emit && !symbolic(&f.name) {
             bindings.code = f_emit_function(checked.m_function).text().to_owned();
             code.push_str(&bindings.code);
         }
@@ -242,6 +275,27 @@ fn check_instances(
     }
     if !errors.is_empty() {
         return Err(Errors::collect(errors));
+    }
+    if backend == Backend::Llvm {
+        let names: Vec<Str> = program
+            .functions
+            .iter()
+            .filter(|f| f.test)
+            .map(|f| f.name.as_str().into())
+            .collect();
+        if names.is_empty() {
+            entry(program).ok_or("expected fn main() with an integer result")?;
+        }
+        return match f_emit_llvm(
+            table,
+            Rc::new(functions),
+            Rc::new(externals),
+            Rc::new(names),
+            include_str!("../runtime.ll").into(),
+        ) {
+            out_emit_llvm::Done(module) => Ok(module.text().to_owned()),
+            out_emit_llvm::errM4_llvm_Unsupported(e) => Err(e.m_message.text().into()),
+        };
     }
     Ok(code)
 }

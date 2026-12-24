@@ -34,6 +34,7 @@ const IMPORTS: &[&str] = &[
     "typing.sloppy",
     "checker.sloppy",
     "rust.sloppy",
+    "llvm.sloppy",
     "walk.sloppy",
     "resolve.sloppy",
     "generics.sloppy",

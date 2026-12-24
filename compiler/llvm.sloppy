@@ -1,0 +1,1935 @@
+module llvm;
+import actions;
+import ast;
+import generics;
+import integer;
+import ir;
+import lexer;
+import std.byteops;
+import std.map;
+import std.optional;
+import std.set;
+import symbols;
+
+struct Local {
+    name: bytes,
+    ty: ir.Type,
+    address: bytes,
+}
+
+struct State {
+    table: symbols.Table,
+    external: set.Set,
+    queued: set.Set,
+    queue: [bytes],
+    declared: set.Set,
+    globals: bytes,
+    next: uint64,
+    file: bytes,
+    result: bytes,
+    failures: [bytes],
+    locals: [Local],
+    entry: bytes,
+    code: bytes,
+    live: bool,
+    leave: bytes,
+    again: bytes,
+    saved: bytes,
+    problem: bytes,
+}
+
+pub struct Unsupported {
+    message: bytes,
+}
+
+fn address_at(s: borrow State, at: lexer.Cursor, t: bytes, seq: bytes, index: bytes) -> bytes {
+    let size = extract(borrow .s, t: "%seq", value: seq, index: 1);
+    let valid = temp(borrow .s, rhs: b"icmp ult i64 " + index + ", " + size);
+    require(borrow .s, .at, cond: valid, message: "index out of bounds");
+    let data = extract(borrow .s, t: "%seq", value: seq, index: 0);
+    return pointer(borrow .s, .t, .data, .index);
+}
+
+fn aggregate(fields: [bytes]) -> bytes {
+    return b"{ " + byteops.join(parts: fields, separator: ", ") + " }";
+}
+
+fn alternatives(s: borrow State, yes: ir.Block, no: ir.Block, reject: bytes) -> void {
+    let finish = fresh(borrow s);
+    block(borrow .s, body: yes);
+    jump(borrow .s, to: finish);
+    start(borrow .s, label: reject);
+    block(borrow .s, body: no);
+    jump(borrow .s, to: finish);
+    if yes.falls || no.falls {
+        start(borrow .s, label: finish);
+    }
+}
+
+fn arithmetic(
+    s: borrow State,
+    at: lexer.Cursor,
+    ty: ir.Type,
+    op: bytes,
+    a: bytes,
+    b: bytes,
+    wrapping: bool
+) -> bytes {
+    let t = layout(ty);
+    let operands = t + " " + a + ", " + b;
+    if op == "/" || op == "%" {
+        let valid = compare(borrow .s, .ty, op: "!=", a: b, b: "0");
+        require(borrow .s, .at, cond: valid, message: "division by zero");
+        var divisor = b;
+        if signed(ty) {
+            let low = compare(borrow .s, .ty, op: "==", .a, b: decimal(ir.limits(ty).lo));
+            let minus = compare(borrow .s, .ty, op: "==", a: b, b: "-1");
+            let overflow = temp(borrow .s, rhs: b"and i1 " + low + ", " + minus);
+            if wrapping {
+                // MIN / 1 and MIN % 1 have the required wrapped values.
+                divisor = temp(borrow .s, rhs: b"select i1 " + overflow + ", " + t + " 1, " + t + " " + b);
+            } else {
+                let ok = temp(borrow .s, rhs: b"xor i1 " + overflow + ", true");
+                require(borrow .s, .at, cond: ok, message: "integer overflow");
+            }
+        }
+        let mode = match op {
+            "/" => b"div",
+            else => b"rem",
+        };
+        return temp(borrow .s, rhs: sign(ty) + mode + " " + t + " " + a + ", " + divisor);
+    }
+    let operation = match op {
+        "+" => b"add",
+        "-" => b"sub",
+        "*" => b"mul",
+        "&" => b"and",
+        "|" => b"or",
+        "^" => b"xor",
+        "<<" => b"shl",
+        ">>" => match signed(ty) {
+            true => b"ashr",
+            false => b"lshr",
+        },
+        else => {
+            return compare(borrow .s, .ty, .op, .a, .b);
+        },
+    };
+    if wrapping || !(op == "+" || op == "-" || op == "*") {
+        return temp(borrow .s, rhs: operation + " " + operands);
+    }
+    let name = b"@llvm." + sign(ty) + operation + ".with.overflow." + t;
+    let pair = b"{" + t + ",i1}";
+    if !(t == "i64" && !signed(ty) && (op == "+" || op == "*")) {
+        declare(borrow .s, signature: pair + " " + name + "(" + t + ", " + t + ")");
+    }
+    let result = temp(
+        borrow .s,
+        rhs: b"call " + pair + " " + name + "(" + t + " " + a + ", " + t + " " + b + ")"
+    );
+    let failed = extract(borrow .s, t: pair, value: result, index: 1);
+    let safe = temp(borrow .s, rhs: b"xor i1 " + failed + ", true");
+    require(borrow .s, .at, cond: safe, message: "integer overflow");
+    return extract(borrow .s, t: pair, value: result, index: 0);
+}
+
+fn array(s: borrow State, t: bytes, values: [bytes]) -> bytes {
+    let count = num(len(values));
+    let data = temp(borrow .s, rhs: b"call ptr @sl.alloc(i64 " + count + ", i64 " + stride(t) + ")");
+    for i, value in values {
+        let address = pointer(borrow .s, .t, .data, index: num(i));
+        store_value(borrow .s, .t, .value, .address);
+    }
+    return sequence(borrow .s, .data, .count);
+}
+
+// Grouped try evaluates every call in source order. Success bypasses
+// all handlers. A partial single handler forwards the uncovered tags.
+fn attempt(
+    s: borrow State,
+    node: ir.Node,
+    choice: ir.Branch,
+    address: bytes,
+    finish: bytes
+) -> bytes {
+    let group = choice.count > 1;
+    let t = layout(node.ty);
+    var values: [bytes] = [];
+    var mark = b"";
+    if group {
+        mark = load(borrow .s, t: "i64", address: "@sl.stamp");
+    }
+    var success = b"true";
+    for i in uint64(0)..choice.count {
+        assert(i < len(node.inputs));
+        let part = node.inputs[i];
+        let call: ir.Invoke = part.op else {
+            panic("expected call");
+        }
+        let out = expr(borrow .s, node: part);
+        push(values, out);
+        let result = result_type(output: part.ty, failures: call.failures);
+        if len(choice.missing) > 0 {
+            propagate(
+                borrow .s,
+                t: result,
+                value: out,
+                failures: call.failures,
+                tags: choice.missing
+            );
+        }
+        let tag = extract(borrow .s, t: result, value: out, index: 0);
+        let ok = temp(borrow .s, rhs: b"icmp eq i32 " + tag + ", 0");
+        success = temp(borrow .s, rhs: b"and i1 " + success + ", " + ok);
+    }
+    let yes = fresh(borrow s);
+    let no = fresh(borrow s);
+    branch(borrow .s, cond: success, .yes, .no);
+    start(borrow .s, label: yes);
+    var answer = b"zeroinitializer";
+    if !ir.is(ty: node.ty, name: "void") {
+        for j, value in values {
+            assert(j < len(node.inputs));
+            let child = node.inputs[j];
+            let invoked: ir.Invoke = child.op else {
+                panic("expected call");
+            }
+            let pair = result_type(output: child.ty, failures: invoked.failures);
+            let payload_value = extract(borrow .s, t: pair, .value, index: 1);
+            if group {
+                answer = insert(
+                    borrow .s,
+                    .t,
+                    base: answer,
+                    item: layout(child.ty),
+                    value: payload_value,
+                    index: j
+                );
+            } else {
+                answer = payload_value;
+            }
+        }
+    }
+    store_value(borrow .s, .t, value: answer, .address);
+    jump(borrow .s, to: finish);
+    start(borrow .s, label: no);
+    if !group {
+        assert(len(values) == 1 && len(node.inputs) > 0);
+        return status(
+            borrow .s,
+            node: node.inputs[0],
+            value: values[0],
+            ty: choice.status,
+            .group
+        );
+    }
+    // Successful siblings belong to the group until every call succeeds.
+    line(borrow .s, code: b"call void @sl.unwind(i64 " + mark + ")");
+    let parts: [ir.Type] = choice.status else {
+        panic("grouped status");
+    }
+    var tuple = b"zeroinitializer";
+    for k, outcome in values {
+        assert(k < len(node.inputs) && k < len(parts));
+        let account = status(
+            borrow .s,
+            node: node.inputs[k],
+            value: outcome,
+            ty: parts[k],
+            .group
+        );
+        tuple = insert(
+            borrow .s,
+            t: layout(choice.status),
+            base: tuple,
+            item: layout(parts[k]),
+            value: account,
+            index: k
+        );
+    }
+    return tuple;
+}
+
+fn binary(
+    s: borrow State,
+    at: lexer.Cursor,
+    ty: ir.Type,
+    op: ir.Binary,
+    a: bytes,
+    b: bytes
+) -> bytes {
+    if ir.string(ir.base(ty)) {
+        if op.op == "+" {
+            return temp(borrow .s, rhs: b"call %seq @sl.append(%seq " + a + ", %seq " + b + ", i64 1)");
+        }
+        let same = temp(borrow .s, rhs: b"call i1 @sl.equal(%seq " + a + ", %seq " + b + ")");
+        if op.op == "!=" {
+            return temp(borrow .s, rhs: b"xor i1 " + same + ", true");
+        }
+        return same;
+    }
+    if let _: ir.Name = ir.base(ty) {
+        let scalar = symbols.scalar(table: s.table, .ty);
+        let left = extract(borrow .s, t: layout(ty), value: a, index: 1);
+        let right = extract(borrow .s, t: layout(ty), value: b, index: 1);
+        return binary(borrow .s, .at, ty: scalar, .op, a: left, b: right);
+    }
+    return arithmetic(borrow .s, .at, .ty, op: op.op, .a, .b, wrapping: op.wrapping);
+}
+
+fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
+    if let loan: ir.Loan = ty {
+        push(s.locals, new Local { .name, ty: loan.target, address: value });
+        return;
+    }
+    let t = layout(ty);
+    if destructor(table: s.table, .ty) != "" {
+        let handle = extract(borrow .s, .t, .value, index: 0);
+        line(borrow .s, code: b"call void @sl.move(ptr " + handle + ")");
+    }
+    let address = slot(borrow .s, .t);
+    store_value(borrow .s, .t, .value, .address);
+    push(s.locals, new Local { .name, .ty, .address });
+}
+
+fn bit(v: bool) -> bytes {
+    return match v {
+        true => b"true",
+        false => b"false",
+    };
+}
+
+fn block(s: borrow State, body: ir.Block) -> void {
+    for stmt in body.statements {
+        statement(borrow .s, item: stmt.kind);
+    }
+    assert(s.live == body.falls);
+}
+
+fn branch(s: borrow State, cond: bytes, yes: bytes, no: bytes) -> void {
+    end(borrow .s, code: b"br i1 " + cond + ", label %" + yes + ", label %" + no);
+}
+
+fn builtin(s: borrow State, node: ir.Node, name: bytes, value: bytes) -> bytes {
+    assert(len(node.inputs) == 1);
+    let ty = node.inputs[0].ty;
+    if name == "len" {
+        return extract(borrow .s, t: "%seq", .value, index: 1);
+    }
+    if name == "text" {
+        let wide = cast(borrow .s, .value, source: ty, target: ir.primitive("uint128"));
+        return temp(
+            borrow .s,
+            rhs: b"call %seq @sl.text(i128 " + wide + ", i1 " + bit(signed(ty)) + ")"
+        );
+    }
+    if name == "lower" {
+        return temp(borrow .s, rhs: b"call %seq @sl.lower(%seq " + value + ")");
+    }
+    if name == "panic" {
+        fail(borrow .s, at: node.at, message: value);
+        return b"0";
+    }
+    assert(name == "release");
+    if destructor(table: s.table, .ty) != "" {
+        let handle = extract(borrow .s, t: layout(ty), .value, index: 0);
+        line(borrow .s, code: b"call void @sl.release(ptr " + handle + ")");
+    }
+    return b"0";
+}
+
+fn c_attr(ty: ir.Type) -> bytes {
+    if ir.width(ty) >= 32 {
+        return b"";
+    }
+    return match signed(ty) {
+        true => b"signext ",
+        false => b"zeroext ",
+    };
+}
+
+fn cast(s: borrow State, value: bytes, source: ir.Type, target: ir.Type) -> bytes {
+    if !ir.numeric(target) || ir.width(source) == ir.width(target) {
+        return value;
+    }
+    var op = b"trunc";
+    if ir.width(source) < ir.width(target) {
+        op = match signed(source) {
+            true => b"sext",
+            false => b"zext",
+        };
+    }
+    return temp(
+        borrow .s,
+        rhs: op + " " + layout(source) + " " + value + " to " + layout(target)
+    );
+}
+
+fn checked_bytes(
+    s: borrow State,
+    t: bytes,
+    valid: bytes,
+    data: bytes,
+    error_name: bytes,
+    message: bytes
+) -> bytes {
+    let msg = literal(borrow .s, data: message);
+    let rec = named(error_name);
+    let failure = insert(
+        borrow .s,
+        t: rec,
+        base: "zeroinitializer",
+        item: "%seq",
+        value: msg,
+        index: 0
+    );
+    let bad = pack(borrow .s, .t, tag: 1, item: rec, value: failure);
+    let ok = pack(borrow .s, .t, tag: 0, item: "%seq", value: data);
+    return temp(borrow .s, rhs: b"select i1 " + valid + ", " + t + " " + ok + ", " + t + " " + bad);
+}
+
+fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
+    let t = layout(node.ty);
+    let address = slot(borrow .s, .t);
+    let finish = fresh(borrow s);
+    assert(len(node.inputs) > 0);
+    var ty = choice.status;
+    let subject = match choice.status {
+        (_: ast.Absent) => expr(borrow .s, node: node.inputs[0]),
+        (_: ir.Name) => attempt(borrow .s, .node, .choice, .address, .finish),
+        (_: [ir.Type]) => attempt(borrow .s, .node, .choice, .address, .finish),
+        (_: ast.Primitive) => panic("invalid status"),
+        (_: ir.List) => panic("invalid status"),
+        (_: ir.Refined) => panic("invalid status"),
+        (_: ir.Loan) => panic("invalid status"),
+    };
+    if let _: ast.Absent = ty {
+        ty = node.inputs[0].ty;
+    }
+    for i, arm in choice.cases {
+        let reject = fresh(borrow s);
+        pattern(borrow .s, .ty, value: subject, item: arm.pattern, .reject);
+        let j = choice.count + i;
+        assert(j < len(node.inputs));
+        let value = expr(borrow .s, node: node.inputs[j]);
+        if s.live {
+            store_value(borrow .s, .t, .value, .address);
+            jump(borrow .s, to: finish);
+        }
+        start(borrow .s, label: reject);
+    }
+    end(borrow .s, code: "unreachable");
+    start(borrow .s, label: finish);
+    return load(borrow .s, .t, .address);
+}
+
+fn compare(s: borrow State, ty: ir.Type, op: bytes, a: bytes, b: bytes) -> bytes {
+    let pred = match op {
+        "==" => b"eq",
+        "!=" => b"ne",
+        "<" => sign(ty) + "lt",
+        "<=" => sign(ty) + "le",
+        ">" => sign(ty) + "gt",
+        ">=" => sign(ty) + "ge",
+        else => panic("comparison"),
+    };
+    return temp(borrow .s, rhs: b"icmp " + pred + " " + layout(ty) + " " + a + ", " + b);
+}
+
+fn constant(s: borrow State, lit: ast.Literal) -> bytes {
+    match lit {
+        (n: ast.Integer) => {
+            return actions.decimal(n);
+        },
+        (v: bool) => {
+            return bit(v);
+        },
+        (data: bytes) => {
+            return literal(borrow .s, .data);
+        },
+        (word: str) => {
+            return literal(borrow .s, data: bytes(word));
+        },
+        (c: byte) => {
+            return num(uint64(c));
+        },
+    }
+}
+
+fn data_op(s: borrow State, node: ir.Node, op: ir.Data, values: [bytes]) -> bytes {
+    var data = b"";
+    var first = b"0";
+    var last = b"";
+    var needle = b"";
+    for i, label in op.labels {
+        assert(i < len(values) && i < len(node.inputs));
+        if label == "data" {
+            data = values[i];
+        } else if label == "needle" {
+            needle = values[i];
+        } else {
+            let idx = index64(borrow .s, node: node.inputs[i], value: values[i]);
+            if label == "start" {
+                first = idx;
+            } else {
+                last = idx;
+            }
+        }
+    }
+    let size = extract(borrow .s, t: "%seq", value: data, index: 1);
+    if op.name != "slice" {
+        let valid = temp(borrow .s, rhs: b"icmp ule i64 " + first + ", " + size);
+        require(borrow .s, at: node.at, cond: valid, message: "start out of bounds");
+        let found = temp(
+            borrow .s,
+            rhs: b"call i64 @sl.find(%seq " + data + ", i8 " + needle + ", i64 " + first + ")"
+        );
+        if op.name == "find_byte" {
+            return found;
+        }
+        return temp(borrow .s, rhs: b"icmp ne i64 " + found + ", -1");
+    }
+    if last == "" {
+        last = size;
+    }
+    let pred = match op.inclusive {
+        true => b"ult",
+        false => b"ule",
+    };
+    let ordered = temp(borrow .s, rhs: b"icmp ule i64 " + first + ", " + last);
+    let fits = temp(borrow .s, rhs: b"icmp " + pred + " i64 " + last + ", " + size);
+    let ok = temp(borrow .s, rhs: b"and i1 " + ordered + ", " + fits);
+    require(borrow .s, at: node.at, cond: ok, message: "slice out of bounds");
+    if op.inclusive {
+        last = temp(borrow .s, rhs: b"add i64 " + last + ", 1");
+    }
+    let count = temp(borrow .s, rhs: b"sub i64 " + last + ", " + first);
+    let base = extract(borrow .s, t: "%seq", value: data, index: 0);
+    let ptr = pointer(borrow .s, t: layout(element(node.ty)), data: base, index: first);
+    return sequence(borrow .s, data: ptr, .count);
+}
+
+fn decimal(n: integer.Int) -> bytes {
+    if n.negative {
+        return b"-" + bytes(text(n.magnitude));
+    }
+    return bytes(text(n.magnitude));
+}
+
+fn declarations(table: symbols.Table) -> bytes {
+    var out = b"";
+    for key in map.keys<symbols.Record>(table.records) {
+        if generics.symbolic(key) {
+            continue;
+        }
+        let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, .key) else {
+            panic("record");
+        }
+        var fields: [bytes] = [];
+        for field in rec.value.fields {
+            push(fields, layout(field.ty));
+        }
+        var t = named(key);
+        if rec.value.cleanup_fn != "" {
+            out += t + " = type { ptr }\n";
+            t = fields_type(key);
+        }
+        out += t + " = type " + aggregate(fields) + "\n";
+    }
+    for name in map.keys<symbols.Sum>(table.sums) {
+        if generics.symbolic(name) {
+            continue;
+        }
+        let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: name) else {
+            panic("sum");
+        }
+        var items = [b"i32"];
+        for alt in sum.value.variants {
+            if alt.indirect {
+                push(items, "ptr");
+            } else {
+                push(items, layout(alt.ty));
+            }
+        }
+        out += named(name) + " = type " + aggregate(items) + "\n";
+    }
+    return out;
+}
+
+fn declare(s: borrow State, signature: bytes) -> void {
+    if set.insert(s: borrow s.declared, key: signature) {
+        s.globals += b"declare " + signature + "\n";
+    }
+}
+
+// Resource handles remain stable across moves. A borrow points to the
+// handle and all projections go through it to the shared payload.
+fn destructor(table: symbols.Table, ty: ir.Type) -> bytes {
+    let n: ir.Name = ty else {
+        return b"";
+    }
+    let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: n.name) else {
+        return b"";
+    }
+    return rec.value.cleanup_fn;
+}
+
+fn done(s: borrow State, ty: ir.Type, value: bytes) -> void {
+    let t = s.result;
+    var answer = value;
+    if len(s.failures) > 0 {
+        answer = pack(borrow .s, .t, tag: 0, item: layout(ty), .value);
+    }
+    end(borrow .s, code: b"ret " + t + " " + answer);
+}
+
+fn element(ty: ir.Type) -> ir.Type {
+    if let l: ir.List = ir.base(ty) {
+        return l.item;
+    }
+    return ir.primitive("uint8");
+}
+
+// Only lower the transitive closure of the entry points. Unused library
+// functions are checked in the frontend but need no runtime support.
+pub fn emit(
+    table: symbols.Table,
+    functions: [ir.Function],
+    externals: [bytes],
+    tests: [bytes],
+    runtime: bytes
+) -> Result<bytes, Unsupported> {
+    var external = set.empty();
+    for name in externals {
+        assert(set.insert(s: borrow external, key: name));
+    }
+    var index = map.empty<uint64>();
+    for i, f in functions {
+        assert(map.put<uint64>(m: borrow index, key: f.name, value: i));
+    }
+    var s = initial(.table, .external);
+    var bodies = b"";
+    if len(tests) == 0 {
+        schedule(borrow .s, name: "main");
+    } else {
+        bodies = test_runner(borrow .s, .tests, .index, .functions);
+    }
+    var cursor: uint64 = 0;
+    while cursor < len(s.queue) {
+        let key = s.queue[cursor];
+        cursor += 1;
+        let hit: optional.Some<uint64> = map.get<uint64>(m: index, .key) else {
+            return err(new Unsupported { message: b"missing LLVM function '" + key + "'" });
+        }
+        assert(hit.value < len(functions));
+        let target = functions[hit.value];
+        if target.asynchronous {
+            return err(new Unsupported {
+                message: b"LLVM backend does not support async function '" + key + "'",
+            });
+        }
+        bodies += function(borrow .s, f: target);
+        if s.problem != "" {
+            return err(new Unsupported { message: s.problem });
+        }
+        if key == "main" && len(tests) == 0 {
+            bodies += executable(target.output);
+        }
+    }
+    return b"; Generated by Sloppy\n" + runtime + "\n" + declarations(table) + "\n" + s.globals + "\n" + bodies;
+}
+
+fn end(s: borrow State, code: bytes) -> void {
+    line(borrow .s, .code);
+    s.live = false;
+}
+
+// Escaping is byte-based. Filenames, generic names, and binary literals
+// never become tokens in the generated module.
+fn escaped(data: bytes) -> bytes {
+    let digits = b"0123456789ABCDEF";
+    var out = b"";
+    for c in data {
+        if c >= 32 && c < 127 && c != '"' && c != '\\' {
+            push(out, c);
+        } else {
+            let hi = uint64(c / 16);
+            let lo = uint64(c % 16);
+            assert(hi < len(digits) && lo < len(digits));
+            push(out, '\\');
+            push(out, digits[hi]);
+            push(out, digits[lo]);
+        }
+    }
+    return out;
+}
+
+fn evaluate_inputs(s: borrow State, items: [ir.Node]) -> [bytes] {
+    var values: [bytes] = [];
+    for node in items {
+        push(values, expr(borrow .s, .node));
+    }
+    return values;
+}
+
+fn executable(ty: ir.Type) -> bytes {
+    let t = layout(ty);
+    var out = b"define i32 @main(i32 %argc, ptr %argv) {\n  call void @sl.init(i32 %argc, ptr %argv)\n  %status = call " + t + " " + symbol("main") + "()\n  call void @sl.clear()\n";
+    if ir.width(ty) == 32 {
+        return out + "  ret i32 %status\n}\n";
+    }
+    let op = match ir.width(ty) < 32 {
+        true => b"zext",
+        false => b"trunc",
+    };
+    out += b"  %exit = " + op + " " + t + " %status to i32\n  ret i32 %exit\n}\n";
+    return out;
+}
+
+fn expr(s: borrow State, node: ir.Node) -> bytes {
+    let at = node.at;
+    let ty = node.ty;
+    let t = layout(ty);
+    let inputs = node.inputs;
+    if let b: ir.Binary = node.op {
+        if b.op == "&&" || b.op == "||" {
+            return logical(borrow .s, items: inputs, all: b.op == "&&");
+        }
+    }
+    if let probe: ir.Test = node.op {
+        assert(len(inputs) > 1);
+        let subject = expr(borrow .s, node: inputs[0]);
+        let outer = s.locals;
+        bind(borrow .s, name: probe.binder, ty: inputs[0].ty, value: subject);
+        let ok = logical(borrow .s, items: inputs[1..], all: true);
+        s.locals = outer;
+        return ok;
+    }
+    if let choice: ir.Branch = node.op {
+        return choose(borrow .s, .node, .choice);
+    }
+    let values = evaluate_inputs(borrow .s, items: inputs);
+    match node.op {
+        (lit: ast.Literal) => {
+            return constant(borrow .s, .lit);
+        },
+        (r: ir.Read) => {
+            let source = local(items: s.locals, name: r.name);
+            return load(borrow .s, .t, address: source.address);
+        },
+        (taken: ir.Take) => {
+            let owned = local(items: s.locals, name: taken.name);
+            return load(borrow .s, .t, address: owned.address);
+        },
+        (_: ir.Saved) => {
+            return s.saved;
+        },
+        (_: ir.Array) => {
+            return array(borrow .s, t: layout(element(ty)), .values);
+        },
+        (_: ir.Tuple) => {
+            var parts = b"zeroinitializer";
+            for i, item in inputs {
+                assert(i < len(values));
+                parts = insert(
+                    borrow .s,
+                    .t,
+                    base: parts,
+                    item: layout(item.ty),
+                    value: values[i],
+                    index: i
+                );
+            }
+            return parts;
+        },
+        (rec: ir.Record) => {
+            let drop_fn = destructor(table: s.table, .ty);
+            var record_type = t;
+            if drop_fn != "" {
+                record_type = fields_type(ir.display(ty));
+            }
+            var record = b"zeroinitializer";
+            for j, name in rec.fields {
+                assert(j < len(values) && j < len(inputs));
+                let pos = field_index(table: s.table, .ty, .name);
+                record = insert(
+                    borrow .s,
+                    t: record_type,
+                    base: record,
+                    item: layout(inputs[j].ty),
+                    value: values[j],
+                    index: pos
+                );
+            }
+            if drop_fn == "" {
+                return record;
+            }
+            schedule(borrow .s, name: drop_fn);
+            let handle = temp(
+                borrow .s,
+                rhs: b"call ptr @sl.own(i64 " + stride(record_type) + ", ptr " + symbol(drop_fn) + ")"
+            );
+            let storage = fields_pointer(borrow .s, .handle);
+            store_value(borrow .s, t: record_type, value: record, address: storage);
+            return insert(
+                borrow .s,
+                .t,
+                base: "zeroinitializer",
+                item: "ptr",
+                value: handle,
+                index: 0
+            );
+        },
+        (f: ir.Field) => {
+            if len(inputs) == 0 {
+                let root = local(items: s.locals, name: f.root);
+                let base = load(borrow .s, t: layout(root.ty), address: root.address);
+                return read_field(borrow .s, ty: root.ty, value: base, name: f.name);
+            }
+            assert(len(values) == 1);
+            return read_field(borrow .s, ty: inputs[0].ty, value: values[0], name: f.name);
+        },
+        (_: ir.Index) => {
+            assert(len(inputs) == 2 && len(values) == 2);
+            let index = index64(borrow .s, node: inputs[1], value: values[1]);
+            let address = address_at(borrow .s, .at, .t, seq: values[0], .index);
+            return load(borrow .s, .t, .address);
+        },
+        (u: ir.Unary) => {
+            assert(len(values) == 1);
+            if u.op == "-" {
+                return arithmetic(
+                    borrow .s,
+                    .at,
+                    .ty,
+                    op: "-",
+                    a: "0",
+                    b: values[0],
+                    wrapping: u.wrapping
+                );
+            }
+            return temp(borrow .s, rhs: b"xor " + t + " " + values[0] + ", -1");
+        },
+        (op: ir.Binary) => {
+            assert(len(inputs) == 2 && len(values) == 2);
+            return binary(
+                borrow .s,
+                .at,
+                ty: inputs[0].ty,
+                .op,
+                a: values[0],
+                b: values[1]
+            );
+        },
+        (bounded: ir.Bounded) => {
+            assert(len(inputs) == 1 && len(values) == 1);
+            let valid = in_range(
+                borrow .s,
+                ty: inputs[0].ty,
+                value: values[0],
+                limits: node.range.bounds
+            );
+            let msg = b"integer out of range " + decimal(bounded.limits.lo) + "..=" + decimal(bounded.limits.hi);
+            require(borrow .s, .at, cond: valid, message: msg);
+            return values[0];
+        },
+        (_: ir.Convert) => {
+            assert(len(inputs) == 1 && len(values) == 1);
+            return cast(borrow .s, value: values[0], source: inputs[0].ty, target: ty);
+        },
+        (alt: ir.Inject) => {
+            assert(len(inputs) == 1 && len(values) == 1);
+            let arg = layout(inputs[0].ty);
+            if alt.indirect {
+                let box = temp(borrow .s, rhs: b"call ptr @sl.alloc(i64 1, i64 " + stride(arg) + ")");
+                store_value(borrow .s, t: arg, value: values[0], address: box);
+                return pack(borrow .s, .t, tag: alt.tag, item: "ptr", value: box);
+            }
+            return pack(borrow .s, .t, tag: alt.tag, item: arg, value: values[0]);
+        },
+        (_: ir.Extract) => {
+            assert(len(inputs) == 1 && len(values) == 1);
+            return extract(borrow .s, t: layout(inputs[0].ty), value: values[0], index: 1);
+        },
+        (mapping: ir.Remap) => {
+            assert(len(values) == 1);
+            return remap(borrow .s, .node, tags: mapping.tags, value: values[0]);
+        },
+        (call: ir.Invoke) => {
+            return invoke_call(borrow .s, .node, op: call, inputs: values);
+        },
+        (special: ir.Builtin) => {
+            assert(len(values) == 1);
+            return builtin(borrow .s, .node, name: special.name, value: values[0]);
+        },
+        (data: ir.Data) => {
+            return data_op(borrow .s, .node, op: data, .values);
+        },
+        (_: ir.Place) => {
+            return place(borrow .s, .node, indices: values, detach: true);
+        },
+        (body: ir.Block) => {
+            block(borrow .s, .body);
+            return b"0";
+        },
+        (_: ir.Test) => panic("probe already emitted"),
+        (_: ir.Branch) => panic("branch already emitted"),
+    }
+}
+
+fn extract(s: borrow State, t: bytes, value: bytes, index: uint64) -> bytes {
+    return temp(borrow .s, rhs: b"extractvalue " + t + " " + value + ", " + num(index));
+}
+
+fn fail(s: borrow State, at: lexer.Cursor, message: bytes) -> void {
+    let location = site(file: s.file, .at);
+    let prefix = literal(borrow .s, data: location);
+    line(borrow .s, code: b"call void @sl.fail(%seq " + prefix + ", %seq " + message + ")");
+    end(borrow .s, code: "unreachable");
+}
+
+fn field_index(table: symbols.Table, ty: ir.Type, name: bytes) -> uint64 {
+    let hit: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: ir.display(ir.base(ty))) else {
+        panic("record");
+    }
+    for i, f in hit.value.fields {
+        if f.name == name {
+            return i;
+        }
+    }
+    panic("field");
+}
+
+fn fields_pointer(s: borrow State, handle: bytes) -> bytes {
+    return temp(borrow .s, rhs: b"getelementptr %owner, ptr " + handle + ", i64 1");
+}
+
+fn fields_type(name: bytes) -> bytes {
+    return b"%\"sl.fields:" + escaped(name) + "\"";
+}
+
+fn for_loop(s: borrow State, item: ir.For) -> void {
+    let source = expr(borrow .s, node: item.source);
+    var ty = ir.primitive("uint64");
+    var inclusive = false;
+    var data = b"";
+    var first = b"0";
+    let limit = match item.iteration {
+        (r: ir.Range) => expr(borrow .s, node: r.end),
+        (_: ir.Elements) => extract(borrow .s, t: "%seq", value: source, index: 1),
+    };
+    if let range: ir.Range = item.iteration {
+        ty = item.item.ty;
+        first = source;
+        inclusive = range.inclusive;
+    } else {
+        data = extract(borrow .s, t: "%seq", value: source, index: 0);
+    }
+    let t = layout(ty);
+    let counter = slot(borrow .s, .t);
+    store_value(borrow .s, .t, value: first, address: counter);
+    let head = fresh(borrow s);
+    let body_label = fresh(borrow s);
+    let step = fresh(borrow s);
+    let finish = fresh(borrow s);
+    jump(borrow .s, to: head);
+    start(borrow .s, label: head);
+    let index = load(borrow .s, .t, address: counter);
+    let op = match inclusive {
+        true => b"<=",
+        false => b"<",
+    };
+    let more = compare(borrow .s, .ty, .op, a: index, b: limit);
+    branch(borrow .s, cond: more, yes: body_label, no: finish);
+    start(borrow .s, label: body_label);
+    var value = index;
+    if data != "" {
+        let elem = layout(item.item.ty);
+        let address = pointer(borrow .s, t: elem, .data, .index);
+        value = load(borrow .s, t: elem, .address);
+        if item.index != "" {
+            bind(borrow .s, name: item.index, .ty, value: index);
+        }
+    }
+    bind(borrow .s, name: item.item.name, ty: item.item.ty, .value);
+    loop_body(borrow .s, body: item.body, leave: finish, again: step);
+    start(borrow .s, label: step);
+    if inclusive {
+        // Never increment the maximum value of an inclusive range.
+        let not_last = compare(borrow .s, .ty, op: "!=", a: index, b: limit);
+        guard(borrow .s, cond: not_last, reject: finish);
+    }
+    let next = temp(borrow .s, rhs: b"add " + t + " " + index + ", 1");
+    store_value(borrow .s, .t, value: next, address: counter);
+    jump(borrow .s, to: head);
+    start(borrow .s, label: finish);
+}
+
+fn foreign(s: borrow State, sig: symbols.Signature, values: [bytes]) -> bytes {
+    var offset: uint64 = 0;
+    for pos, c in sig.name {
+        if c == '.' {
+            offset = pos + 1;
+        }
+    }
+    assert(offset <= len(sig.name));
+    let name = b"@" + sig.name[offset..];
+    var types: [bytes] = [];
+    var params: [bytes] = [];
+    for i, ty in sig.params {
+        assert(i < len(values));
+        if ir.numeric(ty) {
+            let t = layout(ty) + " " + c_attr(ty);
+            push(types, t);
+            push(params, t + values[i]);
+        } else {
+            var data = values[i];
+            if ir.raw(ty) {
+                // Native bytes have a zero guard, even for a slice.
+                data = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + data + ", i64 1)");
+            } else {
+                data = load(borrow .s, t: "%seq", address: data);
+            }
+            let p = extract(borrow .s, t: "%seq", value: data, index: 0);
+            let n = extract(borrow .s, t: "%seq", value: data, index: 1);
+            push(types, "ptr, i64");
+            push(params, b"ptr " + p + ", i64 " + n);
+        }
+    }
+    let unit = ir.is(ty: sig.output, name: "void");
+    var result = b"void";
+    if !unit {
+        result = c_attr(sig.output) + layout(sig.output);
+    }
+    let header = result + " " + name + "(";
+    declare(
+        borrow .s,
+        signature: header + byteops.join(parts: types, separator: ", ") + ")"
+    );
+    let invoke = b"call " + header + byteops.join(parts: params, separator: ", ") + ")";
+    if unit {
+        line(borrow .s, code: invoke);
+        return b"0";
+    }
+    return temp(borrow .s, rhs: invoke);
+}
+
+fn forward(s: borrow State, name: bytes, value: bytes) -> void {
+    let t = s.result;
+    let failures = s.failures;
+    for i, err_name in failures {
+        if err_name == name {
+            let result = pack(borrow .s, .t, tag: i + 1, item: named(name), .value);
+            line(borrow .s, code: "call void @sl.unwind(i64 %frame)");
+            end(borrow .s, code: b"ret " + t + " " + result);
+            return;
+        }
+    }
+    panic("missing error route");
+}
+
+fn fresh(s: borrow State) -> bytes {
+    let name = b"v" + num(s.next);
+    s.next += 1;
+    return name;
+}
+
+fn function(s: borrow State, f: ir.Function) -> bytes {
+    s.entry = "";
+    s.code = "";
+    s.locals = [];
+    s.live = true;
+    s.file = f.file;
+    s.failures = f.failures;
+    s.result = result_type(output: f.output, failures: f.failures);
+    if len(f.failures) > 0 {
+        line(borrow .s, code: "%frame = load i64, ptr @sl.stamp");
+    }
+    var params: [bytes] = [];
+    for i, p in f.params {
+        let value = b"%arg" + num(i);
+        push(params, layout(p.ty) + " " + value);
+        bind(borrow .s, name: p.name, ty: p.ty, .value);
+    }
+    block(borrow .s, body: f.body);
+    if s.live {
+        done(borrow .s, ty: f.output, value: "0");
+    }
+    let header = b"define internal " + s.result + " " + symbol(f.name) + "(" + byteops.join(parts: params, separator: ", ") + ") {\nentry:\n";
+    return header + s.entry + s.code + "}\n\n";
+}
+
+// Continue in a fresh block only when the test succeeds. Inactive
+// alternatives (especially recursive boxed values) are never dereferenced.
+fn guard(s: borrow State, cond: bytes, reject: bytes) -> void {
+    let yes = fresh(borrow s);
+    branch(borrow .s, .cond, .yes, no: reject);
+    start(borrow .s, label: yes);
+}
+
+// Clip comparisons to the source domain before spelling constants in
+// the source width. In particular, uint128::MAX never becomes signed -1.
+fn in_range(s: borrow State, ty: ir.Type, value: bytes, limits: integer.Interval) -> bytes {
+    let domain = ir.limits(ty);
+    if integer.less(a: limits.hi, b: domain.lo) || integer.less(a: domain.hi, b: limits.lo) {
+        return b"false";
+    }
+    var low_test = b"true";
+    if integer.less(a: domain.lo, b: limits.lo) {
+        low_test = compare(borrow .s, .ty, op: ">=", a: value, b: decimal(limits.lo));
+    }
+    if !integer.less(a: limits.hi, b: domain.hi) {
+        return low_test;
+    }
+    let upper = compare(borrow .s, .ty, op: "<=", a: value, b: decimal(limits.hi));
+    return temp(borrow .s, rhs: b"and i1 " + low_test + ", " + upper);
+}
+
+fn index64(s: borrow State, node: ir.Node, value: bytes) -> bytes {
+    let ty = ir.primitive("uint64");
+    if ir.width(node.ty) > 64 || signed(node.ty) {
+        let ok = in_range(borrow .s, ty: node.ty, .value, limits: ir.limits(ty));
+        require(borrow .s, at: node.at, cond: ok, message: "index out of bounds");
+    }
+    return cast(borrow .s, .value, source: node.ty, target: ty);
+}
+
+fn initial(table: symbols.Table, external: set.Set) -> State {
+    return new State {
+        .table,
+        .external,
+        queued: set.empty(),
+        queue: [],
+        declared: set.empty(),
+        globals: "",
+        next: 0,
+        file: "",
+        result: "",
+        failures: [],
+        locals: [],
+        entry: "",
+        code: "",
+        live: false,
+        leave: "",
+        again: "",
+        saved: "",
+        problem: "",
+    };
+}
+
+fn insert(
+    s: borrow State,
+    t: bytes,
+    base: bytes,
+    item: bytes,
+    value: bytes,
+    index: uint64
+) -> bytes {
+    return temp(
+        borrow .s,
+        rhs: b"insertvalue " + t + " " + base + ", " + item + " " + value + ", " + num(index)
+    );
+}
+
+fn invoke_call(s: borrow State, node: ir.Node, op: ir.Invoke, inputs: [bytes]) -> bytes {
+    var values: [bytes] = [];
+    for i in op.order {
+        assert(i < len(inputs));
+        push(values, inputs[i]);
+    }
+    let value = invoke_raw(borrow .s, .node, .op, .values);
+    if !op.propagate {
+        return value;
+    }
+    let t = result_type(output: node.ty, failures: op.failures);
+    var tags: [uint64] = [];
+    for j in uint64(0)..len(op.failures) {
+        push(tags, j);
+    }
+    propagate(borrow .s, .t, .value, failures: op.failures, .tags);
+    return extract(borrow .s, .t, .value, index: 1);
+}
+
+fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) -> bytes {
+    let name = op.name;
+    let t = result_type(output: node.ty, failures: op.failures);
+    if op.asynchronous {
+        unsupported(borrow .s, at: node.at, feature: "async calls");
+        return b"zeroinitializer";
+    }
+    if name == "args" {
+        return load(borrow .s, t: "%seq", address: "@sl.arguments");
+    }
+    if name == "assert" {
+        assert(len(values) == 1);
+        require(borrow .s, at: node.at, cond: values[0], message: "assertion failed");
+        return b"0";
+    }
+    if name == "utf8" {
+        assert(len(values) == 1);
+        let valid = temp(borrow .s, rhs: b"call i1 @sl.utf8(%seq " + values[0] + ")");
+        return checked_bytes(
+            borrow .s,
+            .t,
+            .valid,
+            data: values[0],
+            error_name: "Utf8Error",
+            message: "invalid UTF-8"
+        );
+    }
+    if name == "buffer" {
+        assert(len(values) == 1);
+        let address = temp(borrow .s, rhs: b"call ptr @sl.alloc(i64 " + values[0] + ", i64 1)");
+        return sequence(borrow .s, data: address, count: values[0]);
+    }
+    if name == "freeze" {
+        assert(len(values) == 1);
+        return values[0];
+    }
+    if name == "buffer_len" || name == "buffer_prefix" || name == "buffer_append" {
+        assert(len(values) > 0);
+        let buf = load(borrow .s, t: "%seq", address: values[0]);
+        let length = extract(borrow .s, t: "%seq", value: buf, index: 1);
+        if name == "buffer_len" {
+            return length;
+        }
+        assert(len(values) == 2);
+        if name == "buffer_append" {
+            let joined = temp(
+                borrow .s,
+                rhs: b"call %seq @sl.append(%seq " + buf + ", %seq " + values[1] + ", i64 1)"
+            );
+            store_value(borrow .s, t: "%seq", value: joined, address: values[0]);
+            return b"0";
+        }
+        let fits = temp(borrow .s, rhs: b"icmp ule i64 " + values[1] + ", " + length);
+        let count = temp(borrow .s, rhs: b"select i1 " + fits + ", i64 " + values[1] + ", i64 0");
+        let prefix = insert(borrow .s, t: "%seq", base: buf, item: "i64", value: count, index: 1);
+        let copy = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + prefix + ", i64 1)");
+        return checked_bytes(
+            borrow .s,
+            .t,
+            valid: fits,
+            data: copy,
+            error_name: "BufferError",
+            message: "buffer length out of bounds"
+        );
+    }
+    let sig: optional.Some<symbols.Signature> = map.get<symbols.Signature>(m: s.table.functions, key: name) else {
+        panic("missing callee");
+    }
+    if set.contains(s: s.external, key: name) {
+        return foreign(borrow .s, sig: sig.value, .values);
+    }
+    schedule(borrow .s, .name);
+    var params: [bytes] = [];
+    for i, ty in sig.value.params {
+        assert(i < len(values));
+        push(params, layout(ty) + " " + values[i]);
+    }
+    return temp(
+        borrow .s,
+        rhs: b"call " + t + " " + symbol(name) + "(" + byteops.join(parts: params, separator: ", ") + ")"
+    );
+}
+
+fn jump(s: borrow State, to: bytes) -> void {
+    if s.live {
+        end(borrow .s, code: b"br label %" + to);
+    }
+}
+
+// Unit uses a single zero byte so it can also occur inside Result and tuples.
+fn layout(ty: ir.Type) -> bytes {
+    match ir.base(ty) {
+        (p: ast.Primitive) => {
+            if p.name == "bool" {
+                return b"i1";
+            }
+            if p.name == "void" {
+                return b"i8";
+            }
+            if ir.numeric(ty) {
+                return b"i" + num(uint64(ir.width(ty)));
+            }
+            return b"%seq";
+        },
+        (_: ir.List) => {
+            return b"%seq";
+        },
+        (_: ir.Loan) => {
+            return b"ptr";
+        },
+        (n: ir.Name) => {
+            return named(n.name);
+        },
+        (items: [ir.Type]) => {
+            var fields: [bytes] = [];
+            for part in items {
+                push(fields, layout(part));
+            }
+            return aggregate(fields);
+        },
+        (_: ast.Absent) => panic("absent type"),
+        (_: ir.Refined) => panic("unresolved type"),
+    }
+}
+
+fn line(s: borrow State, code: bytes) -> void {
+    assert(s.live);
+    s.code += b"  " + code + "\n";
+}
+
+fn literal(s: borrow State, data: bytes) -> bytes {
+    let name = b"@" + fresh(borrow s);
+    s.globals += name + " = private unnamed_addr constant [" + num(len(data) + 1) + " x i8] c\"" + escaped(data) + "\\00\"\n";
+    return b"{ ptr " + name + ", i64 " + num(len(data)) + ", i64 0 }";
+}
+
+fn load(s: borrow State, t: bytes, address: bytes) -> bytes {
+    return temp(borrow .s, rhs: b"load " + t + ", ptr " + address);
+}
+
+fn local(items: [Local], name: bytes) -> Local {
+    var i = len(items);
+    while i > 0 {
+        i -= 1;
+        assert(i < len(items));
+        if items[i].name == name {
+            return items[i];
+        }
+    }
+    panic(b"missing LLVM binding " + name);
+}
+
+fn logical(s: borrow State, items: [ir.Node], all: bool) -> bytes {
+    let address = slot(borrow .s, t: "i1");
+    let finish = fresh(borrow s);
+    for i, node in items {
+        let value = expr(borrow .s, .node);
+        store_value(borrow .s, t: "i1", .value, .address);
+        if i + 1 < len(items) {
+            let next = fresh(borrow s);
+            if all {
+                branch(borrow .s, cond: value, yes: next, no: finish);
+            } else {
+                branch(borrow .s, cond: value, yes: finish, no: next);
+            }
+            start(borrow .s, label: next);
+        }
+    }
+    jump(borrow .s, to: finish);
+    start(borrow .s, label: finish);
+    return load(borrow .s, t: "i1", .address);
+}
+
+fn loop_body(s: borrow State, body: ir.Block, leave: bytes, again: bytes) -> void {
+    let outer_leave = s.leave;
+    let outer_again = s.again;
+    s.leave = leave;
+    s.again = again;
+    block(borrow .s, .body);
+    jump(borrow .s, to: again);
+    s.leave = outer_leave;
+    s.again = outer_again;
+}
+
+fn matches_literal(s: borrow State, ty: ir.Type, value: bytes, item: ir.Literal) -> bytes {
+    match item {
+        (flag: bool) => {
+            return compare(borrow .s, .ty, op: "==", a: value, b: bit(flag));
+        },
+        (data: bytes) => {
+            let word = literal(borrow .s, .data);
+            return temp(borrow .s, rhs: b"call i1 @sl.equal(%seq " + value + ", %seq " + word + ")");
+        },
+        (limits: integer.Interval) => {
+            return in_range(borrow .s, .ty, .value, .limits);
+        },
+    }
+}
+
+fn named(name: bytes) -> bytes {
+    return b"%\"sl." + escaped(name) + "\"";
+}
+
+fn narrow(
+    s: borrow State,
+    node: ir.Node,
+    binding: ir.Binding,
+    mode: ir.Narrow,
+    reject: bytes
+) -> void {
+    let value = expr(borrow .s, .node);
+    let name = binding.name;
+    let ty = binding.ty;
+    if let variant: ir.Variant = mode {
+        let part = unpack_variant(borrow .s, .variant, .ty, .value, .reject);
+        bind(borrow .s, .name, .ty, value: part);
+        return;
+    }
+    if ir.numeric(ty) {
+        let valid = in_range(borrow .s, ty: node.ty, .value, limits: ir.limits(ty));
+        guard(borrow .s, cond: valid, .reject);
+    }
+    let candidate = cast(borrow .s, .value, source: node.ty, target: ty);
+    bind(borrow .s, .name, .ty, value: candidate);
+    if let ref: ir.Refine = mode {
+        for check in ref.checks {
+            let ok = expr(borrow .s, node: check);
+            guard(borrow .s, cond: ok, .reject);
+        }
+    }
+}
+
+fn num(n: uint64) -> bytes {
+    return bytes(text(n));
+}
+
+// Tags start at 1 in Result. Tag zero carries the success payload.
+// Nominal sums use their zero-based tags from the checked IR.
+fn pack(s: borrow State, t: bytes, tag: uint64, item: bytes, value: bytes) -> bytes {
+    let header = insert(
+        borrow .s,
+        .t,
+        base: "zeroinitializer",
+        item: "i32",
+        value: num(tag),
+        index: 0
+    );
+    return insert(borrow .s, .t, base: header, .item, .value, index: tag + 1);
+}
+
+fn pattern(
+    s: borrow State,
+    ty: ir.Type,
+    value: bytes,
+    item: ir.Pattern,
+    reject: bytes
+) -> void {
+    match item {
+        (capture: ir.Capture) => {
+            bind(borrow .s, name: capture.name, ty: capture.ty, .value);
+        },
+        (alt: ir.Alternative) => {
+            let part = unpack_variant(borrow .s, variant: alt.variant, ty: alt.ty, .value, .reject);
+            bind(borrow .s, name: alt.name, ty: alt.ty, value: part);
+        },
+        (items: [ir.Pattern]) => {
+            let types: [ir.Type] = ir.base(ty) else {
+                panic("tuple pattern");
+            }
+            for i, child in items {
+                assert(i < len(types));
+                let field = extract(borrow .s, t: layout(ty), .value, index: i);
+                pattern(borrow .s, ty: types[i], value: field, item: child, .reject);
+            }
+        },
+        (values: ir.Values) => {
+            var found = b"false";
+            for candidate in values.items {
+                let hit = matches_literal(borrow .s, .ty, .value, item: candidate);
+                found = temp(borrow .s, rhs: b"or i1 " + found + ", " + hit);
+            }
+            guard(borrow .s, cond: found, .reject);
+        },
+    }
+}
+
+fn payload(
+    s: borrow State,
+    t: bytes,
+    value: bytes,
+    index: uint64,
+    ty: ir.Type,
+    indirect: bool
+) -> bytes {
+    let part = extract(borrow .s, .t, .value, .index);
+    if indirect {
+        return load(borrow .s, t: layout(ty), address: part);
+    }
+    return part;
+}
+
+// Project fields through their declaration indices. Detach a list before
+// exposing writable memory, preserving existing slices and value copies.
+fn place(s: borrow State, node: ir.Node, indices: [bytes], detach: bool) -> bytes {
+    let path: ir.Place = node.op else {
+        panic("place");
+    }
+    let root = local(items: s.locals, name: path.root);
+    var address = root.address;
+    var ty = root.ty;
+    var j: uint64 = 0;
+    for step in path.steps {
+        if step.field != "" {
+            let field = field_index(table: s.table, .ty, name: step.field);
+            var record = layout(ty);
+            if destructor(table: s.table, .ty) != "" {
+                let handle = load(borrow .s, t: "ptr", .address);
+                address = fields_pointer(borrow .s, .handle);
+                record = fields_type(ir.display(ty));
+            }
+            address = temp(
+                borrow .s,
+                rhs: b"getelementptr " + record + ", ptr " + address + ", i32 0, i32 " + num(field)
+            );
+        } else {
+            assert(j < len(indices) && j < len(node.inputs));
+            let index = index64(borrow .s, node: node.inputs[j], value: indices[j]);
+            j += 1;
+            let t = layout(step.ty);
+            var seq = load(borrow .s, t: "%seq", .address);
+            if detach {
+                seq = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + seq + ", i64 " + stride(t) + ")");
+                store_value(borrow .s, t: "%seq", value: seq, .address);
+            }
+            address = address_at(borrow .s, at: step.at, .t, .seq, .index);
+        }
+        ty = step.ty;
+    }
+    return address;
+}
+
+fn pointer(s: borrow State, t: bytes, data: bytes, index: bytes) -> bytes {
+    return temp(borrow .s, rhs: b"getelementptr " + t + ", ptr " + data + ", i64 " + index);
+}
+
+fn propagate(
+    s: borrow State,
+    t: bytes,
+    value: bytes,
+    failures: [bytes],
+    tags: [uint64]
+) -> void {
+    let tag = extract(borrow .s, .t, .value, index: 0);
+    for i in tags {
+        assert(i < len(failures));
+        let hit = temp(borrow .s, rhs: b"icmp eq i32 " + tag + ", " + num(i + 1));
+        let yes = fresh(borrow s);
+        let no = fresh(borrow s);
+        branch(borrow .s, cond: hit, .yes, .no);
+        start(borrow .s, label: yes);
+        let part = extract(borrow .s, .t, .value, index: i + 2);
+        forward(borrow .s, name: failures[i], value: part);
+        start(borrow .s, label: no);
+    }
+}
+
+fn raise_error(s: borrow State, route: ir.ErrorRoute, value: bytes) -> void {
+    if len(route.children) == 0 {
+        forward(borrow .s, name: route.name, .value);
+        return;
+    }
+    let t = named(route.name);
+    let tag = extract(borrow .s, .t, .value, index: 0);
+    for i, child in route.children {
+        let hit = temp(borrow .s, rhs: b"icmp eq i32 " + tag + ", " + num(i));
+        let yes = fresh(borrow s);
+        let no = fresh(borrow s);
+        branch(borrow .s, cond: hit, .yes, .no);
+        start(borrow .s, label: yes);
+        let part = payload(
+            borrow .s,
+            .t,
+            .value,
+            index: i + 1,
+            ty: ir.named(child.name),
+            indirect: child.indirect
+        );
+        raise_error(borrow .s, route: child, value: part);
+        start(borrow .s, label: no);
+    }
+    end(borrow .s, code: "unreachable");
+}
+
+fn read_field(s: borrow State, ty: ir.Type, value: bytes, name: bytes) -> bytes {
+    let pos = field_index(table: s.table, .ty, .name);
+    let t = layout(ty);
+    if destructor(table: s.table, .ty) == "" {
+        return extract(borrow .s, .t, .value, index: pos);
+    }
+    let handle = extract(borrow .s, .t, .value, index: 0);
+    let address = fields_pointer(borrow .s, .handle);
+    let record = fields_type(ir.display(ty));
+    let data = load(borrow .s, t: record, .address);
+    return extract(borrow .s, t: record, value: data, index: pos);
+}
+
+fn remap(s: borrow State, node: ir.Node, tags: [uint64], value: bytes) -> bytes {
+    assert(len(node.inputs) == 1);
+    let ty: ir.Name = node.inputs[0].ty else {
+        panic("status");
+    }
+    let hit: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: ty.name) else {
+        panic("status type");
+    }
+    let from = named(ty.name);
+    let t = layout(node.ty);
+    let tag = extract(borrow .s, t: from, .value, index: 0);
+    var out = b"zeroinitializer";
+    for i, target in tags {
+        assert(i < len(hit.value.variants));
+        let part = extract(borrow .s, t: from, .value, index: i + 1);
+        let packed = pack(
+            borrow .s,
+            .t,
+            tag: target,
+            item: layout(hit.value.variants[i].ty),
+            value: part
+        );
+        let matches = temp(borrow .s, rhs: b"icmp eq i32 " + tag + ", " + num(i));
+        out = temp(
+            borrow .s,
+            rhs: b"select i1 " + matches + ", " + t + " " + packed + ", " + t + " " + out
+        );
+    }
+    return out;
+}
+
+fn require(s: borrow State, at: lexer.Cursor, cond: bytes, message: bytes) -> void {
+    let good = fresh(borrow s);
+    let bad = fresh(borrow s);
+    branch(borrow .s, .cond, yes: good, no: bad);
+    start(borrow .s, label: bad);
+    let msg = literal(borrow .s, data: message);
+    fail(borrow .s, .at, message: msg);
+    start(borrow .s, label: good);
+}
+
+fn result_type(output: ir.Type, failures: [bytes]) -> bytes {
+    if len(failures) == 0 {
+        return layout(output);
+    }
+    var fields = [b"i32", layout(output)];
+    for name in failures {
+        push(fields, named(name));
+    }
+    return aggregate(fields);
+}
+
+fn schedule(s: borrow State, name: bytes) -> void {
+    if set.insert(s: borrow s.queued, key: name) {
+        push(s.queue, name);
+    }
+}
+
+fn select_cases(s: borrow State, item: ir.Select) -> void {
+    let value = expr(borrow .s, node: item.subject);
+    let finish = fresh(borrow s);
+    var falls = false;
+    for arm in item.arms {
+        let reject = fresh(borrow s);
+        pattern(
+            borrow .s,
+            ty: item.subject.ty,
+            .value,
+            item: arm.header.pattern,
+            .reject
+        );
+        block(borrow .s, body: arm.body);
+        falls = falls || s.live;
+        jump(borrow .s, to: finish);
+        start(borrow .s, label: reject);
+    }
+    end(borrow .s, code: "unreachable");
+    if falls {
+        start(borrow .s, label: finish);
+    }
+}
+
+fn sequence(s: borrow State, data: bytes, count: bytes) -> bytes {
+    let p = insert(
+        borrow .s,
+        t: "%seq",
+        base: "zeroinitializer",
+        item: "ptr",
+        value: data,
+        index: 0
+    );
+    return insert(borrow .s, t: "%seq", base: p, item: "i64", value: count, index: 1);
+}
+
+fn sign(ty: ir.Type) -> bytes {
+    return match signed(ty) {
+        true => b"s",
+        false => b"u",
+    };
+}
+
+fn signed(ty: ir.Type) -> bool {
+    let p: ast.Primitive = ir.base(ty) else {
+        return false;
+    }
+    return len(p.name) > 0 && p.name[0] == 'i';
+}
+
+fn site(file: bytes, at: lexer.Cursor) -> bytes {
+    var path = file;
+    if at.file != "" {
+        path = at.file;
+    }
+    return b"panic: " + path + ":" + num(at.line) + ":" + num(at.column) + ": ";
+}
+
+// Always allocate in the entry block, including bindings inside loops.
+// LLVM can promote the non-escaping slots to SSA values.
+fn slot(s: borrow State, t: bytes) -> bytes {
+    let address = b"%" + fresh(borrow s);
+    s.entry += b"  " + address + " = alloca " + t + "\n";
+    return address;
+}
+
+fn start(s: borrow State, label: bytes) -> void {
+    assert(!s.live);
+    s.code += label + ":\n";
+    s.live = true;
+}
+
+fn statement(s: borrow State, item: ir.Statement) -> void {
+    match item {
+        (b: ir.Bind) => {
+            let init = expr(borrow .s, node: b.value);
+            bind(borrow .s, name: b.binding.name, ty: b.binding.ty, value: init);
+        },
+        (u: ir.Unpack) => {
+            let tuple = expr(borrow .s, node: u.value);
+            for i, entry in u.bindings {
+                let field = extract(borrow .s, t: layout(u.value.ty), value: tuple, index: i);
+                bind(borrow .s, name: entry.name, ty: entry.ty, value: field);
+            }
+        },
+        (w: ir.Store) => {
+            write(borrow .s, item: w);
+        },
+        (e: ir.Eval) => {
+            let unit = expr(borrow .s, node: e.value);
+            assert(unit != "");
+        },
+        (r: ir.Return) => {
+            if let node: ir.Node = r.value {
+                let answer = expr(borrow .s, .node);
+                done(borrow .s, ty: node.ty, value: answer);
+            } else {
+                done(borrow .s, ty: ir.primitive("void"), value: "0");
+            }
+        },
+        (failure: ir.Raise) => {
+            let error = expr(borrow .s, node: failure.value);
+            raise_error(borrow .s, route: failure.route, value: error);
+        },
+        (cond: ir.If) => {
+            let flag = expr(borrow .s, node: cond.condition);
+            let no = fresh(borrow s);
+            guard(borrow .s, cond: flag, reject: no);
+            alternatives(borrow .s, yes: cond.yes, no: cond.no, reject: no);
+        },
+        (l: ir.IfLet) => {
+            let reject = fresh(borrow s);
+            narrow(borrow .s, node: l.value, binding: l.binding, mode: l.narrow, .reject);
+            alternatives(borrow .s, yes: l.yes, no: l.no, .reject);
+        },
+        (g: ir.Guard) => {
+            let bad = fresh(borrow s);
+            let good = fresh(borrow s);
+            narrow(
+                borrow .s,
+                node: g.value,
+                binding: g.binding,
+                mode: g.narrow,
+                reject: bad
+            );
+            jump(borrow .s, to: good);
+            start(borrow .s, label: bad);
+            block(borrow .s, body: g.failure);
+            start(borrow .s, label: good);
+        },
+        (loop_item: ir.While) => {
+            while_loop(borrow .s, item: loop_item);
+        },
+        (f: ir.For) => {
+            for_loop(borrow .s, item: f);
+        },
+        (choice: ir.Select) => {
+            select_cases(borrow .s, item: choice);
+        },
+        (_: ir.Break) => {
+            let leave = s.leave;
+            jump(borrow .s, to: leave);
+        },
+        (_: ir.Continue) => {
+            let again = s.again;
+            jump(borrow .s, to: again);
+        },
+    }
+}
+
+fn status(s: borrow State, node: ir.Node, value: bytes, ty: ir.Type, group: bool) -> bytes {
+    let call: ir.Invoke = node.op else {
+        panic("expected call");
+    }
+    let t = result_type(output: node.ty, failures: call.failures);
+    let tag = extract(borrow .s, .t, .value, index: 0);
+    var mapped = tag;
+    var offset: uint64 = 1;
+    if !group {
+        mapped = temp(borrow .s, rhs: b"sub i32 " + tag + ", 1");
+        offset = 0;
+    }
+    let target = layout(ty);
+    var result = insert(
+        borrow .s,
+        t: target,
+        base: "zeroinitializer",
+        item: "i32",
+        value: mapped,
+        index: 0
+    );
+    for i, name in call.failures {
+        let part = extract(borrow .s, .t, .value, index: i + 2);
+        result = insert(
+            borrow .s,
+            t: target,
+            base: result,
+            item: named(name),
+            value: part,
+            index: i + offset + 1
+        );
+    }
+    return result;
+}
+
+fn store_value(s: borrow State, t: bytes, value: bytes, address: bytes) -> void {
+    line(borrow .s, code: b"store " + t + " " + value + ", ptr " + address);
+}
+
+fn stride(t: bytes) -> bytes {
+    return b"ptrtoint (ptr getelementptr (" + t + ", ptr null, i64 1) to i64)";
+}
+
+fn symbol(name: bytes) -> bytes {
+    return b"@\"sl.fn." + escaped(name) + "\"";
+}
+
+fn temp(s: borrow State, rhs: bytes) -> bytes {
+    let name = b"%" + fresh(borrow s);
+    line(borrow .s, code: name + " = " + rhs);
+    return name;
+}
+
+// Run tests in declaration order with a fresh arena per test. A panic
+// or an uncaught Result error terminates this suite with a nonzero status.
+fn test_runner(
+    s: borrow State,
+    tests: [bytes],
+    index: map.Map<uint64>,
+    functions: [ir.Function]
+) -> bytes {
+    s.live = true;
+    for key in tests {
+        let hit: optional.Some<uint64> = map.get<uint64>(m: index, .key) else {
+            panic("missing test");
+        }
+        assert(hit.value < len(functions));
+        let f = functions[hit.value];
+        s.file = f.file;
+        schedule(borrow .s, name: key);
+        let t = result_type(output: f.output, failures: f.failures);
+        let answer = temp(borrow .s, rhs: b"call " + t + " " + symbol(key) + "()");
+        if len(f.failures) > 0 {
+            let tag = extract(borrow .s, .t, value: answer, index: 0);
+            for i, error in f.failures {
+                let ok = temp(borrow .s, rhs: b"icmp ne i32 " + tag + ", " + num(i + 1));
+                require(
+                    borrow .s,
+                    at: lexer.start(),
+                    cond: ok,
+                    message: b"uncaught " + error + " in test " + key
+                );
+            }
+        }
+        let message = b"test " + key + " ... ok\n";
+        let data = literal(borrow .s, data: message);
+        let p = extract(borrow .s, t: "%seq", value: data, index: 0);
+        line(
+            borrow .s,
+            code: b"call i64 @write(i32 1, ptr " + p + ", i64 " + num(len(message)) + ")"
+        );
+        line(borrow .s, code: "call void @sl.clear()");
+    }
+    end(borrow .s, code: "ret i32 0");
+    return b"define i32 @main() {\nentry:\n" + s.code + "}\n\n";
+}
+
+fn unpack_variant(
+    s: borrow State,
+    variant: ir.Variant,
+    ty: ir.Type,
+    value: bytes,
+    reject: bytes
+) -> bytes {
+    let t = layout(variant.owner);
+    let tag = extract(borrow .s, .t, .value, index: 0);
+    let ok = temp(borrow .s, rhs: b"icmp eq i32 " + tag + ", " + num(variant.tag));
+    guard(borrow .s, cond: ok, .reject);
+    return payload(
+        borrow .s,
+        .t,
+        .value,
+        index: variant.tag + 1,
+        .ty,
+        indirect: variant.indirect
+    );
+}
+
+fn unsupported(s: borrow State, at: lexer.Cursor, feature: bytes) -> void {
+    if s.problem == "" {
+        s.problem = s.file + ":" + num(at.line) + ":" + num(at.column) + ": LLVM backend does not support " + feature;
+    }
+}
+
+fn while_loop(s: borrow State, item: ir.While) -> void {
+    let head = fresh(borrow s);
+    let body_label = fresh(borrow s);
+    let finish = fresh(borrow s);
+    jump(borrow .s, to: head);
+    start(borrow .s, label: head);
+    let cond = expr(borrow .s, node: item.condition);
+    branch(borrow .s, .cond, yes: body_label, no: finish);
+    start(borrow .s, label: body_label);
+    loop_body(borrow .s, body: item.body, leave: finish, again: head);
+    start(borrow .s, label: finish);
+}
+
+fn write(s: borrow State, item: ir.Store) -> void {
+    let target = item.target;
+    let t = layout(target.ty);
+    let indices = evaluate_inputs(borrow .s, items: target.inputs);
+    let previous = s.saved;
+    if let _: ir.Update = item.write {
+        let old = place(borrow .s, node: target, .indices, detach: false);
+        let snapshot = load(borrow .s, .t, address: old);
+        s.saved = snapshot;
+    }
+    var value = expr(borrow .s, node: item.value);
+    s.saved = previous;
+    let address = place(borrow .s, node: target, .indices, detach: true);
+    if let _: ir.Push = item.write {
+        let element_ty = layout(item.value.ty);
+        let cell = slot(borrow .s, t: element_ty);
+        store_value(borrow .s, t: element_ty, .value, address: cell);
+        let suffix = sequence(borrow .s, data: cell, count: "1");
+        let list = load(borrow .s, .t, .address);
+        value = temp(
+            borrow .s,
+            rhs: b"call %seq @sl.append(%seq " + list + ", %seq " + suffix + ", i64 " + stride(element_ty) + ")"
+        );
+    } else if let _: ir.Append = item.write {
+        let prefix = load(borrow .s, .t, .address);
+        value = temp(
+            borrow .s,
+            rhs: b"call %seq @sl.append(%seq " + prefix + ", %seq " + value + ", i64 1)"
+        );
+    }
+    store_value(borrow .s, .t, .value, .address);
+}

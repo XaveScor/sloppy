@@ -1,0 +1,237 @@
+use super::Project;
+use std::fs;
+use std::process::Command;
+
+const RECURSIVE: &str = r#"
+async fn unused()->uint8 { return 9; }
+fn fib(n:uint8)->uint8 {
+    if n<2 {return n;}
+    return fib(n-1)+fib(n-2);
+}
+fn main()->uint64 {
+    var value=uint64(0);
+    for i in uint8(252)..=255 {
+        if i==253 {continue;}
+        value+=1;
+    }
+    while value<10 {value+=2; if value==9 {break;}}
+    return value+uint64(fib(8));
+}
+"#;
+
+#[test]
+fn standalone_module_round_trips_through_clang() {
+    let p = Project::new();
+    p.put("app.sloppy", RECURSIVE);
+    let printed = p.cmd(&["build", "app.sloppy", "--emit-llvm", "-o", "-"]);
+    assert!(printed.status.success(), "{printed:?}");
+    let ir = std::str::from_utf8(&printed.stdout).unwrap();
+    assert!(ir.contains("define i32 @main(i32 %argc, ptr %argv)"));
+    assert!(ir.contains("define internal i8 @\"sl.fn.fib\"(i8 %arg0)"));
+    assert!(ir.contains("call {i8,i1} @llvm.uadd.with.overflow.i8"));
+    assert!(!ir.contains("sl.fn.unused"));
+    let build = p.cmd(&["build", "--emit-llvm", "app.sloppy"]);
+    assert!(build.status.success(), "{build:?}");
+    assert_eq!(fs::read(p.0.join("app.ll")).unwrap(), printed.stdout);
+    let clang = Command::new("clang")
+        .current_dir(&p.0)
+        .args(["-Wno-override-module", "app.ll", "-o", "app"])
+        .output()
+        .unwrap();
+    assert!(clang.status.success(), "{clang:?}");
+    let out = Command::new(p.0.join("app")).output().unwrap();
+    assert_eq!(out.status.code(), Some(30), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn native_build_and_run_use_clang_without_rustc() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new();
+    p.put("app.sloppy", include_str!("../../examples/bytes.sloppy"));
+    p.put("rustc", "#!/bin/sh\ntouch invoked-rustc\nexit 88\n");
+    fs::set_permissions(p.0.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(p.0.clone()).chain(std::env::split_paths(&path)))
+            .unwrap();
+    let compile = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sloppy"))
+            .current_dir(&p.0)
+            .env("PATH", &path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let built = compile(&["build", "app.sloppy", "--backend=llvm", "-o", "hello"]);
+    assert!(built.status.success(), "{built:?}");
+    let out = Command::new(p.0.join("hello")).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"Hello, world!\n");
+    let run = compile(&[
+        "run",
+        "app.sloppy",
+        "--backend",
+        "llvm",
+        "--",
+        "Ada Lovelace",
+        "мир",
+    ]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, "Hello, Ada!\nHello, мир!\n".as_bytes());
+    assert!(!p.0.join("invoked-rustc").exists());
+}
+
+#[test]
+fn frontend_and_backend_errors_do_not_emit_a_module() {
+    let p = Project::new();
+    for (source, message) in [
+        (
+            "fn bad()->uint8{return true;} fn main()->uint8{return 0;}",
+            "E0100",
+        ),
+        ("fn f()->uint8{return 0;}", "expected fn main"),
+        (
+            "async fn main()->uint8{return 0;}",
+            "does not support async",
+        ),
+    ] {
+        p.put("app.sloppy", source);
+        let result = p.cmd(&["build", "app.sloppy", "--emit-llvm"]);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(message),
+            "{result:?}"
+        );
+        assert!(!p.0.join("app.ll").exists());
+    }
+    p.put("app.sloppy", RECURSIVE);
+    for flags in [
+        &["--backend=invalid"][..],
+        &["--backend", "rust", "--emit-llvm"],
+        &["--backend", "llvm", "--cache-stats"],
+        &["--backend", "llvm", "--backend=rust"],
+        &["--emit-llvm", "-o", "app.sloppy"],
+    ] {
+        let mut args = vec!["build", "app.sloppy"];
+        args.extend_from_slice(flags);
+        let result = p.cmd(&args);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(p.0.join("app.sloppy")).unwrap(),
+        RECURSIVE
+    );
+}
+
+#[test]
+fn llvm_executes_example_and_library_suites() {
+    for suite in [
+        "examples",
+        "std/ascii.sloppy",
+        "std/byteops.sloppy",
+        "std/errno.sloppy",
+        "std/fs.sloppy",
+        "std/glob.sloppy",
+        "std/io.sloppy",
+        "std/json.sloppy",
+        "std/lines.sloppy",
+        "std/list.sloppy",
+        "std/map.sloppy",
+        "std/optional.sloppy",
+        "std/path.sloppy",
+        "std/regex.sloppy",
+        "std/set.sloppy",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+            .args(["test", suite, "--backend", "llvm"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{suite} {out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains(" ... ok"));
+    }
+}
+
+#[test]
+fn test_runner_reports_panics_and_uncaught_results() {
+    let p = Project::new();
+    p.put("unit.sloppy", "module unit; struct Bad{}");
+    for (body, error) in [
+        ("test broken {assert(false);}", "assertion failed"),
+        (
+            "test broken -> Result<void,Bad> {return err(new Bad{});}",
+            "uncaught Bad in test broken",
+        ),
+    ] {
+        p.put("unit.test.sloppy", body);
+        let run = p.cmd(&["test", "unit.sloppy", "--backend=llvm"]);
+        assert_eq!(run.status.code(), Some(1), "{run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains(error),
+            "{run:?}"
+        );
+    }
+}
+
+#[test]
+fn errors_drop_moved_owners_but_preserve_the_callers_other_handles() {
+    let p = Project::new();
+    p.put(
+        "app.sloppy",
+        r#"
+import std.io;
+struct Failed {}
+resource Ticket cleanup finish { id:int32 }
+fn log(n:int32)->void {
+    try io.print(bytes(text(n))) match {(e:io.WriteError)=>{panic(e.message);}};
+}
+fn finish(t:borrow Ticket)->void {log(t.id);}
+fn fail()->Result<void,Failed> {return err(new Failed{});}
+fn pass(t:Ticket)->Result<void,Failed> {
+    let x=new Ticket{id:3};
+    try fail();
+    release(move t);
+    release(move x);
+}
+fn main()->uint8 {
+    let a=new Ticket{id:1};
+    let b=new Ticket{id:2};
+    let c=new Ticket{id:4};
+    if len(args())>0 {panic("stop");}
+    try pass(move b) match {(_:Failed)=>{log(5);}};
+    release(move a);
+    release(move c);
+    return 0;
+}
+"#,
+    );
+    for backend in ["rust", "llvm"] {
+        let build = p.cmd(&[
+            "build",
+            "app.sloppy",
+            "--backend",
+            backend,
+            "--no-cache",
+            "-o",
+            "app",
+        ]);
+        assert!(build.status.success(), "{backend} {build:?}");
+        let exe = p.0.join("app");
+        let normal = Command::new(&exe).output().unwrap();
+        assert!(normal.status.success(), "{backend} {normal:?}");
+        assert_eq!(normal.stdout, b"32514");
+        let panic = Command::new(&exe).arg("panic").output().unwrap();
+        assert_eq!(panic.status.code(), Some(101), "{backend} {panic:?}");
+        assert_eq!(panic.stdout, b"421");
+        assert!(String::from_utf8_lossy(&panic.stderr).contains("stop"));
+    }
+}
+
+#[test]
+fn llvm_compiles_its_own_emitter_and_runs_its_tests() {
+    let project = super::compiler_project();
+    let run = project.cmd(&["test", "llvm.sloppy", "--backend", "llvm"]);
+    assert!(run.status.success(), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stdout)
+        .contains("checked_function_is_an_independent_input ... ok"));
+}

@@ -9,6 +9,7 @@ mod modules;
 
 use ast::Result;
 use compiler::{Request, Session};
+use frontend::compile::Backend;
 use frontend::{
     cache::{Cache, TestPlan},
     compile as check, diagnostic, parser,
@@ -25,11 +26,12 @@ const HELP: &str = "Usage:
   sloppy check FILE.sloppy [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
   sloppy inspect FILE.sloppy [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
   sloppy type FILE.sloppy SYMBOL [--locals] [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
-  sloppy build FILE.sloppy [-o OUTPUT] [OPTIONS]
-  sloppy run FILE.sloppy [OPTIONS] [-- ARGS...]
-  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [OPTIONS]
+  sloppy build FILE.sloppy [-o OUTPUT] [--backend rust|llvm] [--emit-llvm] [OPTIONS]
+  sloppy run FILE.sloppy [--backend rust|llvm] [OPTIONS] [-- ARGS...]
+  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--backend rust|llvm] [OPTIONS]
     OPTIONS = [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
-    On Unix these commands start and reuse a project daemon automatically.
+    LLVM builds use local analysis and clang. --emit-llvm writes a .ll file.
+    On Unix the default backend will start and reuse a project daemon automatically.
     --no-daemon runs locally. --no-cache also bypasses disk caches.
     Use --socket only with a trusted daemon. Build tools and programs run locally.
   sloppy daemon [start | status | stop] [DIRECTORY]
@@ -136,6 +138,23 @@ fn native(unit: &Translation, tests: bool, output: &Path, scratch: &Scratch) -> 
     Ok(())
 }
 
+fn native_llvm(unit: &Translation, output: &Path, scratch: &Scratch) -> Result<()> {
+    let input = scratch.0.join("program.ll");
+    fs::write(&input, &unit.code).map_err(|e| e.to_string())?;
+    let status = Command::new("clang")
+        .args(["-O2", "-Wno-override-module"])
+        .arg(input)
+        .args(&unit.adapters)
+        .arg("-o")
+        .arg(output)
+        .status()
+        .map_err(|e| format!("cannot start clang for LLVM compilation: {e}"))?;
+    if !status.success() {
+        return Err(format!("LLVM compilation failed ({status})").into());
+    }
+    Ok(())
+}
+
 fn discover(dir: &Path, suites: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -152,6 +171,7 @@ fn discover(dir: &Path, suites: &mut Vec<PathBuf>) -> std::io::Result<()> {
 
 #[derive(Default)]
 struct Options {
+    backend: Option<Backend>,
     stats: bool,
     uncached: bool,
     local: bool,
@@ -207,6 +227,14 @@ impl Options {
         path: &Path,
         tests: bool,
     ) -> Result<Option<(Translation, Option<TestPlan>)>> {
+        if self.backend == Some(Backend::Llvm) {
+            let program = compiler::program(path, tests)?;
+            let unit = Translation {
+                code: check::llvm(&program, tests)?,
+                adapters: program.adapters,
+            };
+            return Ok(Some((unit, None)));
+        }
         #[cfg(all(unix, not(sloppy_bootstrap)))]
         let reply = self.request(path, Request::Translate { tests, shown: path }, false)?;
         #[cfg(all(unix, not(sloppy_bootstrap)))]
@@ -275,7 +303,11 @@ fn test(path: &Path, options: &Options) -> Result<u8> {
         }
         let scratch = Scratch::new()?;
         let output = scratch.0.join("tests");
-        native(&unit, true, &output, &scratch)?;
+        if options.backend == Some(Backend::Llvm) {
+            native_llvm(&unit, &output, &scratch)?;
+        } else {
+            native(&unit, true, &output, &scratch)?;
+        }
         // A suite can run this exact compiler and create fixtures outside the source tree.
         let fixtures = scratch.0.join("fixtures");
         fs::create_dir(&fixtures).map_err(|e| format!("{}: {e}", fixtures.display()))?;
@@ -440,10 +472,30 @@ fn execution_command(cmd: &str, args: &[OsString]) -> Result<u8> {
     let mut options = Options::default();
     let mut input = None;
     let mut output = None;
+    let mut emit_llvm = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--") if cmd == "run" => break,
+            Some("--emit-llvm") if cmd == "build" && !emit_llvm => emit_llvm = true,
+            Some(flag)
+                if (flag == "--backend" || flag.starts_with("--backend="))
+                    && options.backend.is_none() =>
+            {
+                let name = flag
+                    .strip_prefix("--backend=")
+                    .or_else(|| args.next()?.to_str())
+                    .ok_or(HELP)?;
+                options.backend = Some(match name {
+                    "rust" => Backend::Rust,
+                    "llvm" => Backend::Llvm,
+                    _ => {
+                        return Err(
+                            format!("unknown backend '{name}', expected rust or llvm").into()
+                        )
+                    }
+                });
+            }
             Some("-o") if cmd == "build" && output.is_none() => {
                 output = Some(PathBuf::from(args.next().ok_or(HELP)?));
             }
@@ -451,6 +503,15 @@ fn execution_command(cmd: &str, args: &[OsString]) -> Result<u8> {
             _ if input.is_none() => input = Some(Path::new(arg)),
             _ => return Err(HELP.into()),
         }
+    }
+    if emit_llvm {
+        if options.backend == Some(Backend::Rust) {
+            return Err("--emit-llvm requires the LLVM backend".into());
+        }
+        options.backend = Some(Backend::Llvm);
+    }
+    if options.backend == Some(Backend::Llvm) && (options.socket.is_some() || options.stats) {
+        return Err("LLVM builds do not use the daemon or translation cache".into());
     }
     if cmd == "test" {
         return test(input.unwrap_or(Path::new(".")), &options);
@@ -461,7 +522,12 @@ fn execution_command(cmd: &str, args: &[OsString]) -> Result<u8> {
     }
     let scratch = Scratch::new()?;
     let output = if cmd == "build" {
-        let output = output.unwrap_or_else(|| input.with_extension(env::consts::EXE_EXTENSION));
+        let extension = if emit_llvm {
+            "ll"
+        } else {
+            env::consts::EXE_EXTENSION
+        };
+        let output = output.unwrap_or_else(|| input.with_extension(extension));
         if output.extension().is_some_and(|s| s == "sloppy") {
             return Err("refusing to overwrite Sloppy source".into());
         }
@@ -472,7 +538,19 @@ fn execution_command(cmd: &str, args: &[OsString]) -> Result<u8> {
     let Some((unit, _)) = options.translation(input, false)? else {
         return Ok(2);
     };
-    native(&unit, false, &output, &scratch)?;
+    if emit_llvm {
+        if output == Path::new("-") {
+            io::stdout()
+                .write_all(unit.code.as_bytes())
+                .map_err(|e| e.to_string())?;
+        } else {
+            fs::write(&output, unit.code).map_err(|e| format!("{}: {e}", output.display()))?;
+        }
+    } else if options.backend == Some(Backend::Llvm) {
+        native_llvm(&unit, &output, &scratch)?;
+    } else {
+        native(&unit, false, &output, &scratch)?;
+    }
     if cmd == "build" {
         return Ok(0);
     }
