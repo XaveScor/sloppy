@@ -66,7 +66,14 @@ fn compiler_reproduces_its_bootstrapped_frontend() {
         .current_dir(&out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
-        .args(["build", "frontend.sloppy", "-o"])
+        .args([
+            "build",
+            "frontend.sloppy",
+            "--backend",
+            "rust",
+            "--no-cache",
+            "-o",
+        ])
         .arg(&rebuilt)
         .output()
         .unwrap();

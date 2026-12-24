@@ -7,7 +7,7 @@ pub(crate) use auto::automatic;
 
 use crate::ast::{Errors, Result};
 use crate::compiler::{Project, Request, Session};
-use crate::frontend::cache::Cache;
+use crate::frontend::{cache::Cache, compile::Backend};
 use std::env;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -129,10 +129,17 @@ impl Service {
 
     fn request(&mut self, path: &Path, shown: &Path, command: &str, json: bool) -> Result<String> {
         let request = match command {
-            "build" | "test" if !json => Request::Translate {
-                tests: command == "test",
-                shown,
-            },
+            "build-llvm" | "test-llvm" | "build-rust" | "test-rust" if !json => {
+                Request::Translate {
+                    backend: if command.ends_with("-llvm") {
+                        Backend::Llvm
+                    } else {
+                        Backend::Rust
+                    },
+                    tests: command.starts_with("test-"),
+                    shown,
+                }
+            }
             _ => Request::parse(command, json)?,
         };
         match self {
@@ -267,8 +274,12 @@ pub(crate) fn request(
     line.extend_from_slice(path.as_os_str().as_bytes());
     line.push(0);
     match request {
-        Request::Translate { tests, .. } => {
-            line.extend_from_slice(if tests { b"test" } else { b"build" })
+        Request::Translate { backend, tests, .. } => {
+            line.extend_from_slice(if tests { b"test" } else { b"build" });
+            line.extend_from_slice(match backend {
+                Backend::Llvm => b"-llvm",
+                Backend::Rust => b"-rust",
+            });
         }
         Request::Check => line.extend_from_slice(b"check"),
         Request::Inspect => line.extend_from_slice(b"inspect"),

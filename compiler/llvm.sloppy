@@ -26,6 +26,7 @@ struct State {
     globals: bytes,
     next: uint64,
     file: bytes,
+    paths: map.Map<bytes>,
     result: bytes,
     failures: [bytes],
     locals: [Local],
@@ -611,7 +612,9 @@ pub fn emit(
     externals: [bytes],
     tests: [bytes],
     runtime: bytes,
-    async_runtime: bytes
+    async_runtime: bytes,
+    sources: [bytes],
+    shown: [bytes]
 ) -> Result<bytes, Unsupported> {
     var external = set.empty();
     for name in externals {
@@ -622,6 +625,15 @@ pub fn emit(
         assert(map.put<uint64>(m: borrow index, key: f.name, value: i));
     }
     var s = initial(.table, .external);
+    // Resolve diagnostic filenames before escaping literals and computing
+    // their byte lengths. User string constants never undergo substitution.
+    assert(len(sources) == len(shown));
+    for pos, path in sources {
+        assert(pos < len(shown));
+        if path != shown[pos] {
+            assert(map.put<bytes>(m: borrow s.paths, key: path, value: shown[pos]));
+        }
+    }
     var bodies = b"";
     var driver = b"";
     if len(tests) == 0 {
@@ -707,30 +719,10 @@ fn escaped(data: bytes) -> bytes {
     return out;
 }
 
-fn evaluate_inputs(s: borrow State, items: [ir.Node]) -> [bytes] {
-    var values: [bytes] = [];
-    for node in items {
-        push(values, expr(borrow .s, .node));
-    }
-    return values;
-}
-
-fn executable(f: ir.Function) -> bytes {
-    let ty = f.output;
-    let t = layout(ty);
-    var out = b"define i32 @main(i32 %argc, ptr %argv) {\n  call void @sl.init(i32 %argc, ptr %argv)\n  " + entry_call(.f, .t, target: "%status") + "\n  call void @sl.clear()\n";
-    if ir.width(ty) == 32 {
-        return out + "  ret i32 %status\n}\n";
-    }
-    let op = match ir.width(ty) < 32 {
-        true => b"zext",
-        false => b"trunc",
-    };
-    out += b"  %exit = " + op + " " + t + " %status to i32\n  ret i32 %exit\n}\n";
-    return out;
-}
-
-fn expr(s: borrow State, node: ir.Node) -> bytes {
+// A list read for len or an immediate element load cannot publish the
+// backing array. All other aggregate reads, including a whole record,
+// may preserve a snapshot that a later indexed write must respect.
+fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     let at = node.at;
     let ty = node.ty;
     let t = layout(ty);
@@ -752,16 +744,34 @@ fn expr(s: borrow State, node: ir.Node) -> bytes {
     if let choice: ir.Branch = node.op {
         return choose(borrow .s, .node, .choice);
     }
-    let values = evaluate_inputs(borrow .s, items: inputs);
+    var inspect = false;
+    if let intrinsic: ir.Builtin = node.op {
+        inspect = intrinsic.name == "len";
+    }
+    if let _: ir.Index = node.op {
+        assert(len(inputs) == 2);
+        inspect = simple_index(inputs[1]);
+    }
+    var values: [bytes] = [];
+    for operand_index, child in inputs {
+        push(
+            values,
+            evaluate(borrow .s, node: child, immediate: inspect && operand_index == 0)
+        );
+    }
     match node.op {
         (lit: ast.Literal) => {
             return constant(borrow .s, .lit);
         },
         (r: ir.Read) => {
+            if !immediate && !ir.numeric(ty) && t != "i1" {
+                line(borrow .s, code: "store ptr null, ptr %detached");
+            }
             let source = local(items: s.locals, name: r.name);
             return load(borrow .s, .t, address: source.address);
         },
         (taken: ir.Take) => {
+            line(borrow .s, code: "store ptr null, ptr %detached");
             let owned = local(items: s.locals, name: taken.name);
             return load(borrow .s, .t, address: owned.address);
         },
@@ -825,6 +835,9 @@ fn expr(s: borrow State, node: ir.Node) -> bytes {
             );
         },
         (f: ir.Field) => {
+            if !immediate && !ir.numeric(ty) && t != "i1" {
+                line(borrow .s, code: "store ptr null, ptr %detached");
+            }
             if len(inputs) == 0 {
                 let root = local(items: s.locals, name: f.root);
                 let base = load(borrow .s, t: layout(root.ty), address: root.address);
@@ -910,7 +923,9 @@ fn expr(s: borrow State, node: ir.Node) -> bytes {
             return data_op(borrow .s, .node, op: data, .values);
         },
         (_: ir.Place) => {
-            return place(borrow .s, .node, indices: values, detach: true);
+            let loan_address = place(borrow .s, .node, indices: values, detach: true);
+            line(borrow .s, code: "store ptr null, ptr %detached");
+            return loan_address;
         },
         (body: ir.Block) => {
             block(borrow .s, .body);
@@ -921,12 +936,39 @@ fn expr(s: borrow State, node: ir.Node) -> bytes {
     }
 }
 
+fn evaluate_inputs(s: borrow State, items: [ir.Node]) -> [bytes] {
+    var values: [bytes] = [];
+    for node in items {
+        push(values, expr(borrow .s, .node));
+    }
+    return values;
+}
+
+fn executable(f: ir.Function) -> bytes {
+    let ty = f.output;
+    let t = layout(ty);
+    var out = b"define i32 @main(i32 %argc, ptr %argv) {\n  call void @sl.init(i32 %argc, ptr %argv)\n  " + entry_call(.f, .t, target: "%status") + "\n  call void @sl.clear()\n";
+    if ir.width(ty) == 32 {
+        return out + "  ret i32 %status\n}\n";
+    }
+    let op = match ir.width(ty) < 32 {
+        true => b"zext",
+        false => b"trunc",
+    };
+    out += b"  %exit = " + op + " " + t + " %status to i32\n  ret i32 %exit\n}\n";
+    return out;
+}
+
+fn expr(s: borrow State, node: ir.Node) -> bytes {
+    return evaluate(borrow .s, .node, immediate: false);
+}
+
 fn extract(s: borrow State, t: bytes, value: bytes, index: uint64) -> bytes {
     return temp(borrow .s, rhs: b"extractvalue " + t + " " + value + ", " + num(index));
 }
 
 fn fail(s: borrow State, at: lexer.Cursor, message: bytes) -> void {
-    let location = site(file: s.file, .at);
+    let location = site(file: s.file, .at, paths: s.paths);
     let prefix = literal(borrow .s, data: location);
     line(borrow .s, code: b"call void @sl.fail(%seq " + prefix + ", %seq " + message + ")");
     end(borrow .s, code: "unreachable");
@@ -1088,7 +1130,7 @@ fn fresh(s: borrow State) -> bytes {
 }
 
 fn function(s: borrow State, f: ir.Function) -> bytes {
-    s.entry = "";
+    s.entry = "  %detached = alloca ptr\n  store ptr null, ptr %detached\n";
     s.code = "";
     s.locals = [];
     s.live = true;
@@ -1170,6 +1212,7 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         globals: "",
         next: 0,
         file: "",
+        paths: map.empty<bytes>(),
         result: "",
         failures: [],
         locals: [],
@@ -1558,7 +1601,15 @@ fn place(s: borrow State, node: ir.Node, indices: [bytes], detach: bool) -> byte
             let t = layout(step.ty);
             var seq = load(borrow .s, t: "%seq", .address);
             if detach {
-                seq = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + seq + ", i64 " + stride(t) + ")");
+                if j == 1 {
+                    seq = temp(
+                        borrow .s,
+                        rhs: b"call %seq @sl.detach(%seq " + seq + ", i64 " + stride(t) + ", ptr %detached)"
+                    );
+                } else {
+                    // Nested lists may still be shared with an older outer snapshot.
+                    seq = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + seq + ", i64 " + stride(t) + ")");
+                }
                 store_value(borrow .s, t: "%seq", value: seq, .address);
             }
             address = address_at(borrow .s, at: step.at, .t, .seq, .index);
@@ -1741,10 +1792,33 @@ fn signed(ty: ir.Type) -> bool {
     return len(p.name) > 0 && p.name[0] == 'i';
 }
 
-fn site(file: bytes, at: lexer.Cursor) -> bytes {
+// An index expression that cannot write to the list between reading its
+// descriptor and loading the element. Calls and handler blocks are excluded.
+fn simple_index(node: ir.Node) -> bool {
+    if let _: ast.Literal = node.op {
+        return true;
+    }
+    if let _: ir.Read = node.op {
+        return true;
+    }
+    if let _: ir.Binary = node.op {
+        for child in node.inputs {
+            if !simple_index(child) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn site(file: bytes, at: lexer.Cursor, paths: map.Map<bytes>) -> bytes {
     var path = file;
     if at.file != "" {
         path = at.file;
+    }
+    if let shown: optional.Some<bytes> = map.get<bytes>(m: paths, key: path) {
+        path = shown.value;
     }
     return b"panic: " + path + ":" + num(at.line) + ":" + num(at.column) + ": ";
 }
@@ -1908,8 +1982,9 @@ fn temp(s: borrow State, rhs: bytes) -> bytes {
     return name;
 }
 
-// Run tests in declaration order with a fresh arena per test. A panic
-// or an uncaught Result error terminates this suite with a nonzero status.
+// A single binary serves all tests. The client selects one case per
+// process, so failures are isolated and only successful cases get cached.
+// Keep the selector out of args(), just like the normal test invocation.
 fn test_runner(
     s: borrow State,
     tests: [bytes],
@@ -1917,6 +1992,13 @@ fn test_runner(
     functions: [ir.Function]
 ) -> bytes {
     s.live = true;
+    let valid = temp(borrow .s, rhs: "icmp eq i32 %argc, 3");
+    guard(borrow .s, cond: valid, reject: "invalid");
+    line(borrow .s, code: "call void @sl.init(i32 2, ptr %argv)");
+    let selector = temp(borrow .s, rhs: "getelementptr ptr, ptr %argv, i64 2");
+    let name = load(borrow .s, t: "ptr", address: selector);
+    let size = temp(borrow .s, rhs: b"call i64 @strlen(ptr " + name + ")");
+    let selected = sequence(borrow .s, data: name, count: size);
     for key in tests {
         let hit: optional.Some<uint64> = map.get<uint64>(m: index, .key) else {
             panic("missing test");
@@ -1925,6 +2007,13 @@ fn test_runner(
         let f = functions[hit.value];
         s.file = f.file;
         schedule(borrow .s, name: key);
+        let next = fresh(borrow s);
+        let candidate = literal(borrow .s, data: key);
+        let matches = temp(
+            borrow .s,
+            rhs: b"call i1 @sl.equal(%seq " + selected + ", %seq " + candidate + ")"
+        );
+        guard(borrow .s, cond: matches, reject: next);
         let t = result_type(output: f.output, failures: f.failures);
         let answer = b"%" + fresh(borrow s);
         line(borrow .s, code: entry_call(.f, .t, target: answer));
@@ -1932,25 +2021,26 @@ fn test_runner(
             let tag = extract(borrow .s, .t, value: answer, index: 0);
             for i, error in f.failures {
                 let ok = temp(borrow .s, rhs: b"icmp ne i32 " + tag + ", " + num(i + 1));
-                require(
-                    borrow .s,
-                    at: lexer.start(),
-                    cond: ok,
-                    message: b"uncaught " + error + " in test " + key
-                );
+                let resume = fresh(borrow s);
+                let failed = fresh(borrow s);
+                branch(borrow .s, cond: ok, yes: resume, no: failed);
+                start(borrow .s, label: failed);
+                // Keep the typed outcome in the test report as well as the diagnostic.
+                let message = literal(borrow .s, data: b"uncaught " + error + " in test " + key);
+                line(borrow .s, code: b"call void @sl.write.line(i32 1, %seq " + message + ")");
+                fail(borrow .s, at: lexer.start(), .message);
+                start(borrow .s, label: resume);
             }
         }
-        let message = b"test " + key + " ... ok\n";
-        let data = literal(borrow .s, data: message);
-        let p = extract(borrow .s, t: "%seq", value: data, index: 0);
-        line(
-            borrow .s,
-            code: b"call i64 @write(i32 1, ptr " + p + ", i64 " + num(len(message)) + ")"
-        );
         line(borrow .s, code: "call void @sl.clear()");
+        end(borrow .s, code: "ret i32 0");
+        start(borrow .s, label: next);
     }
-    end(borrow .s, code: "ret i32 0");
-    return b"define i32 @main() {\nentry:\n" + s.code + "}\n\n";
+    jump(borrow .s, to: "invalid");
+    start(borrow .s, label: "invalid");
+    line(borrow .s, code: "call void @sl.clear()");
+    end(borrow .s, code: "ret i32 2");
+    return b"define i32 @main(i32 %argc, ptr %argv) {\nentry:\n" + s.code + "}\n\n";
 }
 
 fn unpack_variant(
@@ -1993,6 +2083,9 @@ fn write(s: borrow State, item: ir.Store) -> void {
     let indices = evaluate_inputs(borrow .s, items: target.inputs);
     let previous = s.saved;
     if let _: ir.Update = item.write {
+        if !ir.numeric(target.ty) {
+            line(borrow .s, code: "store ptr null, ptr %detached");
+        }
         let old = place(borrow .s, node: target, .indices, detach: false);
         let snapshot = load(borrow .s, .t, address: old);
         s.saved = snapshot;

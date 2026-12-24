@@ -1,10 +1,12 @@
 //! Each slot holds the last complete value. Test results only select tests,
 //! never supply code or bypass validation of the current sources.
 use super::*;
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn checksum(value: impl Hash) -> u64 {
     let mut state = DefaultHasher::new();
@@ -31,7 +33,41 @@ fn directory(root: &Path, local_only: bool) -> Option<PathBuf> {
         .map(|p| p.join("sloppy"))
 }
 
+// Handles appear only in memory summaries. The same handle can be
+// borrowed from a peer or the paired source pass. Retain just the bodies
+// referenced by this entry's last committed graphs, like cache.Memory.
+type Bodies = HashMap<u64, sM2_ir_Function>;
+
+#[derive(Default)]
+struct CheckedBodies {
+    saved: Rc<Bodies>,
+    pending: Bodies,
+    peers: Vec<Rc<Bodies>>,
+}
+
+impl CheckedBodies {
+    fn insert(&mut self, body: &sM2_ir_Function) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.pending.insert(id, body.clone());
+        id
+    }
+
+    fn borrow_body(&mut self, id: u64) -> Option<sM2_ir_Function> {
+        if let Some(body) = self.pending.get(&id) {
+            return Some(body.clone());
+        }
+        let body = self
+            .saved
+            .get(&id)
+            .or_else(|| self.peers.iter().find_map(|p| p.get(&id)))?;
+        self.pending.insert(id, body.clone());
+        Some(body.clone())
+    }
+}
+
 pub struct Cache {
+    bodies: CheckedBodies,
     dir: PathBuf,
     memory: Option<sM5_cache_Memory>,
     // Present only while analyzing one project entry. Keep committed Sloppy
@@ -77,11 +113,24 @@ impl Cache {
     }
 
     pub fn borrow_from<'a>(&mut self, peers: impl Iterator<Item = &'a Cache>) {
-        self.peers = Some(list(peers.filter_map(|c| c.memory.clone())));
+        let mut modules = vec![];
+        for peer in peers {
+            if let Some(memory) = &peer.memory {
+                modules.push(memory.clone());
+                self.bodies.peers.push(peer.bodies.saved.clone());
+            }
+        }
+        self.peers = Some(Rc::new(modules));
     }
 
     pub fn finish(&mut self, success: bool) {
         self.peers = None;
+        self.bodies.peers.clear();
+        if success {
+            self.bodies.saved = Rc::new(std::mem::take(&mut self.bodies.pending));
+        } else {
+            self.bodies.pending.clear();
+        }
         if let Some(memory) = &mut self.memory {
             fM5_cache_finish(memory, success);
         }
@@ -113,6 +162,7 @@ impl Cache {
 
     fn empty(root: PathBuf, stats: bool) -> Self {
         Self {
+            bodies: CheckedBodies::default(),
             dir: PathBuf::new(),
             memory: None,
             peers: None,
@@ -205,17 +255,22 @@ impl Cache {
         result
     }
 
-    pub fn tests(self, context: &effects::Context) -> TestPlan {
+    pub fn tests(self, context: &effects::Context, backend: compile::Backend) -> TestPlan {
         let inputs = fM11_incremental_test_inputs(context.program.clone(), context.bodies.clone());
-        self.test_plan(inputs).expect("invalid compiler test graph")
+        self.test_plan(inputs, backend)
+            .expect("invalid compiler test graph")
     }
 
-    pub fn remote_tests(self, inputs: Vec<u8>) -> crate::ast::Result<TestPlan> {
-        self.test_plan(Str::owned(inputs))
+    pub fn remote_tests(
+        self,
+        inputs: Vec<u8>,
+        backend: compile::Backend,
+    ) -> crate::ast::Result<TestPlan> {
+        self.test_plan(Str::owned(inputs), backend)
     }
 
-    fn test_plan(self, inputs: Str) -> crate::ast::Result<TestPlan> {
-        let slot = self.slot("tests", &self.root);
+    fn test_plan(self, inputs: Str, backend: compile::Backend) -> crate::ast::Result<TestPlan> {
+        let slot = self.slot("tests", (&self.root, backend));
         let input = self.root.as_os_str().as_encoded_bytes();
         let prior = self.read_disk(&slot, input).unwrap_or_else(|| "".into());
         let outM11_incremental_test_plan::Done(state) = fM11_incremental_test_plan(inputs, prior)
@@ -372,11 +427,11 @@ pub struct TestPlan {
 }
 
 impl TestPlan {
-    pub fn is_test(&self, index: usize) -> bool {
+    pub fn is_test(&self, index: usize, selector: Option<&[u8]>) -> bool {
         self.state
             .m_names
             .get(index)
-            .is_some_and(|name| name.len() > 0)
+            .is_some_and(|name| name.len() > 0 && selector.is_none_or(|s| s == name.bytes()))
     }
 
     pub fn cached(&self, index: usize) -> bool {
@@ -389,12 +444,22 @@ impl TestPlan {
         self.state.m_record[index].then(|| format!("passed-{index}"))
     }
 
-    pub fn publish(self, scratch: &Path) {
-        let passed = list((0..self.state.m_record.len()).map(|i| {
-            self.marker(i)
-                .is_some_and(|name| scratch.join(name).is_file())
-        }));
-        let data = fM11_incremental_test_results(self.state, passed);
+    pub fn publish_rust(self, scratch: &Path) {
+        let passed = (0..self.state.m_record.len())
+            .filter(|&i| {
+                self.marker(i)
+                    .is_some_and(|name| scratch.join(name).is_file())
+            })
+            .collect::<Vec<_>>();
+        self.publish(passed);
+    }
+
+    pub fn publish(self, passed: Vec<usize>) {
+        let mut results = vec![false; self.state.m_record.len()];
+        for index in passed {
+            results[index] = true;
+        }
+        let data = fM11_incremental_test_results(self.state, Rc::new(results));
         if data.len() > 0 {
             let input = self.cache.root.as_os_str().as_encoded_bytes();
             let _ = self.cache.write_disk(&self.slot, input, &data);
@@ -490,8 +555,22 @@ impl Plan<'_> {
         let mut hit = None;
         if !f.external && data.len() > 0 {
             let mut effects = effects::Effects::new(ctx, f, index);
-            if let Some(bindings) = effects.restore(data.clone()) {
-                hit = Some((effects, bindings));
+            if let Some(summary) = effects.restore(data.clone()) {
+                let needs_body = self.cache.emit && !symbolic(&f.name);
+                let body = if needs_body {
+                    self.cache.bodies.borrow_body(summary.m_handle)
+                } else {
+                    None
+                };
+                if !needs_body || body.is_some() {
+                    hit = Some((
+                        effects,
+                        query::Bindings {
+                            inferred: summary.m_inferred,
+                            body,
+                        },
+                    ));
+                }
             }
         }
         let reused = hit.is_some();
@@ -509,8 +588,12 @@ impl Plan<'_> {
         hit
     }
 
-    pub fn record(&mut self, effects: &effects::Effects, bindings: &[query::Bindings]) {
-        self.summaries[effects.index] = effects.save(&bindings[effects.index]);
+    pub fn record(&mut self, effects: &effects::Effects, bindings: &query::Bindings) {
+        let handle = bindings
+            .body
+            .as_ref()
+            .map_or(0, |body| self.cache.bodies.insert(body));
+        self.summaries[effects.index] = effects.save(bindings, handle);
     }
 
     pub fn publish(self) {

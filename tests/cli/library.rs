@@ -2,6 +2,27 @@ use super::{fs, Command, Project};
 
 #[cfg(unix)]
 #[test]
+fn astik_library_suites_run_with_the_default_backend() {
+    // The native SQLite and zlib bindings need a trusted standard library root.
+    let std = Project::new();
+    fs::copy("std/byteops.sloppy", std.0.join("byteops.sloppy")).unwrap();
+    for lib in ["sha256", "sqlite", "zlib"] {
+        for entry in fs::read_dir(format!("libs/{lib}")).unwrap() {
+            let file = entry.unwrap();
+            fs::copy(file.path(), std.0.join(file.file_name())).unwrap();
+        }
+    }
+    let status = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .env("SLOPPY_STD", &std.0)
+        .current_dir(&std.0)
+        .args(["test", ".", "--no-cache"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[test]
 fn files_are_a_library_and_paths_preserve_byte_order_and_links() {
     let p = Project::new();
     fs::create_dir_all(p.0.join("items/sub")).unwrap();

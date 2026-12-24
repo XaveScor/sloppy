@@ -1,10 +1,10 @@
 //! Host driver for whole-function checks, cache reuse and native units.
 use super::*;
-use crate::ast::{Errors, Function, Program, Result};
+use crate::ast::{Errors, Program, Result};
 use cache::{Cache, Plan, TestPlan};
 use effects::Effects;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn render(code: &str, paths: Option<(&Path, &Path)>) -> String {
     let mut parts = code.split('\0');
@@ -26,9 +26,6 @@ pub fn render(code: &str, paths: Option<(&Path, &Path)>) -> String {
 }
 
 pub fn test_entry(code: &mut String, index: usize, call: &str, tests: Option<&TestPlan>) {
-    if tests.is_some_and(|t| t.cached(index)) {
-        return;
-    }
     code.push_str(call);
     if let Some(name) = tests.and_then(|t| t.marker(index)) {
         writeln!(
@@ -42,107 +39,192 @@ pub fn test_entry(code: &mut String, index: usize, call: &str, tests: Option<&Te
     code.push_str("}\n");
 }
 
-fn entry(program: &Program) -> Option<&Function> {
-    program
-        .functions
-        .iter()
-        .find(|f| !f.test && f.name == "main")
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Backend {
-    Rust,
     Llvm,
+    Rust,
 }
 
-// Daemon translations are Rust fragments. LLVM needs the checked bodies
-// together, including the callee graph and the module's type declarations.
-pub fn llvm(program: &crate::parser::Resolved, suite: bool) -> Result<String> {
+impl Backend {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Llvm => "llvm",
+            Self::Rust => "rust",
+        }
+    }
+}
+
+pub struct Generated {
+    pub code: String,
+    // LLVM selectors or Rust wrappers, indexed by the expanded test graph.
+    pub entries: Vec<(usize, String)>,
+}
+
+// The daemon retains checked IR across queries. Lower only on demand and
+// keep at most one translation per backend for the current revision.
+pub struct Module {
+    table: sM7_symbols_Table,
+    functions: Rc<Vec<sM2_ir_Function>>,
+    externals: Rc<Vec<Str>>,
+    paths: Rc<Vec<Str>>,
+    tests: Vec<(usize, usize)>,
+    main: Option<bool>,
+    has_async: bool,
+    rust: Option<Generated>,
+    llvm: Option<(PathBuf, Generated)>,
+}
+
+impl Module {
+    fn rust(&self, executable: bool) -> Generated {
+        let mut code = String::from("#![allow(warnings)]\n");
+        code.push_str(include_str!("../runtime.rs"));
+        if self.has_async {
+            code.push_str(include_str!("../async_runtime.rs"));
+        }
+        code.push_str(fM4_rust_declarations(self.table.clone()).text());
+        for name in self.externals.iter() {
+            code.push_str(fM4_rust_foreign(self.table.clone(), name.clone()).text());
+        }
+        let mut entries = vec![];
+        for &(index, pos) in &self.tests {
+            let f = &self.functions[pos];
+            code.push_str(
+                fM4_rust_outcome(
+                    f.m_name.clone(),
+                    fM2_ir_primitive("void".into()),
+                    f.m_failures.clone(),
+                )
+                .text(),
+            );
+            let call = fM4_rust_test_call(f.m_name.clone(), f.m_asynchronous, f.m_failures.clone());
+            entries.push((index, call.text().to_owned()));
+        }
+        for f in self.functions.iter() {
+            code.push_str(f_emit_function(f.clone()).text());
+        }
+        if executable {
+            code.push_str(fM4_rust_executable(self.main.unwrap()).text());
+        }
+        Generated { code, entries }
+    }
+
+    fn llvm(&self, paths: Option<(&Path, &Path)>) -> Result<Generated> {
+        let names = list(
+            self.tests
+                .iter()
+                .map(|&(_, pos)| self.functions[pos].m_name.clone()),
+        );
+        let shown = list(self.paths.iter().map(|file| {
+            paths
+                .and_then(|(base, shown)| {
+                    let suffix = Path::new(file.text()).strip_prefix(base).ok()?;
+                    Some(Str::from(shown.join(suffix).to_string_lossy().as_ref()))
+                })
+                .unwrap_or_else(|| file.clone())
+        }));
+        let code = match f_emit_llvm(
+            self.table.clone(),
+            self.functions.clone(),
+            self.externals.clone(),
+            names.clone(),
+            include_str!("../runtime.ll").into(),
+            include_str!("../async_runtime.ll").into(),
+            self.paths.clone(),
+            shown,
+        ) {
+            out_emit_llvm::Done(module) => module.text().to_owned(),
+            out_emit_llvm::errM4_llvm_Unsupported(e) => return Err(e.m_message.text().into()),
+        };
+        let entries = self
+            .tests
+            .iter()
+            .zip(names.iter())
+            .map(|(&(index, _), name)| (index, name.text().to_owned()))
+            .collect();
+        Ok(Generated { code, entries })
+    }
+
+    fn validate_entry(&self, suite: bool) -> Result<()> {
+        if suite && self.tests.is_empty() {
+            return Err("no tests found".into());
+        }
+        if !suite && self.main.is_none() {
+            return Err("expected fn main() with an integer result".into());
+        }
+        Ok(())
+    }
+
+    pub fn generate(
+        &mut self,
+        backend: Backend,
+        suite: bool,
+        paths: Option<(&Path, &Path)>,
+    ) -> Result<&Generated> {
+        self.validate_entry(suite)?;
+        match backend {
+            Backend::Rust => {
+                if self.rust.is_none() {
+                    self.rust = Some(self.rust(!suite));
+                }
+                Ok(self.rust.as_ref().unwrap())
+            }
+            Backend::Llvm => {
+                // Only the client directory can vary within a daemon entry.
+                let shown = paths.map_or(Path::new(""), |(_, shown)| shown);
+                if self.llvm.as_ref().is_none_or(|(last, _)| last != shown) {
+                    self.llvm = Some((shown.to_owned(), self.llvm(paths)?));
+                }
+                Ok(&self.llvm.as_ref().unwrap().1)
+            }
+        }
+    }
+}
+
+pub fn local(
+    program: &parser::Resolved,
+    backend: Backend,
+    suite: bool,
+    cache: Option<Cache>,
+) -> Result<(Generated, Option<TestPlan>)> {
     program
         .expand(None, suite)
         .and_then(|(expanded, context, _)| {
-            if suite && !expanded.functions.iter().any(|f| f.test) {
-                return Err("no tests found".into());
-            }
-            check_instances(&expanded, &context, Backend::Llvm, None, None)
+            let (_, module) = check_instances(&expanded, &context, None, true)?;
+            let module = module.unwrap();
+            module.validate_entry(suite)?;
+            let plan = cache.map(|c| c.tests(&context, backend));
+            let unit = match backend {
+                Backend::Llvm => module.llvm(None)?,
+                Backend::Rust => {
+                    let mut unit = module.rust(!suite);
+                    unit.code = render(&unit.code, None);
+                    unit
+                }
+            };
+            Ok((unit, plan))
         })
         .map_err(Errors::source_names)
 }
 
-pub fn compile(program: &crate::parser::Resolved, executable: bool) -> Result<String> {
-    program
-        .expand(None, false)
-        .and_then(|(expanded, context, _)| {
-            let mut code = check_instances(&expanded, &context, Backend::Rust, None, None)?;
-            if executable {
-                let main = entry(&expanded).ok_or("expected fn main() with an integer result")?;
-                code.push_str(fM4_rust_executable(main.asynchronous).text());
-            }
-            Ok(render(&code, None))
-        })
-        .map_err(Errors::source_names)
-}
-
-pub fn compile_tests(
-    program: &crate::parser::Resolved,
-    cache: Option<Cache>,
-) -> Result<(String, Option<TestPlan>)> {
-    program
-        .expand(None, true)
-        .and_then(|(expanded, context, _)| {
-            let tests = cache.map(|c| c.tests(&context));
-            let code = check_instances(&expanded, &context, Backend::Rust, tests.as_ref(), None)?;
-            Ok((render(&code, None), tests))
-        })
-        .map_err(Errors::source_names)
-}
-
-// Only in-memory daemon summaries can supply code. Disk proofs never do.
-struct Analysis<'a> {
-    plan: Option<Plan<'a>>,
-    emit: bool,
-    entries: Vec<(usize, String)>,
-    bindings: Vec<query::Bindings>,
+#[cfg(test)]
+pub fn rust_library(program: &parser::Resolved) -> Result<String> {
+    let (expanded, context, _) = program.expand(None, false)?;
+    let (_, module) = check_instances(&expanded, &context, None, true)?;
+    Ok(render(&module.unwrap().rust(false).code, None))
 }
 
 // Publish a queryable program only after every local and global check passes.
 pub fn analyze(
-    program: &crate::parser::Resolved,
+    program: &parser::Resolved,
     cache: Option<&mut Cache>,
     tests: bool,
 ) -> Result<query::Checked> {
-    let emit = cache.as_ref().is_some_and(|c| c.emit);
+    let keep = cache.as_ref().is_some_and(|c| c.emit);
     program
         .expand(cache, tests)
         .and_then(|(expanded, context, plan)| {
-            let mut analysis = Analysis {
-                plan,
-                emit,
-                entries: vec![],
-                bindings: vec![query::Bindings::default(); expanded.functions.len()],
-            };
-            let mut code = check_instances(
-                &expanded,
-                &context,
-                Backend::Rust,
-                None,
-                Some(&mut analysis),
-            )?;
-            let main = entry(&expanded);
-            if let Some(f) = main.filter(|_| emit && !tests) {
-                code.push_str(fM4_rust_executable(f.asynchronous).text());
-            }
-            if let Some(plan) = analysis.plan {
-                plan.publish();
-            }
-            Ok(query::Checked::new(
-                program,
-                context,
-                main.is_some(),
-                analysis.bindings,
-                code,
-                analysis.entries,
-            ))
+            let (bindings, module) = check_instances(&expanded, &context, plan, keep)?;
+            Ok(query::Checked::new(program, context, bindings, module))
         })
         .map_err(Errors::source_names)
 }
@@ -150,10 +232,9 @@ pub fn analyze(
 fn check_instances(
     program: &Program,
     context: &effects::Context,
-    backend: Backend,
-    tests: Option<&TestPlan>,
-    mut analysis: Option<&mut Analysis<'_>>,
-) -> Result<String> {
+    mut plan: Option<Plan<'_>>,
+    keep: bool,
+) -> Result<(Vec<query::Bindings>, Option<Module>)> {
     let table = match fM7_checker_declarations(
         context.contracts.clone(),
         context.graph.clone(),
@@ -166,59 +247,18 @@ fn check_instances(
             return Err(contracts::problem("", e))
         }
     };
-    let emit = backend == Backend::Rust && analysis.as_ref().is_none_or(|a| a.emit);
-    let mut functions = Vec::new();
-    let mut externals = Vec::new();
-    let mut code = String::new();
-    if emit {
-        code.push_str("#![allow(warnings)]\n");
-        code.push_str(include_str!("../runtime.rs"));
-        if program.functions.iter().any(|f| f.asynchronous) {
-            code.push_str(include_str!("../async_runtime.rs"));
-        }
-        code.push_str(fM4_rust_declarations(table.clone()).text());
-    }
+    let mut bindings = vec![query::Bindings::default(); program.functions.len()];
     let mut errors = vec![];
     let mut valid = vec![];
     let mut flow = vec![];
     for (index, f) in program.functions.iter().enumerate() {
         if f.external {
-            if backend == Backend::Llvm {
-                externals.push(f.name.as_str().into());
-            } else if emit {
-                code.push_str(fM4_rust_foreign(table.clone(), f.name.as_str().into()).text());
-            }
             continue;
         }
-        if emit && f.test {
-            let item = &context.program.m_functions[index].m_item;
-            let failures = fM7_symbols_errors(item.m_failures.clone());
-            code.push_str(
-                fM4_rust_outcome(
-                    item.m_name.clone(),
-                    fM2_ir_primitive("void".into()),
-                    failures.clone(),
-                )
-                .text(),
-            );
-            let call = fM4_rust_test_call(item.m_name.clone(), f.asynchronous, failures)
-                .text()
-                .to_owned();
-            if let Some(a) = &mut analysis {
-                a.entries.push((index, call));
-            } else {
-                test_entry(&mut code, index, &call, tests);
-            }
-        }
-        if let Some(a) = &mut analysis {
-            if let Some((effects, inferred)) = a.plan.as_mut().and_then(|p| p.reuse(index)) {
-                if emit {
-                    code.push_str(&inferred.code);
-                }
-                a.bindings[index] = inferred;
-                valid.push((f, effects));
-                continue;
-            }
+        if let Some((effects, inferred)) = plan.as_mut().and_then(|p| p.reuse(index)) {
+            bindings[index] = inferred;
+            valid.push((f, effects));
+            continue;
         }
         let mut effects = Effects::new(context, f, index);
         let checked = match f_check_function(
@@ -237,25 +277,15 @@ fn check_instances(
         effects.flow = checked.m_routes;
         effects.unpacked = checked.m_unpacked;
         effects.exits = checked.m_exits;
-        let mut bindings = query::Bindings {
+        bindings[index] = query::Bindings {
             inferred: checked.m_inferred,
-            code: String::new(),
+            body: (keep && !symbolic(&f.name)).then_some(checked.m_function),
         };
-        if backend == Backend::Llvm && !symbolic(&f.name) {
-            functions.push(checked.m_function);
-        } else if emit && !symbolic(&f.name) {
-            bindings.code = f_emit_function(checked.m_function).text().to_owned();
-            code.push_str(&bindings.code);
-        }
-        if let Some(a) = &mut analysis {
-            a.bindings[index] = bindings;
-        }
         flow.push(valid.len());
         valid.push((f, effects));
     }
     if errors.is_empty() {
-        let plan = analysis.as_mut().and_then(|a| a.plan.as_mut());
-        errors.extend(effects::validate(context, &valid, plan));
+        errors.extend(effects::validate(context, &valid, plan.as_mut()));
     }
     for index in flow {
         let (f, effects) = &valid[index];
@@ -264,39 +294,48 @@ fn check_instances(
                 .into_iter()
                 .map(|e| e.in_function(&f.name)),
         );
-        if let Some(Analysis {
-            plan: Some(p),
-            bindings,
-            ..
-        }) = analysis.as_deref_mut()
-        {
-            p.record(effects, bindings);
+        if let Some(p) = &mut plan {
+            p.record(effects, &bindings[effects.index]);
         }
     }
     if !errors.is_empty() {
         return Err(Errors::collect(errors));
     }
-    if backend == Backend::Llvm {
-        let names: Vec<Str> = program
-            .functions
-            .iter()
-            .filter(|f| f.test)
-            .map(|f| f.name.as_str().into())
-            .collect();
-        if names.is_empty() {
-            entry(program).ok_or("expected fn main() with an integer result")?;
-        }
-        return match f_emit_llvm(
-            table,
-            Rc::new(functions),
-            Rc::new(externals),
-            Rc::new(names),
-            include_str!("../runtime.ll").into(),
-            include_str!("../async_runtime.ll").into(),
-        ) {
-            out_emit_llvm::Done(module) => Ok(module.text().to_owned()),
-            out_emit_llvm::errM4_llvm_Unsupported(e) => Err(e.m_message.text().into()),
-        };
+    if let Some(plan) = plan {
+        plan.publish();
     }
-    Ok(code)
+    let module = keep.then(|| {
+        let mut functions = vec![];
+        let mut tests = vec![];
+        for (index, (f, b)) in program.functions.iter().zip(&mut bindings).enumerate() {
+            if let Some(body) = b.body.take() {
+                if f.test {
+                    tests.push((index, functions.len()));
+                }
+                functions.push(body);
+            }
+        }
+        Module {
+            table,
+            functions: Rc::new(functions),
+            paths: context.paths.clone(),
+            externals: list(
+                program
+                    .functions
+                    .iter()
+                    .filter(|f| f.external)
+                    .map(|f| Str::from(f.name.as_str())),
+            ),
+            tests,
+            main: program
+                .functions
+                .iter()
+                .find(|f| !f.test && f.name == "main")
+                .map(|f| f.asynchronous),
+            has_async: program.functions.iter().any(|f| f.asynchronous),
+            rust: None,
+            llvm: None,
+        }
+    });
+    Ok((bindings, module))
 }

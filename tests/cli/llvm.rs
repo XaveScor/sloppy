@@ -64,20 +64,12 @@ fn native_build_and_run_use_clang_without_rustc() {
             .output()
             .unwrap()
     };
-    let built = compile(&["build", "app.sloppy", "--backend=llvm", "-o", "hello"]);
+    let built = compile(&["build", "app.sloppy", "-o", "hello"]);
     assert!(built.status.success(), "{built:?}");
     let out = Command::new(p.0.join("hello")).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"Hello, world!\n");
-    let run = compile(&[
-        "run",
-        "app.sloppy",
-        "--backend",
-        "llvm",
-        "--",
-        "Ada Lovelace",
-        "мир",
-    ]);
+    let run = compile(&["run", "app.sloppy", "--", "Ada Lovelace", "мир"]);
     assert!(run.status.success(), "{run:?}");
     assert_eq!(run.stdout, "Hello, Ada!\nHello, мир!\n".as_bytes());
     p.put(
@@ -86,6 +78,13 @@ fn native_build_and_run_use_clang_without_rustc() {
     );
     let waited = compile(&["run", "sleep.sloppy", "--backend=llvm"]);
     assert_eq!(waited.status.code(), Some(19), "{waited:?}");
+    p.put(
+        "sleep.test.sloppy",
+        "async test works {await time.sleep(0);}",
+    );
+    let tests = compile(&["test", "sleep.sloppy", "--cache-stats"]);
+    assert!(tests.status.success(), "{tests:?}");
+    assert!(String::from_utf8_lossy(&tests.stdout).contains("1 passed"));
     assert!(!p.0.join("invoked-rustc").exists());
 }
 
@@ -124,7 +123,6 @@ fn frontend_and_backend_errors_do_not_emit_a_module() {
     for flags in [
         &["--backend=invalid"][..],
         &["--backend", "rust", "--emit-llvm"],
-        &["--backend", "llvm", "--cache-stats"],
         &["--backend", "llvm", "--backend=rust"],
         &["--emit-llvm", "-o", "app.sloppy"],
     ] {
@@ -148,7 +146,7 @@ fn llvm_executes_example_and_library_suites() {
         "tests/check/asynchronous.sloppy",
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_sloppy"))
-            .args(["test", suite, "--backend", "llvm"])
+            .args(["test", suite, "--backend", "llvm", "--no-cache"])
             .output()
             .unwrap();
         assert!(out.status.success(), "{suite} {out:?}");
@@ -185,6 +183,12 @@ fn test_runner_reports_panics_and_uncaught_results() {
             String::from_utf8_lossy(&run.stderr).contains(error),
             "{run:?}"
         );
+        if error.starts_with("uncaught") {
+            assert!(
+                String::from_utf8_lossy(&run.stdout).contains(error),
+                "{run:?}"
+            );
+        }
     }
 }
 

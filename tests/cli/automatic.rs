@@ -580,6 +580,6 @@ pub fn read()->uint8{return sample_value();}"#,
         .output()
         .unwrap();
     assert_eq!(missing.status.code(), Some(2), "{missing:?}");
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot start cc"));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot start clang"));
     assert!(run(&["daemon", "stop"]).status.success());
 }

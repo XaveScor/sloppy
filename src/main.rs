@@ -26,11 +26,11 @@ const HELP: &str = "Usage:
   sloppy check FILE.sloppy [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
   sloppy inspect FILE.sloppy [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
   sloppy type FILE.sloppy SYMBOL [--locals] [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
-  sloppy build FILE.sloppy [-o OUTPUT] [--backend rust|llvm] [--emit-llvm] [OPTIONS]
-  sloppy run FILE.sloppy [--backend rust|llvm] [OPTIONS] [-- ARGS...]
-  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--backend rust|llvm] [OPTIONS]
+  sloppy build FILE.sloppy [-o OUTPUT] [--backend llvm|rust] [--emit-llvm] [OPTIONS]
+  sloppy run FILE.sloppy [--backend llvm|rust] [OPTIONS] [-- ARGS...]
+  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--backend llvm|rust] [OPTIONS]
     OPTIONS = [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
-    LLVM builds use local analysis and clang. --emit-llvm writes a .ll file.
+    LLVM is the default and uses clang. --emit-llvm writes a .ll file.
     On Unix the default backend will start and reuse a project daemon automatically.
     --no-daemon runs locally. --no-cache also bypasses disk caches.
     Use --socket only with a trusted daemon. Build tools and programs run locally.
@@ -86,17 +86,36 @@ fn source_pair(path: &Path) -> Result<(PathBuf, PathBuf)> {
 struct Translation {
     code: String,
     adapters: Vec<PathBuf>,
+    cases: Vec<(usize, String)>,
 }
 
-fn translate(path: &Path) -> Result<Translation> {
-    let program = compiler::program(path, false)?;
-    Ok(Translation {
-        code: check::compile(&program, true)?,
-        adapters: program.adapters,
-    })
+impl Translation {
+    fn new(
+        unit: check::Generated,
+        adapters: Vec<PathBuf>,
+        backend: Backend,
+        plan: Option<&TestPlan>,
+    ) -> Self {
+        let mut code = unit.code;
+        let mut cases = vec![];
+        for (index, entry) in unit.entries {
+            if plan.is_some_and(|p| p.cached(index)) {
+                continue;
+            }
+            match backend {
+                Backend::Llvm => cases.push((index, entry)),
+                Backend::Rust => check::test_entry(&mut code, index, &entry, plan),
+            }
+        }
+        Self {
+            code,
+            adapters,
+            cases,
+        }
+    }
 }
 
-fn native(unit: &Translation, tests: bool, output: &Path, scratch: &Scratch) -> Result<()> {
+fn native_rust(unit: &Translation, tests: bool, output: &Path, scratch: &Scratch) -> Result<()> {
     let input = scratch.0.join("program.rs");
     fs::write(&input, &unit.code).map_err(|e| e.to_string())?;
     let mut rustc = Command::new("rustc");
@@ -186,6 +205,23 @@ enum Reply {
 }
 
 impl Options {
+    fn backend(&self) -> Backend {
+        self.backend.unwrap_or(Backend::Llvm)
+    }
+
+    fn native(
+        &self,
+        unit: &Translation,
+        tests: bool,
+        output: &Path,
+        scratch: &Scratch,
+    ) -> Result<()> {
+        match self.backend() {
+            Backend::Llvm => native_llvm(unit, output, scratch),
+            Backend::Rust => native_rust(unit, tests, output, scratch),
+        }
+    }
+
     fn flag(&mut self, arg: &OsStr, args: &mut std::slice::Iter<'_, OsString>) -> Result<bool> {
         match arg.to_str() {
             Some("--cache-stats") if !self.stats => self.stats = true,
@@ -227,16 +263,17 @@ impl Options {
         path: &Path,
         tests: bool,
     ) -> Result<Option<(Translation, Option<TestPlan>)>> {
-        if self.backend == Some(Backend::Llvm) {
-            let program = compiler::program(path, tests)?;
-            let unit = Translation {
-                code: check::llvm(&program, tests)?,
-                adapters: program.adapters,
-            };
-            return Ok(Some((unit, None)));
-        }
+        let backend = self.backend();
         #[cfg(all(unix, not(sloppy_bootstrap)))]
-        let reply = self.request(path, Request::Translate { tests, shown: path }, false)?;
+        let reply = self.request(
+            path,
+            Request::Translate {
+                backend,
+                tests,
+                shown: path,
+            },
+            false,
+        )?;
         #[cfg(all(unix, not(sloppy_bootstrap)))]
         if matches!(reply, Reply::Diagnostic) {
             return Ok(None);
@@ -248,18 +285,12 @@ impl Options {
         };
         #[cfg(all(unix, not(sloppy_bootstrap)))]
         if let Reply::Data(data) = reply {
-            return daemon::unit::decode(&data, tests, cache).map(Some);
+            return daemon::unit::decode(&data, backend, tests, cache).map(Some);
         }
-        if !tests {
-            return Ok(Some((translate(path)?, None)));
-        }
-        let program = compiler::program(path, true)?;
-        let (code, plan) = check::compile_tests(&program, cache)?;
+        let program = compiler::program(path, tests)?;
+        let (unit, plan) = check::local(&program, backend, tests, cache)?;
         Ok(Some((
-            Translation {
-                code,
-                adapters: program.adapters,
-            },
+            Translation::new(unit, program.adapters, backend, plan.as_ref()),
             plan,
         )))
     }
@@ -303,23 +334,43 @@ fn test(path: &Path, options: &Options) -> Result<u8> {
         }
         let scratch = Scratch::new()?;
         let output = scratch.0.join("tests");
-        if options.backend == Some(Backend::Llvm) {
-            native_llvm(&unit, &output, &scratch)?;
-        } else {
-            native(&unit, true, &output, &scratch)?;
-        }
+        options.native(&unit, true, &output, &scratch)?;
         // A suite can run this exact compiler and create fixtures outside the source tree.
         let fixtures = scratch.0.join("fixtures");
         fs::create_dir(&fixtures).map_err(|e| format!("{}: {e}", fixtures.display()))?;
-        let status = Command::new(output)
-            .env("SLOPPY_EXE", env::current_exe().map_err(|e| e.to_string())?)
-            .env("SLOPPY_TEST_DIR", fixtures)
-            .arg("--test-threads=1")
-            .status()
-            .map_err(|e| e.to_string())?;
-        failed |= !status.success();
-        if let Some(tests) = plan {
-            tests.publish(&scratch.0);
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        let command = || {
+            let mut child = Command::new(&output);
+            child
+                .env("SLOPPY_EXE", &exe)
+                .env("SLOPPY_TEST_DIR", &fixtures)
+                .arg("--test-threads=1");
+            child
+        };
+        if options.backend() == Backend::Llvm {
+            // Successful process termination, never user output, is the
+            // evidence for publishing this individual test result.
+            let mut passed = Vec::new();
+            for (index, name) in &unit.cases {
+                let status = command().arg(name).status().map_err(|e| e.to_string())?;
+                if status.success() {
+                    passed.push(*index);
+                    println!("test test_{name} ... ok");
+                } else {
+                    println!("test test_{name} ... FAILED");
+                }
+            }
+            let failures = unit.cases.len() - passed.len();
+            failed |= failures != 0;
+            println!("test result: {} passed; {} failed", passed.len(), failures);
+            if let Some(tests) = plan {
+                tests.publish(passed);
+            }
+        } else {
+            failed |= !command().status().map_err(|e| e.to_string())?.success();
+            if let Some(tests) = plan {
+                tests.publish_rust(&scratch.0);
+            }
         }
     }
     Ok(u8::from(failed))
@@ -510,9 +561,6 @@ fn execution_command(cmd: &str, args: &[OsString]) -> Result<u8> {
         }
         options.backend = Some(Backend::Llvm);
     }
-    if options.backend == Some(Backend::Llvm) && (options.socket.is_some() || options.stats) {
-        return Err("LLVM builds do not use the daemon or translation cache".into());
-    }
     if cmd == "test" {
         return test(input.unwrap_or(Path::new(".")), &options);
     }
@@ -546,10 +594,8 @@ fn execution_command(cmd: &str, args: &[OsString]) -> Result<u8> {
         } else {
             fs::write(&output, unit.code).map_err(|e| format!("{}: {e}", output.display()))?;
         }
-    } else if options.backend == Some(Backend::Llvm) {
-        native_llvm(&unit, &output, &scratch)?;
     } else {
-        native(&unit, false, &output, &scratch)?;
+        options.native(&unit, false, &output, &scratch)?;
     }
     if cmd == "build" {
         return Ok(0);
@@ -614,7 +660,7 @@ fn run(path: bytes, early: bool) -> Result<void, fs.FileError> {
         .unwrap();
         // Keep the process alive to distinguish unwinding from OS cleanup.
         let program = modules::resolve(program, Path::new("unwind.sloppy")).unwrap();
-        let mut code = check::compile(&program, false).unwrap();
+        let mut code = check::rust_library(&program).unwrap();
         code.push_str(
             r#"
 fn main() {
@@ -630,9 +676,10 @@ fn main() {
 }
 "#,
         );
-        native(
+        native_rust(
             &Translation {
                 code,
+                cases: vec![],
                 adapters: program.adapters,
             },
             false,
@@ -644,7 +691,6 @@ fn main() {
         assert!(out.status.success(), "{out:?}");
     }
 
-    // The public CLI does not expose the generated Rust representation.
     #[test]
     fn emits_only_concrete_specializations_once() {
         let mut program = parser::Unit::default();
@@ -658,14 +704,24 @@ fn unused<T>(x: T) -> T { return x; }
 fn one(x: str) -> str { return wrap<str>(wrap<str>(x).value).value; }
 fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }
 fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
+fn main()->uint8 {assert(one("x")=="x");assert(two("x")==three("x"));return 0;}
 "#,
             false,
         )
         .unwrap();
         let program = modules::resolve(program, Path::new("specialize.sloppy")).unwrap();
-        let code = check::compile(&program, false).unwrap();
+        let code = check::rust_library(&program).unwrap();
+        let llvm = check::local(&program, Backend::Llvm, false, None)
+            .unwrap()
+            .0
+            .code;
+        assert!(!llvm.contains("sl.fn.unused"));
         // str and bytes share storage but have distinct Sloppy identities.
         for ty in ["str", "[uint8]"] {
+            let record = format!("%\"sl.Box<{ty}>\"");
+            let function = format!("define internal {record} @\"sl.fn.wrap<{ty}>\"(");
+            assert_eq!(llvm.matches(&function).count(), 1);
+            assert_eq!(llvm.matches(&format!("{record} = type")).count(), 1);
             let function = crate::frontend::rust_id("f", &format!("wrap<{ty}>"));
             let record = crate::frontend::rust_id("s", &format!("Box<{ty}>"));
             assert_eq!(code.matches(&format!("fn {function}(")).count(), 1);
@@ -695,12 +751,23 @@ fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
                 "type Field = value: {name} satisfies value >= {lo} && value <= {hi};
                  struct Pair {{ field: Field }}
                  fn limits() -> [{name}] {{ return [{lo}, {hi}]; }}
-                 fn identity(n: {name}) -> {name} {{ return n; }}"
+                 fn identity(n: {name}) -> {name} {{ return n; }}
+                 fn main()->uint8 {{assert(identity(0)==0);assert(len(limits())==2);return 0;}}"
             );
             let mut program = parser::Unit::default();
             parser::read(&mut program, "storage.sloppy", &src, false).unwrap();
             let program = modules::resolve(program, Path::new("storage.sloppy")).unwrap();
-            let code = check::compile(&program, false).unwrap();
+            let llvm = check::local(&program, Backend::Llvm, false, None)
+                .unwrap()
+                .0
+                .code;
+            let width = format!("i{}", &rust[1..]);
+            assert!(llvm.contains(&format!("%\"sl.Pair\" = type {{ {width} }}")));
+            assert!(llvm.contains(&format!(
+                "define internal {width} @\"sl.fn.identity\"({width} %arg0)"
+            )));
+            assert!(llvm.contains("define internal %seq @\"sl.fn.limits\"()"));
+            let code = check::rust_library(&program).unwrap();
             assert!(code.contains(&format!("m_field: {rust},")));
             assert!(code.contains(&format!("fn f_identity(v_n: {rust},) -> {rust}")));
             let list = if rust == "u8" {
@@ -716,8 +783,15 @@ fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
     fn native_search() {
         let scratch = Scratch::new().unwrap();
         let tool = scratch.0.join("srg");
-        let code = translate(Path::new("examples/srg.sloppy")).unwrap();
-        native(&code, false, &tool, &scratch).unwrap();
+        let options = Options {
+            uncached: true,
+            ..Options::default()
+        };
+        let (unit, _) = options
+            .translation(Path::new("examples/srg.sloppy"), false)
+            .unwrap()
+            .unwrap();
+        options.native(&unit, false, &tool, &scratch).unwrap();
 
         let root = scratch.0.join("tree");
         fs::create_dir_all(root.join("src/nested")).unwrap();

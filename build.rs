@@ -113,12 +113,27 @@ fn generate(root: &Path, compiler: &Path, out: &Path) -> Vec<Vec<u8>> {
     raw
 }
 
+// The host still embeds these two Rust translation units. The stable
+// bootstrap predates --backend and already emits Rust by default.
+fn rust_unit(compiler: &Path) -> Command {
+    let mut command = Command::new(compiler);
+    command.arg("build");
+    let help = Command::new(compiler).arg("--help").output().unwrap();
+    if [&help.stdout, &help.stderr]
+        .iter()
+        .any(|text| String::from_utf8_lossy(text).contains("--backend"))
+    {
+        command.args(["--backend", "rust", "--no-cache"]);
+    }
+    command
+}
+
 fn frontend(root: &Path, compiler: &Path, out: &Path) {
-    let status = Command::new(compiler)
+    let status = rust_unit(compiler)
         .current_dir(out)
         .env("SLOPPY_STD", root.join("std"))
         .env("PATH", root.join("bootstrap"))
-        .args(["build", "frontend.sloppy", "-o", "unit.rs"])
+        .args(["frontend.sloppy", "-o", "unit.rs"])
         .status()
         .expect("cannot run bootstrap compiler");
     assert!(
@@ -143,11 +158,11 @@ fn transport(root: &Path, compiler: &Path, out: &Path) {
     if archive.exists() {
         fs::remove_file(&archive).unwrap();
     }
-    assert!(Command::new(compiler)
+    assert!(rust_unit(compiler)
         .env("SLOPPY_STD", root.join("std"))
         .env("SLOPPY_ADAPTER_ARCHIVE", &archive)
         .env("PATH", env::join_paths(paths).unwrap())
-        .args(["build", "tools/daemon.sloppy", "-o"])
+        .args(["tools/daemon.sloppy", "-o"])
         .arg(&unit)
         .status()
         .unwrap()
@@ -184,7 +199,10 @@ fn cache_version(out: &Path) -> u64 {
         for path in files {
             if path.is_dir() {
                 hash_sources(&path, state);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext == "rs" || ext == "ll")
+            {
                 path.hash(state);
                 fs::read(path).unwrap().hash(state);
             }

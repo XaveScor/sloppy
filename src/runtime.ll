@@ -10,6 +10,7 @@
 declare ptr @calloc(i64, i64)
 declare void @free(ptr)
 declare void @exit(i32) noreturn
+declare ptr @signal(i32, ptr)
 declare i64 @write(i32, ptr, i64)
 declare i64 @strlen(ptr)
 declare i32 @memcmp(ptr, ptr, i64)
@@ -149,14 +150,19 @@ done:
   ret void
 }
 
+define internal void @sl.write.line(i32 %fd, %seq %msg) {
+  %c = extractvalue %seq %msg, 0
+  %d = extractvalue %seq %msg, 1
+  call i64 @write(i32 %fd, ptr %c, i64 %d)
+  call i64 @write(i32 %fd, ptr @sl.nl, i64 1)
+  ret void
+}
+
 define internal void @sl.fail(%seq %site, %seq %msg) noreturn {
   %a = extractvalue %seq %site, 0
   %b = extractvalue %seq %site, 1
-  %c = extractvalue %seq %msg, 0
-  %d = extractvalue %seq %msg, 1
   call i64 @write(i32 2, ptr %a, i64 %b)
-  call i64 @write(i32 2, ptr %c, i64 %d)
-  call i64 @write(i32 2, ptr @sl.nl, i64 1)
+  call void @sl.write.line(i32 2, %seq %msg)
   call void @sl.clear()
   call void @exit(i32 101)
   unreachable
@@ -176,6 +182,24 @@ define internal %seq @sl.copy(%seq %a, i64 %stride) {
   %s = insertvalue %seq zeroinitializer, ptr %dst, 0
   %result = insertvalue %seq %s, i64 %m, 1
   ret %seq %result
+}
+
+; Remember only a fresh outer allocation owned by this invocation.
+; Observing a potentially shared value clears the slot in the caller.
+define internal %seq @sl.detach(%seq %a, i64 %stride, ptr %slot) {
+  %p = extractvalue %seq %a, 0
+  %last = load ptr, ptr %slot
+  %known = icmp ne ptr %last, null
+  %same = icmp eq ptr %p, %last
+  %unique = and i1 %known, %same
+  br i1 %unique, label %keep, label %copy
+keep:
+  ret %seq %a
+copy:
+  %fresh = call %seq @sl.copy(%seq %a, i64 %stride)
+  %data = extractvalue %seq %fresh, 0
+  store ptr %data, ptr %slot
+  ret %seq %fresh
 }
 
 ; Writing beyond the longest live prefix cannot modify an older value.
@@ -316,6 +340,9 @@ done:
 
 define internal void @sl.init(i32 %argc, ptr %argv) {
 entry:
+  ; Ignore SIGPIPE so a closed pipe returns EPIPE to std.io and std.net.
+  ; SIGPIPE = 13 and SIG_IGN = (void *)1 on Darwin and Linux.
+  call ptr @signal(i32 13, ptr inttoptr (i64 1 to ptr))
   %positive = icmp sgt i32 %argc, 0
   %count = sub i32 %argc, 1
   %size = select i1 %positive, i32 %count, i32 0

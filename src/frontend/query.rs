@@ -5,14 +5,12 @@ use crate::ast::Result;
 #[derive(Clone, Default)]
 pub struct Bindings {
     pub(super) inferred: Rc<Vec<sM5_query_Inferred>>,
-    pub code: String,
+    pub(super) body: Option<sM2_ir_Function>,
 }
 
 pub struct Checked {
     session: sM8_compiler_Session,
-    pub code: String,
-    pub main: bool,
-    pub entries: Vec<(usize, String)>,
+    pub module: Option<compile::Module>,
     pub adapters: Vec<std::path::PathBuf>,
 }
 
@@ -20,10 +18,8 @@ impl Checked {
     pub fn new(
         program: &parser::Resolved,
         ctx: effects::Context,
-        main: bool,
         bindings: Vec<Bindings>,
-        code: String,
-        entries: Vec<(usize, String)>,
+        module: Option<compile::Module>,
     ) -> Self {
         let session = fM8_compiler_checked(
             program.files(),
@@ -35,9 +31,7 @@ impl Checked {
         );
         Self {
             session,
-            code,
-            entries,
-            main,
+            module,
             adapters: program.adapters.clone(),
         }
     }

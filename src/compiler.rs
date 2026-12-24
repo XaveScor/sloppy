@@ -21,6 +21,7 @@ pub enum Request<'a> {
     Inspect,
     #[cfg(all(unix, not(sloppy_bootstrap)))]
     Translate {
+        backend: check::Backend,
         tests: bool,
         shown: &'a Path,
     },
@@ -130,11 +131,15 @@ impl Session {
         let checked = result.as_mut().map_err(|e| e.clone())?;
         match request {
             #[cfg(all(unix, not(sloppy_bootstrap)))]
-            Request::Translate { tests, shown } => {
+            Request::Translate {
+                backend,
+                tests,
+                shown,
+            } => {
                 if tests != self.tests {
                     return Err("wrong source for translation".into());
                 }
-                crate::daemon::unit::encode(checked, tests, &self.path, shown)
+                crate::daemon::unit::encode(checked, backend, tests, &self.path, shown)
             }
             Request::Check => Ok("[]".into()),
             Request::Inspect => Ok(checked.inspect()),

@@ -19,20 +19,17 @@ pub struct Effects {
 }
 
 impl Effects {
-    pub(super) fn save(&self, bindings: &query::Bindings) -> Str {
+    pub(super) fn save(&self, bindings: &query::Bindings, handle: u64) -> Str {
         fM8_compiler_save_summary(
             self.flow.m_summary.clone(),
             bindings.inferred.clone(),
-            bindings.code.as_str().into(),
+            handle,
         )
     }
 
-    pub(super) fn restore(&mut self, data: Str) -> Option<query::Bindings> {
+    pub(super) fn restore(&mut self, data: Str) -> Option<sM8_compiler_Summary> {
         match fM8_compiler_restore_summary(&mut self.flow, data) {
-            outM8_compiler_restore_summary::Done(values) => Some(query::Bindings {
-                inferred: values.m_inferred,
-                code: std::str::from_utf8(values.m_code.bytes()).ok()?.to_owned(),
-            }),
+            outM8_compiler_restore_summary::Done(values) => Some(values),
             _ => None,
         }
     }

@@ -5,7 +5,7 @@ use crate::frontend::{
     cache::{Cache, TestPlan},
     query::Checked,
 };
-use crate::{check, Translation};
+use crate::{check, Backend, Translation};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -35,14 +35,13 @@ fn bytes(line: &str) -> Result<Vec<u8>> {
 
 pub(crate) fn encode(
     checked: &mut Checked,
+    backend: Backend,
     tests: bool,
     entry: &Path,
     shown: &Path,
 ) -> Result<String> {
-    if !tests && !checked.main {
-        return Err("expected fn main() with an integer result".into());
-    }
-    let mut out = String::new();
+    let mut out = String::from(backend.tag());
+    out.push('\n');
     if tests {
         field(&mut out, &checked.test_inputs());
     } else {
@@ -52,23 +51,34 @@ pub(crate) fn encode(
         out.push_str("adapter ");
         field(&mut out, path.as_os_str().as_bytes());
     }
-    for (index, call) in &checked.entries {
+    let paths = entry.parent().zip(shown.parent());
+    let unit = checked
+        .module
+        .as_mut()
+        .ok_or("missing checked module")?
+        .generate(backend, tests, paths)?;
+    for (index, call) in &unit.entries {
         out.push_str(&format!("{index} "));
         field(&mut out, call.as_bytes());
     }
     out.push('\n');
-    out.push_str(&check::render(
-        &checked.code,
-        entry.parent().zip(shown.parent()),
-    ));
+    match backend {
+        Backend::Llvm => out.push_str(&unit.code),
+        Backend::Rust => out.push_str(&check::render(&unit.code, paths)),
+    }
     Ok(out)
 }
 
 pub(crate) fn decode(
     data: &str,
+    backend: Backend,
     tests: bool,
     cache: Option<Cache>,
 ) -> Result<(Translation, Option<TestPlan>)> {
+    let data = data
+        .strip_prefix(backend.tag())
+        .and_then(|s| s.strip_prefix('\n'))
+        .ok_or("wrong daemon translation backend")?;
     let (metadata, code) = data
         .split_once("\n\n")
         .ok_or("invalid daemon translation")?;
@@ -77,10 +87,11 @@ pub(crate) fn decode(
     if graph.is_empty() == tests || code.is_empty() {
         return Err("invalid daemon translation".into());
     }
-    let plan = cache.map(|c| c.remote_tests(bytes(graph)?)).transpose()?;
+    let plan = cache
+        .map(|c| c.remote_tests(bytes(graph)?, backend))
+        .transpose()?;
     let mut adapters = vec![];
-    let mut code = code.to_owned();
-    let mut entries = 0;
+    let mut entries = vec![];
     let mut previous = None;
     for field in fields {
         let (tag, value) = field.split_once(' ').ok_or("invalid daemon metadata")?;
@@ -93,27 +104,34 @@ pub(crate) fn decode(
             adapters.push(path);
         } else {
             let index = tag.parse().map_err(|_| "invalid test index")?;
+            let selector = (backend == Backend::Llvm).then_some(value.as_slice());
             if !tests
                 || previous.is_some_and(|n| n >= index)
                 || value.is_empty()
-                || plan.as_ref().is_some_and(|p| !p.is_test(index))
+                || plan.as_ref().is_some_and(|p| !p.is_test(index, selector))
             {
                 return Err("invalid test index".into());
             }
             previous = Some(index);
             let call = std::str::from_utf8(&value).map_err(|_| "invalid test call")?;
-            check::test_entry(&mut code, index, call, plan.as_ref());
-            entries += 1;
+            entries.push((index, call.to_owned()));
         }
     }
-    if tests != (entries > 0)
+    if tests == entries.is_empty()
         || plan
             .as_ref()
-            .is_some_and(|p| entries != p.pending + p.hits.len())
+            .is_some_and(|p| entries.len() != p.pending + p.hits.len())
     {
         return Err("incomplete test suite".into());
     }
-    Ok((Translation { code, adapters }, plan))
+    let unit = check::Generated {
+        code: code.to_owned(),
+        entries,
+    };
+    Ok((
+        Translation::new(unit, adapters, backend, plan.as_ref()),
+        plan,
+    ))
 }
 
 #[cfg(test)]
@@ -122,16 +140,17 @@ mod tests {
 
     #[test]
     fn translation_metadata_preserves_binary_paths_and_framing() {
-        let mut data = String::from("\nadapter ");
+        let mut data = String::from("llvm\n\nadapter ");
         let path = b"/some path/\xff\nfile.c";
         field(&mut data, path);
         data.push_str("\ncode\n\nmore code\n");
         assert!(!data.contains('\0'));
-        let (unit, plan) = decode(&data, false, None).unwrap();
+        let (unit, plan) = decode(&data, Backend::Llvm, false, None).unwrap();
         assert!(plan.is_none());
         assert_eq!(unit.adapters[0].as_os_str().as_bytes(), path);
         assert_eq!(unit.code, "code\n\nmore code\n");
-        assert!(decode(&data, true, None).is_err());
+        assert!(decode(&data, Backend::Llvm, true, None).is_err());
+        assert!(decode(&data, Backend::Rust, false, None).is_err());
     }
 
     #[test]
@@ -149,7 +168,13 @@ mod tests {
             "aa\n0 ff\n\ncode",
         ] {
             assert!(
-                decode(data, data.starts_with("aa"), None).is_err(),
+                decode(
+                    &format!("llvm\n{data}"),
+                    Backend::Llvm,
+                    data.starts_with("aa"),
+                    None
+                )
+                .is_err(),
                 "{data:?}"
             );
         }
