@@ -1,3 +1,54 @@
+test awaited_native_call_suspends_before_entering_c -> Result<void, Unsupported> {
+    let at = lexer.start();
+    let ty = ir.primitive("int32");
+    let wait = new symbols.Signature {
+        name: "clock.wait_for_tick",
+        labels: [],
+        params: [],
+        output: ty,
+        asynchronous: true,
+        failures: [],
+    };
+    let call = new ir.Invoke {
+        name: wait.name,
+        order: [],
+        asynchronous: true,
+        propagate: false,
+        failures: [],
+    };
+    let value = ir.leaf(.at, .ty, op: ir.Operation(call));
+    let ret = new ir.Return { value: ir.ResultValue(value) };
+    let stmt = new ir.Stmt { .at, kind: ir.Statement(ret) };
+    let main_fn = new ir.Function {
+        name: "main",
+        file: "clock.sloppy",
+        params: [],
+        output: ty,
+        failures: [],
+        asynchronous: true,
+        body: new ir.Block { statements: [stmt], falls: false },
+    };
+    let table = symbols.collect(records: [], sums: [], functions: [wait], refinements: []);
+    let code = try emit(
+        .table,
+        functions: [main_fn],
+        externals: [wait.name],
+        tests: [],
+        runtime: "; runtime",
+        async_runtime: "; test driver"
+    );
+    assert(byteops.contains(data: code, pattern: "; test driver"));
+    assert(
+        byteops.contains(data: code, pattern: "call void @sl.drive(ptr %status.driver)")
+    );
+    let suspend_op = b"call i8 @llvm.coro.suspend";
+    let initial_pause = byteops.find(data: code, pattern: suspend_op, start: 0);
+    assert(initial_pause >= 0 && uint64(initial_pause) + 1 <= len(code));
+    let wait_pause = byteops.find(data: code, pattern: suspend_op, start: uint64(initial_pause) + 1);
+    let adapter = byteops.find(data: code, pattern: "call i32 @wait_for_tick()", start: 0);
+    assert(wait_pause > initial_pause && adapter > wait_pause);
+}
+
 // No parser or source text is needed to build the module.
 test checked_function_is_an_independent_input -> Result<void, Unsupported> {
     let at = lexer.start();
@@ -16,10 +67,18 @@ test checked_function_is_an_independent_input -> Result<void, Unsupported> {
         body: new ir.Block { statements: [stmt], falls: false },
     };
     let table = symbols.collect(records: [], sums: [], functions: [], refinements: []);
-    let code = try emit(.table, functions: [f], externals: [], tests: [], runtime: "; runtime");
+    let code = try emit(
+        .table,
+        functions: [f],
+        externals: [],
+        tests: [],
+        runtime: "; runtime",
+        async_runtime: "; async runtime"
+    );
     assert(
         byteops.contains(data: code, pattern: "define internal i16 @\"sl.fn.main\"()")
     );
+    assert(!byteops.contains(data: code, pattern: "; async runtime"));
     assert(byteops.contains(data: code, pattern: "ret i16 -123"));
     assert(byteops.contains(data: code, pattern: "define i32 @main("));
     assert(byteops.contains(data: code, pattern: "call i16 @\"sl.fn.main\"()"));

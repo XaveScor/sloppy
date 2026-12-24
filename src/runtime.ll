@@ -1,4 +1,4 @@
-; Runtime for synchronous Sloppy programs on 64-bit hosts.
+; Runtime for Sloppy programs on 64-bit hosts.
 ; Data, element count, and append capacity. Slices and literals have
 ; capacity zero. For growing arrays the word before data records the
 ; longest published prefix, shared by every snapshot of that allocation.

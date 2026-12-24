@@ -292,6 +292,7 @@ fn check_instances(
             Rc::new(externals),
             Rc::new(names),
             include_str!("../runtime.ll").into(),
+            include_str!("../async_runtime.ll").into(),
         ) {
             out_emit_llvm::Done(module) => Ok(module.text().to_owned()),
             out_emit_llvm::errM4_llvm_Unsupported(e) => Err(e.m_message.text().into()),

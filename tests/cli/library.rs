@@ -92,6 +92,13 @@ fn output_fails()->bool {
 #[cfg(unix)]
 #[test]
 fn async_http_get_preserves_binary_data_and_error_status() {
+    for backend in ["rust", "llvm"] {
+        check_http_get(backend);
+    }
+}
+
+#[cfg(unix)]
+fn check_http_get(backend: &str) {
     use std::io::{BufRead, BufReader, ErrorKind, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
@@ -109,7 +116,7 @@ async fn main()->uint8 {
     return 0;
 }"#,
     );
-    let out = p.cmd(&["build", "app.sloppy", "-o", "app"]);
+    let out = p.cmd(&["build", "app.sloppy", "--backend", backend, "-o", "app"]);
     assert!(out.status.success(), "{out:?}");
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

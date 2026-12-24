@@ -30,6 +30,7 @@ fn standalone_module_round_trips_through_clang() {
     assert!(ir.contains("define internal i8 @\"sl.fn.fib\"(i8 %arg0)"));
     assert!(ir.contains("call {i8,i1} @llvm.uadd.with.overflow.i8"));
     assert!(!ir.contains("sl.fn.unused"));
+    assert!(!ir.contains("@llvm.coro."));
     let build = p.cmd(&["build", "--emit-llvm", "app.sloppy"]);
     assert!(build.status.success(), "{build:?}");
     assert_eq!(fs::read(p.0.join("app.ll")).unwrap(), printed.stdout);
@@ -79,6 +80,12 @@ fn native_build_and_run_use_clang_without_rustc() {
     ]);
     assert!(run.status.success(), "{run:?}");
     assert_eq!(run.stdout, "Hello, Ada!\nHello, мир!\n".as_bytes());
+    p.put(
+        "sleep.sloppy",
+        "import std.time; async fn main()->uint8 {await time.sleep(1);return 19;}",
+    );
+    let waited = compile(&["run", "sleep.sloppy", "--backend=llvm"]);
+    assert_eq!(waited.status.code(), Some(19), "{waited:?}");
     assert!(!p.0.join("invoked-rustc").exists());
 }
 
@@ -92,8 +99,16 @@ fn frontend_and_backend_errors_do_not_emit_a_module() {
         ),
         ("fn f()->uint8{return 0;}", "expected fn main"),
         (
-            "async fn main()->uint8{return 0;}",
-            "does not support async",
+            "async fn count()->uint8{return 0;} async fn main()->uint8{return count();}",
+            "E0301",
+        ),
+        (
+            "fn count()->uint8{return 0;} async fn main()->uint8{return await count();}",
+            "E0301",
+        ),
+        (
+            "async fn task(b:Buffer)->void{release(move b);} async fn main()->uint8{let b=buffer(0);await task(move b);release(move b);return 0;}",
+            "E0701",
         ),
     ] {
         p.put("app.sloppy", source);
@@ -128,20 +143,9 @@ fn frontend_and_backend_errors_do_not_emit_a_module() {
 fn llvm_executes_example_and_library_suites() {
     for suite in [
         "examples",
-        "std/ascii.sloppy",
-        "std/byteops.sloppy",
-        "std/errno.sloppy",
-        "std/fs.sloppy",
-        "std/glob.sloppy",
-        "std/io.sloppy",
-        "std/json.sloppy",
-        "std/lines.sloppy",
-        "std/list.sloppy",
-        "std/map.sloppy",
-        "std/optional.sloppy",
-        "std/path.sloppy",
-        "std/regex.sloppy",
-        "std/set.sloppy",
+        "std",
+        "tests/results",
+        "tests/check/asynchronous.sloppy",
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_sloppy"))
             .args(["test", suite, "--backend", "llvm"])
@@ -155,9 +159,20 @@ fn llvm_executes_example_and_library_suites() {
 #[test]
 fn test_runner_reports_panics_and_uncaught_results() {
     let p = Project::new();
-    p.put("unit.sloppy", "module unit; struct Bad{}");
+    p.put(
+        "unit.sloppy",
+        "module unit; import std.time; struct Bad{} async fn pause()->void{await time.sleep(0);}",
+    );
     for (body, error) in [
         ("test broken {assert(false);}", "assertion failed"),
+        (
+            "async test broken {await pause();assert(false);}",
+            "assertion failed",
+        ),
+        (
+            "async test broken -> Result<void,Bad> {await pause();return err(new Bad{});}",
+            "uncaught Bad in test broken",
+        ),
         (
             "test broken -> Result<void,Bad> {return err(new Bad{});}",
             "uncaught Bad in test broken",
@@ -234,4 +249,42 @@ fn llvm_compiles_its_own_emitter_and_runs_its_tests() {
     assert!(run.status.success(), "{run:?}");
     assert!(String::from_utf8_lossy(&run.stdout)
         .contains("checked_function_is_an_independent_input ... ok"));
+}
+
+#[test]
+fn emitted_coroutines_resume_deep_recursion_without_native_stack_growth() {
+    let p = Project::new();
+    p.put(
+        "app.sloppy",
+        r#"
+async fn count(n:uint64)->uint64 {
+    if n==0 {return 0;}
+    return 1+await count(n-1);
+}
+async fn main()->uint8 {
+    assert(await count(100000)==100000);
+    return 37;
+}
+"#,
+    );
+    let out = p.cmd(&["build", "app.sloppy", "--emit-llvm"]);
+    assert!(out.status.success(), "{out:?}");
+    let module = fs::read_to_string(p.0.join("app.ll")).unwrap();
+    for op in [
+        "presplitcoroutine",
+        "call i8 @llvm.coro.suspend",
+        "call void @llvm.coro.resume",
+        "call ptr @llvm.coro.free",
+    ] {
+        assert!(module.contains(op), "missing {op}");
+    }
+    // No optimizer or tail call elimination is required to bound the stack.
+    let clang = Command::new("clang")
+        .current_dir(&p.0)
+        .args(["-O0", "-Wno-override-module", "app.ll", "-o", "app"])
+        .output()
+        .unwrap();
+    assert!(clang.status.success(), "{clang:?}");
+    let run = Command::new(p.0.join("app")).output().unwrap();
+    assert_eq!(run.status.code(), Some(37), "{run:?}");
 }
