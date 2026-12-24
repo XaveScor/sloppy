@@ -1,0 +1,333 @@
+module keys;
+import actions;
+import ast;
+import integer;
+import places;
+
+pub type Key = Unknown | integer.Int | Path | Length | Offset | Remainder | Logical;
+
+pub struct Length {
+    name: bytes,
+}
+
+pub struct Logical {
+    op: bytes,
+    left: Key,
+    right: Key,
+}
+
+pub struct Offset {
+    base: Key,
+    delta: integer.Int,
+}
+
+pub struct Path {
+    name: bytes,
+}
+
+pub struct Remainder {
+    base: Key,
+    divisor: integer.Int,
+}
+
+// Unknown is never an identity. In particular, two calls have no stable
+// relationship even when the trees for their arguments are identical.
+pub struct Unknown {
+}
+
+fn affected(candidate: bytes, name: bytes) -> bool {
+    if candidate == name || descendant(.candidate, .name) {
+        return true;
+    }
+    // A dynamic index kills all projections of the indexed value.
+    let n = len(name);
+    return n > 0 && name[n - 1] == '[' && n < len(candidate) && candidate[..n] == name;
+}
+
+fn binary(expr: ast.Binary) -> Key {
+    let right: integer.Int = key(expr.right) else {
+        return unknown();
+    }
+    let base = key(expr.left);
+    if let _: Unknown = base {
+        return unknown();
+    }
+    let op = expr.op;
+    if let left: integer.Int = base {
+        if op != "+" && op != "-" && op != "*" && op != "/" && op != "%" {
+            return unknown();
+        }
+        assert(len(op) == 1);
+        let result = try integer.constant(a: left, op: op[0], b: right) match {
+            (_: integer.Undefined) => {
+                return unknown();
+            },
+        };
+        return Key(result);
+    }
+    if op == "%" && right.magnitude != 0 {
+        return Key(new Remainder { .base, divisor: right });
+    }
+    if op == "+" {
+        return Key(new Offset { .base, delta: right });
+    }
+    if op == "-" {
+        return Key(new Offset { .base, delta: integer.opposite(right) });
+    }
+    return unknown();
+}
+
+pub fn boolean(value: bool) -> Key {
+    if value {
+        return Key(integer.natural(1));
+    }
+    return Key(integer.natural(0));
+}
+
+pub fn changes(item: ast.Expr, base: ast.Expr) -> bool {
+    for target in places.expression(item).writes {
+        let name = places.root(target);
+        if name != "" && (places.root(base) == name || depends(k: length(base), .name, length_only: false)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn decimal(n: integer.Int) -> bytes {
+    if n.negative {
+        return b"-" + bytes(text(n.magnitude));
+    }
+    return bytes(text(n.magnitude));
+}
+
+pub fn decode(n: ast.Integer) -> integer.Int {
+    var value: uint128 = 0;
+    for digit in n.magnitude {
+        value = value * 10 + uint128(digit - '0');
+    }
+    return integer.number(negative: n.negative, magnitude: value);
+}
+
+pub fn depends(k: Key, name: bytes, length_only: bool) -> bool {
+    match k {
+        (_: Unknown) => {
+            return false;
+        },
+        (_: integer.Int) => {
+            return false;
+        },
+        (p: Path) => {
+            return !length_only && affected(candidate: p.name, .name);
+        },
+        (l: Length) => {
+            return l.name == name || !length_only && affected(candidate: l.name, .name);
+        },
+        (x: Offset) => {
+            return depends(k: x.base, .name, .length_only);
+        },
+        (r: Remainder) => {
+            return depends(k: r.base, .name, .length_only);
+        },
+        (v: Logical) => {
+            return depends(k: v.left, .name, .length_only) || depends(k: v.right, .name, .length_only);
+        },
+    }
+}
+
+pub fn descendant(candidate: bytes, name: bytes) -> bool {
+    let n = len(name);
+    return n < len(candidate) && (candidate[n] == '.' || candidate[n] == '[') && candidate[..n] == name;
+}
+
+pub fn key(item: ast.Expr) -> Key {
+    if let lit: ast.Literal = item.kind {
+        if let n: ast.Integer = lit {
+            return Key(decode(n));
+        }
+        if let b: bool = lit {
+            return boolean(b);
+        }
+        if let c: byte = lit {
+            return Key(integer.natural(uint128(c)));
+        }
+        return unknown();
+    }
+    if let constant: ast.Constant = item.kind {
+        return Key(decode(constant.value));
+    }
+    if let call: ast.Call = item.kind {
+        if plain(call) && len(call.arguments_list) == 1 {
+            let input = call.arguments_list[0].value;
+            if call.name == "len" {
+                return length(input);
+            }
+            if actions.maximum(call.name) != "" {
+                return key(input);
+            }
+        }
+        return unknown();
+    }
+    if let u: ast.Unary = item.kind {
+        if u.op == "-" {
+            if let value: integer.Int = key(u.value) {
+                return Key(integer.opposite(value));
+            }
+        }
+        return unknown();
+    }
+    if let bin: ast.Binary = item.kind {
+        return binary(bin);
+    }
+    // Substitution may expose a constructor in a postcondition.
+    if let f: ast.Field = item.kind {
+        if let record: ast.Construct = f.base.kind {
+            for field in record.fields {
+                if field.label == f.name {
+                    return key(field.value);
+                }
+            }
+        }
+    }
+    let name = path(item);
+    if name == "" {
+        return unknown();
+    }
+    return variable(name);
+}
+
+pub fn length(item: ast.Expr) -> Key {
+    if let loan: ast.Borrow = item.kind {
+        return length(loan.value);
+    }
+    if let call: ast.Call = item.kind {
+        if plain(call) && call.name == "bytes" && len(call.arguments_list) == 1 {
+            return length(call.arguments_list[0].value);
+        }
+    }
+    if let literal: ast.Literal = item.kind {
+        if let raw: bytes = literal {
+            return Key(integer.natural(uint128(len(raw))));
+        }
+        if let word: str = literal {
+            return Key(integer.natural(uint128(len(word))));
+        }
+    }
+    if let xs: [ast.Expr] = item.kind {
+        return Key(integer.natural(uint128(len(xs))));
+    }
+    let name = path(item);
+    if name == "" {
+        return unknown();
+    }
+    return size(name);
+}
+
+// Disjunctions can be remembered verbatim without enumerating their cases.
+pub fn logical(item: ast.Expr) -> Key {
+    let k = key(item);
+    let _: Unknown = k else {
+        return k;
+    }
+    if let b: ast.Binary = item.kind {
+        let left = logical(b.left);
+        let right = logical(b.right);
+        if let _: Unknown = left {
+            return unknown();
+        }
+        if let _: Unknown = right {
+            return unknown();
+        }
+        return Key(new Logical { op: b.op, .left, .right });
+    }
+    if let u: ast.Unary = item.kind {
+        let operand = logical(u.value);
+        if let _: Unknown = operand {
+            return unknown();
+        }
+        return Key(new Logical { op: u.op, left: operand, right: boolean(false) });
+    }
+    return unknown();
+}
+
+pub fn path(item: ast.Expr) -> bytes {
+    if let v: ast.Variable = item.kind {
+        return v.name;
+    }
+    if let f: ast.Field = item.kind {
+        let parent = path(f.base);
+        if parent != "" {
+            return parent + "." + f.name;
+        }
+    }
+    if let i: ast.Subscript = item.kind {
+        let index: integer.Int = key(i.index) else {
+            return "";
+        }
+        let base = path(i.base);
+        if base != "" {
+            return base + "[" + decimal(index) + "]";
+        }
+    }
+    return "";
+}
+
+pub fn plain(call: ast.Call) -> bool {
+    return !call.propagate && !call.awaited;
+}
+
+pub fn same(a: Key, b: Key) -> bool {
+    match a {
+        (_: Unknown) => {
+            return false;
+        },
+        (n: integer.Int) => {
+            let other: integer.Int = b else {
+                return false;
+            }
+            return integer.same(a: n, b: other);
+        },
+        (p: Path) => {
+            let q: Path = b else {
+                return false;
+            }
+            return p.name == q.name;
+        },
+        (l: Length) => {
+            let m: Length = b else {
+                return false;
+            }
+            return l.name == m.name;
+        },
+        (x: Offset) => {
+            let y: Offset = b else {
+                return false;
+            }
+            return integer.same(a: x.delta, b: y.delta) && same(a: x.base, b: y.base);
+        },
+        (r: Remainder) => {
+            let s: Remainder = b else {
+                return false;
+            }
+            return integer.same(a: r.divisor, b: s.divisor) && same(a: r.base, b: s.base);
+        },
+        (u: Logical) => {
+            let v: Logical = b else {
+                return false;
+            }
+            return u.op == v.op && same(a: u.left, b: v.left) && same(a: u.right, b: v.right);
+        },
+    }
+}
+
+pub fn size(name: bytes) -> Key {
+    return Key(new Length { .name });
+}
+
+pub fn unknown() -> Key {
+    return Key(new Unknown {});
+}
+
+pub fn variable(name: bytes) -> Key {
+    return Key(new Path { .name });
+}

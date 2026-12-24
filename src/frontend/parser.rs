@@ -82,7 +82,11 @@ fn literal(lit: &sM3_ast_Literal) -> Expression {
 impl Source {
     fn pos(&self, at: &sM5_lexer_Cursor) -> Pos {
         Pos {
-            file: self.0.clone(),
+            file: if at.m_file.bytes().is_empty() {
+                self.0.clone()
+            } else {
+                at.m_file.text().into()
+            },
             line: at.m_line as usize,
             column: at.m_column as usize,
         }
@@ -186,6 +190,7 @@ impl Source {
                         if matches!(&action.kind,E::Call(name,..) if name=="panic") {
                             let pos = action.pos.clone();
                             Expr {
+                                tree: None,
                                 pos: pos.clone(),
                                 kind: E::Block(vec![Stmt {
                                     pos,
@@ -197,6 +202,7 @@ impl Source {
                         }
                     }
                     sM3_ast_Consequence::V1(body) => Expr {
+                        tree: None,
                         pos: self.pos(&case.m_at),
                         kind: E::Block(self.block(body)),
                     },
@@ -204,6 +210,7 @@ impl Source {
             ),
         };
         Expr {
+            tree: Some(Rc::new(facts::Tree(e.clone()))),
             pos: self.pos(&e.m_at),
             kind,
         }
@@ -311,7 +318,11 @@ impl Source {
                         self.block(&i.m_yes),
                         self.block(&i.m_no),
                     ),
-                    V6(w) => S::While(self.expr(&w.m_condition), self.block(&w.m_body)),
+                    V6(w) => S::While(
+                        self.expr(&w.m_condition),
+                        self.block(&w.m_body),
+                        facts::Statements(w.m_body.clone()),
+                    ),
                     V7(f) => S::For(
                         f.m_index.optional(),
                         f.m_name.text().into(),
@@ -319,6 +330,7 @@ impl Source {
                         self.optional_expr(&f.m_end),
                         f.m_inclusive,
                         self.block(&f.m_body),
+                        facts::Statements(f.m_body.clone()),
                     ),
                     V8(r) => S::Return(self.optional_expr(&r.m_value)),
                     V9(sM3_ast_Break {}) => S::Break,
@@ -594,7 +606,11 @@ impl Resolved {
                 source(p.m_file).prototype(&p.m_item),
             );
         }
-        let mut context = effects::Context(output.m_context, expanded, output.m_bodies);
+        let contracts = contracts::prepare(
+            &expanded,
+            list(self.files.iter().map(|(s, _)| s.0.as_ref().into())),
+        )?;
+        let mut context = effects::Context(output.m_context, expanded, output.m_bodies, contracts);
         let mut plan = cache.map(|cache| {
             cache.plan(
                 &context,
@@ -736,3 +752,9 @@ pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
 #[cfg(test)]
 #[path = "../../tests/grammar/mod.rs"]
 mod grammar;
+
+// Only values, operators and calls can appear in a predicate. Their types
+// are resolved by the host expression checker in the declaration's scope.
+pub(super) fn predicate(file: &Rc<str>, tree: &sM3_ast_Expr) -> Expr {
+    Source(file.clone(), Default::default()).expr(tree)
+}

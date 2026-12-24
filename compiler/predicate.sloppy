@@ -1,0 +1,537 @@
+module predicate;
+import actions;
+import ast;
+import facts;
+import integer;
+import keys;
+import lexer;
+import std.map;
+import std.optional;
+
+// Only proof trees are expanded. The runtime and inspect always see the
+// original expression. One budget covers every clause of the declaration.
+const BUDGET: uint64 = 256;
+
+pub struct Budget {
+    private remaining: uint64,
+}
+
+pub struct Problem {
+    at: lexer.Cursor,
+    code: str,
+    message: bytes,
+    related: [lexer.Cursor],
+}
+
+struct Scope {
+    templates: map.Map<Template>,
+    values: map.Map<ast.Expr>,
+    file: bytes,
+    body: bool,
+}
+
+pub struct Template {
+    file: bytes,
+    labels: [bytes],
+    body: [ast.Stmt],
+}
+
+fn argument_error(at: lexer.Cursor, message: bytes) -> Problem {
+    return new Problem { .at, code: "E0102", .message, related: [] };
+}
+
+pub fn binary(at: lexer.Cursor, left: ast.Expr, op: bytes, right: ast.Expr) -> ast.Expr {
+    return new ast.Expr {
+        .at,
+        kind: ast.Expression(new ast.Binary { .op, .left, .right }),
+    };
+}
+
+fn bind(
+    scope: borrow Scope,
+    at: lexer.Cursor,
+    name: bytes,
+    item: ast.Expr,
+    fuel: borrow Budget,
+    op: bytes
+) -> Result<void, Problem> {
+    try charge(borrow .fuel, .at, count: 1);
+    var value = try expr(.scope, .item, borrow .fuel);
+    let declaration = op == "";
+    if !declaration && op != "=" {
+        let old: optional.Some<ast.Expr> = map.get<ast.Expr>(m: scope.values, key: name) else {
+            return err(unsupported(at));
+        }
+        let operator = match op {
+            "+=" => b"+",
+            else => b"-",
+        };
+        value = binary(.at, left: old.value, op: operator, right: value);
+    }
+    if map.put<ast.Expr>(m: borrow scope.values, key: name, .value) != declaration {
+        return err(unsupported(at));
+    }
+}
+
+fn branch(
+    scope: Scope,
+    at: lexer.Cursor,
+    item: ast.If,
+    rest: [ast.Stmt],
+    fuel: borrow Budget,
+    site: lexer.Cursor
+) -> Result<ast.Expr, Problem> {
+    var fallback = item.no;
+    if len(fallback) == 0 {
+        fallback = rest;
+    }
+    let a = try expr(.scope, item: item.condition, borrow .fuel);
+    let b = try execute(initial: scope, body: item.yes, borrow .fuel, .site);
+    let c = try execute(initial: scope, body: fallback, borrow .fuel, .site);
+    if value_is(item: b, value: true) && value_is(item: c, value: false) {
+        return a;
+    }
+    let inverse = new ast.Expr {
+        .at,
+        kind: ast.Expression(new ast.Unary { op: "!", value: a }),
+    };
+    if value_is(item: b, value: false) && value_is(item: c, value: true) {
+        return inverse;
+    }
+    try charge(borrow .fuel, at: site, count: size(a) + 4);
+    return binary(
+        .at,
+        left: binary(.at, left: a, op: "&&", right: b),
+        op: "||",
+        right: binary(.at, left: inverse, op: "&&", right: c)
+    );
+}
+
+pub fn budget() -> Budget {
+    return new Budget { remaining: BUDGET };
+}
+
+fn charge(fuel: borrow Budget, at: lexer.Cursor, count: uint64) -> Result<void, Problem> {
+    if count > fuel.remaining {
+        return err(issue(.at, message: "predicate budget exceeded"));
+    }
+    fuel.remaining -= count;
+}
+
+fn endpoint(item: ast.Expr, site: lexer.Cursor) -> Result<integer.Int, Problem> {
+    let lit: ast.Literal = item.kind else {
+        return err(unsupported(site));
+    }
+    let n: ast.Integer = lit else {
+        return err(unsupported(site));
+    }
+    return keys.decode(n);
+}
+
+fn execute(
+    initial: Scope,
+    body: [ast.Stmt],
+    fuel: borrow Budget,
+    site: lexer.Cursor
+) -> Result<ast.Expr, Problem> {
+    var scope = initial;
+    for i, stmt in body {
+        let at = located(at: stmt.at, file: scope.file);
+        if let r: ast.Return = stmt.kind {
+            let item: ast.Expr = r.value else {
+                return err(unsupported(site));
+            }
+            return try expr(.scope, .item, borrow .fuel);
+        }
+        if let b: ast.Bind = stmt.kind {
+            let p: ast.Primitive = b.ty else {
+                return err(unsupported(site));
+            }
+            if len(b.conditions) != 0 || p.name != "bool" && actions.maximum(p.name) == "" {
+                return err(unsupported(site));
+            }
+            try bind(borrow .scope, .at, name: b.name, item: b.value, borrow .fuel, op: "");
+            continue;
+        }
+        if let unpack: ast.Unpack = stmt.kind {
+            if len(unpack.names) != 1 {
+                return err(unsupported(site));
+            }
+            try bind(
+                borrow .scope,
+                .at,
+                name: unpack.names[0],
+                item: unpack.value,
+                borrow .fuel,
+                op: ""
+            );
+            continue;
+        }
+        if let inferred: ast.InferredVar = stmt.kind {
+            try bind(
+                borrow .scope,
+                .at,
+                name: inferred.name,
+                item: inferred.value,
+                borrow .fuel,
+                op: ""
+            );
+            continue;
+        }
+        if let a: ast.Assign = stmt.kind {
+            let v: ast.Variable = a.target.kind else {
+                return err(unsupported(site));
+            }
+            try bind(
+                borrow .scope,
+                .at,
+                name: v.name,
+                item: a.value,
+                borrow .fuel,
+                op: a.op
+            );
+            continue;
+        }
+        if let cond: ast.If = stmt.kind {
+            return try branch(.scope, .at, item: cond, rest: body[i + 1..], borrow .fuel, .site);
+        }
+        if let loop_item: ast.For = stmt.kind {
+            try iteration(borrow .scope, .loop_item, .at, borrow .fuel, .site);
+            continue;
+        }
+        return err(unsupported(site));
+    }
+    return err(unsupported(site));
+}
+
+pub fn expand(
+    templates: map.Map<Template>,
+    item: ast.Expr,
+    fuel: borrow Budget,
+    file: bytes
+) -> Result<ast.Expr, Problem> {
+    let scope = new Scope {
+        .templates,
+        values: map.empty<ast.Expr>(),
+        .file,
+        body: false,
+    };
+    return try expr(.scope, .item, borrow .fuel);
+}
+
+fn expr(scope: Scope, item: ast.Expr, fuel: borrow Budget) -> Result<ast.Expr, Problem> {
+    let at = located(at: item.at, file: scope.file);
+    try charge(borrow .fuel, .at, count: 1);
+    if let v: ast.Variable = item.kind {
+        if let hit: optional.Some<ast.Expr> = map.get<ast.Expr>(m: scope.values, key: v.name) {
+            try charge(borrow .fuel, .at, count: size(hit.value) - 1);
+            return hit.value;
+        }
+        if !scope.body {
+            return new ast.Expr { .at, kind: item.kind };
+        }
+    }
+    if let lit: ast.Literal = item.kind {
+        if let _: bool = lit {
+            return new ast.Expr { .at, kind: item.kind };
+        }
+        if let _: byte = lit {
+            return new ast.Expr { .at, kind: item.kind };
+        }
+    }
+    if integer_literal(item) {
+        return new ast.Expr { .at, kind: item.kind };
+    }
+    if let f: ast.Field = item.kind {
+        let base = try expr(.scope, item: f.base, borrow .fuel);
+        return new ast.Expr {
+            .at,
+            kind: ast.Expression(new ast.Field { .base, name: f.name }),
+        };
+    }
+    if let u: ast.Unary = item.kind {
+        if u.op == "!" || u.op == "-" {
+            let value = try expr(.scope, item: u.value, borrow .fuel);
+            return new ast.Expr {
+                .at,
+                kind: ast.Expression(new ast.Unary { op: u.op, .value }),
+            };
+        }
+    }
+    if let b: ast.Binary = item.kind {
+        if permitted(.b, body: scope.body) {
+            let left = try expr(.scope, item: b.left, borrow .fuel);
+            let right = try expr(.scope, item: b.right, borrow .fuel);
+            return binary(.at, .left, op: b.op, .right);
+        }
+    }
+    if let call: ast.Call = item.kind {
+        if keys.plain(call) {
+            return try invoke(.scope, .at, .call, borrow .fuel);
+        }
+    }
+    return err(issue(.at, message: "unsupported expression in satisfies"));
+}
+
+fn integer_literal(item: ast.Expr) -> bool {
+    if let _: ast.Constant = item.kind {
+        return true;
+    }
+    if let lit: ast.Literal = item.kind {
+        if let _: ast.Integer = lit {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn invoke(scope: Scope, at: lexer.Cursor, call: ast.Call, fuel: borrow Budget) -> Result<ast.Expr, Problem> {
+    let items = call.arguments_list;
+    if call.name == "len" && len(items) == 1 {
+        var result = call;
+        assert(len(result.arguments_list) == 1);
+        result.arguments_list[0].value = try expr(.scope, item: items[0].value, borrow .fuel);
+        return new ast.Expr { .at, kind: ast.Expression(result) };
+    }
+    let hit: optional.Some<Template> = map.get<Template>(m: scope.templates, key: call.name) else {
+        return err(issue(.at, message: "satisfies requires a pure function"));
+    }
+    let def = hit.value;
+    let indices = try order(.at, name: call.name, .items, labels: def.labels);
+    var values = map.empty<ast.Expr>();
+    for i, label in def.labels {
+        assert(i < len(indices));
+        let j = indices[i];
+        assert(j < len(items));
+        let actual = try expr(.scope, item: items[j].value, borrow .fuel);
+        assert(map.put<ast.Expr>(m: borrow values, key: label, value: actual));
+    }
+    let nested = new Scope {
+        templates: scope.templates,
+        .values,
+        file: def.file,
+        body: true,
+    };
+    return try execute(initial: nested, body: def.body, borrow .fuel, site: at);
+}
+
+pub fn issue(at: lexer.Cursor, message: bytes) -> Problem {
+    return new Problem { .at, code: "E0501", .message, related: [] };
+}
+
+fn iteration(
+    scope: borrow Scope,
+    loop_item: ast.For,
+    at: lexer.Cursor,
+    fuel: borrow Budget,
+    site: lexer.Cursor
+) -> Result<void, Problem> {
+    let end: ast.Expr = loop_item.end else {
+        return err(unsupported(site));
+    }
+    if loop_item.index != "" {
+        return err(unsupported(site));
+    }
+    var lo = try endpoint(item: loop_item.value, .site);
+    let hi = try endpoint(item: end, .site);
+    for stmt in loop_item.body {
+        let _: ast.Assign = stmt.kind else {
+            return err(unsupported(site));
+        }
+    }
+    while integer.less(a: lo, b: hi) || loop_item.inclusive && integer.same(a: lo, b: hi) {
+        try charge(borrow .fuel, .at, count: 1);
+        let n = new ast.Integer {
+            negative: lo.negative,
+            magnitude: bytes(text(lo.magnitude)),
+        };
+        let index = new ast.Expr { .at, kind: ast.Expression(ast.Literal(n)) };
+        if !map.put<ast.Expr>(m: borrow scope.values, key: loop_item.name, value: index) {
+            return err(unsupported(site));
+        }
+        for update in loop_item.body {
+            let a: ast.Assign = update.kind else {
+                return err(unsupported(site));
+            }
+            let v: ast.Variable = a.target.kind else {
+                return err(unsupported(site));
+            }
+            if a.op != "=" {
+                return err(unsupported(site));
+            }
+            let value = try expr(.scope, item: a.value, borrow .fuel);
+            if map.put<ast.Expr>(m: borrow scope.values, key: v.name, .value) {
+                return err(unsupported(site));
+            }
+        }
+        assert(map.remove<ast.Expr>(m: borrow scope.values, key: loop_item.name));
+        if integer.same(a: lo, b: hi) {
+            break;
+        }
+        lo = integer.offset(a: lo, delta: integer.natural(1));
+    }
+}
+
+pub fn located(at: lexer.Cursor, file: bytes) -> lexer.Cursor {
+    var site = at;
+    if file != "" {
+        site.file = file;
+    }
+    return site;
+}
+
+// The result maps formal indices to source indices. The body checker
+// evaluates arguments in source order even when labels are permuted.
+pub fn order(at: lexer.Cursor, name: bytes, items: [ast.Arg], labels: [bytes]) -> Result<[uint64], Problem> {
+    if len(items) != len(labels) {
+        return err(
+            argument_error(
+                .at,
+                message: b"'" + name + "' takes " + bytes(text(len(labels))) + " arguments, got " + bytes(text(len(items)))
+            )
+        );
+    }
+    if len(items) == 1 && items[0].label == "" {
+        return [0];
+    }
+    var indices: [uint64] = [];
+    while len(indices) < len(labels) {
+        push(indices, len(items));
+    }
+    for j, arg in items {
+        let label = arg.label;
+        let site = located(at: arg.value.at, file: at.file);
+        if label == "" {
+            return err(argument_error(.at, message: b"named arguments required for '" + name + "'"));
+        }
+        var found = false;
+        for i, formal in labels {
+            if formal == label {
+                assert(i < len(indices));
+                if indices[i] != len(items) {
+                    return err(argument_error(at: site, message: b"duplicate argument '" + label + "'"));
+                }
+                indices[i] = j;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return err(
+                argument_error(at: site, message: b"unknown argument '" + label + "' for '" + name + "'")
+            );
+        }
+    }
+    return indices;
+}
+
+fn permitted(b: ast.Binary, body: bool) -> bool {
+    let op = b.op;
+    if facts.comparison(op) || op == "&&" {
+        return true;
+    }
+    if op == "+" || op == "-" {
+        return body || integer_literal(b.right);
+    }
+    return body && (op == "*" || op == "/" || op == "%" || op == "||");
+}
+
+// Substitution is simultaneous. Never re-enter an actual argument, even
+// if a caller's local has the same spelling as another formal.
+pub fn replace(item: ast.Expr, bindings: map.Map<ast.Expr>) -> Result<ast.Expr, Problem> {
+    let at = item.at;
+    if let v: ast.Variable = item.kind {
+        if let hit: optional.Some<ast.Expr> = map.get<ast.Expr>(m: bindings, key: v.name) {
+            if let loan: ast.Borrow = hit.value.kind {
+                return loan.value;
+            }
+            if let moved: ast.Move = hit.value.kind {
+                return moved.value;
+            }
+            return hit.value;
+        }
+        return item;
+    }
+    if let _: ast.Literal = item.kind {
+        return item;
+    }
+    if let _: ast.Constant = item.kind {
+        return item;
+    }
+    if let f: ast.Field = item.kind {
+        return new ast.Expr {
+            .at,
+            kind: ast.Expression(
+                new ast.Field { base: try replace(item: f.base, .bindings), name: f.name }
+            ),
+        };
+    }
+    if let u: ast.Unary = item.kind {
+        return new ast.Expr {
+            .at,
+            kind: ast.Expression(
+                new ast.Unary { op: u.op, value: try replace(item: u.value, .bindings) }
+            ),
+        };
+    }
+    if let b: ast.Binary = item.kind {
+        return binary(
+            .at,
+            left: try replace(item: b.left, .bindings),
+            op: b.op,
+            right: try replace(item: b.right, .bindings)
+        );
+    }
+    if let c: ast.Call = item.kind {
+        if keys.plain(c) {
+            var call = c;
+            for i, arg in c.arguments_list {
+                assert(i < len(call.arguments_list));
+                call.arguments_list[i].value = try replace(item: arg.value, .bindings);
+            }
+            return new ast.Expr { .at, kind: ast.Expression(call) };
+        }
+    }
+    return err(issue(.at, message: "contracts allow only values, fields, len and comparisons"));
+}
+
+fn size(item: ast.Expr) -> uint64 {
+    if let f: ast.Field = item.kind {
+        return 1 + size(f.base);
+    }
+    if let u: ast.Unary = item.kind {
+        return 1 + size(u.value);
+    }
+    if let b: ast.Binary = item.kind {
+        return 1 + size(b.left) + size(b.right);
+    }
+    if let call: ast.Call = item.kind {
+        assert(call.name == "len" && len(call.arguments_list) == 1);
+        return 1 + size(call.arguments_list[0].value);
+    }
+    return 1;
+}
+
+pub fn substitute(item: ast.Expr, binder: bytes, actual: ast.Expr) -> Result<ast.Expr, Problem> {
+    var bindings = map.empty<ast.Expr>();
+    assert(map.put<ast.Expr>(m: borrow bindings, key: binder, value: actual));
+    return try replace(.item, .bindings);
+}
+
+fn unsupported(at: lexer.Cursor) -> Problem {
+    return issue(.at, message: "unbounded or unsupported pure predicate body");
+}
+
+fn value_is(item: ast.Expr, value: bool) -> bool {
+    let lit: ast.Literal = item.kind else {
+        return false;
+    }
+    let b: bool = lit else {
+        return false;
+    }
+    return b == value;
+}
+
+pub fn variable(at: lexer.Cursor, name: bytes) -> ast.Expr {
+    return new ast.Expr { .at, kind: ast.Expression(new ast.Variable { .name }) };
+}

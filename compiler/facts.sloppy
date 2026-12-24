@@ -1,0 +1,699 @@
+module facts;
+import ast;
+import integer;
+import keys;
+import places;
+
+pub struct Bound {
+    key: keys.Key,
+    range: integer.Interval,
+}
+
+// Group edges by their left operand. A branch copy shares all rows until
+// the first mutation. A join keeps exactly the edges present on both paths.
+struct Edge {
+    op: bytes,
+    right: keys.Key,
+}
+
+struct Row {
+    left: keys.Key,
+    edges: [Edge],
+}
+
+pub struct State {
+    private rows: [Row],
+}
+
+struct Step {
+    from: keys.Key,
+    enough: bool,
+}
+
+type StringValue = keys.Unknown | bytes;
+
+pub type Truth = keys.Unknown | bool;
+
+pub fn add(s: borrow State, a: keys.Key, op: bytes, b: keys.Key) -> void {
+    if let _: keys.Unknown = a {
+        return;
+    }
+    if let _: keys.Unknown = b {
+        return;
+    }
+    if op != "!=" && !numeric(a) && !numeric(b) {
+        // Capture both ranges before either operand is narrowed.
+        let left = bounds(.s, k: a);
+        let right = bounds(.s, k: b);
+        infer(borrow .s, .a, .op, range: right);
+        infer(borrow .s, a: b, op: reverse(op), range: left);
+    }
+    pair(borrow .s, .a, .op, .b);
+}
+
+// Appending keeps old indices and makes the former end valid. Any equality
+// referring to the old length (including len(xs) - 1) must expire.
+pub fn append(s: borrow State, target: ast.Expr) -> void {
+    let name = keys.path(target);
+    if name == "" {
+        write(borrow .s, .target);
+        return;
+    }
+    let size = keys.size(name);
+    let old = bounds(.s, k: size);
+    let edges = outgoing(.s, k: size);
+    remove(borrow .s, .name, length_only: true);
+    add(borrow .s, a: size, op: ">=", b: keys.Key(next(old.lo)));
+    add(borrow .s, a: size, op: "<=", b: keys.Key(next(old.hi)));
+    for edge in edges {
+        if (edge.op == ">" || edge.op == ">=" || edge.op == "==") && !keys.depends(k: edge.right, .name, length_only: false) {
+            add(borrow .s, a: edge.right, op: "<", b: size);
+        }
+    }
+}
+
+pub fn assume(s: borrow State, item: ast.Expr, value: bool) -> void {
+    if let u: ast.Unary = item.kind {
+        if u.op == "!" {
+            assume(borrow .s, item: u.value, value: !value);
+            return;
+        }
+    }
+    if let bin: ast.Binary = item.kind {
+        let op = bin.op;
+        if op == "||" && value || op == "&&" && !value {
+            add(borrow .s, a: keys.logical(item), op: "==", b: keys.boolean(value));
+            return;
+        }
+        if op == "&&" && value || op == "||" && !value {
+            assume(borrow .s, item: bin.left, .value);
+            forget_borrows(borrow .s, item: bin.right);
+            assume(borrow .s, item: bin.right, .value);
+            return;
+        }
+        if comparison(op) {
+            if let r: ast.Literal = bin.right.kind {
+                if let rb: bool = r {
+                    assume(borrow .s, item: bin.left, value: op == "==" == (value == rb));
+                    return;
+                }
+            }
+            if let l: ast.Literal = bin.left.kind {
+                if let lb: bool = l {
+                    assume(borrow .s, item: bin.right, value: op == "==" == (value == lb));
+                    return;
+                }
+            }
+            let relation = match value {
+                true => op,
+                false => negate(op),
+            };
+            add(
+                borrow .s,
+                a: keys.key(bin.left),
+                op: relation,
+                b: keys.key(bin.right)
+            );
+            return;
+        }
+    }
+    let path = keys.path(item);
+    if path != "" {
+        add(borrow .s, a: keys.variable(path), op: "==", b: keys.boolean(value));
+    }
+}
+
+pub fn bind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) -> void {
+    let dest = keys.variable(name);
+    if let call: ast.Call = value.kind {
+        if keys.plain(call) && call.name == "find_byte" {
+            add(
+                borrow .s,
+                a: dest,
+                op: ">=",
+                b: keys.Key(integer.opposite(integer.natural(1)))
+            );
+            if !places.has_borrow(value) {
+                for arg in call.arguments_list {
+                    if arg.label == "data" {
+                        add(borrow .s, a: dest, op: "<", b: keys.length(arg.value));
+                    }
+                }
+            }
+        }
+    }
+    add(borrow .s, a: dest, op: "==", b: keys.key(value));
+    if aggregate {
+        bind_lengths(borrow .s, .name, .value);
+    }
+}
+
+fn bind_lengths(s: borrow State, name: bytes, value: ast.Expr) -> void {
+    add(borrow .s, a: keys.size(name), op: "==", b: keys.length(value));
+    // A later initializer may have changed a previously copied local.
+    if places.has_borrow(value) {
+        return;
+    }
+    if let record: ast.Construct = value.kind {
+        for field in record.fields {
+            bind_lengths(borrow .s, name: name + "." + field.label, value: field.value);
+        }
+        return;
+    }
+    if let items: [ast.Expr] = value.kind {
+        for i, item in items {
+            if let _: ast.Construct = item.kind {
+                bind_lengths(borrow .s, name: name + "[" + bytes(text(i)) + "]", value: item);
+            } else if literal_collection(item) {
+                bind_lengths(borrow .s, name: name + "[" + bytes(text(i)) + "]", value: item);
+            }
+        }
+        return;
+    }
+    let source = keys.path(value);
+    if source == "" {
+        return;
+    }
+    for row in s.rows {
+        if let l: keys.Length = row.left {
+            if keys.descendant(candidate: l.name, name: source) {
+                assert(len(source) <= len(l.name));
+                add(
+                    borrow .s,
+                    a: keys.size(name + l.name[len(source)..]),
+                    op: "==",
+                    b: row.left
+                );
+            }
+        }
+    }
+}
+
+pub fn bound(item: ast.Expr, range: integer.Interval) -> Bound {
+    return new Bound { key: keys.key(item), .range };
+}
+
+pub fn bounds(s: State, k: keys.Key) -> integer.Interval {
+    if let fixed: integer.Int = k {
+        return integer.point(fixed);
+    }
+    var range = initial(.s, .k);
+    let edges = outgoing(.s, .k);
+    for edge in edges {
+        let n: integer.Int = edge.right else {
+            continue;
+        }
+        if edge.op == "==" || edge.op == ">" || edge.op == ">=" {
+            var minimum = n;
+            if edge.op == ">" {
+                minimum = next(n);
+            }
+            if integer.less(a: range.lo, b: minimum) {
+                range.lo = minimum;
+            }
+        }
+        if edge.op == "==" || edge.op == "<" || edge.op == "<=" {
+            var upper = n;
+            if edge.op == "<" {
+                upper = prev(n);
+            }
+            if integer.less(a: upper, b: range.hi) {
+                range.hi = upper;
+            }
+        }
+    }
+    if contains(.edges, op: "!=", b: keys.Key(range.lo)) {
+        range.lo = next(range.lo);
+    }
+    if contains(.edges, op: "!=", b: keys.Key(range.hi)) {
+        range.hi = prev(range.hi);
+    }
+    return range;
+}
+
+pub fn compare(s: State, a: keys.Key, op: bytes, b: keys.Key) -> Truth {
+    if let _: keys.Unknown = a {
+        return unknown();
+    }
+    if let _: keys.Unknown = b {
+        return unknown();
+    }
+    if proves(.s, .a, .op, .b) {
+        return Truth(true);
+    }
+    if proves(.s, .a, op: negate(op), .b) {
+        return Truth(false);
+    }
+    return unknown();
+}
+
+pub fn compare_bounds(s: State, a: Bound, op: bytes, b: Bound) -> Truth {
+    if fits(a: a.range.hi, .op, b: b.range.lo) {
+        return Truth(true);
+    }
+    if !fits(a: a.range.lo, .op, b: b.range.hi) {
+        return Truth(false);
+    }
+    if let _: keys.Unknown = a.key {
+        return unknown();
+    }
+    if let _: keys.Unknown = b.key {
+        return unknown();
+    }
+    if ordered(.s, a: a.key, .op, b: b.key) {
+        return Truth(true);
+    }
+    return compare(.s, a: a.key, .op, b: b.key);
+}
+
+pub fn comparison(op: bytes) -> bool {
+    return op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
+}
+
+fn contains(edges: [Edge], op: bytes, b: keys.Key) -> bool {
+    for edge in edges {
+        if edge.op == op && keys.same(a: edge.right, .b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn empty() -> State {
+    return new State { rows: [] };
+}
+
+fn fits(a: integer.Int, op: bytes, b: integer.Int) -> bool {
+    if op == "<" {
+        return integer.less(.a, .b);
+    }
+    return !integer.less(a: b, b: a);
+}
+
+pub fn forget(s: borrow State, name: bytes) -> void {
+    remove(borrow .s, .name, length_only: false);
+}
+
+pub fn forget_borrows(s: borrow State, item: ast.Expr) -> void {
+    invalidate(borrow .s, effects: places.expression(item));
+}
+
+pub fn forget_writes(s: borrow State, body: [ast.Stmt]) -> bool {
+    let effects = places.block(body);
+    invalidate(borrow .s, .effects);
+    return effects.exits;
+}
+
+fn has(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
+    return contains(edges: outgoing(.s, k: a), .op, .b);
+}
+
+fn infer(s: borrow State, a: keys.Key, op: bytes, range: integer.Interval) -> void {
+    if op == "<" || op == "<=" {
+        pair(borrow .s, .a, .op, b: keys.Key(range.hi));
+    } else if op == ">" || op == ">=" {
+        pair(borrow .s, .a, .op, b: keys.Key(range.lo));
+    } else {
+        pair(borrow .s, .a, op: ">=", b: keys.Key(range.lo));
+        pair(borrow .s, .a, op: "<=", b: keys.Key(range.hi));
+    }
+}
+
+fn initial(s: State, k: keys.Key) -> integer.Interval {
+    if let _: keys.Length = k {
+        return integer.domain(width: 64, signed: false);
+    }
+    if let shifted: keys.Offset = k {
+        let base = bounds(.s, k: shifted.base);
+        return new integer.Interval {
+            lo: integer.offset(a: base.lo, delta: shifted.delta),
+            hi: integer.offset(a: base.hi, delta: shifted.delta),
+        };
+    }
+    let largest = integer.natural(340282366920938463463374607431768211455);
+    return new integer.Interval { lo: integer.opposite(largest), hi: largest };
+}
+
+fn insert(s: borrow State, a: keys.Key, op: bytes, b: keys.Key) -> void {
+    let edge = new Edge { .op, right: b };
+    let i = row_index(.s, k: a);
+    if i < len(s.rows) {
+        if !contains(edges: s.rows[i].edges, .op, .b) {
+            push(s.rows[i].edges, edge);
+        }
+        return;
+    }
+    push(s.rows, new Row { left: a, edges: [edge] });
+}
+
+pub fn intersect(s: borrow State, other: State) -> void {
+    var kept: [Row] = [];
+    for row in s.rows {
+        let candidates = outgoing(s: other, k: row.left);
+        var edges: [Edge] = [];
+        for edge in row.edges {
+            if contains(edges: candidates, op: edge.op, b: edge.right) {
+                push(edges, edge);
+            }
+        }
+        if len(edges) > 0 {
+            push(kept, new Row { left: row.left, .edges });
+        }
+    }
+    s.rows = kept;
+}
+
+fn invalidate(s: borrow State, effects: places.Effects) -> void {
+    for target in effects.writes {
+        write(borrow .s, .target);
+    }
+}
+
+pub fn known(s: State, item: ast.Expr, value: bool) -> bool {
+    let result: bool = truth(.s, .item) else {
+        return false;
+    }
+    return result == value;
+}
+
+fn literal_collection(item: ast.Expr) -> bool {
+    if let _: [ast.Expr] = item.kind {
+        return true;
+    }
+    if let lit: ast.Literal = item.kind {
+        if let _: bytes = lit {
+            return true;
+        }
+        if let _: str = lit {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn loop_index(s: borrow State, name: bytes, item: ast.Expr) -> void {
+    add(borrow .s, a: keys.variable(name), op: "<", b: keys.length(item));
+}
+
+pub fn loop_range(
+    s: borrow State,
+    name: bytes,
+    first: ast.Expr,
+    last: ast.Expr,
+    inclusive: bool,
+    lo: integer.Int,
+    hi: integer.Int
+) -> void {
+    let upper = match inclusive {
+        true => hi,
+        false => prev(hi),
+    };
+    restrict(borrow .s, .name, range: new integer.Interval { .lo, hi: upper });
+    if !places.has_borrow(last) {
+        add(borrow .s, a: keys.variable(name), op: ">=", b: keys.key(first));
+    }
+    let op = match inclusive {
+        true => b"<=",
+        false => b"<",
+    };
+    add(borrow .s, a: keys.variable(name), .op, b: keys.key(last));
+}
+
+fn negate(op: bytes) -> bytes {
+    return match op {
+        ">" => b"<=",
+        ">=" => b"<",
+        "<" => b">=",
+        "<=" => b">",
+        "==" => b"!=",
+        else => b"==",
+    };
+}
+
+fn next(n: integer.Int) -> integer.Int {
+    return integer.offset(a: n, delta: integer.natural(1));
+}
+
+pub fn numeric(k: keys.Key) -> bool {
+    if let _: integer.Int = k {
+        return true;
+    }
+    return false;
+}
+
+// At least one strict edge is needed to establish a strict goal. Reaching
+// the same node with a stronger path must still enqueue it.
+pub fn ordered(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
+    if proves(.s, .a, .op, .b) {
+        return true;
+    }
+    var work = [new Step { from: a, enough: op == "<=" }];
+    var i: uint64 = 0;
+    while i < len(work) {
+        let current = work[i];
+        i += 1;
+        for edge in outgoing(.s, k: current.from) {
+            if edge.op != "<" && edge.op != "<=" && edge.op != "==" {
+                continue;
+            }
+            let enough = current.enough || edge.op == "<";
+            if enough && keys.same(a: edge.right, .b) {
+                return true;
+            }
+            if let _: keys.Offset = edge.right {
+                let relation = match enough {
+                    true => b"<=",
+                    false => b"<",
+                };
+                if proves(.s, a: edge.right, op: relation, .b) {
+                    return true;
+                }
+            }
+            let step = new Step { from: edge.right, .enough };
+            if !numeric(edge.right) && !seen(.work, .step) {
+                push(work, step);
+            }
+        }
+    }
+    return false;
+}
+
+fn outgoing(s: State, k: keys.Key) -> [Edge] {
+    let i = row_index(.s, .k);
+    if i < len(s.rows) {
+        return s.rows[i].edges;
+    }
+    return [];
+}
+
+fn pair(s: borrow State, a: keys.Key, op: bytes, b: keys.Key) -> void {
+    insert(borrow .s, .a, .op, .b);
+    insert(borrow .s, a: b, op: reverse(op), b: a);
+}
+
+fn prev(n: integer.Int) -> integer.Int {
+    return integer.offset(a: n, delta: integer.opposite(integer.natural(1)));
+}
+
+fn proves(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
+    if op == ">" || op == ">=" {
+        return proves(.s, a: b, op: reverse(op), b: a);
+    }
+    if op == "<" || op == "<=" {
+        if let left: keys.Offset = a {
+            if left.delta.negative && proves(.s, a: left.base, op: "<=", .b) {
+                return true;
+            }
+            if op == "<=" && integer.same(a: left.delta, b: integer.natural(1)) && proves(.s, a: left.base, op: "<", .b) {
+                return true;
+            }
+        }
+        if let right: keys.Offset = b {
+            if !right.delta.negative && right.delta.magnitude > 0 && proves(.s, .a, op: "<=", b: right.base) {
+                return true;
+            }
+            if op == "<=" && right.delta.negative && right.delta.magnitude == 1 && proves(.s, .a, op: "<", b: right.base) {
+                return true;
+            }
+        }
+    }
+    if has(.s, .a, .op, .b) {
+        return true;
+    }
+    let x = bounds(.s, k: a);
+    let y = bounds(.s, k: b);
+    return match op {
+        "<" => integer.less(a: x.hi, b: y.lo) || has(.s, .a, op: "<=", .b) && has(.s, .a, op: "!=", .b),
+        "<=" => !integer.less(a: y.lo, b: x.hi) || keys.same(.a, .b) || has(.s, .a, op: "<", .b) || has(.s, .a, op: "==", .b),
+        "==" => keys.same(.a, .b) || integer.same(a: x.lo, b: x.hi) && integer.same(a: y.lo, b: y.hi) && integer.same(a: x.lo, b: y.lo),
+        "!=" => integer.less(a: x.hi, b: y.lo) || integer.less(a: y.hi, b: x.lo) || has(.s, .a, op: "<", .b) || has(.s, .a, op: ">", .b),
+        else => false,
+    };
+}
+
+pub fn read(s: borrow State, item: ast.Expr, declared: integer.Interval) -> integer.Interval {
+    let k = keys.key(item);
+    if let _: keys.Unknown = k {
+        return declared;
+    }
+    if let p: keys.Path = k {
+        if let _: ast.Variable = item.kind {
+            restrict(borrow .s, name: p.name, range: declared);
+        }
+        if let _: ast.Field = item.kind {
+            restrict(borrow .s, name: p.name, range: declared);
+        }
+    }
+    return bounds(.s, .k);
+}
+
+pub fn rebind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) -> void {
+    if numeric(keys.key(value)) || literal_collection(value) {
+        bind(borrow .s, .name, .value, .aggregate);
+    }
+}
+
+fn remove(s: borrow State, name: bytes, length_only: bool) -> void {
+    var kept: [Row] = [];
+    for row in s.rows {
+        if keys.depends(k: row.left, .name, .length_only) {
+            continue;
+        }
+        var edges: [Edge] = [];
+        for edge in row.edges {
+            if !keys.depends(k: edge.right, .name, .length_only) {
+                push(edges, edge);
+            }
+        }
+        if len(edges) > 0 {
+            push(kept, new Row { left: row.left, .edges });
+        }
+    }
+    s.rows = kept;
+}
+
+pub fn restrict(s: borrow State, name: bytes, range: integer.Interval) -> void {
+    infer(borrow .s, a: keys.variable(name), op: "==", .range);
+}
+
+fn reverse(op: bytes) -> bytes {
+    return match op {
+        ">" => b"<",
+        ">=" => b"<=",
+        "<" => b">",
+        "<=" => b">=",
+        else => op,
+    };
+}
+
+fn row_index(s: State, k: keys.Key) -> uint64 {
+    for i, row in s.rows {
+        if keys.same(a: row.left, b: k) {
+            return i;
+        }
+    }
+    return len(s.rows);
+}
+
+fn seen(work: [Step], step: Step) -> bool {
+    for prior in work {
+        if step.enough == prior.enough && keys.same(a: step.from, b: prior.from) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn string(item: ast.Expr) -> StringValue {
+    if let lit: ast.Literal = item.kind {
+        if let word: str = lit {
+            return StringValue(bytes(word));
+        }
+        if let data: bytes = lit {
+            return StringValue(data);
+        }
+    }
+    return StringValue(new keys.Unknown {});
+}
+
+pub fn truth(s: State, item: ast.Expr) -> Truth {
+    if let u: ast.Unary = item.kind {
+        if u.op == "!" {
+            let t: bool = truth(.s, item: u.value) else {
+                return unknown();
+            }
+            return Truth(!t);
+        }
+    }
+    if let bin: ast.Binary = item.kind {
+        let op = bin.op;
+        if op == "&&" || op == "||" {
+            let decisive = op == "||";
+            if has(.s, a: keys.logical(item), op: "==", b: keys.boolean(decisive)) {
+                return Truth(decisive);
+            }
+            let x = truth(.s, item: bin.left);
+            if let a: bool = x {
+                if a == decisive {
+                    return x;
+                }
+                return truth(.s, item: bin.right);
+            }
+            if let b: bool = truth(.s, item: bin.right) {
+                if b == decisive {
+                    return Truth(b);
+                }
+            }
+            return unknown();
+        }
+        if comparison(op) {
+            if let left: bytes = string(bin.left) {
+                if let right: bytes = string(bin.right) {
+                    return Truth(left == right == (op == "=="));
+                }
+            }
+            return compare(.s, a: keys.key(bin.left), .op, b: keys.key(bin.right));
+        }
+    }
+    return compare(.s, a: keys.key(item), op: "==", b: keys.boolean(true));
+}
+
+pub fn underflow(s: State, item: ast.Expr) -> bool {
+    let k = keys.key(item);
+    let shift: keys.Offset = k else {
+        return false;
+    }
+    return shift.delta.negative && bounds(.s, .k).lo.negative;
+}
+
+fn unknown() -> Truth {
+    return Truth(new keys.Unknown {});
+}
+
+pub fn unstable(b: Bound) -> Bound {
+    return new Bound { key: keys.unknown(), range: b.range };
+}
+
+pub fn write(s: borrow State, target: ast.Expr) -> void {
+    var place = target;
+    while true {
+        let path = keys.path(place);
+        if path != "" {
+            forget(borrow .s, name: path);
+            return;
+        }
+        if let field: ast.Field = place.kind {
+            place = field.base;
+            continue;
+        }
+        let i: ast.Subscript = place.kind else {
+            return;
+        }
+        let base = keys.path(i.base);
+        if base != "" {
+            forget(borrow .s, name: base + "[");
+            return;
+        }
+        place = i.base;
+    }
+}

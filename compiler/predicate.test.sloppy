@@ -1,0 +1,81 @@
+import parser;
+
+fn sample(code: bytes) -> ast.Expr {
+    let file = try parser.parse(
+        source: b"fn f()->bool{return " + code + ";}",
+        tests: false,
+        has_module: false,
+        formatting: false
+    ) match {
+        (e: parser.ParseError) => panic(e.message),
+    };
+    assert(len(file.file.functions) == 1);
+    let body = file.file.functions[0].body;
+    assert(len(body) == 1);
+    let stmt: ast.Return = body[0].kind else {
+        panic("return");
+    }
+    let item: ast.Expr = stmt.value else {
+        panic("value");
+    }
+    return item;
+}
+
+test budget_accepts_exactly_256_nodes_and_reports_the_next_site -> Result<void, Problem> {
+    let templates = map.empty<Template>();
+    var fuel = budget();
+    let item = sample("x > 0");
+    var count: uint64 = 0;
+    while count < 85 {
+        let expanded = try expand(.templates, .item, borrow .fuel, file: "first");
+        assert(size(expanded) == 3);
+        count += 1;
+    }
+    let last = try expand(.templates, item: sample("true"), borrow .fuel, file: "last");
+    assert(last.at.file == "last" && fuel.remaining == 0);
+    let unexpected = try expand(.templates, .item, borrow .fuel, file: "over") match {
+        (e: Problem) => {
+            assert(e.at.file == "over" && e.at.column == item.at.column);
+            assert(e.code == "E0501" && e.message == "predicate budget exceeded");
+            return;
+        },
+    };
+    panic(text(size(unexpected)));
+}
+
+test expansion_preserves_definition_and_argument_locations -> Result<void, Problem> {
+    let condition = sample("a < b");
+    let returned = new ast.Return { value: ast.OptionalExpr(condition) };
+    let body = [new ast.Stmt { at: condition.at, kind: ast.Statement(returned) }];
+    let def = new Template { file: "pred.sloppy", labels: ["a", "b"], .body };
+    var templates = map.empty<Template>();
+    assert(map.put<Template>(m: borrow templates, key: "less", value: def));
+    var fuel = budget();
+    let actual = try expand(
+        .templates,
+        item: sample("less(b: y, a: x + 1)"),
+        borrow .fuel,
+        file: "app.sloppy"
+    );
+    let cmp: ast.Binary = actual.kind else {
+        panic("comparison");
+    }
+    assert(actual.at.file == "pred.sloppy");
+    assert(cmp.left.at.file == "app.sloppy" && cmp.right.at.file == "app.sloppy");
+    assert(keys.same(a: keys.logical(actual), b: keys.logical(sample("x + 1 < y"))));
+    // Call + four argument nodes + comparison + four copied argument nodes.
+    assert(fuel.remaining == 246);
+}
+
+test substitution_is_simultaneous_and_unwraps_loans -> Result<void, Problem> {
+    let at = lexer.start();
+    let x = variable(.at, name: "x");
+    let y = variable(.at, name: "y");
+    let loan = new ast.Expr { .at, kind: ast.Expression(new ast.Borrow { value: y }) };
+    let moved = new ast.Expr { .at, kind: ast.Expression(new ast.Move { value: x }) };
+    var bindings = map.empty<ast.Expr>();
+    assert(map.put<ast.Expr>(m: borrow bindings, key: "x", value: loan));
+    assert(map.put<ast.Expr>(m: borrow bindings, key: "y", value: moved));
+    let actual = try replace(item: sample("len(x.part) > y"), .bindings);
+    assert(keys.same(a: keys.logical(actual), b: keys.logical(sample("len(y.part) > x"))));
+}

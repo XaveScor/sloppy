@@ -32,6 +32,7 @@ pub struct Context(
     pub(super) sM7_effects_Context,
     pub(super) sM8_generics_Output,
     pub(super) Rc<Vec<sM5_trees_Body>>,
+    pub contracts::Context,
 );
 
 pub struct Effects {

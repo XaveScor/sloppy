@@ -1,0 +1,118 @@
+import parser;
+
+fn body_of(source: bytes) -> [ast.Stmt] {
+    let parsed = try parser.parse(
+        source: b"fn f()->bool{" + source + "}",
+        tests: false,
+        has_module: false,
+        formatting: false
+    ) match {
+        (e: parser.ParseError) => panic(e.message),
+    };
+    assert(len(parsed.file.functions) == 1);
+    return parsed.file.functions[0].body;
+}
+
+fn expression(source: bytes) -> ast.Expr {
+    let body = body_of(b"return " + source + ";");
+    assert(len(body) == 1);
+    let r: ast.Return = body[0].kind else {
+        panic("return");
+    }
+    let e: ast.Expr = r.value else {
+        panic("expression");
+    }
+    return e;
+}
+
+fn undecided(s: State, source: bytes) -> void {
+    let _: keys.Unknown = truth(.s, item: expression(source)) else {
+        panic(source);
+    }
+}
+
+test append_and_index_writes_preserve_independent_projections {
+    var s = empty();
+    bind(borrow .s, name: "xs", value: expression("[[1],[2,3]]"), aggregate: true);
+    bind(borrow .s, name: "copy", value: expression("xs"), aggregate: true);
+    write(borrow .s, target: expression("xs[0]"));
+    undecided(.s, source: "len(xs[0]) == 1");
+    assert(known(.s, item: expression("len(xs[1]) == 2"), value: true));
+    write(borrow .s, target: expression("xs[i]"));
+    undecided(.s, source: "len(xs[1]) == 2");
+    assert(
+        known(.s, item: expression("len(copy[0]) == 1 && len(copy[1]) == 2"), value: true)
+    );
+    assert(known(.s, item: expression("len(xs) == 2"), value: true));
+    assume(borrow .s, item: expression("i == len(xs) - 1"), value: true);
+    append(borrow .s, target: expression("xs"));
+    assert(known(.s, item: expression("len(xs) == 3"), value: true));
+    assert(!known(.s, item: expression("i == len(xs) - 1"), value: true));
+}
+
+test checked_offsets_and_full_width_constants {
+    var s = empty();
+    let minus = expression("len(xs) - 1");
+    assert(underflow(.s, item: minus));
+    assume(borrow .s, item: expression("len(xs) != 0"), value: true);
+    assert(!underflow(.s, item: minus));
+    assert(known(.s, item: expression("len(xs) - 1 < len(xs)"), value: true));
+    let maximum = b"340282366920938463463374607431768211455";
+    assert(known(.s, item: expression(maximum + " - 1 < " + maximum), value: true));
+    undecided(.s, source: maximum + " + 1 == 0");
+    undecided(.s, source: "1 / 0 == 0");
+}
+
+test joins_discard_one_sided_evidence_and_retain_numeric_bounds {
+    var s = empty();
+    restrict(borrow .s, name: "y", range: integer.domain(width: 8, signed: true));
+    assume(borrow .s, item: expression("x < y"), value: true);
+    var branch = s;
+    assume(s: borrow branch, item: expression("x > 1"), value: true);
+    assert(known(s: branch, item: expression("x >= 2"), value: true));
+    intersect(s: borrow branch, other: s);
+    undecided(s: branch, source: "x > 1");
+    forget(s: borrow branch, name: "y");
+    assert(known(s: branch, item: expression("x <= 126"), value: true));
+    undecided(s: branch, source: "x < y");
+}
+
+test nested_loans_expire_facts_and_nested_breaks_stay_local {
+    var s = empty();
+    assume(borrow .s, item: expression("x.a == 1 && x.aa == 2"), value: true);
+    let body = body_of("while true {break;} if ok {call(change(borrow x.a));}");
+    assert(!forget_writes(borrow .s, .body));
+    undecided(.s, source: "x.a == 1");
+    assert(known(.s, item: expression("x.aa == 2"), value: true));
+    assert(forget_writes(borrow .s, body: body_of("if ok {break;}")));
+}
+
+test short_circuit_and_disjunction_dont_invent_individual_proofs {
+    var s = empty();
+    let either = expression("x % 2 == 0 || y > 0");
+    assume(borrow .s, item: either, value: true);
+    assert(known(.s, item: either, value: true));
+    undecided(.s, source: "x % 2 == 0");
+    undecided(.s, source: "y > 0");
+    forget(borrow .s, name: "x");
+    undecided(.s, source: "x % 2 == 0 || y > 0");
+    assume(borrow .s, item: expression("x == 1 && change(borrow x)"), value: true);
+    undecided(.s, source: "x == 1");
+}
+
+test strict_paths_revisit_equal_nodes_and_terminate_on_cycles {
+    var s = empty();
+    let i = keys.variable("i");
+    let j = keys.variable("j");
+    let k = keys.variable("k");
+    let limit = keys.size("xs");
+    add(borrow .s, a: i, op: "<=", b: j);
+    add(borrow .s, a: j, op: "==", b: k);
+    add(borrow .s, a: k, op: "<=", b: limit);
+    assert(ordered(.s, a: i, op: "<=", b: limit));
+    assert(!ordered(.s, a: i, op: "<", b: limit));
+    add(borrow .s, a: i, op: "<", b: j);
+    assert(ordered(.s, a: i, op: "<", b: limit));
+    forget(borrow .s, name: "j");
+    assert(!ordered(.s, a: i, op: "<", b: limit));
+}

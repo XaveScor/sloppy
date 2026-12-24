@@ -3,7 +3,6 @@ mod check;
 mod compiler;
 #[cfg(all(unix, not(sloppy_bootstrap)))]
 mod daemon;
-mod facts;
 mod ffi;
 mod frontend;
 mod integer;

@@ -1,0 +1,548 @@
+module contracts;
+import actions;
+import ast;
+import facts;
+import generics;
+import integer;
+import keys;
+import lexer;
+import places;
+import predicate;
+import std.map;
+import std.optional;
+
+// Only the original expression is emitted. Both trees go through the host's
+// type checker, with strict arithmetic on the expanded one.
+pub struct Check {
+    original: ast.Expr,
+    expanded: ast.Expr,
+    pre: bool,
+}
+
+pub struct Context {
+    private templates: map.Map<predicate.Template>,
+    private signatures: map.Map<Signature>,
+    private refinements: map.Map<[Layer]>,
+}
+
+pub struct Layer {
+    file: bytes,
+    name: bytes,
+    binder: bytes,
+    conditions: [ast.Expr],
+}
+
+pub struct Range {
+    known: bool,
+    bounds: integer.Interval,
+}
+
+struct Signature {
+    labels: [bytes],
+    outputs: [bytes],
+    pre: [Check],
+    post: [Check],
+    result: facts.State,
+}
+
+pub fn accept(s: borrow facts.State, check: Check) -> Result<void, predicate.Problem> {
+    if check.pre && facts.known(.s, item: check.expanded, value: false) {
+        return err(predicate.issue(at: check.original.at, message: "precondition is false"));
+    }
+    facts.assume(borrow .s, item: check.expanded, value: true);
+}
+
+pub fn after(ctx: Context, s: borrow facts.State, item: ast.Expr, outputs: [bytes]) -> Result<void, predicate.Problem> {
+    let call: ast.Call = item.kind else {
+        return;
+    }
+    let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: call.name) else {
+        return;
+    }
+    let sig = hit.value;
+    let items = call.arguments_list;
+    if len(sig.post) == 0 || len(outputs) != len(sig.outputs) || places.nested(items) || places.snapshot(items) {
+        return;
+    }
+    let indices = try predicate.order(at: item.at, name: call.name, .items, labels: sig.labels);
+    var bindings = arguments(labels: sig.labels, .items, .indices);
+    for i, name in outputs {
+        if name == "_" {
+            return;
+        }
+        assert(i < len(sig.outputs));
+        assert(
+            map.put<ast.Expr>(
+                m: borrow bindings,
+                key: sig.outputs[i],
+                value: predicate.variable(at: item.at, .name)
+            )
+        );
+    }
+    for clause in sig.post {
+        facts.assume(
+            borrow .s,
+            item: try predicate.replace(item: clause.expanded, .bindings),
+            value: true
+        );
+    }
+}
+
+fn arguments(labels: [bytes], items: [ast.Arg], indices: [uint64]) -> map.Map<ast.Expr> {
+    var bindings = map.empty<ast.Expr>();
+    for i, label in labels {
+        assert(i < len(indices));
+        let j = indices[i];
+        assert(j < len(items));
+        assert(
+            map.put<ast.Expr>(m: borrow bindings, key: label, value: items[j].value)
+        );
+    }
+    return bindings;
+}
+
+pub fn assume(ctx: Context, s: borrow facts.State, item: ast.Expr, value: bool) -> Result<void, predicate.Problem> {
+    if let u: ast.Unary = item.kind {
+        if u.op == "!" {
+            try assume(.ctx, borrow .s, item: u.value, value: !value);
+            return;
+        }
+    }
+    if let b: ast.Binary = item.kind {
+        if b.op == "&&" && value || b.op == "||" && !value {
+            try assume(.ctx, borrow .s, item: b.left, .value);
+            facts.forget_borrows(borrow .s, item: b.right);
+            try assume(.ctx, borrow .s, item: b.right, .value);
+            return;
+        }
+        if b.op == "satisfies" && value {
+            let name = try tested_type(.ctx, item: b.right);
+            if let ref: optional.Some<[Layer]> = map.get<[Layer]>(m: ctx.refinements, key: name) {
+                if keys.path(b.left) != "" {
+                    try assume_type(.ctx, borrow .s, layers: ref.value, actual: b.left);
+                }
+            }
+            return;
+        }
+    }
+    if let call: ast.Call = item.kind {
+        if map.contains<predicate.Template>(m: ctx.templates, key: call.name) {
+            let expanded = try proof(.ctx, .item) match {
+                (_: predicate.Problem) => {
+                    return;
+                },
+            };
+            facts.assume(borrow .s, item: expanded, .value);
+            return;
+        }
+    }
+    facts.assume(borrow .s, .item, .value);
+}
+
+pub fn assume_type(ctx: Context, s: borrow facts.State, layers: [Layer], actual: ast.Expr) -> Result<void, predicate.Problem> {
+    for item in try conditions(.layers, .actual) {
+        facts.assume(borrow .s, item: try proof(.ctx, .item), value: true);
+    }
+}
+
+pub fn before(
+    ctx: Context,
+    s: borrow facts.State,
+    at: lexer.Cursor,
+    name: bytes,
+    items: [ast.Arg],
+    indices: [uint64],
+    ranges: [Range]
+) -> Result<void, predicate.Problem> {
+    if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
+        let sig = hit.value;
+        if len(sig.pre) > 0 {
+            let bindings = arguments(labels: sig.labels, .items, .indices);
+            var evidence = facts.empty();
+            for i, label in sig.labels {
+                assert(i < len(ranges));
+                let range = ranges[i];
+                if range.known {
+                    facts.restrict(s: borrow evidence, name: label, range: range.bounds);
+                }
+            }
+            let nested = places.nested(items);
+            for check in sig.pre {
+                let pre = check.expanded;
+                var satisfied = facts.known(s: evidence, item: pre, value: true);
+                if !nested {
+                    let actual = try predicate.replace(item: pre, .bindings);
+                    if let known: bool = facts.truth(.s, item: actual) {
+                        satisfied = known;
+                    }
+                }
+                if !satisfied {
+                    return err(
+                        failed(.at, message: b"cannot prove precondition of '" + name + "'", site: pre.at)
+                    );
+                }
+            }
+        }
+    }
+    // A loan can be written even on an error return.
+    for arg in items {
+        if let loan: ast.Borrow = arg.value.kind {
+            facts.write(borrow .s, target: loan.value);
+        }
+    }
+}
+
+pub fn clauses(ctx: Context, name: bytes, post: bool) -> [Check] {
+    let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) else {
+        return [];
+    }
+    if post {
+        return hit.value.post;
+    }
+    return hit.value.pre;
+}
+
+pub fn collection(ctx: Context, s: facts.State, item: ast.Expr, stable: bool) -> facts.Bound {
+    // A call can guarantee a result length even if it has no stable key.
+    if let call: ast.Call = item.kind {
+        if !keys.plain(call) || call.name != "bytes" {
+            return new facts.Bound {
+                key: keys.unknown(),
+                range: result_bounds(.ctx, name: call.name, length: true),
+            };
+        }
+    }
+    let key = keys.length(item);
+    if let _: keys.Unknown = key {
+        return new facts.Bound { .key, range: integer.domain(width: 64, signed: false) };
+    }
+    if !stable && !facts.numeric(key) {
+        return new facts.Bound {
+            key: keys.unknown(),
+            range: integer.domain(width: 64, signed: false),
+        };
+    }
+    return new facts.Bound { .key, range: facts.bounds(.s, k: key) };
+}
+
+fn conditions(layers: [Layer], actual: ast.Expr) -> Result<[ast.Expr], predicate.Problem> {
+    var out: [ast.Expr] = [];
+    for layer in layers {
+        for item in layer.conditions {
+            var expanded = try predicate.substitute(.item, binder: layer.binder, .actual);
+            expanded.at = predicate.located(at: item.at, file: layer.file);
+            push(out, expanded);
+        }
+    }
+    return out;
+}
+
+fn failed(at: lexer.Cursor, message: bytes, site: lexer.Cursor) -> predicate.Problem {
+    return new predicate.Problem { .at, code: "E0501", .message, related: [site] };
+}
+
+pub fn guards(ctx: Context, layers: [Layer], actual: ast.Expr) -> Result<[Check], predicate.Problem> {
+    var fuel = predicate.budget();
+    var checks: [Check] = [];
+    for original in try conditions(.layers, .actual) {
+        let expanded = try predicate.expand(
+            templates: ctx.templates,
+            item: original,
+            borrow .fuel,
+            file: original.at.file
+        );
+        push(checks, new Check { .original, .expanded, pre: false });
+    }
+    return checks;
+}
+
+pub fn mutation(at: lexer.Cursor, loan: bool, projected: bool) -> Result<void, predicate.Problem> {
+    if loan {
+        return err(predicate.issue(.at, message: "cannot lend refined storage for mutation"));
+    }
+    if projected {
+        return err(predicate.issue(.at, message: "partial mutation of refined value"));
+    }
+}
+
+fn names(f: ast.Function) -> [bytes] {
+    var labels: [bytes] = [];
+    for p in f.params {
+        push(labels, p.name);
+    }
+    return labels;
+}
+
+fn normalize(ctx: Context, f: ast.Function, file: bytes) -> Result<Signature, predicate.Problem> {
+    var fuel = predicate.budget();
+    var pre: [Check] = [];
+    var post: [Check] = [];
+    var result = facts.empty();
+    for original in f.pre {
+        let expanded = try predicate.expand(templates: ctx.templates, item: original, borrow .fuel, .file);
+        push(pre, new Check { .original, .expanded, pre: true });
+    }
+    for clause in f.post {
+        let test_expr = try predicate.expand(templates: ctx.templates, item: clause, borrow .fuel, .file);
+        facts.assume(s: borrow result, item: test_expr, value: true);
+        var source = clause;
+        source.at = predicate.located(at: clause.at, .file);
+        push(post, new Check { original: source, expanded: test_expr, pre: false });
+    }
+    return new Signature {
+        labels: names(f),
+        outputs: f.outputs,
+        .pre,
+        .post,
+        .result,
+    };
+}
+
+pub fn operation(at: lexer.Cursor, string: bool) -> Result<void, predicate.Problem> {
+    if string {
+        return err(predicate.issue(.at, message: "unbounded string operation in satisfies"));
+    }
+}
+
+// The expanded program orders refinement bases before their users.
+// Pure bodies remain available even when a caller's body is deferred.
+pub fn prepare(program: generics.Output, paths: [bytes]) -> Result<Context, predicate.Problem> {
+    var ctx = new Context {
+        templates: map.empty<predicate.Template>(),
+        signatures: map.empty<Signature>(),
+        refinements: map.empty<[Layer]>(),
+    };
+    for p in program.functions {
+        if p.item.is_pure {
+            assert(p.file < len(paths));
+            let template = new predicate.Template {
+                file: paths[p.file],
+                labels: names(p.item),
+                body: p.item.body,
+            };
+            assert(
+                map.put<predicate.Template>(m: borrow ctx.templates, key: p.item.name, value: template)
+            );
+        }
+    }
+    for def in program.nominal {
+        let n = def.item;
+        if len(n.conditions) == 0 {
+            continue;
+        }
+        assert(def.file < len(paths) && len(n.variants) == 1);
+        var layers: [Layer] = [];
+        if let base: ast.Named = n.variants[0] {
+            if let parent: optional.Some<[Layer]> = map.get<[Layer]>(m: ctx.refinements, key: base.name) {
+                layers = parent.value;
+            }
+        }
+        push(
+            layers,
+            new Layer {
+                file: paths[def.file],
+                name: n.name,
+                binder: n.binder,
+                conditions: n.conditions,
+            }
+        );
+        assert(map.put<[Layer]>(m: borrow ctx.refinements, key: n.name, value: layers));
+    }
+    for entry in program.functions {
+        let f = entry.item;
+        if len(f.pre) == 0 && len(f.post) == 0 {
+            continue;
+        }
+        assert(entry.file < len(paths));
+        let sig = try normalize(.ctx, .f, file: paths[entry.file]);
+        assert(
+            map.put<Signature>(m: borrow ctx.signatures, key: f.name, value: sig)
+        );
+    }
+    return ctx;
+}
+
+fn proof(ctx: Context, item: ast.Expr) -> Result<ast.Expr, predicate.Problem> {
+    var fuel = predicate.budget();
+    return try predicate.expand(templates: ctx.templates, .item, borrow .fuel, file: "");
+}
+
+pub fn prove(
+    ctx: Context,
+    s: facts.State,
+    layers: [Layer],
+    item: ast.Expr,
+    source: [Layer],
+    range: Range
+) -> Result<void, predicate.Problem> {
+    // Values returned from calls may have no stable path. Prove properties
+    // of the snapshot independently from the caller's mutable variables.
+    let snapshot = predicate.variable(at: item.at, name: "$value");
+    var evidence = facts.empty();
+    try assume_type(.ctx, s: borrow evidence, layers: source, actual: snapshot);
+    try after(.ctx, s: borrow evidence, .item, outputs: ["$value"]);
+    if range.known {
+        facts.restrict(s: borrow evidence, name: "$value", range: range.bounds);
+    }
+    var i = len(layers);
+    while i > 0 {
+        i -= 1;
+        assert(i < len(layers));
+        let layer = layers[i];
+        for c in layer.conditions {
+            let expanded = try proof(.ctx, item: c);
+            let actual = try predicate.substitute(item: expanded, binder: layer.binder, actual: item);
+            if facts.known(.s, item: actual, value: true) {
+                continue;
+            }
+            let saved = try predicate.substitute(item: expanded, binder: layer.binder, actual: snapshot);
+            if !facts.known(s: evidence, item: saved, value: true) {
+                return err(
+                    predicate.issue(at: item.at, message: b"cannot prove refinement " + layer.name)
+                );
+            }
+        }
+    }
+}
+
+pub fn proven(ctx: Context, s: facts.State, layers: [Layer], actual: ast.Expr) -> Result<bool, predicate.Problem> {
+    let _: ast.Variable = actual.kind else {
+        return false;
+    }
+    for item in try conditions(.layers, .actual) {
+        let expanded = try proof(.ctx, .item) match {
+            (_: predicate.Problem) => {
+                return false;
+            },
+        };
+        if !facts.known(.s, item: expanded, value: true) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn pure_call(ctx: Context, name: bytes, at: lexer.Cursor) -> Result<void, predicate.Problem> {
+    if actions.maximum(name) != "" || name == "len" || name == "bool" || name == "bytes" || name == "number_overflow" {
+        return;
+    }
+    if !map.contains<predicate.Template>(m: ctx.templates, key: name) {
+        return err(predicate.issue(.at, message: b"pure function cannot call '" + name + "'"));
+    }
+}
+
+pub fn refinement(ctx: Context, layers: [Layer], copyable: bool) -> Result<[Check], predicate.Problem> {
+    assert(len(layers) > 0);
+    let outer = layers[len(layers) - 1];
+    assert(len(outer.conditions) > 0);
+    let at = predicate.located(at: outer.conditions[0].at, file: outer.file);
+    if !copyable {
+        return err(predicate.issue(.at, message: "expected copyable refinement base"));
+    }
+    let actual = predicate.variable(.at, name: outer.binder);
+    return try guards(.ctx, .layers, .actual);
+}
+
+pub fn result_bounds(ctx: Context, name: bytes, length: bool) -> integer.Interval {
+    if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
+        let sig = hit.value;
+        if len(sig.outputs) == 1 {
+            let id = sig.outputs[0];
+            if length {
+                return facts.bounds(s: sig.result, k: keys.size(id));
+            }
+            return facts.bounds(s: sig.result, k: keys.variable(id));
+        }
+    }
+    if length {
+        return integer.domain(width: 64, signed: false);
+    }
+    return facts.bounds(s: facts.empty(), k: keys.unknown());
+}
+
+pub fn returned(
+    ctx: Context,
+    state: facts.State,
+    name: bytes,
+    item: ast.Expr,
+    range: Range,
+    aggregate: bool
+) -> Result<void, predicate.Problem> {
+    let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) else {
+        return;
+    }
+    let sig = hit.value;
+    if len(sig.post) == 0 {
+        return;
+    }
+    var s = state;
+    var scope = map.empty<ast.Expr>();
+    var actuals = map.empty<ast.Expr>();
+    for i, label in sig.outputs {
+        let fresh = predicate.variable(at: item.at, name: b"$return" + bytes(text(i)));
+        assert(map.put<ast.Expr>(m: borrow scope, key: label, value: fresh));
+    }
+    if len(sig.outputs) == 1 {
+        assert(
+            map.put<ast.Expr>(m: borrow actuals, key: sig.outputs[0], value: item)
+        );
+        facts.bind(borrow .s, name: "$return0", value: item, .aggregate);
+        if range.known {
+            facts.restrict(borrow .s, name: "$return0", range: range.bounds);
+        }
+        try after(.ctx, borrow .s, .item, outputs: ["$return0"]);
+    } else if let call: ast.Call = item.kind {
+        if call.name == "$tuple" && !places.has_borrow(item) {
+            for j, arg in call.arguments_list {
+                assert(j < len(sig.outputs));
+                assert(
+                    map.put<ast.Expr>(m: borrow actuals, key: sig.outputs[j], value: arg.value)
+                );
+            }
+        }
+    }
+    for clause in sig.post {
+        let synthetic = try predicate.replace(item: clause.expanded, bindings: scope);
+        if map.count<ast.Expr>(actuals) == map.count<ast.Expr>(scope) {
+            let direct = try predicate.replace(item: clause.expanded, bindings: actuals);
+            if facts.known(.s, item: direct, value: true) {
+                continue;
+            }
+        }
+        if !facts.known(.s, item: synthetic, value: true) {
+            return err(
+                failed(
+                    at: item.at,
+                    message: "cannot prove postcondition",
+                    site: clause.original.at
+                )
+            );
+        }
+    }
+}
+
+pub fn tested_type(ctx: Context, item: ast.Expr) -> Result<bytes, predicate.Problem> {
+    if let lit: ast.Literal = item.kind {
+        if let name: bytes = lit {
+            if map.contains<[Layer]>(m: ctx.refinements, key: name) {
+                return name;
+            }
+            return err(
+                new predicate.Problem {
+                    at: item.at,
+                    code: "E0100",
+                    message: b"unknown refinement '" + name + "'",
+                    related: [],
+                }
+            );
+        }
+    }
+    return err(
+        new predicate.Problem {
+            at: item.at,
+            code: "E0100",
+            message: "expected a refinement type",
+            related: [],
+        }
+    );
+}

@@ -1,0 +1,224 @@
+module places;
+import ast;
+
+// Compute effects on the original tree, including the statements in expression
+// arms. A break only leaves the loop whose body is being scanned.
+pub struct Effects {
+    writes: [ast.Expr],
+    reads: [bytes],
+    exits: bool,
+}
+
+pub fn block(body: [ast.Stmt]) -> Effects {
+    var out = empty();
+    statements(borrow .out, .body);
+    return out;
+}
+
+fn choice(out: borrow Effects, item: ast.Choice) -> void {
+    visit(borrow .out, item: item.value);
+    for branch in item.cases {
+        match branch.action {
+            (expr: ast.Expr) => {
+                visit(borrow .out, item: expr);
+            },
+            (body: [ast.Stmt]) => {
+                statements(borrow .out, .body);
+            },
+        }
+    }
+}
+
+fn empty() -> Effects {
+    return new Effects { writes: [], reads: [], exits: false };
+}
+
+pub fn expression(item: ast.Expr) -> Effects {
+    var out = empty();
+    visit(borrow .out, .item);
+    return out;
+}
+
+pub fn has_borrow(item: ast.Expr) -> bool {
+    return len(expression(item).writes) != 0;
+}
+
+fn maybe(out: borrow Effects, value: ast.OptionalExpr) -> void {
+    if let item: ast.Expr = value {
+        visit(borrow .out, .item);
+    }
+}
+
+fn mutation(out: borrow Effects, target: ast.Expr, value: ast.Expr) -> void {
+    visit(borrow .out, item: target);
+    visit(borrow .out, item: value);
+    push(out.writes, target);
+}
+
+pub fn nested(items: [ast.Arg]) -> bool {
+    for arg in items {
+        var item = arg.value;
+        if let loan: ast.Borrow = item.kind {
+            item = loan.value;
+        }
+        if has_borrow(item) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn root(item: ast.Expr) -> bytes {
+    if let v: ast.Variable = item.kind {
+        return v.name;
+    }
+    if let f: ast.Field = item.kind {
+        return root(f.base);
+    }
+    if let i: ast.Subscript = item.kind {
+        return root(i.base);
+    }
+    return "";
+}
+
+// A by-value argument may refer to the old contents of a borrowed root.
+pub fn snapshot(items: [ast.Arg]) -> bool {
+    for arg in items {
+        if let loan: ast.Borrow = arg.value.kind {
+            let name = root(loan.value);
+            for other in items {
+                if let _: ast.Borrow = other.value.kind {
+                    continue;
+                }
+                for read in expression(other.value).reads {
+                    if name == read {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn statements(out: borrow Effects, body: [ast.Stmt]) -> void {
+    for stmt in body {
+        match stmt.kind {
+            (failure: ast.ReturnError) => {
+                visit(borrow .out, item: failure.value);
+            },
+            (bind: ast.Bind) => {
+                visit(borrow .out, item: bind.value);
+            },
+            (a: ast.Assign) => {
+                mutation(borrow .out, target: a.target, value: a.value);
+            },
+            (p: ast.Push) => {
+                mutation(borrow .out, target: p.target, value: p.item);
+            },
+            (call: ast.Invoke) => {
+                visit(borrow .out, item: call.value);
+            },
+            (branch: ast.If) => {
+                visit(borrow .out, item: branch.condition);
+                statements(borrow .out, body: branch.yes);
+                statements(borrow .out, body: branch.no);
+            },
+            (w: ast.While) => {
+                let before = out.exits;
+                visit(borrow .out, item: w.condition);
+                statements(borrow .out, body: w.body);
+                out.exits = before;
+            },
+            (loop_item: ast.For) => {
+                let saved = out.exits;
+                visit(borrow .out, item: loop_item.value);
+                maybe(borrow .out, value: loop_item.end);
+                statements(borrow .out, body: loop_item.body);
+                out.exits = saved;
+            },
+            (r: ast.Return) => {
+                maybe(borrow .out, value: r.value);
+            },
+            (_: ast.Break) => {
+                out.exits = true;
+            },
+            (_: ast.Continue) => {
+            },
+            (narrow: ast.IfLet) => {
+                visit(borrow .out, item: narrow.value);
+                statements(borrow .out, body: narrow.yes.body);
+                statements(borrow .out, body: narrow.no);
+            },
+            (guard: ast.Guard) => {
+                visit(borrow .out, item: guard.value);
+                statements(borrow .out, body: guard.failure);
+            },
+            (cases: ast.Choice) => {
+                choice(borrow .out, item: cases);
+            },
+            (unpack: ast.Unpack) => {
+                visit(borrow .out, item: unpack.value);
+            },
+            (variable: ast.InferredVar) => {
+                visit(borrow .out, item: variable.value);
+            },
+        }
+    }
+}
+
+fn visit(out: borrow Effects, item: ast.Expr) -> void {
+    match item.kind {
+        (_: ast.Literal) => {
+        },
+        (_: ast.Constant) => {
+        },
+        (v: ast.Variable) => {
+            push(out.reads, v.name);
+        },
+        (xs: [ast.Expr]) => {
+            for x in xs {
+                visit(borrow .out, item: x);
+            }
+        },
+        (m: ast.Move) => {
+            visit(borrow .out, item: m.value);
+        },
+        (loan: ast.Borrow) => {
+            push(out.writes, loan.value);
+            visit(borrow .out, item: loan.value);
+        },
+        (n: ast.Construct) => {
+            for field in n.fields {
+                visit(borrow .out, item: field.value);
+            }
+        },
+        (c: ast.Call) => {
+            for a in c.arguments_list {
+                visit(borrow .out, item: a.value);
+            }
+        },
+        (f: ast.Field) => {
+            visit(borrow .out, item: f.base);
+        },
+        (i: ast.Subscript) => {
+            visit(borrow .out, item: i.base);
+            visit(borrow .out, item: i.index);
+        },
+        (u: ast.Unary) => {
+            visit(borrow .out, item: u.value);
+        },
+        (b: ast.Binary) => {
+            visit(borrow .out, item: b.left);
+            visit(borrow .out, item: b.right);
+        },
+        (s: ast.Slice) => {
+            visit(borrow .out, item: s.base);
+            maybe(borrow .out, value: s.start);
+            maybe(borrow .out, value: s.end);
+        },
+        (cases: ast.Choice) => {
+            choice(borrow .out, item: cases);
+        },
+    }
+}

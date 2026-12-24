@@ -248,8 +248,16 @@ pub enum Statement {
     Assign(Expr, Assignment, Expr),
     Call(Expr),
     If(Expr, Block, Block),
-    While(Expr, Block),
-    For(Option<String>, String, Expr, Option<Expr>, bool, Block),
+    While(Expr, Block, crate::frontend::facts::Statements),
+    For(
+        Option<String>,
+        String,
+        Expr,
+        Option<Expr>,
+        bool,
+        Block,
+        crate::frontend::facts::Statements,
+    ),
     Return(Option<Expr>),
     Break,
     Continue,
@@ -263,6 +271,9 @@ pub struct Arg {
 
 #[derive(Clone)]
 pub struct Expr {
+    // The host adds synthetic block nodes for match arms. All actual
+    // expressions keep their expanded Sloppy tree for the proof passes.
+    pub tree: Option<Rc<crate::frontend::facts::Tree>>,
     pub pos: Pos,
     pub kind: Expression,
 }
@@ -271,13 +282,6 @@ pub struct Expr {
 pub struct CallMode {
     pub propagate: bool,
     pub awaited: bool,
-}
-
-impl CallMode {
-    pub const PLAIN: Self = Self {
-        propagate: false,
-        awaited: false,
-    };
 }
 
 #[derive(Clone)]

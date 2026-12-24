@@ -87,7 +87,7 @@ impl Checker<'_> {
                 bindings.push(format!("mut v_{name}"));
             }
         }
-        self.assume_outputs(expr, names)?;
+        self.types.contracts.after(&mut self.facts, expr, names)?;
         self.effects.routes.unpacked.insert(pos.clone(), parts);
         Ok(format!("let ({})={};", bindings.join(","), value.code))
     }

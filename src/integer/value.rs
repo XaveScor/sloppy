@@ -15,7 +15,6 @@ impl Int {
     pub const ZERO: Self = Self::new(false, 0);
     pub const ONE: Self = Self::new(false, 1);
     pub const NEG_ONE: Self = Self::new(true, 1);
-    pub const MIN: Self = Self::new(true, u128::MAX);
     pub const MAX: Self = Self::new(false, u128::MAX);
 
     pub const fn new(negative: bool, magnitude: u128) -> Self {
@@ -34,10 +33,6 @@ impl Int {
         match self.0 {
             Repr::Negative(Reverse(n)) | Repr::Natural(n) => n,
         }
-    }
-
-    pub fn negated(self) -> Self {
-        Self::new(!self.negative(), self.magnitude())
     }
 
     pub fn next(self) -> Self {

@@ -95,13 +95,8 @@ impl Type {
 }
 
 pub struct Signature {
-    pub pure: bool,
-    pub template: Option<Block>,
-    pub outputs: Vec<String>,
     pub asynchronous: bool,
     pub labels: Vec<String>,
-    pub requires: Vec<Expr>,
-    pub ensures: Vec<Expr>,
     pub params: Vec<Type>,
     pub result: Type,
     pub failures: Vec<String>,
@@ -110,6 +105,7 @@ pub struct Signature {
 type Fields = Vec<(String, Type)>;
 
 pub struct Types {
+    pub contracts: crate::frontend::contracts::Context,
     pub refinements: BTreeMap<String, Type>,
     pub resources: BTreeMap<String, Option<String>>,
     pub private: BTreeMap<String, BTreeSet<String>>,
@@ -119,9 +115,10 @@ pub struct Types {
 }
 
 impl Types {
-    fn prelude() -> Self {
+    fn prelude(contracts: crate::frontend::contracts::Context) -> Self {
         use Type::*;
         let mut types = Self {
+            contracts,
             refinements: BTreeMap::new(),
             resources: BTreeMap::new(),
             private: BTreeMap::new(),
@@ -180,11 +177,6 @@ impl Types {
                 Signature {
                     asynchronous: false,
                     labels,
-                    pure: false,
-                    template: None,
-                    outputs: vec![],
-                    requires: vec![],
-                    ensures: vec![],
                     params,
                     result,
                     failures: error.into_iter().map(String::from).collect(),
@@ -194,8 +186,8 @@ impl Types {
         types
     }
 
-    pub fn collect(program: &Program) -> Self {
-        let mut types = Self::prelude();
+    pub fn collect(program: &Program, contracts: crate::frontend::contracts::Context) -> Self {
+        let mut types = Self::prelude(contracts);
         for n in &program.nominal {
             if let Some(ty) = &n.refinement {
                 types.refinements.insert(n.name.clone(), ty.clone());
@@ -229,11 +221,6 @@ impl Types {
                 Signature {
                     asynchronous: false,
                     labels: callback.params.iter().map(|p| p.name.clone()).collect(),
-                    pure: false,
-                    template: None,
-                    outputs: vec![],
-                    requires: vec![],
-                    ensures: vec![],
                     params: callback.params.iter().map(|p| p.ty.clone()).collect(),
                     result: callback.result.clone(),
                     failures: callback
@@ -253,11 +240,6 @@ impl Types {
                 Signature {
                     asynchronous: f.asynchronous,
                     labels: f.params.iter().map(|p| p.name.clone()).collect(),
-                    template: f.pure.then(|| f.body.clone()),
-                    pure: f.pure,
-                    outputs: f.outputs.clone(),
-                    requires: f.requires.clone(),
-                    ensures: f.ensures.clone(),
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
                     result: f.result.clone(),
                     failures: f.failures.iter().map(|(_, n)| n.to_string()).collect(),
