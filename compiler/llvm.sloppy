@@ -27,6 +27,10 @@ struct State {
     next: uint64,
     file: bytes,
     paths: map.Map<bytes>,
+    visitors: map.Map<bytes>,
+    scratch: map.Map<bytes>,
+    loop_roots: bytes,
+    loop_depth: bytes,
     result: bytes,
     failures: [bytes],
     locals: [Local],
@@ -53,6 +57,24 @@ fn address_at(s: borrow State, at: lexer.Cursor, t: bytes, seq: bytes, index: by
 
 fn aggregate(fields: [bytes]) -> bytes {
     return b"{ " + byteops.join(parts: fields, separator: ", ") + " }";
+}
+
+fn aggregate_visitor(s: borrow State, t: bytes, fields: [bytes]) -> bytes {
+    var code = b"";
+    for i, visit in fields {
+        if visit != "null" {
+            let field = b"%p" + num(i);
+            code += b"  " + field + " = getelementptr " + t + ", ptr %value, i32 0, i32 " + num(i) + "\n";
+            code += b"  call void " + visit + "(ptr " + field + ", i8 %mode)\n";
+        }
+    }
+    var name = b"null";
+    if code != "" {
+        name = b"@sl.visit." + fresh(borrow s);
+        s.globals += b"define internal void " + name + "(ptr %value, i8 %mode) {\n" + code + "  ret void\n}\n";
+    }
+    assert(map.put<bytes>(m: borrow s.visitors, key: t, value: name));
+    return name;
 }
 
 fn alternatives(s: borrow State, yes: ir.Block, no: ir.Block, reject: bytes) -> void {
@@ -134,14 +156,26 @@ fn arithmetic(
     return extract(borrow .s, t: pair, value: result, index: 0);
 }
 
-fn array(s: borrow State, t: bytes, values: [bytes]) -> bytes {
+fn array(s: borrow State, ty: ir.Type, values: [bytes]) -> bytes {
+    let t = layout(ty);
+    let visit = visitor(borrow .s, .ty);
+    if len(values) == 0 {
+        return b"zeroinitializer";
+    }
     let count = num(len(values));
-    let data = temp(borrow .s, rhs: b"call ptr @sl.alloc(i64 " + count + ", i64 " + stride(t) + ")");
+    let data = temp(
+        borrow .s,
+        rhs: b"call ptr @sl.alloc(i64 " + count + ", i64 " + stride(t) + ", ptr " + visit + ")"
+    );
     for i, value in values {
         let address = pointer(borrow .s, .t, .data, index: num(i));
         store_value(borrow .s, .t, .value, .address);
     }
-    return sequence(borrow .s, .data, .count);
+    if visit != "null" {
+        line(borrow .s, code: b"call void @sl.visit(ptr " + data + ", i64 0, i8 1)");
+    }
+    let seq = sequence(borrow .s, .data, .count);
+    return insert(borrow .s, t: "%seq", base: seq, item: "ptr", value: data, index: 2);
 }
 
 // Grouped try evaluates every call in source order. Success bypasses
@@ -305,6 +339,14 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
     }
     let address = slot(borrow .s, .t);
     store_value(borrow .s, .t, .value, .address);
+    let visit = visitor(borrow .s, .ty);
+    if visit != "null" {
+        let entry = slot(borrow .s, t: "%binding");
+        line(
+            borrow .s,
+            code: b"call void @sl.bind(ptr " + entry + ", ptr " + address + ", ptr " + visit + ")"
+        );
+    }
     push(s.locals, new Local { .name, .ty, .address });
 }
 
@@ -317,7 +359,25 @@ fn bit(v: bool) -> bytes {
 
 fn block(s: borrow State, body: ir.Block) -> void {
     for stmt in body.statements {
+        let depth = load(borrow .s, t: "i64", address: "@sl.depth");
+        let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
         statement(borrow .s, item: stmt.kind);
+        if s.live {
+            var keep = false;
+            if let _: ir.Bind = stmt.kind {
+                keep = true;
+            }
+            if let _: ir.Unpack = stmt.kind {
+                keep = true;
+            }
+            if let _: ir.Guard = stmt.kind {
+                keep = true;
+            }
+            if !keep {
+                pop(borrow .s, .roots);
+            }
+            drain(borrow .s, .depth);
+        }
     }
     assert(s.live == body.falls);
 }
@@ -417,6 +477,7 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
     let finish = fresh(borrow s);
     assert(len(node.inputs) > 0);
     var ty = choice.status;
+    let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
     let subject = match choice.status {
         (_: ast.Absent) => expr(borrow .s, node: node.inputs[0]),
         (_: ir.Name) => attempt(borrow .s, .node, .choice, .address, .finish),
@@ -443,6 +504,7 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
     }
     end(borrow .s, code: "unreachable");
     start(borrow .s, label: finish);
+    pop(borrow .s, .roots);
     return load(borrow .s, .t, .address);
 }
 
@@ -529,7 +591,9 @@ fn data_op(s: borrow State, node: ir.Node, op: ir.Data, values: [bytes]) -> byte
     let count = temp(borrow .s, rhs: b"sub i64 " + last + ", " + first);
     let base = extract(borrow .s, t: "%seq", value: data, index: 0);
     let ptr = pointer(borrow .s, t: layout(element(node.ty)), data: base, index: first);
-    return sequence(borrow .s, data: ptr, .count);
+    let backing = extract(borrow .s, t: "%seq", value: data, index: 2);
+    let view = sequence(borrow .s, data: ptr, .count);
+    return insert(borrow .s, t: "%seq", base: view, item: "ptr", value: backing, index: 2);
 }
 
 fn decimal(n: integer.Int) -> bytes {
@@ -603,7 +667,12 @@ fn done(s: borrow State, ty: ir.Type, value: bytes) -> void {
     if len(s.failures) > 0 {
         answer = pack(borrow .s, .t, tag: 0, item: layout(ty), .value);
     }
+    transfer(borrow .s, .ty, .value);
     finish_call(borrow .s, .t, value: answer);
+}
+
+fn drain(s: borrow State, depth: bytes) -> void {
+    line(borrow .s, code: b"call void @sl.drain(i64 " + depth + ")");
 }
 
 fn element(ty: ir.Type) -> ir.Type {
@@ -686,6 +755,13 @@ fn end_coroutine(s: borrow State) -> void {
     end(borrow .s, code: "ret void");
 }
 
+fn end_iteration(s: borrow State) -> void {
+    let roots = s.loop_roots;
+    let depth = s.loop_depth;
+    pop(borrow .s, .roots);
+    drain(borrow .s, .depth);
+}
+
 // Both main and each test are roots. A child writes through a result
 // pointer whose storage belongs to its caller, so aggregates and errors
 // have the same layout across synchronous and asynchronous calls.
@@ -744,10 +820,12 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     if let probe: ir.Test = node.op {
         assert(len(inputs) > 1);
         let subject = expr(borrow .s, node: inputs[0]);
+        let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
         let outer = s.locals;
         bind(borrow .s, name: probe.binder, ty: inputs[0].ty, value: subject);
         let ok = logical(borrow .s, items: inputs[1..], all: true);
         s.locals = outer;
+        pop(borrow .s, .roots);
         return ok;
     }
     if let choice: ir.Branch = node.op {
@@ -773,22 +851,22 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
             return constant(borrow .s, .lit);
         },
         (r: ir.Read) => {
-            if !immediate && !ir.numeric(ty) && t != "i1" {
-                line(borrow .s, code: "store ptr null, ptr %detached");
-            }
             let source = local(items: s.locals, name: r.name);
+            if !immediate {
+                protect(borrow .s, .ty, address: source.address);
+            }
             return load(borrow .s, .t, address: source.address);
         },
         (taken: ir.Take) => {
-            line(borrow .s, code: "store ptr null, ptr %detached");
             let owned = local(items: s.locals, name: taken.name);
+            protect(borrow .s, .ty, address: owned.address);
             return load(borrow .s, .t, address: owned.address);
         },
         (_: ir.Saved) => {
             return s.saved;
         },
         (_: ir.Array) => {
-            return array(borrow .s, t: layout(element(ty)), .values);
+            return array(borrow .s, ty: element(ty), .values);
         },
         (_: ir.Tuple) => {
             var parts = b"zeroinitializer";
@@ -828,12 +906,16 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                 return record;
             }
             schedule(borrow .s, name: drop_fn);
+            let visit = record_visitor(borrow .s, t: record_type, name: ir.display(ty));
             let handle = temp(
                 borrow .s,
-                rhs: b"call ptr @sl.own(i64 " + stride(record_type) + ", ptr " + symbol(drop_fn) + ")"
+                rhs: b"call ptr @sl.own(i64 " + stride(record_type) + ", ptr " + symbol(drop_fn) + ", ptr " + visit + ")"
             );
             let storage = fields_pointer(borrow .s, .handle);
             store_value(borrow .s, t: record_type, value: record, address: storage);
+            if visit != "null" {
+                line(borrow .s, code: b"call void " + visit + "(ptr " + storage + ", i8 1)");
+            }
             return insert(
                 borrow .s,
                 .t,
@@ -844,13 +926,24 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
             );
         },
         (f: ir.Field) => {
-            if !immediate && !ir.numeric(ty) && t != "i1" {
-                line(borrow .s, code: "store ptr null, ptr %detached");
-            }
             if len(inputs) == 0 {
                 let root = local(items: s.locals, name: f.root);
-                let base = load(borrow .s, t: layout(root.ty), address: root.address);
-                return read_field(borrow .s, ty: root.ty, value: base, name: f.name);
+                let field_pos = field_index(table: s.table, ty: root.ty, name: f.name);
+                var record_layout = layout(root.ty);
+                var storage_ptr = root.address;
+                if destructor(table: s.table, ty: root.ty) != "" {
+                    let owner = load(borrow .s, t: "ptr", address: storage_ptr);
+                    storage_ptr = fields_pointer(borrow .s, handle: owner);
+                    record_layout = fields_type(ir.display(root.ty));
+                }
+                let field_ptr = temp(
+                    borrow .s,
+                    rhs: b"getelementptr " + record_layout + ", ptr " + storage_ptr + ", i32 0, i32 " + num(field_pos)
+                );
+                if !immediate {
+                    protect(borrow .s, .ty, address: field_ptr);
+                }
+                return load(borrow .s, .t, address: field_ptr);
             }
             assert(len(values) == 1);
             return read_field(borrow .s, ty: inputs[0].ty, value: values[0], name: f.name);
@@ -859,6 +952,9 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
             assert(len(inputs) == 2 && len(values) == 2);
             let index = index64(borrow .s, node: inputs[1], value: values[1]);
             let address = address_at(borrow .s, .at, .t, seq: values[0], .index);
+            if !immediate {
+                protect(borrow .s, .ty, .address);
+            }
             return load(borrow .s, .t, .address);
         },
         (u: ir.Unary) => {
@@ -907,7 +1003,12 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
             assert(len(inputs) == 1 && len(values) == 1);
             let arg = layout(inputs[0].ty);
             if alt.indirect {
-                let box = temp(borrow .s, rhs: b"call ptr @sl.alloc(i64 1, i64 " + stride(arg) + ")");
+                let box_visit = visitor(borrow .s, ty: inputs[0].ty);
+                let box = temp(
+                    borrow .s,
+                    rhs: b"call ptr @sl.alloc(i64 1, i64 " + stride(arg) + ", ptr " + box_visit + ")"
+                );
+                references(borrow .s, ty: inputs[0].ty, value: values[0], mode: "1");
                 store_value(borrow .s, t: arg, value: values[0], address: box);
                 return pack(borrow .s, .t, tag: alt.tag, item: "ptr", value: box);
             }
@@ -933,7 +1034,6 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
         },
         (_: ir.Place) => {
             let loan_address = place(borrow .s, .node, indices: values, detach: true);
-            line(borrow .s, code: "store ptr null, ptr %detached");
             return loan_address;
         },
         (body: ir.Block) => {
@@ -1046,6 +1146,8 @@ fn for_loop(s: borrow State, item: ir.For) -> void {
     let more = compare(borrow .s, .ty, .op, a: index, b: limit);
     branch(borrow .s, cond: more, yes: body_label, no: finish);
     start(borrow .s, label: body_label);
+    let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
+    let depth = load(borrow .s, t: "i64", address: "@sl.depth");
     var value = index;
     if data != "" {
         let elem = layout(item.item.ty);
@@ -1056,7 +1158,7 @@ fn for_loop(s: borrow State, item: ir.For) -> void {
         }
     }
     bind(borrow .s, name: item.item.name, ty: item.item.ty, .value);
-    loop_body(borrow .s, body: item.body, leave: finish, again: step);
+    loop_body(borrow .s, .roots, .depth, body: item.body, leave: finish, again: step);
     start(borrow .s, label: step);
     if inclusive {
         // Never increment the maximum value of an inclusive range.
@@ -1135,6 +1237,7 @@ fn forward(s: borrow State, name: bytes, value: bytes) -> void {
         if err_name == name {
             let result = pack(borrow .s, .t, tag: i + 1, item: named(name), .value);
             line(borrow .s, code: "call void @sl.unwind(i64 %frame)");
+            transfer(borrow .s, ty: ir.named(name), .value);
             finish_call(borrow .s, .t, value: result);
             return;
         }
@@ -1149,7 +1252,8 @@ fn fresh(s: borrow State) -> bytes {
 }
 
 fn function(s: borrow State, f: ir.Function) -> bytes {
-    s.entry = "  %detached = alloca ptr\n  store ptr null, ptr %detached\n";
+    s.entry = "";
+    s.scratch = map.empty<bytes>();
     s.code = "";
     s.locals = [];
     s.live = true;
@@ -1167,6 +1271,8 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
         push(params, "ptr %out");
         begin_coroutine(borrow s);
     }
+    line(borrow .s, code: "%roots = load ptr, ptr @sl.roots");
+    line(borrow .s, code: "%depth = load i64, ptr @sl.depth");
     if len(f.failures) > 0 {
         line(borrow .s, code: "%frame = load i64, ptr @sl.stamp");
     }
@@ -1232,6 +1338,10 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         next: 0,
         file: "",
         paths: map.empty<bytes>(),
+        visitors: map.empty<bytes>(),
+        scratch: map.empty<bytes>(),
+        loop_roots: "",
+        loop_depth: "",
         result: "",
         failures: [],
         locals: [],
@@ -1321,7 +1431,7 @@ fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) ->
         if name == "buffer_append" {
             let joined = temp(
                 borrow .s,
-                rhs: b"call %seq @sl.extend(%seq " + buf + ", %seq " + values[1] + ", i64 1, i1 true)"
+                rhs: b"call %seq @sl.extend(%seq " + buf + ", %seq " + values[1] + ", i64 1, i1 true, ptr null)"
             );
             store_value(borrow .s, t: "%seq", value: joined, .address);
             return b"0";
@@ -1425,7 +1535,7 @@ fn line(s: borrow State, code: bytes) -> void {
 fn literal(s: borrow State, data: bytes) -> bytes {
     let name = b"@" + fresh(borrow s);
     s.globals += name + " = private unnamed_addr constant [" + num(len(data) + 1) + " x i8] c\"" + escaped(data) + "\\00\"\n";
-    return b"{ ptr " + name + ", i64 " + num(len(data)) + ", i64 0 }";
+    return b"{ ptr " + name + ", i64 " + num(len(data)) + ", ptr null }";
 }
 
 fn load(s: borrow State, t: bytes, address: bytes) -> bytes {
@@ -1465,13 +1575,29 @@ fn logical(s: borrow State, items: [ir.Node], all: bool) -> bytes {
     return load(borrow .s, t: "i1", .address);
 }
 
-fn loop_body(s: borrow State, body: ir.Block, leave: bytes, again: bytes) -> void {
+fn loop_body(
+    s: borrow State,
+    roots: bytes,
+    depth: bytes,
+    body: ir.Block,
+    leave: bytes,
+    again: bytes
+) -> void {
+    let prior_roots = s.loop_roots;
+    let prior_depth = s.loop_depth;
+    s.loop_roots = roots;
+    s.loop_depth = depth;
     let outer_leave = s.leave;
     let outer_again = s.again;
     s.leave = leave;
     s.again = again;
     block(borrow .s, .body);
-    jump(borrow .s, to: again);
+    if s.live {
+        end_iteration(borrow s);
+        jump(borrow .s, to: again);
+    }
+    s.loop_roots = prior_roots;
+    s.loop_depth = prior_depth;
     s.leave = outer_leave;
     s.again = outer_again;
 }
@@ -1623,15 +1749,11 @@ fn place(s: borrow State, node: ir.Node, indices: [bytes], detach: bool) -> byte
             let t = layout(step.ty);
             var seq = load(borrow .s, t: "%seq", .address);
             if detach {
-                if j == 1 {
-                    seq = temp(
-                        borrow .s,
-                        rhs: b"call %seq @sl.detach(%seq " + seq + ", i64 " + stride(t) + ", ptr %detached)"
-                    );
-                } else {
-                    // Nested lists may still be shared with an older outer snapshot.
-                    seq = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + seq + ", i64 " + stride(t) + ")");
-                }
+                let visit = visitor(borrow .s, ty: step.ty);
+                seq = temp(
+                    borrow .s,
+                    rhs: b"call %seq @sl.detach(%seq " + seq + ", i64 " + stride(t) + ", ptr " + visit + ")"
+                );
                 store_value(borrow .s, t: "%seq", value: seq, .address);
             }
             address = address_at(borrow .s, at: step.at, .t, .seq, .index);
@@ -1643,6 +1765,10 @@ fn place(s: borrow State, node: ir.Node, indices: [bytes], detach: bool) -> byte
 
 fn pointer(s: borrow State, t: bytes, data: bytes, index: bytes) -> bytes {
     return temp(borrow .s, rhs: b"getelementptr " + t + ", ptr " + data + ", i64 " + index);
+}
+
+fn pop(s: borrow State, roots: bytes) -> void {
+    line(borrow .s, code: b"call void @sl.pop(ptr " + roots + ")");
 }
 
 fn propagate(
@@ -1663,6 +1789,13 @@ fn propagate(
         let part = extract(borrow .s, .t, .value, index: i + 2);
         forward(borrow .s, name: failures[i], value: part);
         start(borrow .s, label: no);
+    }
+}
+
+fn protect(s: borrow State, ty: ir.Type, address: bytes) -> void {
+    let visit = visitor(borrow .s, .ty);
+    if visit != "null" {
+        line(borrow .s, code: b"call void " + visit + "(ptr " + address + ", i8 2)");
     }
 }
 
@@ -1704,6 +1837,44 @@ fn read_field(s: borrow State, ty: ir.Type, value: bytes, name: bytes) -> bytes 
     let record = fields_type(ir.display(ty));
     let data = load(borrow .s, t: record, .address);
     return extract(borrow .s, t: record, value: data, index: pos);
+}
+
+fn record_visitor(s: borrow State, t: bytes, name: bytes) -> bytes {
+    if let known: optional.Some<bytes> = map.get<bytes>(m: s.visitors, key: t) {
+        return known.value;
+    }
+    var fields: [bytes] = [];
+    if let record: optional.Some<symbols.Record> = map.get<symbols.Record>(m: s.table.records, key: name) {
+        for member in record.value.fields {
+            push(fields, visitor(borrow .s, ty: member.ty));
+        }
+    } else if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: name) {
+        push(fields, "null");
+        for alt in sum.value.variants {
+            if alt.indirect {
+                push(fields, "@sl.box.ref");
+            } else {
+                push(fields, visitor(borrow .s, ty: alt.ty));
+            }
+        }
+    }
+    return aggregate_visitor(borrow .s, .t, .fields);
+}
+
+fn references(s: borrow State, ty: ir.Type, value: bytes, mode: bytes) -> void {
+    let visit = visitor(borrow .s, .ty);
+    if visit == "null" {
+        return;
+    }
+    if visit == "@sl.seq.ref" {
+        let base = extract(borrow .s, t: "%seq", .value, index: 2);
+        line(borrow .s, code: b"call void @sl.ref(ptr " + base + ", i8 " + mode + ")");
+    } else {
+        let t = layout(ty);
+        let address = scratch_slot(borrow .s, .t);
+        store_value(borrow .s, .t, .value, .address);
+        line(borrow .s, code: b"call void " + visit + "(ptr " + address + ", i8 " + mode + ")");
+    }
 }
 
 fn remap(s: borrow State, node: ir.Node, tags: [uint64], value: bytes) -> bytes {
@@ -1762,6 +1933,17 @@ fn schedule(s: borrow State, name: bytes) -> void {
     if set.insert(s: borrow s.queued, key: name) {
         push(s.queue, name);
     }
+}
+
+// A visitor never escapes this call. Share temporary spill space between
+// visits of the same type to bound stack growth in recursive walkers.
+fn scratch_slot(s: borrow State, t: bytes) -> bytes {
+    if let known: optional.Some<bytes> = map.get<bytes>(m: s.scratch, key: t) {
+        return known.value;
+    }
+    let address = slot(borrow .s, .t);
+    assert(map.put<bytes>(m: borrow s.scratch, key: t, value: address));
+    return address;
 }
 
 fn select_cases(s: borrow State, item: ir.Select) -> void {
@@ -1927,10 +2109,12 @@ fn statement(s: borrow State, item: ir.Statement) -> void {
             select_cases(borrow .s, item: choice);
         },
         (_: ir.Break) => {
+            end_iteration(borrow s);
             let leave = s.leave;
             jump(borrow .s, to: leave);
         },
         (_: ir.Continue) => {
+            end_iteration(borrow s);
             let again = s.again;
             jump(borrow .s, to: again);
         },
@@ -2065,6 +2249,15 @@ fn test_runner(
     return b"define i32 @main(i32 %argc, ptr %argv) {\nentry:\n" + s.code + "}\n\n";
 }
 
+// A result first survives the callee's scope, then belongs to its caller's
+// expression. Error payloads use this same transfer, including early try.
+fn transfer(s: borrow State, ty: ir.Type, value: bytes) -> void {
+    references(borrow .s, .ty, .value, mode: "1");
+    pop(borrow .s, roots: "%roots");
+    drain(borrow .s, depth: "%depth");
+    references(borrow .s, .ty, .value, mode: "0");
+}
+
 fn unpack_variant(
     s: borrow State,
     variant: ir.Variant,
@@ -2086,16 +2279,47 @@ fn unpack_variant(
     );
 }
 
+// The layout of each value determines the references that it owns. Inactive
+// payloads are zero-initialized. A box or list visits its children only once,
+// when the backing allocation is initialized or its last reference expires.
+fn visitor(s: borrow State, ty: ir.Type) -> bytes {
+    let t = layout(ty);
+    if t == "%seq" {
+        return b"@sl.seq.ref";
+    }
+    if let n: ir.Name = ir.base(ty) {
+        if destructor(table: s.table, .ty) != "" {
+            return b"null";
+        }
+        return record_visitor(borrow .s, .t, name: n.name);
+    }
+    if let parts: [ir.Type] = ir.base(ty) {
+        if let hit: optional.Some<bytes> = map.get<bytes>(m: s.visitors, key: t) {
+            return hit.value;
+        }
+        var fields: [bytes] = [];
+        for part in parts {
+            push(fields, visitor(borrow .s, ty: part));
+        }
+        return aggregate_visitor(borrow .s, .t, .fields);
+    }
+    return b"null";
+}
+
 fn while_loop(s: borrow State, item: ir.While) -> void {
     let head = fresh(borrow s);
     let body_label = fresh(borrow s);
     let finish = fresh(borrow s);
     jump(borrow .s, to: head);
     start(borrow .s, label: head);
+    let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
+    let depth = load(borrow .s, t: "i64", address: "@sl.depth");
     let cond = expr(borrow .s, node: item.condition);
+    pop(borrow .s, .roots);
+    drain(borrow .s, .depth);
     branch(borrow .s, .cond, yes: body_label, no: finish);
     start(borrow .s, label: body_label);
-    loop_body(borrow .s, body: item.body, leave: finish, again: head);
+    loop_body(borrow .s, .roots, .depth, body: item.body, leave: finish, again: head);
     start(borrow .s, label: finish);
 }
 
@@ -2105,17 +2329,16 @@ fn write(s: borrow State, item: ir.Store) -> void {
     let indices = evaluate_inputs(borrow .s, items: target.inputs);
     let previous = s.saved;
     if let _: ir.Update = item.write {
-        if !ir.numeric(target.ty) {
-            line(borrow .s, code: "store ptr null, ptr %detached");
-        }
         let old = place(borrow .s, node: target, .indices, detach: false);
         let snapshot = load(borrow .s, .t, address: old);
+        references(borrow .s, ty: target.ty, value: snapshot, mode: "2");
         s.saved = snapshot;
     }
     var value = expr(borrow .s, node: item.value);
     s.saved = previous;
     let address = place(borrow .s, node: target, .indices, detach: true);
     if let _: ir.Push = item.write {
+        let visit = visitor(borrow .s, ty: item.value.ty);
         let element_ty = layout(item.value.ty);
         let cell = slot(borrow .s, t: element_ty);
         store_value(borrow .s, t: element_ty, .value, address: cell);
@@ -2123,7 +2346,7 @@ fn write(s: borrow State, item: ir.Store) -> void {
         let list = load(borrow .s, .t, .address);
         value = temp(
             borrow .s,
-            rhs: b"call %seq @sl.append(%seq " + list + ", %seq " + suffix + ", i64 " + stride(element_ty) + ")"
+            rhs: b"call %seq @sl.extend(%seq " + list + ", %seq " + suffix + ", i64 " + stride(element_ty) + ", i1 false, ptr " + visit + ")"
         );
     } else if let _: ir.Append = item.write {
         let prefix = load(borrow .s, .t, .address);
@@ -2132,5 +2355,12 @@ fn write(s: borrow State, item: ir.Store) -> void {
             rhs: b"call %seq @sl.append(%seq " + prefix + ", %seq " + value + ", i64 1)"
         );
     }
+    let update = visitor(borrow .s, ty: target.ty);
+    if update != "null" {
+        line(borrow .s, code: b"call void " + update + "(ptr " + address + ", i8 0)");
+    }
     store_value(borrow .s, .t, .value, .address);
+    if update != "null" {
+        line(borrow .s, code: b"call void " + update + "(ptr " + address + ", i8 1)");
+    }
 }
