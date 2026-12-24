@@ -1,0 +1,380 @@
+module pipeline;
+import ast;
+import cache;
+import checker;
+import compiler;
+import contracts;
+import effects;
+import flow;
+import generics;
+import ir;
+import layout;
+import lexer;
+import liveness;
+import llvm;
+import ownership;
+import predicate;
+import query;
+import rust;
+import signatures;
+import symbols;
+import trees;
+import types;
+
+pub struct Analysis {
+    unit: Unit,
+    facts: [Fact],
+    inferred: [[query.Inferred]],
+    errors: [Finding],
+    graph: bytes,
+    validated: bool,
+}
+
+pub struct Entry {
+    index: uint64,
+    name: bytes,
+}
+
+// A cache hit supplies evidence from an exact dependency graph. Only an
+// in-memory entry can also refer to a previously checked function body.
+pub struct Fact {
+    index: uint64,
+    summary: effects.Summary,
+    inferred: [query.Inferred],
+    body: [ir.Function],
+    handle: uint64,
+    fresh: bool,
+}
+
+pub struct Finding {
+    index: uint64,
+    problem: predicate.Problem,
+    related: [ownership.Related],
+}
+
+pub struct Generated {
+    code: bytes,
+    entries: [Entry],
+}
+
+pub struct Input {
+    graph: effects.Context,
+    registry: types.Registry,
+    program: generics.Output,
+    indirect: [layout.Indirect],
+    bodies: [trees.Body],
+    paths: [bytes],
+    contracts: contracts.Context,
+}
+
+pub struct Unit {
+    table: symbols.Table,
+    paths: [bytes],
+    functions: [ir.Function],
+    externals: [bytes],
+    tests: [Entry],
+    has_main: bool,
+    main_async: bool,
+    has_async: bool,
+}
+
+// Fresh and reused functions go through the same global effects check.
+// Keep diagnostic order stable even when only some bodies were restored.
+pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep: bool) -> Result<Analysis, predicate.Problem> {
+    let table = try checker.declarations(
+        ctx: input.contracts,
+        graph: input.graph,
+        program: input.program,
+        indirect: input.indirect,
+        paths: input.paths
+    );
+    var unit = new Unit {
+        .table,
+        paths: input.paths,
+        functions: [],
+        externals: [],
+        tests: [],
+        has_main: false,
+        main_async: false,
+        has_async: false,
+    };
+    var facts: [Fact] = [];
+    var summaries: [effects.Summary] = [];
+    var inferred: [[query.Inferred]] = [];
+    var errors: [Finding] = [];
+    var flow_errors: [Finding] = [];
+    var cursor: uint64 = 0;
+    for index, def in input.program.functions {
+        let f = def.item;
+        if f.asynchronous {
+            unit.has_async = true;
+        }
+        if !f.testing && f.name == "main" {
+            unit.has_main = true;
+            unit.main_async = f.asynchronous;
+        }
+        if f.external {
+            push(unit.externals, f.name);
+            push(inferred, []);
+            continue;
+        }
+        if hit(.prior, .cursor, .index) {
+            assert(cursor < len(prior));
+            push(facts, prior[cursor]);
+            cursor += 1;
+        } else {
+            assert(def.file < len(input.paths));
+            let current = routes(.input, .f);
+            let checked = try checker.analyze(
+                .table,
+                ctx: input.contracts,
+                routes: current,
+                file: input.paths[def.file],
+                .f
+            ) match {
+                (problem: predicate.Problem) => {
+                    push(errors, new Finding { .index, .problem, related: [] });
+                    continue;
+                },
+            };
+            for finding in check_flow(.input, .index, .f, result: checked) {
+                push(flow_errors, finding);
+            }
+            var body: [ir.Function] = [];
+            if keep && !generics.symbolic(f.name) {
+                push(body, checked.function);
+            }
+            push(
+                facts,
+                new Fact {
+                    .index,
+                    summary: checked.routes.summary,
+                    inferred: checked.inferred,
+                    .body,
+                    handle: 0,
+                    fresh: true,
+                }
+            );
+        }
+        assert(len(facts) > 0);
+        let fact = facts[len(facts) - 1];
+        push(inferred, fact.inferred);
+        push(summaries, fact.summary);
+        if len(fact.body) > 0 {
+            push(unit.functions, fact.body[0]);
+            if f.testing {
+                push(unit.tests, new Entry { .index, name: f.name });
+            }
+        }
+    }
+    var graph = b"";
+    var validated = false;
+    if len(errors) == 0 {
+        if cached {
+            graph = effects.graph(ctx: input.graph, functions: summaries);
+        }
+        if !cached || graph != previous {
+            validated = true;
+            errors = unused(.input, .facts, .summaries);
+        }
+    }
+    for item in flow_errors {
+        push(errors, item);
+    }
+    return new Analysis { .unit, .facts, .inferred, .errors, .graph, .validated };
+}
+
+fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Checked) -> [Finding] {
+    let context = new flow.Input {
+        registry: input.registry,
+        nominal: input.program.nominal,
+        exits: result.exits,
+        unpacked: result.unpacked,
+    };
+    let writes = try ownership.check(input: context, .f) match {
+        (e: ownership.Problem) => {
+            return [
+                issue(
+                    .index,
+                    at: e.at,
+                    code: e.code,
+                    message: e.message,
+                    related: e.related
+                )
+            ];
+        },
+    };
+    var out: [Finding] = [];
+    for item in liveness.check(input: context, .f, .writes) {
+        push(
+            out,
+            issue(.index, at: item.at, code: "E0401", message: item.message, related: [])
+        );
+    }
+    return out;
+}
+
+// Both backends consume the same validated declarations and test indices.
+pub fn generate(
+    unit: Unit,
+    backend: bytes,
+    suite: bool,
+    library: bool,
+    runtime: bytes,
+    async_runtime: bytes,
+    shown: [bytes]
+) -> Result<Generated, llvm.Unsupported> {
+    if suite && len(unit.tests) == 0 {
+        return err(new llvm.Unsupported { message: "no tests found" });
+    }
+    if !suite && !library && !unit.has_main {
+        return err(new llvm.Unsupported { message: "expected fn main() with an integer result" });
+    }
+    if backend == "llvm" {
+        var names: [bytes] = [];
+        for test_entry in unit.tests {
+            push(names, test_entry.name);
+        }
+        let module_text = try llvm.emit(
+            table: unit.table,
+            functions: unit.functions,
+            externals: unit.externals,
+            tests: names,
+            .runtime,
+            .async_runtime,
+            sources: unit.paths,
+            .shown
+        );
+        return new Generated { code: module_text, entries: unit.tests };
+    }
+    assert(backend == "rust");
+    var code = b"#![allow(warnings)]\n" + runtime;
+    if unit.has_async {
+        code += async_runtime;
+    }
+    code += rust.declarations(unit.table);
+    for name in unit.externals {
+        code += rust.foreign(table: unit.table, .name);
+    }
+    var entries: [Entry] = [];
+    var next: uint64 = 0;
+    for function in unit.functions {
+        if next < len(unit.tests) && unit.tests[next].name == function.name {
+            code += rust.outcome(
+                name: function.name,
+                output: ir.primitive("void"),
+                failures: function.failures
+            );
+            let call = rust.test_call(
+                name: function.name,
+                asynchronous: function.asynchronous,
+                failures: function.failures
+            );
+            push(entries, new Entry { index: unit.tests[next].index, name: call });
+            next += 1;
+        }
+    }
+    assert(next == len(unit.tests));
+    for body in unit.functions {
+        code += rust.emit(body);
+    }
+    if !library && !suite {
+        code += rust.executable(unit.main_async);
+    }
+    return new Generated { .code, .entries };
+}
+
+fn hit(prior: [Fact], cursor: uint64, index: uint64) -> bool {
+    return cursor < len(prior) && prior[cursor].index == index;
+}
+
+fn issue(
+    index: uint64,
+    at: lexer.Cursor,
+    code: str,
+    message: bytes,
+    related: [ownership.Related]
+) -> Finding {
+    let problem = new predicate.Problem { .at, .code, .message, via: [], related: [] };
+    return new Finding { .index, .problem, .related };
+}
+
+// Populate deferred bodies only where needed. Pure functions serve as
+// proof templates even when their own checks can be reused.
+pub fn materialize(input: borrow Input, prior: [Fact]) -> Result<void, cache.Invalid> {
+    var cursor: uint64 = 0;
+    var functions: [generics.Located<ast.Function>] = [];
+    for index, def in input.program.functions {
+        let reuse = hit(.prior, .cursor, .index);
+        if reuse {
+            cursor += 1;
+        }
+        var updated = def;
+        if !reuse || def.item.is_pure {
+            assert(index < len(input.bodies));
+            let body = input.bodies[index];
+            if len(def.item.body) == 0 && len(body.statements) > 0 {
+                updated.item.body = try trees.restore(body);
+            }
+        }
+        push(functions, updated);
+    }
+    input.program.functions = functions;
+}
+
+pub fn prepare(program: generics.Output, bodies: [trees.Body], paths: [bytes]) -> Result<Input, generics.Failure | predicate.Problem> {
+    let registry = try types.collect(program);
+    var checked = try layout.check(.program, .registry);
+    try signatures.check(.program, .registry);
+    let graph = try effects.prepare(program: borrow checked.program, .registry);
+    let ctx = try contracts.prepare(program: checked.program, .paths);
+    return new Input {
+        .graph,
+        .registry,
+        program: checked.program,
+        indirect: checked.indirect,
+        .bodies,
+        .paths,
+        contracts: ctx,
+    };
+}
+
+pub fn restore(input: Input, index: uint64, data: bytes) -> Result<Fact, cache.Invalid> {
+    assert(index < len(input.program.functions));
+    var current = routes(.input, f: input.program.functions[index].item);
+    let saved = try compiler.restore_summary(flow: borrow current, .data);
+    return new Fact {
+        .index,
+        summary: current.summary,
+        inferred: saved.inferred,
+        body: [],
+        handle: saved.handle,
+        fresh: false,
+    };
+}
+
+fn routes(input: Input, f: ast.Function) -> effects.Flow {
+    return effects.begin(ctx: input.graph, owner: f.name, declared: symbols.errors(f.failures));
+}
+
+fn unused(input: Input, facts: [Fact], summaries: [effects.Summary]) -> [Finding] {
+    var errors: [Finding] = [];
+    for e in effects.unused(ctx: input.graph, functions: summaries) {
+        assert(e.function < len(facts));
+        let index = facts[e.function].index;
+        assert(index < len(input.program.functions));
+        let failures = input.program.functions[index].item.failures;
+        assert(e.index < len(failures));
+        push(
+            errors,
+            issue(
+                .index,
+                at: failures[e.index].at,
+                code: "E0202",
+                message: e.message,
+                related: []
+            )
+        );
+    }
+    return errors;
+}

@@ -1,0 +1,50 @@
+fn planned(argv: [bytes]) -> Command {
+    return try parse(.argv, version: "0.11.0", sockets: true) match {
+        (p: Problem) => {
+            panic(p.message);
+        },
+    };
+}
+
+fn reject(argv: [bytes]) -> Problem {
+    let command = try parse(.argv, version: "0.11.0", sockets: true) match {
+        (e: Problem) => {
+            return e;
+        },
+    };
+    panic(command.operation);
+}
+
+test invalid_options_do_not_produce_a_build_plan {
+    assert(
+        reject(["build", "a.sloppy", "--backend=rust", "--emit-llvm"]).message == "--emit-llvm requires the LLVM backend"
+    );
+    assert(
+        reject(["check", "--json", "--no-cache", "--socket", "s", "a.sloppy"]).machine
+    );
+    assert(
+        reject(["run", "a.test.sloppy"]).message == "use 'sloppy test' for .test.sloppy files"
+    );
+    assert(
+        reject(["daemon", "start", "--idle-timeout", "18446744073709551616"]).message == "expected a positive idle timeout in seconds"
+    );
+    assert(planned(["daemon", "start", "--idle-timeout", "1"]).idle == 1);
+}
+
+test plans_preserve_binary_paths_and_argument_boundaries {
+    let run = planned(["run", b"a\xff.sloppy", "--no-cache", "--", "--backend", "rust", b"\xff"]);
+    assert(run.input == b"a\xff.sloppy" && run.uncached && run.backend == "llvm");
+    assert(len(run.arguments) == 3 && run.arguments[0] == "--backend" && run.arguments[2] == b"\xff");
+    let build = planned(["build", "--emit-llvm", "a b.sloppy"]);
+    assert(build.output == "a b.ll" && build.emit);
+    let plan = native(
+        backend: run.backend,
+        tests: false,
+        scratch: "/tmp/work",
+        output: "out",
+        adapters: ["a b.c"]
+    );
+    assert(len(plan.steps) == 1 && plan.steps[0].program == "clang");
+    let flags = plan.steps[0].arguments;
+    assert(len(flags) == 6 && flags[3] == "a b.c" && flags[5] == "out");
+}

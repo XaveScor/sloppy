@@ -1,0 +1,423 @@
+module cli;
+import std.ascii;
+import std.byteops;
+import std.path;
+
+pub struct Command {
+    operation: bytes,
+    input: bytes,
+    output: bytes,
+    symbol: bytes,
+    arguments: [bytes],
+    backend: bytes,
+    socket: bytes,
+    local: bool,
+    uncached: bool,
+    stats: bool,
+    machine: bool,
+    locals: bool,
+    verify: bool,
+    emit: bool,
+    action: bytes,
+    idle: uint64,
+}
+
+pub struct Native {
+    source: bytes,
+    steps: [Tool],
+}
+
+pub struct Pair {
+    source: bytes,
+    suite: bytes,
+}
+
+pub struct Problem {
+    message: bytes,
+    machine: bool,
+}
+
+pub struct Tool {
+    program: bytes,
+    arguments: [bytes],
+    failure: bytes,
+}
+
+fn daemon(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
+    let invalid = problem(daemon_help());
+    var action = b"status";
+    if len(argv) > 1 {
+        action = argv[1];
+    }
+    var i: uint64 = 2;
+    while i < len(argv) {
+        let arg = argv[i];
+        i += 1;
+        if arg == "--socket" && (action == "serve" || action == "stop") && command.socket == "" && i < len(argv) {
+            command.socket = argv[i];
+            i += 1;
+        } else if arg == "--idle-timeout" && action == "start" && command.idle == 0 && i < len(argv) {
+            command.idle = try seconds(argv[i]);
+            i += 1;
+        } else if arg == "--cache-stats" && action == "serve" && !command.stats {
+            command.stats = true;
+        } else if command.input == "" && len(arg) > 0 && arg[0] != '-' {
+            command.input = arg;
+        } else {
+            return err(invalid);
+        }
+    }
+    if action == "-h" || action == "--help" {
+        if command.input != "" {
+            return err(invalid);
+        }
+        command.operation = "message";
+        command.output = daemon_help();
+    } else if action == "__run" {
+        command.idle = try seconds(command.input);
+        command.input = ".";
+    } else if action == "serve" {
+        if command.socket == "" {
+            return err(invalid);
+        }
+    } else if action == "stop" {
+        if command.socket != "" && command.input != "" {
+            return err(invalid);
+        }
+    } else if action != "start" && action != "status" {
+        return err(invalid);
+    }
+    if command.input == "" {
+        command.input = ".";
+    }
+    command.action = action;
+}
+
+pub fn daemon_help() -> bytes {
+    return byteops.join(
+        parts: [
+            "Usage:",
+            "  sloppy daemon start [DIRECTORY] [--idle-timeout SECONDS]",
+            "  sloppy daemon status [DIRECTORY]",
+            "  sloppy daemon stop [DIRECTORY]",
+            "  sloppy daemon serve [DIRECTORY | FILE.sloppy] --socket PATH [--cache-stats]",
+            "  sloppy daemon stop --socket PATH",
+            "",
+            "check, type, inspect, build, run and test start a server on demand. The nearest",
+            ".astik or .git directory identifies the project. Without a marker use the",
+            "working directory, or the input's directory for a file outside it.",
+            "The server exits after 900 idle seconds by default. --no-daemon runs locally.",
+            "",
+            "serve runs in the foreground. Send one command per line:",
+            "  check FILE.sloppy",
+            "  type FILE.sloppy SYMBOL [--locals]",
+            "  inspect FILE.sloppy",
+            "Paths are relative to the project. Each reply is a JSON line.",
+            "In single-file mode omit FILE.sloppy from socket commands."
+        ],
+        separator: "\n"
+    );
+}
+
+pub fn discover(name: bytes, directory: bool) -> bool {
+    if directory {
+        return name != ".git" && name != ".astik" && name != "target";
+    }
+    return ends(value: name, suffix: ".test.sloppy");
+}
+
+fn ends(value: bytes, suffix: bytes) -> bool {
+    if len(value) < len(suffix) {
+        return false;
+    }
+    let start = len(value) - len(suffix);
+    assert(start <= len(value));
+    return value[start..] == suffix;
+}
+
+pub fn help() -> bytes {
+    return byteops.join(
+        parts: [
+            "Usage:",
+            "  sloppy --version",
+            "  sloppy check FILE.sloppy [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
+            "  sloppy inspect FILE.sloppy [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
+            "  sloppy type FILE.sloppy SYMBOL [--locals] [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
+            "  sloppy build FILE.sloppy [-o OUTPUT] [--backend llvm|rust] [--emit-llvm] [OPTIONS]",
+            "  sloppy run FILE.sloppy [--backend llvm|rust] [OPTIONS] [-- ARGS...]",
+            "  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--backend llvm|rust] [OPTIONS]",
+            "    OPTIONS = [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
+            "    LLVM is the default and uses clang. --emit-llvm writes a .ll file.",
+            "    On Unix the default backend will start and reuse a project daemon automatically.",
+            "    --no-daemon runs locally. --no-cache also bypasses disk caches.",
+            "    Use --socket only with a trusted daemon. Build tools and programs run locally.",
+            "  sloppy daemon [start | status | stop] [DIRECTORY]",
+            "    See sloppy daemon --help for socket and idle timeout options.",
+            "  sloppy session FILE.sloppy [--cache-stats]",
+            "    One JSON reply per input line (check | type SYMBOL [--locals] | inspect)",
+            "  sloppy explain CODE",
+            "  sloppy fmt FILE.sloppy [--check]",
+            "  sloppy build FILE.sloppy [-o OUTPUT]",
+            "  sloppy run FILE.sloppy [-- ARGS...]",
+            "  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--no-cache] [--cache-stats]"
+        ],
+        separator: "\n"
+    );
+}
+
+// Build a sequence of direct exec calls. No argument is parsed by a shell.
+pub fn native(
+    backend: bytes,
+    tests: bool,
+    scratch: bytes,
+    output: bytes,
+    adapters: [bytes]
+) -> Native {
+    if backend == "llvm" {
+        let source = path.join(base: scratch, name: "program.ll");
+        var clang_args: [bytes] = ["-O2", "-Wno-override-module", source];
+        for file in adapters {
+            push(clang_args, file);
+        }
+        push(clang_args, "-o");
+        push(clang_args, output);
+        let clang = new Tool {
+            program: "clang",
+            arguments: clang_args,
+            failure: "LLVM compilation failed",
+        };
+        return new Native { .source, steps: [clang] };
+    }
+    assert(backend == "rust");
+    let input = path.join(base: scratch, name: "program.rs");
+    var steps: [Tool] = [];
+    var flags: [bytes] = [];
+    for i, adapter in adapters {
+        let object = path.join(base: scratch, name: b"adapter" + bytes(text(i)) + ".o");
+        push(
+            steps,
+            new Tool {
+                program: "cc",
+                arguments: ["-std=c11", "-O2", "-c", adapter, "-o", object],
+                failure: b"cannot compile adapter " + adapter,
+            }
+        );
+        push(flags, "-C");
+        push(flags, b"link-arg=" + object);
+    }
+    for flag in [b"--edition=2021", b"-C", b"overflow-checks=yes", b"-C", b"opt-level=2"] {
+        push(flags, flag);
+    }
+    if tests {
+        push(flags, "--test");
+    }
+    push(flags, input);
+    push(flags, "-o");
+    push(flags, output);
+    push(
+        steps,
+        new Tool {
+            program: "rustc",
+            arguments: flags,
+            failure: "native compilation failed",
+        }
+    );
+    return new Native { source: input, .steps };
+}
+
+fn options(command: borrow Command, argv: [bytes], sockets: bool) -> Result<void, Problem> {
+    let op = command.operation;
+    let build = op == "build";
+    let execute = build || op == "run" || op == "test";
+    let analysis = op == "type" || op == "check";
+    if !execute && !analysis && op != "session" && op != "inspect" && op != "fmt" {
+        return err(usage());
+    }
+    var i: uint64 = 1;
+    while i < len(argv) {
+        let arg = argv[i];
+        i += 1;
+        if op == "run" && arg == "--" {
+            assert(i <= len(argv));
+            command.arguments = argv[i..];
+            break;
+        } else if build && arg == "-o" && command.output == "" && i < len(argv) {
+            command.output = argv[i];
+            i += 1;
+            if command.output == "" {
+                return err(usage());
+            }
+        } else if build && arg == "--emit-llvm" && !command.emit {
+            command.emit = true;
+        } else if execute && command.backend == "" && (arg == "--backend" || len(arg) >= 10 && arg[..10] == "--backend=") {
+            if arg == "--backend" {
+                if i >= len(argv) {
+                    return err(usage());
+                }
+                command.backend = argv[i];
+                i += 1;
+            } else {
+                assert(len(arg) >= 10);
+                command.backend = arg[10..];
+            }
+            if command.backend != "llvm" && command.backend != "rust" {
+                return err(problem(b"unknown backend '" + command.backend + "', expected rust or llvm"));
+            }
+        } else if arg == "--locals" && op == "type" && !command.locals {
+            command.locals = true;
+        } else if arg == "--json" && analysis && !command.machine {
+            command.machine = true;
+        } else if arg == "--check" && op == "fmt" && !command.verify {
+            command.verify = true;
+        } else if arg == "--cache-stats" && op != "fmt" && !command.stats {
+            command.stats = true;
+        } else if (execute || analysis || op == "inspect") && arg == "--no-cache" && !command.uncached && command.socket == "" {
+            command.uncached = true;
+        } else if (execute || analysis || op == "inspect") && arg == "--no-daemon" && !command.local && command.socket == "" {
+            command.local = true;
+        } else if (execute || analysis || op == "inspect") && sockets && arg == "--socket" && command.socket == "" && !command.local && !command.uncached && i < len(argv) {
+            command.socket = argv[i];
+            i += 1;
+            if command.socket == "" {
+                return err(usage());
+            }
+        } else if len(arg) == 0 || arg[0] == '-' {
+            return err(usage());
+        } else if command.input == "" {
+            command.input = arg;
+        } else if op == "type" && command.symbol == "" {
+            command.symbol = arg;
+        } else {
+            return err(usage());
+        }
+    }
+    if command.backend == "" {
+        command.backend = "llvm";
+    }
+    if command.emit && command.backend != "llvm" {
+        return err(problem("--emit-llvm requires the LLVM backend"));
+    }
+    if op == "test" {
+        if command.input == "" {
+            command.input = ".";
+        }
+        return;
+    }
+    if command.input == "" || op == "type" && command.symbol == "" {
+        return err(usage());
+    }
+    let files = try pair(command.input);
+    if execute && files.source != command.input {
+        return err(problem("use 'sloppy test' for .test.sloppy files"));
+    }
+    if build {
+        if command.output == "" {
+            let file = command.input;
+            assert(len(file) > 7);
+            command.output = file[..len(file) - 7];
+            if command.emit {
+                command.output += ".ll";
+            }
+        }
+        if ends(value: command.output, suffix: ".sloppy") {
+            return err(problem("refusing to overwrite Sloppy source"));
+        }
+    }
+}
+
+pub fn pair(value: bytes) -> Result<Pair, Problem> {
+    let file = path.filename(value);
+    if file == "" {
+        return err(problem("expected a file name"));
+    }
+    var suffix = b".sloppy";
+    if ends(value: file, suffix: ".test.sloppy") {
+        suffix = ".test.sloppy";
+    }
+    if !ends(value: file, .suffix) || len(file) <= len(suffix) {
+        return err(problem("expected .sloppy or .test.sloppy"));
+    }
+    assert(len(suffix) <= len(value));
+    let limit = len(value) - len(suffix);
+    assert(limit <= len(value));
+    let stem = value[..limit];
+    return new Pair { source: stem + ".sloppy", suite: stem + ".test.sloppy" };
+}
+
+pub fn parse(argv: [bytes], version: bytes, sockets: bool) -> Result<Command, Problem> {
+    if len(argv) == 0 {
+        return err(usage());
+    }
+    let op = argv[0];
+    var command = new Command {
+        operation: op,
+        input: "",
+        output: "",
+        symbol: "",
+        arguments: [],
+        backend: "",
+        socket: "",
+        local: false,
+        uncached: false,
+        stats: false,
+        machine: false,
+        locals: false,
+        verify: false,
+        emit: false,
+        action: "",
+        idle: 0,
+    };
+    if op == "--help" || op == "-h" {
+        command.operation = "message";
+        command.output = help();
+    } else if op == "--version" && len(argv) == 1 {
+        command.operation = "message";
+        command.output = b"sloppy " + version;
+    } else if op == "explain" && len(argv) == 2 {
+        command.symbol = argv[1];
+    } else if sockets && (op == "daemon" || op == "deamon") {
+        command.operation = "daemon";
+        try daemon(borrow .command, .argv);
+    } else {
+        try options(borrow .command, .argv, .sockets) match {
+            (e: Problem) => {
+                if op == "check" || op == "type" {
+                    for arg in argv {
+                        if arg == "--json" {
+                            return err(new Problem { message: e.message, machine: true });
+                        }
+                    }
+                }
+                return err(e);
+            },
+        };
+    }
+    return command;
+}
+
+fn problem(message: bytes) -> Problem {
+    return new Problem { .message, machine: false };
+}
+
+fn seconds(value: bytes) -> Result<uint64, Problem> {
+    var n: uint64 = 0;
+    let bad = problem("expected a positive idle timeout in seconds");
+    for c in value {
+        if !ascii.is_digit(c) {
+            return err(bad);
+        }
+        let digit = uint64(c) - 48;
+        if n > (18446744073709551615 - digit) / 10 {
+            return err(bad);
+        }
+        n = n * 10 + digit;
+    }
+    if n == 0 {
+        return err(bad);
+    }
+    return n;
+}
+
+fn usage() -> Problem {
+    return problem(help());
+}

@@ -1,51 +1,22 @@
 import ast;
 import cache;
-import checker;
+import cli;
 import compiler;
-import contracts;
 import diagnostic;
-import effects;
-import flow;
 import fmt;
 import generics;
 import incremental;
-import ir;
-import layout;
-import liveness;
-import llvm;
-import ownership;
+import loader;
 import parser;
+import pipeline;
 import predicate;
 import query;
-import resolve;
-import rust;
-import signatures;
-import symbols;
 import trees;
-import types;
 
 struct Expanded {
-    checked: layout.Checked,
-    context: effects.Context,
-    bodies: [trees.Body],
+    input: pipeline.Input,
     replay: bytes,
     expanded: uint64,
-}
-
-fn check_flow(input: flow.Input, f: ast.Function) -> Result<[liveness.Problem], ownership.Problem> {
-    let writes = try ownership.check(.input, .f);
-    return liveness.check(.input, .f, .writes);
-}
-
-// Entry points called by the host compiler.
-fn check_function(
-    table: symbols.Table,
-    ctx: contracts.Context,
-    routes: effects.Flow,
-    file: bytes,
-    f: ast.Function
-) -> Result<checker.Checked, predicate.Problem> {
-    return try checker.analyze(.table, .ctx, .routes, .file, .f);
 }
 
 fn check_plan(
@@ -59,48 +30,27 @@ fn check_plan(
     return incremental.plan(.program, .bodies, .data, .paths, .paired, .peers);
 }
 
-fn emit_function(f: ir.Function) -> bytes {
-    return rust.emit(f);
+fn command(argv: [bytes], version: bytes, sockets: bool) -> Result<cli.Command, cli.Problem> {
+    return try cli.parse(.argv, .version, .sockets);
 }
 
-fn emit_llvm(
-    table: symbols.Table,
-    functions: [ir.Function],
-    externals: [bytes],
-    tests: [bytes],
-    runtime: bytes,
-    async_runtime: bytes,
-    sources: [bytes],
-    shown: [bytes]
-) -> Result<bytes, llvm.Unsupported> {
-    return try llvm.emit(
-        .table,
-        .functions,
-        .externals,
-        .tests,
-        .runtime,
-        .async_runtime,
-        .sources,
-        .shown
-    );
-}
-
-fn expand(images: [trees.Tree], enabled: bool, prior: bytes) -> Result<Expanded, generics.Failure | cache.Invalid> {
+fn expand(images: [trees.Tree], enabled: bool, prior: bytes, paths: [bytes]) -> Result<Expanded, generics.Failure | cache.Invalid | predicate.Problem> {
     var files: [ast.File] = [];
     for image in images {
         push(files, image.file);
     }
     if !enabled {
         let program = try generics.expand(files);
-        return try prepare(.program, bodies: [], replay: "", expanded: len(files));
+        let input = try pipeline.prepare(.program, bodies: [], .paths);
+        return new Expanded { .input, replay: "", expanded: len(files) };
     }
     let cached = try generics.expand_cached(.files, .images, data: prior);
-    return try prepare(
-        program: cached.program,
-        bodies: cached.bodies,
+    let prepared = try pipeline.prepare(program: cached.program, bodies: cached.bodies, .paths);
+    return new Expanded {
+        input: prepared,
         replay: cached.data,
-        expanded: cached.expanded
-    );
+        expanded: cached.expanded,
+    };
 }
 
 fn explain(code: str) -> bytes {
@@ -116,25 +66,8 @@ fn main() -> uint8 {
     return 0;
 }
 
-fn new_registry() -> resolve.Registry {
-    return resolve.empty();
-}
-
-fn prepare(
-    program: generics.Output,
-    bodies: [trees.Body],
-    replay: bytes,
-    expanded: uint64
-) -> Result<Expanded, generics.Failure> {
-    let registry = try types.collect(program);
-    var checked = try layout.check(.program, .registry);
-    try signatures.check(.program, .registry);
-    let context = try effects.prepare(program: borrow checked.program, .registry);
-    return new Expanded { .checked, .context, .bodies, .replay, .expanded };
-}
-
-fn prepare_contracts(program: generics.Output, paths: [bytes]) -> Result<contracts.Context, predicate.Problem> {
-    return try contracts.prepare(.program, .paths);
+fn new_loader(source: bytes, standard: bytes, cached: bool) -> loader.State {
+    return loader.begin(.source, .standard, .cached);
 }
 
 fn query_type(s: borrow compiler.Session, symbol: bytes, locals: bool, machine: bool) -> Result<bytes, query.Problem | cache.Invalid> {

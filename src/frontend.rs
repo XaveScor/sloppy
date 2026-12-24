@@ -15,11 +15,10 @@
 include!(concat!(env!("OUT_DIR"), "/frontend.rs"));
 
 pub mod cache;
+pub mod cli;
 pub mod compile;
 pub mod contracts;
 pub mod diagnostic;
-pub mod effects;
-pub mod flow;
 pub mod parser;
 pub mod query;
 
@@ -34,6 +33,14 @@ fn list<T>(items: impl Iterator<Item = T>) -> Rc<Vec<T>> {
 }
 
 impl Str {
+    fn path(value: &std::path::Path) -> Self {
+        Self::owned(value.as_os_str().as_encoded_bytes().to_vec())
+    }
+    fn os(&self) -> &std::ffi::OsStr {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(self.bytes())
+    }
+
     fn diagnostic_literal(self) -> &'static str {
         let Bytes::Static(bytes) = self.data else {
             unreachable!("expected a diagnostic literal")

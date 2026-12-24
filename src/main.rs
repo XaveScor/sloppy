@@ -14,34 +14,12 @@ use frontend::{
     compile as check, diagnostic, parser,
 };
 use std::env;
-use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const HELP: &str = "Usage:
-  sloppy --version
-  sloppy check FILE.sloppy [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
-  sloppy inspect FILE.sloppy [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
-  sloppy type FILE.sloppy SYMBOL [--locals] [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
-  sloppy build FILE.sloppy [-o OUTPUT] [--backend llvm|rust] [--emit-llvm] [OPTIONS]
-  sloppy run FILE.sloppy [--backend llvm|rust] [OPTIONS] [-- ARGS...]
-  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--backend llvm|rust] [OPTIONS]
-    OPTIONS = [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
-    LLVM is the default and uses clang. --emit-llvm writes a .ll file.
-    On Unix the default backend will start and reuse a project daemon automatically.
-    --no-daemon runs locally. --no-cache also bypasses disk caches.
-    Use --socket only with a trusted daemon. Build tools and programs run locally.
-  sloppy daemon [start | status | stop] [DIRECTORY]
-    See sloppy daemon --help for socket and idle timeout options.
-  sloppy session FILE.sloppy [--cache-stats]
-    One JSON reply per input line (check | type SYMBOL [--locals] | inspect)
-  sloppy explain CODE
-  sloppy fmt FILE.sloppy [--check]
-  sloppy build FILE.sloppy [-o OUTPUT]
-  sloppy run FILE.sloppy [-- ARGS...]
-  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--no-cache] [--cache-stats]";
+use frontend::cli::{run as cli, source_pair};
 
 struct Scratch(PathBuf);
 
@@ -64,22 +42,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn source_pair(path: &Path) -> Result<(PathBuf, PathBuf)> {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("expected a file name")?;
-    let stem = name
-        .strip_suffix(".test.sloppy")
-        .or_else(|| name.strip_suffix(".sloppy"))
-        .filter(|s| !s.is_empty())
-        .ok_or("expected .sloppy or .test.sloppy")?;
-    Ok((
-        path.with_file_name(format!("{stem}.sloppy")),
-        path.with_file_name(format!("{stem}.test.sloppy")),
-    ))
 }
 
 struct Translation {
@@ -114,73 +76,14 @@ impl Translation {
     }
 }
 
-fn native_rust(unit: &Translation, tests: bool, output: &Path, scratch: &Scratch) -> Result<()> {
-    let input = scratch.0.join("program.rs");
-    fs::write(&input, &unit.code).map_err(|e| e.to_string())?;
-    let mut rustc = Command::new("rustc");
-    for (i, source) in unit.adapters.iter().enumerate() {
-        let object = scratch.0.join(format!("adapter{i}.o"));
-        let status = Command::new("cc")
-            .args(["-std=c11", "-O2", "-c"])
-            .arg(source)
-            .arg("-o")
-            .arg(&object)
-            .status()
-            .map_err(|e| format!("cannot start cc: {e}"))?;
-        if !status.success() {
-            return Err(format!("cannot compile adapter {}", source.display()).into());
-        }
-        rustc
-            .arg("-C")
-            .arg(format!("link-arg={}", object.display()));
-    }
-    rustc.args([
-        "--edition=2021",
-        "-C",
-        "overflow-checks=yes",
-        "-C",
-        "opt-level=2",
-    ]);
-    if tests {
-        rustc.arg("--test");
-    }
-    let status = rustc
-        .arg(input)
-        .arg("-o")
-        .arg(output)
-        .status()
-        .map_err(|e| format!("cannot start rustc: {e}"))?;
-    if !status.success() {
-        return Err(format!("native compilation failed ({status})").into());
-    }
-    Ok(())
-}
-
-fn native_llvm(unit: &Translation, output: &Path, scratch: &Scratch) -> Result<()> {
-    let input = scratch.0.join("program.ll");
-    fs::write(&input, &unit.code).map_err(|e| e.to_string())?;
-    let status = Command::new("clang")
-        .args(["-O2", "-Wno-override-module"])
-        .arg(input)
-        .args(&unit.adapters)
-        .arg("-o")
-        .arg(output)
-        .status()
-        .map_err(|e| format!("cannot start clang for LLVM compilation: {e}"))?;
-    if !status.success() {
-        return Err(format!("LLVM compilation failed ({status})").into());
-    }
-    Ok(())
-}
-
 fn discover(dir: &Path, suites: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let name = entry.file_name();
-        if kind.is_dir() && name != ".git" && name != ".astik" && name != "target" {
+        if kind.is_dir() && frontend::cli::discover(&name, true) {
             discover(&entry.path(), suites)?;
-        } else if kind.is_file() && name.to_string_lossy().ends_with(".test.sloppy") {
+        } else if kind.is_file() && frontend::cli::discover(&name, false) {
             suites.push(entry.path());
         }
     }
@@ -215,25 +118,26 @@ impl Options {
         output: &Path,
         scratch: &Scratch,
     ) -> Result<()> {
-        match self.backend() {
-            Backend::Llvm => native_llvm(unit, output, scratch),
-            Backend::Rust => native_rust(unit, tests, output, scratch),
-        }
+        frontend::cli::native(self.backend(), unit, tests, output, scratch)
     }
 
-    fn flag(&mut self, arg: &OsStr, args: &mut std::slice::Iter<'_, OsString>) -> Result<bool> {
-        match arg.to_str() {
-            Some("--cache-stats") if !self.stats => self.stats = true,
-            Some("--no-cache") if !self.uncached && self.socket.is_none() => self.uncached = true,
-            Some("--no-daemon") if !self.local && self.socket.is_none() => self.local = true,
-            #[cfg(all(unix, not(sloppy_bootstrap)))]
-            Some("--socket") if !self.local && !self.uncached && self.socket.is_none() => {
-                self.socket = Some(PathBuf::from(args.next().ok_or(HELP)?));
-            }
-            Some(flag) if flag.starts_with('-') => return Err(HELP.into()),
-            _ => return Ok(false),
+    fn analyze(&self, path: &Path, request: Request<'_>, _json: bool) -> Result<Option<String>> {
+        #[cfg(all(unix, not(sloppy_bootstrap)))]
+        match self.request(path, request, _json)? {
+            Reply::Diagnostic => return Ok(None),
+            Reply::Data(data) => return Ok(Some(data)),
+            Reply::Local => (),
         }
-        Ok(true)
+        let (src, _) = source_pair(path)?;
+        let cache = if self.uncached {
+            None
+        } else {
+            Cache::open(&src, self.stats)
+        };
+        if self.stats && cache.is_none() {
+            eprintln!("cache: disabled");
+        }
+        Session::new(path, cache)?.request(request).map(Some)
     }
 
     #[cfg(all(unix, not(sloppy_bootstrap)))]
@@ -391,221 +295,6 @@ fn session(input: &Path, stats: bool) -> Result<u8> {
     Ok(0)
 }
 
-fn analysis_command(cmd: &str, args: &[std::ffi::OsString]) -> Result<u8> {
-    let json = matches!(cmd, "type" | "check") && args.iter().any(|a| a == "--json");
-    let run = || -> Result<u8> {
-        let mut input = None;
-        let mut symbol = None;
-        let mut locals = false;
-        let mut machine = false;
-        let mut options = Options::default();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            match arg.to_str() {
-                Some("--json") if json && !machine => machine = true,
-                Some("--locals") if cmd == "type" && !locals => locals = true,
-                _ if cmd == "session"
-                    && arg.to_string_lossy().starts_with('-')
-                    && arg != "--cache-stats" =>
-                {
-                    return Err(HELP.into())
-                }
-                _ if options.flag(arg, &mut args)? => (),
-                _ if input.is_none() => input = Some(Path::new(arg)),
-                Some(name) if cmd == "type" && symbol.is_none() => symbol = Some(name),
-                _ => return Err(HELP.into()),
-            }
-        }
-        let path = input.ok_or(HELP)?;
-        let request = match cmd {
-            "session" => return session(path, options.stats),
-            "type" => Request::Type {
-                symbol: symbol.ok_or(HELP)?,
-                locals,
-                json,
-            },
-            "inspect" => Request::Inspect,
-            "check" => Request::Check,
-            _ => unreachable!(),
-        };
-        let (src, _) = source_pair(path)?;
-        #[cfg(all(unix, not(sloppy_bootstrap)))]
-        match options.request(path, request, json)? {
-            Reply::Diagnostic => return Ok(2),
-            Reply::Data(data) => {
-                if cmd != "check" || json {
-                    println!("{data}");
-                }
-                return Ok(0);
-            }
-            Reply::Local => (),
-        }
-        let stats = options.stats;
-        let cache = if options.uncached {
-            None
-        } else {
-            Cache::open(&src, stats)
-        };
-        if stats && cache.is_none() {
-            eprintln!("cache: disabled");
-        }
-        let data = Session::new(path, cache)?.request(request)?;
-        if cmd != "check" || json {
-            println!("{data}");
-        }
-        Ok(0)
-    };
-    match run() {
-        Err(e) if json => {
-            println!("{}", e.json());
-            Ok(2)
-        }
-        result => result,
-    }
-}
-
-fn cli() -> Result<u8> {
-    let mut args = env::args_os().skip(1);
-    let cmd = args.next().ok_or(HELP)?;
-    #[cfg(all(unix, not(sloppy_bootstrap)))]
-    if cmd == "daemon" || cmd == "deamon" {
-        return daemon::cli(args);
-    }
-    if cmd == "--help" || cmd == "-h" {
-        println!("{HELP}");
-        return Ok(0);
-    }
-    if cmd == "--version" {
-        if args.next().is_some() {
-            return Err(HELP.into());
-        }
-        println!("sloppy {}", env!("CARGO_PKG_VERSION"));
-        return Ok(0);
-    }
-    if let Some(command @ ("build" | "run" | "test")) = cmd.to_str() {
-        return execution_command(command, &args.collect::<Vec<_>>());
-    }
-    if cmd == "explain" {
-        let code = args.next().ok_or(HELP)?.into_string().map_err(|_| HELP)?;
-        if args.next().is_some() {
-            return Err(HELP.into());
-        }
-        let explanation = diagnostic::explain(&code).ok_or("unknown diagnostic code")?;
-        println!("{explanation}");
-        return Ok(0);
-    }
-    if let Some(command @ ("check" | "inspect" | "type" | "session")) = cmd.to_str() {
-        return analysis_command(command, &args.collect::<Vec<_>>());
-    }
-    if cmd == "fmt" {
-        let args: Vec<_> = args.collect();
-        let verify = args.iter().any(|s| s == "--check");
-        if args.len() != 1 + usize::from(verify) {
-            return Err(HELP.into());
-        }
-        let input = Path::new(args.iter().find(|a| *a != "--check").ok_or(HELP)?);
-        let (_, suite) = source_pair(input)?;
-        let source = fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
-        let formatted = parser::format(&input.to_string_lossy(), &source, input == suite)?;
-        if formatted != source {
-            if verify {
-                return Err(format!("{} needs formatting", input.display()).into());
-            }
-            fs::write(input, formatted).map_err(|e| format!("{}: {e}", input.display()))?;
-        }
-        return Ok(0);
-    }
-    Err(HELP.into())
-}
-
-fn execution_command(cmd: &str, args: &[OsString]) -> Result<u8> {
-    let mut options = Options::default();
-    let mut input = None;
-    let mut output = None;
-    let mut emit_llvm = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--") if cmd == "run" => break,
-            Some("--emit-llvm") if cmd == "build" && !emit_llvm => emit_llvm = true,
-            Some(flag)
-                if (flag == "--backend" || flag.starts_with("--backend="))
-                    && options.backend.is_none() =>
-            {
-                let name = flag
-                    .strip_prefix("--backend=")
-                    .or_else(|| args.next()?.to_str())
-                    .ok_or(HELP)?;
-                options.backend = Some(match name {
-                    "rust" => Backend::Rust,
-                    "llvm" => Backend::Llvm,
-                    _ => {
-                        return Err(
-                            format!("unknown backend '{name}', expected rust or llvm").into()
-                        )
-                    }
-                });
-            }
-            Some("-o") if cmd == "build" && output.is_none() => {
-                output = Some(PathBuf::from(args.next().ok_or(HELP)?));
-            }
-            _ if options.flag(arg, &mut args)? => (),
-            _ if input.is_none() => input = Some(Path::new(arg)),
-            _ => return Err(HELP.into()),
-        }
-    }
-    if emit_llvm {
-        if options.backend == Some(Backend::Rust) {
-            return Err("--emit-llvm requires the LLVM backend".into());
-        }
-        options.backend = Some(Backend::Llvm);
-    }
-    if cmd == "test" {
-        return test(input.unwrap_or(Path::new(".")), &options);
-    }
-    let input = input.ok_or(HELP)?;
-    if input != source_pair(input)?.0 {
-        return Err("use 'sloppy test' for .test.sloppy files".into());
-    }
-    let scratch = Scratch::new()?;
-    let output = if cmd == "build" {
-        let extension = if emit_llvm {
-            "ll"
-        } else {
-            env::consts::EXE_EXTENSION
-        };
-        let output = output.unwrap_or_else(|| input.with_extension(extension));
-        if output.extension().is_some_and(|s| s == "sloppy") {
-            return Err("refusing to overwrite Sloppy source".into());
-        }
-        output
-    } else {
-        scratch.0.join("program")
-    };
-    let Some((unit, _)) = options.translation(input, false)? else {
-        return Ok(2);
-    };
-    if emit_llvm {
-        if output == Path::new("-") {
-            io::stdout()
-                .write_all(unit.code.as_bytes())
-                .map_err(|e| e.to_string())?;
-        } else {
-            fs::write(&output, unit.code).map_err(|e| format!("{}: {e}", output.display()))?;
-        }
-    } else {
-        options.native(&unit, false, &output, &scratch)?;
-    }
-    if cmd == "build" {
-        return Ok(0);
-    }
-    let status = Command::new(output)
-        .args(args)
-        .status()
-        .map_err(|e| e.to_string())?;
-    Ok(status.code().unwrap_or(1) as u8)
-}
-
 fn main() -> ExitCode {
     match cli() {
         Ok(code) => ExitCode::from(code),
@@ -675,7 +364,8 @@ fn main() {
 }
 "#,
         );
-        native_rust(
+        frontend::cli::native(
+            Backend::Rust,
             &Translation {
                 code,
                 cases: vec![],

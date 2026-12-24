@@ -255,8 +255,9 @@ impl Cache {
         result
     }
 
-    pub fn tests(self, context: &effects::Context, backend: compile::Backend) -> TestPlan {
-        let inputs = fM11_incremental_test_inputs(context.program.clone(), context.bodies.clone());
+    pub(super) fn tests(self, context: &sM8_pipeline_Input, backend: compile::Backend) -> TestPlan {
+        let inputs =
+            fM11_incremental_test_inputs(context.m_program.clone(), context.m_bodies.clone());
         self.test_plan(inputs, backend)
             .expect("invalid compiler test graph")
     }
@@ -375,7 +376,7 @@ impl Cache {
 
     pub(super) fn plan(
         &mut self,
-        context: &effects::Context,
+        context: &sM8_pipeline_Input,
         tests: bool,
         files: impl Iterator<Item = Str>,
     ) -> Plan<'_> {
@@ -395,8 +396,8 @@ impl Cache {
             "".into()
         };
         let state = f_check_plan(
-            context.program.clone(),
-            context.bodies.clone(),
+            context.m_program.clone(),
+            context.m_bodies.clone(),
             data,
             paths,
             paired,
@@ -412,7 +413,7 @@ impl Cache {
             graph,
             state,
             summaries,
-            restored: vec![],
+            restored: Rc::default(),
             changed,
         }
     }
@@ -509,91 +510,80 @@ pub struct Plan<'a> {
     graph: PathBuf,
     state: sM11_incremental_Plan,
     summaries: Vec<Str>,
-    restored: Vec<Option<(effects::Effects, query::Bindings)>>,
+    restored: Rc<Vec<sM8_pipeline_Fact>>,
     changed: bool,
 }
 
 impl Plan<'_> {
-    pub(super) fn restore_body(
-        &mut self,
-        body: &sM5_trees_Body,
-        f: &mut sM3_ast_Function,
-    ) -> crate::ast::Result<()> {
-        if f.m_body.is_empty() && body.m_statements.len() > 0 {
-            let outM5_trees_restore::Done(statements) = fM5_trees_restore(body.clone()) else {
-                return Err(self.cache.malformed());
-            };
-            f.m_body = statements;
+    pub(super) fn prepare(&mut self, ctx: &mut sM8_pipeline_Input) -> crate::ast::Result<()> {
+        let mut restored = vec![];
+        for (index, def) in ctx.m_program.m_functions.iter().enumerate() {
+            if def.m_item.m_external {
+                continue;
+            }
+            self.cache.counts.functions += 1;
+            let data = &self.summaries[index];
+            if data.len() > 0 {
+                if let outM8_pipeline_restore::Done(mut hit) =
+                    fM8_pipeline_restore(ctx.clone(), index as u64, data.clone())
+                {
+                    let needs_body =
+                        self.cache.emit && !fM8_generics_symbolic(def.m_item.m_name.clone());
+                    if needs_body {
+                        if let Some(body) = self.cache.bodies.borrow_body(hit.m_handle) {
+                            hit.m_body = Rc::new(vec![body]);
+                        }
+                    }
+                    if !needs_body || !hit.m_body.is_empty() {
+                        restored.push(hit);
+                        continue;
+                    }
+                }
+            }
+            self.cache.counts.checked += 1;
+            self.changed = true;
+        }
+        self.restored = Rc::new(restored);
+        if let outM8_pipeline_materialize::errM5_cache_Invalid(_) =
+            fM8_pipeline_materialize(ctx, self.restored.clone())
+        {
+            return Err(self.cache.malformed());
         }
         Ok(())
     }
 
-    pub(super) fn effects_known(&mut self, graph: &Str) -> bool {
-        self.cache.counts.graphs += 1;
-        if self
-            .cache
-            .read(&self.graph, &[])
-            .is_some_and(|prior| &prior == graph)
-        {
-            return true;
+    pub(super) fn inputs(&mut self) -> (Rc<Vec<sM8_pipeline_Fact>>, Str) {
+        (
+            self.restored.clone(),
+            self.cache
+                .read(&self.graph, &[])
+                .unwrap_or_else(|| "".into()),
+        )
+    }
+
+    pub(super) fn finish(mut self, analysis: &sM8_pipeline_Analysis) {
+        if analysis.m_graph.len() > 0 {
+            self.cache.counts.graphs += 1;
+            self.cache.counts.validated += usize::from(analysis.m_validated);
         }
-        self.cache.counts.validated += 1;
-        false
-    }
-
-    pub(super) fn save_effects(&mut self, graph: &Str) {
-        let _ = self.cache.write(&self.graph, &[], graph);
-    }
-
-    pub(super) fn prepare(&mut self, ctx: &effects::Context, index: usize) -> bool {
-        let data = &self.summaries[index];
-        let mut hit = None;
-        let f = &ctx.program.m_functions[index].m_item;
-        if !f.m_external && data.len() > 0 {
-            let mut effects = effects::Effects::new(ctx, index);
-            if let Some(summary) = effects.restore(data.clone()) {
-                let needs_body = self.cache.emit && !fM8_generics_symbolic(f.m_name.clone());
-                let body = if needs_body {
-                    self.cache.bodies.borrow_body(summary.m_handle)
-                } else {
-                    None
-                };
-                if !needs_body || body.is_some() {
-                    hit = Some((
-                        effects,
-                        query::Bindings {
-                            inferred: summary.m_inferred,
-                            body,
-                        },
-                    ));
-                }
-            }
+        if !analysis.m_errors.is_empty() {
+            return;
         }
-        let reused = hit.is_some();
-        self.restored.push(hit);
-        reused
-    }
-
-    pub fn reuse(&mut self, index: usize) -> Option<(effects::Effects, query::Bindings)> {
-        self.cache.counts.functions += 1;
-        let hit = self.restored[index].take();
-        if hit.is_none() {
-            self.cache.counts.checked += 1;
-            self.changed = true;
+        if analysis.m_validated {
+            let _ = self.cache.write(&self.graph, &[], &analysis.m_graph);
         }
-        hit
-    }
-
-    pub fn record(&mut self, effects: &effects::Effects, bindings: &query::Bindings) {
-        let handle = bindings
-            .body
-            .as_ref()
-            .map_or(0, |body| self.cache.bodies.insert(body));
-        self.summaries[effects.index] = effects.save(bindings, handle);
-    }
-
-    pub fn publish(self) {
         if self.changed {
+            for fact in analysis.m_facts.iter().filter(|f| f.m_fresh) {
+                let handle = fact
+                    .m_body
+                    .first()
+                    .map_or(0, |body| self.cache.bodies.insert(body));
+                self.summaries[fact.m_index as usize] = fM8_compiler_save_summary(
+                    fact.m_summary.clone(),
+                    fact.m_inferred.clone(),
+                    handle,
+                );
+            }
             let data = fM11_incremental_save(self.state, Rc::new(self.summaries));
             let _ = self.cache.write(&self.slot, &[], &data);
         }

@@ -1,0 +1,155 @@
+module lifetime;
+import ir;
+import std.map;
+import std.optional;
+
+// A use in a nested statement keeps its outer binding live through that
+// entire statement, including all iterations and all handler exits.
+struct Uses {
+    at: uint64,
+    last: map.Map<uint64>,
+}
+
+fn block(s: borrow Uses, body: ir.Block) -> void {
+    for item in body.statements {
+        statement(borrow .s, value: item.kind);
+    }
+}
+
+// Only schedule bindings introduced in this block. Loans and linear
+// resources use the caller's lifetime and explicit moves respectively.
+pub fn endings(body: ir.Block, params: [ir.Binding]) -> [[bytes]] {
+    var s = new Uses { at: 0, last: map.empty<uint64>() };
+    var out: [[bytes]] = [];
+    var remaining = len(body.statements);
+    while remaining > 0 {
+        remaining -= 1;
+        assert(remaining < len(body.statements));
+        s.at = remaining;
+        statement(borrow .s, value: body.statements[remaining].kind);
+        push(out, []);
+    }
+    for param in params {
+        schedule(borrow .out, .s, binding: param);
+    }
+    for stmt in body.statements {
+        if let b: ir.Bind = stmt.kind {
+            schedule(borrow .out, .s, binding: b.binding);
+        } else if let u: ir.Unpack = stmt.kind {
+            for item in u.bindings {
+                schedule(borrow .out, .s, binding: item);
+            }
+        } else if let g: ir.Guard = stmt.kind {
+            schedule(borrow .out, .s, binding: g.binding);
+        }
+    }
+    return out;
+}
+
+fn narrow(s: borrow Uses, mode: ir.Narrow) -> void {
+    if let ref: ir.Refine = mode {
+        for predicate in ref.checks {
+            node(borrow .s, value: predicate);
+        }
+    }
+}
+
+fn node(s: borrow Uses, value: ir.Node) -> void {
+    if let r: ir.Read = value.op {
+        touch(borrow .s, name: r.name);
+    } else if let t: ir.Take = value.op {
+        touch(borrow .s, name: t.name);
+    } else if let p: ir.Place = value.op {
+        touch(borrow .s, name: p.root);
+    } else if let field: ir.Field = value.op {
+        touch(borrow .s, name: field.root);
+    } else if let body: ir.Block = value.op {
+        block(borrow .s, .body);
+    }
+    for child in value.inputs {
+        node(borrow .s, value: child);
+    }
+}
+
+fn schedule(out: borrow [[bytes]], s: Uses, binding: ir.Binding) -> void {
+    if binding.name == "_" || binding.linear {
+        return;
+    }
+    if let _: ir.Loan = binding.ty {
+        return;
+    }
+    if let hit: optional.Some<uint64> = map.get<uint64>(m: s.last, key: binding.name) {
+        assert(hit.value < len(out));
+        push(out[hit.value], binding.name);
+    }
+}
+
+fn statement(s: borrow Uses, value: ir.Statement) -> void {
+    match value {
+        (b: ir.Bind) => {
+            node(borrow .s, value: b.value);
+        },
+        (u: ir.Unpack) => {
+            node(borrow .s, value: u.value);
+        },
+        (w: ir.Store) => {
+            node(borrow .s, value: w.target);
+            node(borrow .s, value: w.value);
+        },
+        (e: ir.Eval) => {
+            node(borrow .s, value: e.value);
+        },
+        (r: ir.Return) => {
+            if let answer: ir.Node = r.value {
+                node(borrow .s, value: answer);
+            }
+        },
+        (failure: ir.Raise) => {
+            node(borrow .s, value: failure.value);
+        },
+        (cond: ir.If) => {
+            node(borrow .s, value: cond.condition);
+            block(borrow .s, body: cond.yes);
+            block(borrow .s, body: cond.no);
+        },
+        (l: ir.IfLet) => {
+            node(borrow .s, value: l.value);
+            narrow(borrow .s, mode: l.narrow);
+            block(borrow .s, body: l.yes);
+            block(borrow .s, body: l.no);
+        },
+        (g: ir.Guard) => {
+            node(borrow .s, value: g.value);
+            narrow(borrow .s, mode: g.narrow);
+            block(borrow .s, body: g.failure);
+        },
+        (loop_item: ir.While) => {
+            node(borrow .s, value: loop_item.condition);
+            block(borrow .s, body: loop_item.body);
+        },
+        (f: ir.For) => {
+            node(borrow .s, value: f.source);
+            if let range: ir.Range = f.iteration {
+                node(borrow .s, value: range.end);
+            }
+            block(borrow .s, body: f.body);
+        },
+        (choice: ir.Select) => {
+            node(borrow .s, value: choice.subject);
+            for arm in choice.arms {
+                block(borrow .s, body: arm.body);
+            }
+        },
+        (_: ir.Continue) => {
+        },
+        (_: ir.Break) => {
+        },
+    }
+}
+
+fn touch(s: borrow Uses, name: bytes) -> void {
+    if name != "" && !map.contains<uint64>(m: s.last, key: name) {
+        let at = s.at;
+        assert(map.put<uint64>(m: borrow s.last, key: name, value: at));
+    }
+}

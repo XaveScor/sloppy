@@ -28,7 +28,7 @@ declare {i64,i1} @llvm.umul.with.overflow.i64(i64, i64)
 ; References held by expressions are released after the enclosing statement.
 ; Calls save a watermark, including across sequential coroutine suspensions.
 ; Destruction can enqueue children, so recursive trees need no recursive free.
-define internal void @sl.defer(ptr %base) {
+define internal void @sl.defer(ptr %base) noinline {
 entry:
   %static = icmp eq ptr %base, null
   br i1 %static, label %done, label %check
@@ -97,7 +97,7 @@ define internal void @sl.box.ref(ptr %slot, i8 %mode) {
   ret void
 }
 
-define internal void @sl.visit(ptr %base, i64 %start, i8 %mode) {
+define internal void @sl.visit(ptr %base, i64 %start, i8 %mode) noinline {
 entry:
   %h = getelementptr %storage, ptr %base, i64 -1
   %field = getelementptr %storage, ptr %h, i32 0, i32 3
@@ -124,7 +124,7 @@ done:
   ret void
 }
 
-define internal void @sl.drain(i64 %mark) {
+define internal void @sl.drain(i64 %mark) noinline {
   br label %loop
 loop:
   %n = load i64, ptr @sl.depth
@@ -163,7 +163,7 @@ define internal void @sl.bind(ptr %binding, ptr %address, ptr %visit) {
   ret void
 }
 
-define internal void @sl.pop(ptr %mark) {
+define internal void @sl.pop(ptr %mark) noinline {
   br label %loop
 loop:
   %node = load ptr, ptr @sl.roots

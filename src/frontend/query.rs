@@ -2,12 +2,6 @@
 use super::*;
 use crate::ast::Result;
 
-#[derive(Clone, Default)]
-pub struct Bindings {
-    pub(super) inferred: Rc<Vec<sM5_query_Inferred>>,
-    pub(super) body: Option<sM2_ir_Function>,
-}
-
 pub struct Checked {
     session: sM8_compiler_Session,
     pub module: Option<compile::Module>,
@@ -15,18 +9,18 @@ pub struct Checked {
 }
 
 impl Checked {
-    pub fn new(
+    pub(super) fn new(
         program: &parser::Resolved,
-        ctx: effects::Context,
-        bindings: Vec<Bindings>,
+        ctx: sM8_pipeline_Input,
+        inferred: Rc<Vec<Rc<Vec<sM5_query_Inferred>>>>,
         module: Option<compile::Module>,
     ) -> Self {
         let session = fM8_compiler_checked(
             program.files(),
-            ctx.program,
-            ctx.graph.m_registry.clone(),
-            list(bindings.into_iter().map(|b| b.inferred)),
-            ctx.bodies,
+            ctx.m_program,
+            ctx.m_registry,
+            inferred,
+            ctx.m_bodies,
             program.root as u64,
         );
         Self {

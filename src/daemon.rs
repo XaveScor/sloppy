@@ -15,25 +15,6 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const HELP: &str = "Usage:
-  sloppy daemon start [DIRECTORY] [--idle-timeout SECONDS]
-  sloppy daemon status [DIRECTORY]
-  sloppy daemon stop [DIRECTORY]
-  sloppy daemon serve [DIRECTORY | FILE.sloppy] --socket PATH [--cache-stats]
-  sloppy daemon stop --socket PATH
-
-check, type, inspect, build, run and test start a server on demand. The nearest
-.astik or .git directory identifies the project. Without a marker use the
-working directory, or the input's directory for a file outside it.
-The server exits after 900 idle seconds by default. --no-daemon runs locally.
-
-serve runs in the foreground. Send one command per line:
-  check FILE.sloppy
-  type FILE.sloppy SYMBOL [--locals]
-  inspect FILE.sloppy
-Paths are relative to the project. Each reply is a JSON line.
-In single-file mode omit FILE.sloppy from socket commands.";
-
 extern "C" {
     fn sl_daemon_setup() -> i32;
     fn sl_daemon_stopped() -> i32;
@@ -325,50 +306,24 @@ fn stop(socket: &Path) -> Result<()> {
     Ok(())
 }
 
-fn seconds(value: &std::ffi::OsStr) -> Result<u64> {
-    value
-        .to_str()
-        .and_then(|s| s.parse().ok())
-        .filter(|&n| n > 0)
-        .ok_or_else(|| "expected a positive idle timeout in seconds".into())
-}
-
-pub(crate) fn cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<u8> {
-    let action = args.next().unwrap_or_else(|| "status".into());
-    let action = action.to_str().ok_or(HELP)?;
-    let mut socket = None;
-    let mut file = None;
-    let mut stats = false;
-    let mut idle = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--socket") if matches!(action, "serve" | "stop") && socket.is_none() => {
-                socket = Some(PathBuf::from(args.next().ok_or(HELP)?));
-            }
-            Some("--idle-timeout") if action == "start" && idle.is_none() => {
-                idle = Some(seconds(&args.next().ok_or(HELP)?)?);
-            }
-            Some("--cache-stats") if action == "serve" && !stats => stats = true,
-            Some(flag) if flag.starts_with('-') => return Err(HELP.into()),
-            _ if file.is_none() => file = Some(PathBuf::from(arg)),
-            _ => return Err(HELP.into()),
-        }
-    }
-    let path = file.as_deref().unwrap_or(Path::new("."));
-    match (action, socket.as_deref()) {
-        ("--help" | "-h", None) if file.is_none() => println!("{HELP}"),
+pub(crate) fn execute(
+    action: &str,
+    path: &Path,
+    socket: Option<&Path>,
+    stats: bool,
+    idle: u64,
+) -> Result<u8> {
+    match (action, socket) {
         ("serve", Some(socket)) => serve(path, socket, stats, None)?,
-        ("stop", Some(socket)) if file.is_none() => stop(socket)?,
-        ("__run", None) => {
-            auto::Endpoint::new(Path::new("."), false)?.run(seconds(path.as_os_str())?)?
-        }
+        ("stop", Some(socket)) => stop(socket)?,
+        ("__run", None) => auto::Endpoint::new(Path::new("."), false)?.run(idle)?,
         ("start" | "status" | "stop", None) => {
             let endpoint = auto::Endpoint::new(path, false)?;
             if action == "stop" {
                 endpoint.stop()?;
             } else {
                 let status = if action == "start" {
-                    Some(endpoint.start(idle.unwrap_or(auto::IDLE_SECS))?)
+                    Some(endpoint.start(if idle == 0 { auto::IDLE_SECS } else { idle })?)
                 } else {
                     endpoint.status()?
                 };
@@ -378,7 +333,7 @@ pub(crate) fn cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<
                 }
             }
         }
-        _ => return Err(HELP.into()),
+        _ => unreachable!(),
     }
     Ok(0)
 }
