@@ -4,7 +4,7 @@
 
 ```sh
 mkdir -p target/config
-bootstrap/sloppy build libs/ebnf-generator/main.sloppy -o target/ebnf-generator
+SLOPPY_STD="$PWD/std" bootstrap/sloppy build libs/ebnf-generator/main.sloppy -o target/ebnf-generator
 target/ebnf-generator libs/ebnf-generator/tests/config/lexical.ebnf \
     libs/ebnf-generator/tests/config/grammar.ebnf \
     -o target/config --runtime libs/ebnf-generator/runtime
