@@ -36,7 +36,7 @@ fn main() -> uint8 {
 стандартной библиотеки требуют компилятор C11 (`cc`) и заголовки POSIX.
 Для `std.http` нужен `/usr/bin/curl`.
 
-Для первой сборки нужен [Sloppy v0.9.0](https://github.com/XaveScor/sloppy/releases/tag/v0.9.0).
+Для первой сборки нужен [Sloppy v0.10.0](https://github.com/XaveScor/sloppy/releases/tag/v0.10.0).
 Сохраните компилятор в `bootstrap/sloppy` и выполните `chmod +x bootstrap/sloppy`
 или укажите путь к исполняемому файлу в `SLOPPY_STAGE0`.
 
