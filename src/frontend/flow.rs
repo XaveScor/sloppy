@@ -3,13 +3,6 @@ use super::*;
 use crate::ast::*;
 use crate::types::Types;
 
-fn literal(value: Str) -> &'static str {
-    let Bytes::Static(bytes) = value.data else {
-        unreachable!("expected a diagnostic literal")
-    };
-    std::str::from_utf8(bytes).unwrap()
-}
-
 pub fn check(
     ctx: &effects::Context,
     f: &Function,
@@ -52,9 +45,9 @@ pub fn check(
             .map(|e| pos(&e.m_at).issue("E0401", e.m_message.text()))
             .collect(),
         out_check_flow::errM9_ownership_Problem(e) => {
-            let mut error = pos(&e.m_at).issue(literal(e.m_code), e.m_message.text());
+            let mut error = pos(&e.m_at).issue(e.m_code.diagnostic_literal(), e.m_message.text());
             for site in e.m_related.iter() {
-                error = error.related(literal(site.m_label.clone()), &pos(&site.m_at));
+                error = error.related(site.m_label.clone().diagnostic_literal(), &pos(&site.m_at));
             }
             vec![error]
         }

@@ -40,10 +40,7 @@ pub struct Effects {
 }
 
 fn problem(pos: &Pos, e: sM7_effects_Problem) -> Errors {
-    let Bytes::Static(code) = e.m_code.data else {
-        unreachable!("diagnostic code must be a literal")
-    };
-    pos.issue(std::str::from_utf8(code).unwrap(), e.m_message.text())
+    pos.issue(e.m_code.diagnostic_literal(), e.m_message.text())
 }
 
 fn payload(ty: &Type) -> sM7_effects_Payload {

@@ -542,44 +542,21 @@ impl Checker<'_> {
                 let Number(kind) = v.ty.base() else {
                     return Err(pos.error("negation requires a signed integer"));
                 };
-                let min = kind.bounds().lo;
-                if min >= Int::ZERO {
-                    return Err(pos.error("negation requires a signed integer"));
-                }
-                let Interval { lo, hi } = v.bounds();
-                if wrapping {
-                    let range = if lo == hi {
-                        Interval::point(kind.wrap(lo.bits().wrapping_neg()))
-                    } else if lo == min {
-                        kind.bounds()
-                    } else {
-                        Interval {
-                            lo: hi.negated(),
-                            hi: lo.negated(),
-                        }
-                    };
-                    return Ok(Value {
-                        refinement: None,
-                        code: format!("({}).wrapping_neg()", v.code),
-                        ty: kind.ty(),
-                        range: Some(range),
-                    });
-                }
-                if hi == min {
-                    return Err(pos.issue("E0101", "integer out of range after negation"));
-                }
-                Value {
-                    refinement: None,
-                    code: format!(
+                let range = v.bounds().negate(pos, kind, wrapping)?;
+                let code = if wrapping {
+                    format!("({}).wrapping_neg()", v.code)
+                } else {
+                    format!(
                         "({}).checked_neg().expect({:?})",
                         v.code,
                         pos.site("integer overflow")
-                    ),
+                    )
+                };
+                Value {
+                    refinement: None,
+                    code,
                     ty: kind.ty(),
-                    range: Some(Interval {
-                        lo: hi.negated(),
-                        hi: lo.max(min.next()).negated(),
-                    }),
+                    range: Some(range),
                 }
             }
             E::Binary(op, lhs, rhs) if op == "satisfies" => self.test_type(env, lhs, rhs)?,
@@ -741,7 +718,6 @@ impl Checker<'_> {
         let Type::Number(kind) = a.ty.base() else {
             unreachable!()
         };
-        let division = matches!(op, "/" | "%");
         let method = match op {
             "+" => "add",
             "-" => "sub",
@@ -750,28 +726,16 @@ impl Checker<'_> {
             "%" => "rem",
             _ => unreachable!(),
         };
-        let x = a.bounds();
-        let y = b.bounds();
-        if self.checking_constraint {
-            // A proof cannot silently assume successful checked arithmetic.
-            if division && y.lo <= Int::ZERO && y.hi >= Int::ZERO {
-                return Err(pos.issue("E0501", "possible division by zero in satisfies"));
-            }
-            for left in [x.lo, x.hi] {
-                for right in [y.lo, y.hi] {
-                    Interval::point(left).arithmetic(
-                        pos,
-                        op,
-                        Interval::point(right),
-                        kind,
-                        false,
-                    )?;
-                }
-            }
-        }
-        let range = x.arithmetic(pos, op, y, kind, wrapping)?;
+        let (range, guard_zero) = a.bounds().arithmetic(
+            pos,
+            op.as_bytes()[0],
+            b.bounds(),
+            kind,
+            wrapping,
+            self.checking_constraint,
+        )?;
         let mode = if wrapping { "wrapping" } else { "checked" };
-        let rhs = if division && y.lo <= Int::ZERO && y.hi >= Int::ZERO {
+        let rhs = if guard_zero {
             format!(
                 "{{ let divisor = {}; assert!(divisor != 0, {:?}); divisor }}",
                 b.code,

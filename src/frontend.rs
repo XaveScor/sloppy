@@ -19,6 +19,7 @@ pub mod diagnostic;
 pub mod effects;
 pub mod flow;
 pub mod inspect;
+pub mod integer;
 pub mod parser;
 
 impl From<&str> for Str {
@@ -32,6 +33,13 @@ fn list<T>(items: impl Iterator<Item = T>) -> Rc<Vec<T>> {
 }
 
 impl Str {
+    fn diagnostic_literal(self) -> &'static str {
+        let Bytes::Static(bytes) = self.data else {
+            unreachable!("expected a diagnostic literal")
+        };
+        std::str::from_utf8(bytes).unwrap()
+    }
+
     fn text(&self) -> &str {
         std::str::from_utf8(self.bytes()).expect("frontend returned invalid text")
     }

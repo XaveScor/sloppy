@@ -1,0 +1,321 @@
+module integer;
+
+// A saturated endpoint retains the distinction between MAX and MAX + 1.
+struct Endpoint {
+    value: Int,
+    overflow: bool,
+}
+
+// Sign and magnitude also cover negative offsets and the absolute value of int128's minimum.
+pub struct Int {
+    negative: bool,
+    magnitude: uint128,
+}
+
+pub struct Interval {
+    lo: Int,
+    hi: Int,
+}
+
+const MAX: uint128 = 340282366920938463463374607431768211455;
+
+pub struct Problem {
+    code: str,
+    message: str,
+}
+
+pub struct Undefined {
+}
+
+// Ordinary expressions describe successful paths. A satisfies proof must
+// establish safety for every pair of operands before using the result.
+pub fn arithmetic(
+    x: Interval,
+    op: byte,
+    y: Interval,
+    limits: Interval,
+    wrapping: bool,
+    strict: bool
+) -> Result<Interval, Problem> {
+    if may_divide_by_zero(.op, .y) {
+        if strict {
+            return err(new Problem { code: "E0501", message: "possible division by zero in satisfies" });
+        }
+        if single(y) {
+            return err(invalid("division by zero"));
+        }
+    }
+    if wrapping {
+        if single(x) && single(y) {
+            return point(wrap(a: x.lo, .op, b: y.lo, .limits));
+        }
+        return limits;
+    }
+    var result: Interval = empty();
+    if op == '/' || op == '%' {
+        result = try division(.x, .op, .y, .limits, .strict);
+    } else if single(x) && single(y) {
+        let end: Endpoint = polynomial(a: x.lo, .op, b: y.lo);
+        if end.overflow {
+            return err(invalid("integer overflow"));
+        }
+        result = point(end.value);
+    } else {
+        var below: bool = true;
+        var above: bool = true;
+        let left: [Int] = [x.lo, x.hi];
+        let right: [Int] = [y.lo, y.hi];
+        for a in left {
+            for b in right {
+                let end: Endpoint = polynomial(.a, .op, .b);
+                below = below && end.overflow && end.value.negative;
+                above = above && end.overflow && !end.value.negative;
+                if strict && end.overflow {
+                    return err(invalid("integer overflow"));
+                }
+                include(r: borrow result, n: end.value);
+            }
+        }
+        if below || above {
+            return err(invalid("integer overflow"));
+        }
+    }
+    if less(a: result.hi, b: limits.lo) || less(a: limits.hi, b: result.lo) {
+        return err(invalid("integer overflow"));
+    }
+    if strict && (
+        !contains(r: limits, n: result.lo) || !contains(r: limits, n: result.hi)
+    ) {
+        return err(invalid("integer overflow"));
+    }
+    if less(a: result.lo, b: limits.lo) {
+        result.lo = limits.lo;
+    }
+    if less(a: limits.hi, b: result.hi) {
+        result.hi = limits.hi;
+    }
+    return result;
+}
+
+fn bits(n: Int) -> uint128 {
+    if n.negative {
+        return number_overflow(uint128(0) - n.magnitude);
+    }
+    return n.magnitude;
+}
+
+// Facts may only use exact results in the full, symmetric internal domain.
+pub fn constant(a: Int, op: byte, b: Int) -> Result<Int, Undefined> {
+    if op == '/' || op == '%' {
+        if b.magnitude == 0 {
+            return err(new Undefined {});
+        }
+        return divide(.a, .op, .b);
+    }
+    let end: Endpoint = polynomial(.a, .op, .b);
+    if end.overflow {
+        return err(new Undefined {});
+    }
+    return end.value;
+}
+
+fn contains(r: Interval, n: Int) -> bool {
+    return !less(a: n, b: r.lo) && !less(a: r.hi, b: n);
+}
+
+fn divide(a: Int, op: byte, b: Int) -> Int {
+    if op == '%' {
+        return number(negative: a.negative, magnitude: a.magnitude % b.magnitude);
+    }
+    assert(op == '/');
+    return number(negative: a.negative != b.negative, magnitude: a.magnitude / b.magnitude);
+}
+
+fn division(x: Interval, op: byte, y: Interval, limits: Interval, strict: bool) -> Result<Interval, Problem> {
+    let zero: Int = natural(0);
+    let minus_one: Int = opposite(natural(1));
+    // Both division and remainder trap for signed MIN and -1.
+    if limits.lo.negative && same(a: x.lo, b: limits.lo) && contains(r: y, n: minus_one) {
+        if strict {
+            return err(invalid("integer overflow"));
+        }
+        if single(x) && same(a: y.lo, b: minus_one) && !less(a: zero, b: y.hi) {
+            if y.hi.magnitude == 0 {
+                return err(invalid("division by zero or integer overflow"));
+            }
+            return err(invalid("integer overflow"));
+        }
+    }
+    if single(x) && single(y) {
+        return point(divide(a: x.lo, .op, b: y.lo));
+    }
+    if op == '%' {
+        var largest: uint128 = y.lo.magnitude;
+        if y.hi.magnitude > largest {
+            largest = y.hi.magnitude;
+        }
+        let limit: Int = natural(largest - 1);
+        var r: Interval = new Interval { lo: opposite(limit), hi: limit };
+        if less(a: r.lo, b: x.lo) {
+            r.lo = x.lo;
+        }
+        if less(a: x.hi, b: r.hi) {
+            r.hi = x.hi;
+        }
+        include(borrow .r, n: zero);
+        return r;
+    }
+    // Extreme quotients use an endpoint or a divisor nearest zero.
+    var result: Interval = empty();
+    let divisors: [Int] = [y.lo, y.hi, minus_one, natural(1)];
+    for b in divisors {
+        if b.magnitude != 0 && contains(r: y, n: b) {
+            include(r: borrow result, n: divide(a: x.lo, .op, .b));
+            include(r: borrow result, n: divide(a: x.hi, .op, .b));
+        }
+    }
+    return result;
+}
+
+pub fn domain(width: uint32, signed: bool) -> Interval
+    satisfies width >= 1 && width <= 128
+{
+    let mask: uint128 = MAX >> uint128(128 - width);
+    if signed {
+        let high: uint128 = mask >> 1;
+        return new Interval {
+            lo: number(negative: true, magnitude: high + 1),
+            hi: natural(high),
+        };
+    }
+    return new Interval { lo: natural(0), hi: natural(mask) };
+}
+
+fn empty() -> Interval {
+    return new Interval { lo: natural(MAX), hi: opposite(natural(MAX)) };
+}
+
+fn exact(value: Int) -> Endpoint {
+    return new Endpoint { .value, overflow: false };
+}
+
+fn include(r: borrow Interval, n: Int) -> void {
+    if less(a: n, b: r.lo) {
+        r.lo = n;
+    }
+    if less(a: r.hi, b: n) {
+        r.hi = n;
+    }
+}
+
+fn invalid(message: str) -> Problem {
+    return new Problem { code: "E0101", .message };
+}
+
+fn less(a: Int, b: Int) -> bool {
+    if a.negative != b.negative {
+        return a.negative;
+    }
+    if a.negative {
+        return a.magnitude > b.magnitude;
+    }
+    return a.magnitude < b.magnitude;
+}
+
+pub fn may_divide_by_zero(op: byte, y: Interval) -> bool {
+    return (op == '/' || op == '%') && contains(r: y, n: natural(0));
+}
+
+fn natural(magnitude: uint128) -> Int {
+    return number(negative: false, .magnitude);
+}
+
+pub fn negate(x: Interval, limits: Interval, wrapping: bool) -> Result<Interval, Problem> {
+    if !limits.lo.negative {
+        return err(new Problem { code: "E0100", message: "negation requires a signed integer" });
+    }
+    if same(a: x.lo, b: limits.lo) {
+        if wrapping {
+            if single(x) {
+                return x;
+            }
+            return limits;
+        }
+        if single(x) {
+            return err(invalid("integer out of range after negation"));
+        }
+        return new Interval { lo: opposite(x.hi), hi: limits.hi };
+    }
+    return new Interval { lo: opposite(x.hi), hi: opposite(x.lo) };
+}
+
+fn number(negative: bool, magnitude: uint128) -> Int {
+    return new Int { negative: negative && magnitude != 0, .magnitude };
+}
+
+pub fn offset(a: Int, delta: Int) -> Int {
+    return sum(.a, b: delta).value;
+}
+
+fn opposite(n: Int) -> Int {
+    return number(negative: !n.negative, magnitude: n.magnitude);
+}
+
+fn point(n: Int) -> Interval {
+    return new Interval { lo: n, hi: n };
+}
+
+fn polynomial(a: Int, op: byte, b: Int) -> Endpoint {
+    if op == '+' {
+        return sum(.a, .b);
+    }
+    if op == '-' {
+        return sum(.a, b: opposite(b));
+    }
+    assert(op == '*');
+    let negative: bool = a.negative != b.negative;
+    if b.magnitude != 0 && a.magnitude > MAX / b.magnitude {
+        return saturated(negative);
+    }
+    return exact(number(.negative, magnitude: a.magnitude * b.magnitude));
+}
+
+fn same(a: Int, b: Int) -> bool {
+    return a.negative == b.negative && a.magnitude == b.magnitude;
+}
+
+fn saturated(negative: bool) -> Endpoint {
+    return new Endpoint { value: number(.negative, magnitude: MAX), overflow: true };
+}
+
+fn single(r: Interval) -> bool {
+    return same(a: r.lo, b: r.hi);
+}
+
+fn sum(a: Int, b: Int) -> Endpoint {
+    if a.negative != b.negative {
+        if a.magnitude >= b.magnitude {
+            return exact(number(negative: a.negative, magnitude: a.magnitude - b.magnitude));
+        }
+        return exact(number(negative: b.negative, magnitude: b.magnitude - a.magnitude));
+    }
+    if a.magnitude > MAX - b.magnitude {
+        return saturated(a.negative);
+    }
+    return exact(number(negative: a.negative, magnitude: a.magnitude + b.magnitude));
+}
+
+fn wrap(a: Int, op: byte, b: Int, limits: Interval) -> Int {
+    let raw: uint128 = match op {
+        '+' => number_overflow(bits(a) + bits(b)),
+        '-' => number_overflow(bits(a) - bits(b)),
+        '*' => number_overflow(bits(a) * bits(b)),
+        else => bits(divide(.a, .op, .b)),
+    };
+    let mask: uint128 = limits.lo.magnitude | limits.hi.magnitude;
+    let value: uint128 = raw & mask;
+    if value > limits.hi.magnitude {
+        return number(negative: true, magnitude: mask - value + 1);
+    }
+    return natural(value);
+}

@@ -89,11 +89,8 @@ impl Source {
     }
 
     fn error(&self, e: sM6_parser_ParseError) -> Errors {
-        let Bytes::Static(code) = e.m_code.data else {
-            unreachable!("diagnostic code must be a literal")
-        };
         self.pos(&e.m_at)
-            .issue(std::str::from_utf8(code).unwrap(), e.m_message.text())
+            .issue(e.m_code.diagnostic_literal(), e.m_message.text())
     }
 
     fn bindings(&self, bindings: &[sM3_ast_Binding]) -> Vec<Binding> {

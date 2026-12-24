@@ -220,15 +220,10 @@ pub fn key(e: &Expr) -> Option<Key> {
                 };
                 return Some(Offset(Box::new(base), delta));
             };
-            match op.as_str() {
-                "+" => a.checked_add(b),
-                "-" => a.checked_sub(b),
-                "*" => a.checked_mul(b),
-                "/" => a.checked_div(b),
-                "%" => a.checked_rem(b),
+            match op.as_bytes() {
+                [op @ (b'+' | b'-' | b'*' | b'/' | b'%')] => a.checked(*op, b).map(Num),
                 _ => None,
             }
-            .map(Num)
         }
         _ => path(e).map(Path),
     }

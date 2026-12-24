@@ -84,7 +84,7 @@ impl Matrix<'_> {
         let lo = endpoint(&pattern.start)?;
         let hi = if let Some(end) = &pattern.end {
             endpoint(end)?
-                .checked_sub(Int::from(!pattern.inclusive as u128))
+                .checked(b'-', Int::from(!pattern.inclusive as u128))
                 .ok_or_else(|| pos.issue("E0101", "empty match range"))?
         } else {
             lo
