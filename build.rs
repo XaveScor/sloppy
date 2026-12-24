@@ -113,18 +113,10 @@ fn generate(root: &Path, compiler: &Path, out: &Path) -> Vec<Vec<u8>> {
     raw
 }
 
-// The host still embeds these two Rust translation units. The stable
-// bootstrap predates --backend and already emits Rust by default.
+// Only the two units embedded in the Rust host require the Rust backend.
 fn rust_unit(compiler: &Path) -> Command {
     let mut command = Command::new(compiler);
-    command.arg("build");
-    let help = Command::new(compiler).arg("--help").output().unwrap();
-    if [&help.stdout, &help.stderr]
-        .iter()
-        .any(|text| String::from_utf8_lossy(text).contains("--backend"))
-    {
-        command.args(["--backend", "rust", "--no-cache"]);
-    }
+    command.args(["build", "--backend", "rust", "--no-cache"]);
     command
 }
 
@@ -246,7 +238,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", previous.display());
     let previous = previous
         .canonicalize()
-        .expect("place a Sloppy v0.10.0 compiler in bootstrap/sloppy or set SLOPPY_STAGE0");
+        .expect("place a Sloppy v0.11.0 compiler in bootstrap/sloppy or set SLOPPY_STAGE0");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let seed = out.join("seed");
     fs::create_dir_all(&seed).unwrap();

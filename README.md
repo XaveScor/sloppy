@@ -36,7 +36,7 @@ fn main() -> uint8 {
 Для сборки самого компилятора также нужны стабильный Rust с Cargo, компилятор C11 и заголовки POSIX.
 Для `std.http` нужен `/usr/bin/curl`.
 
-Для первой сборки нужен [Sloppy v0.10.0](https://github.com/XaveScor/sloppy/releases/tag/v0.10.0).
+Для первой сборки нужен [Sloppy v0.11.0](https://github.com/XaveScor/sloppy/releases/tag/v0.11.0).
 Сохраните компилятор в `bootstrap/sloppy` и выполните `chmod +x bootstrap/sloppy`
 или укажите путь к исполняемому файлу в `SLOPPY_STAGE0`.
 
