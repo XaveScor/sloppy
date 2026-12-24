@@ -103,8 +103,8 @@ fn header(name: &str, public: bool, params: &[Generic], env: &Types) -> sM7_insp
     }
 }
 
-pub fn json(program: &Program, env: &Types) -> String {
-    f_interface(sM7_inspect_Program {
+pub(super) fn declarations(program: &Program, env: &Types) -> sM7_inspect_Program {
+    sM7_inspect_Program {
         m_name: program
             .module
             .as_ref()
@@ -146,7 +146,5 @@ pub fn json(program: &Program, env: &Types) -> String {
             m_ty: c.kind.name().into(),
             m_value: number(c.value),
         })),
-    })
-    .text()
-    .to_owned()
+    }
 }

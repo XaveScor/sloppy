@@ -22,9 +22,6 @@ impl Pos {
     pub fn issue(&self, code: &'static str, msg: impl fmt::Display) -> Errors {
         Errors::new(code, Some(self.clone()), msg.to_string())
     }
-    pub fn site(&self, msg: impl fmt::Display) -> String {
-        format!("{self}: {msg}")
-    }
 }
 
 pub type Result<T> = std::result::Result<T, Errors>;

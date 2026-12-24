@@ -9,12 +9,45 @@ use crate::integer::{Int, IntKind, Interval};
 use crate::types::{rust_id, Types};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 
 use Expression as E;
 use Statement as S;
 
 use crate::effects::{self, Effects};
 use crate::frontend::cache::{Cache, Plan, TestPlan};
+use crate::frontend::query;
+
+// A body may serve clients in different directories. The path is the only
+// relocatable part of a runtime diagnostic. Generated string literals escape
+// NUL, and paths cannot contain it, so user data cannot introduce a site.
+fn runtime_site(pos: &Pos, message: &str) -> String {
+    let suffix = if message.is_empty() {
+        String::new()
+    } else {
+        format!(": {message}")
+    };
+    format!("\0{}\0:{}:{}{suffix}\0", pos.file, pos.line, pos.column)
+}
+
+pub fn render(code: &str, paths: Option<(&Path, &Path)>) -> String {
+    let mut parts = code.split('\0');
+    let mut out = String::with_capacity(code.len());
+    while let Some(text) = parts.next() {
+        out.push_str(text);
+        let Some(file) = parts.next() else { break };
+        let suffix = parts.next().unwrap();
+        let path = paths.and_then(|(base, shown)| {
+            Path::new(file)
+                .strip_prefix(base)
+                .ok()
+                .map(|p| shown.join(p))
+        });
+        let file = path.as_deref().unwrap_or(Path::new(file)).to_string_lossy();
+        write!(out, "{:?}", format!("{file}{suffix}")).unwrap();
+    }
+    out
+}
 
 struct Value {
     refinement: Option<Type>,
@@ -147,7 +180,7 @@ struct Checker<'a> {
     checking_constraint: bool,
     depth: usize,
     facts: Facts,
-    query: Option<&'a mut crate::frontend::query::Request>,
+    bindings: Option<&'a mut query::Bindings>,
 }
 
 impl Checker<'_> {
@@ -233,9 +266,9 @@ impl Checker<'_> {
         if valid != value.bounds() {
             // Compare in the source type. The intersection fits even when the
             // destination has a different signedness or a wider domain.
-            let message = pos.site(&format!("integer out of range {lo}..={hi}"));
+            let message = runtime_site(pos, &format!("integer out of range {lo}..={hi}"));
             value.code = format!(
-                "bounded({}, {}, {}, {message:?})",
+                "bounded({}, {}, {}, {message})",
                 value.code, valid.lo, valid.hi
             );
             value.range = Some(valid);
@@ -267,9 +300,9 @@ impl Checker<'_> {
             return Err(expr.pos.issue("E0103", "cannot prove index is nonnegative"));
         }
         let code = format!(
-            "usize::try_from({}).expect({:?})",
+            "usize::try_from({}).expect({})",
             v.code,
-            expr.pos.site("index out of bounds")
+            runtime_site(&expr.pos, "index out of bounds")
         );
         Ok((code, v.bound(expr)))
     }
@@ -545,14 +578,14 @@ impl Checker<'_> {
                     return Err(pos.error("only lists and strings can be indexed"));
                 }
                 let i = self.index(env, pos, base, idx)?;
-                let error = pos.site("index out of bounds");
+                let error = runtime_site(pos, "index out of bounds");
                 match v.ty {
                     ref t if t.string() => Value::new(
-                        format!("({}).bytes().get({i}).copied().expect({error:?})", v.code),
+                        format!("({}).bytes().get({i}).copied().expect({error})", v.code),
                         Type::BYTE,
                     ),
                     List(inner) => Value::new(
-                        format!("({}).get({i}).cloned().expect({error:?})", v.code),
+                        format!("({}).get({i}).cloned().expect({error})", v.code),
                         *inner,
                     ),
                     _ => unreachable!(),
@@ -579,9 +612,9 @@ impl Checker<'_> {
                     format!("({}).wrapping_neg()", v.code)
                 } else {
                     format!(
-                        "({}).checked_neg().expect({:?})",
+                        "({}).checked_neg().expect({})",
                         v.code,
-                        pos.site("integer overflow")
+                        runtime_site(pos, "integer overflow")
                     )
                 };
                 Value {
@@ -769,16 +802,16 @@ impl Checker<'_> {
         let mode = if wrapping { "wrapping" } else { "checked" };
         let rhs = if guard_zero {
             format!(
-                "{{ let divisor = {}; assert!(divisor != 0, {:?}); divisor }}",
+                "{{ let divisor = {}; assert!(divisor != 0, {}); divisor }}",
                 b.code,
-                pos.site("division by zero")
+                runtime_site(pos, "division by zero")
             )
         } else {
             b.code
         };
         let mut code = format!("({}).{mode}_{method}({rhs})", a.code);
         if !wrapping {
-            write!(code, ".expect({:?})", pos.site("integer overflow")).unwrap();
+            write!(code, ".expect({})", runtime_site(pos, "integer overflow")).unwrap();
         }
         Ok(Value {
             refinement: None,
@@ -833,7 +866,7 @@ impl Checker<'_> {
             write!(setup, "let part_{label} = {code};").unwrap();
         }
         let length = len.expect("validated data argument");
-        let site = pos.to_string();
+        let site = runtime_site(pos, "");
         if let Some(lo) = &start {
             self.require_bound(pos, lo, "<=", end.as_ref().unwrap_or(&length))?;
         }
@@ -847,7 +880,7 @@ impl Checker<'_> {
             ),
             "find_byte" => (
                 Type::INT64,
-                format!("f_find_byte(part_data, part_needle, part_start, {site:?})"),
+                format!("f_find_byte(part_data, part_needle, part_start, {site})"),
             ),
             "slice" => {
                 if start.is_none() {
@@ -857,19 +890,19 @@ impl Checker<'_> {
                     setup.push_str("let part_end = part_data.len();");
                 }
                 if inclusive {
-                    write!(setup, "assert!(part_start <= part_end && part_end < part_data.len(), {:?}); let part_end = part_end + 1;", pos.site("slice out of bounds")).unwrap();
+                    write!(setup, "assert!(part_start <= part_end && part_end < part_data.len(), {}); let part_end = part_end + 1;", runtime_site(pos, "slice out of bounds")).unwrap();
                 }
                 if ty.string() {
                     (
                         Type::bytes(),
-                        format!("f_slice(part_data, part_start, part_end, {site:?})"),
+                        format!("f_slice(part_data, part_start, part_end, {site})"),
                     )
                 } else {
                     (
                         ty,
                         format!(
-                            "Rc::new(part_data.get(part_start..part_end).expect({:?}).to_vec())",
-                            pos.site("slice out of bounds")
+                            "Rc::new(part_data.get(part_start..part_end).expect({}).to_vec())",
+                            runtime_site(pos, "slice out of bounds")
                         ),
                     )
                 }
@@ -969,7 +1002,7 @@ impl Checker<'_> {
 
     fn call(&mut self, env: &Env, pos: &Pos, name: &str, args: &[Arg]) -> Result<Value> {
         use Type::*;
-        let site = pos.to_string();
+        let site = runtime_site(pos, "");
         let unary = |label: &str| labelled_order(pos, name, args, &[label]).map(|_| ());
         if name == "release" {
             unary("resource")?;
@@ -1074,7 +1107,7 @@ impl Checker<'_> {
             return Ok(if name == "panic" {
                 Value::new(
                     format!(
-                        "panic!(\"{{}}: {{}}\", {site:?}, String::from_utf8_lossy(({}).bytes()))",
+                        "panic!(\"{{}}: {{}}\", {site}, String::from_utf8_lossy(({}).bytes()))",
                         v.code
                     ),
                     Void,
@@ -1138,10 +1171,9 @@ impl Checker<'_> {
             };
             let proven = known.or_else(|| arguments.truth(pre));
             if proven != Some(true) {
-                return Err(pos.issue(
-                    "E0501",
-                    format!("cannot prove precondition of '{name}' ({})", pre.pos),
-                ));
+                return Err(pos
+                    .issue("E0501", format!("cannot prove precondition of '{name}'"))
+                    .contract(&pre.pos));
             }
         }
         // A callee may modify the target before throwing. Invalidate the
@@ -1161,9 +1193,9 @@ impl Checker<'_> {
             )
         } else if name == "assert" {
             format!(
-                "assert!({}, \"{{}}\", {:?})",
+                "assert!({}, \"{{}}\", {})",
                 values[0],
-                pos.site("assertion failed")
+                runtime_site(pos, "assertion failed")
             )
         } else {
             format!("{}({})", rust_id("f", name), values.join(", "))
@@ -1283,8 +1315,8 @@ impl Checker<'_> {
                         "Rc::make_mut"
                     };
                     target = format!(
-                        "{make_mut}({target}).get_mut(idx_{k}).expect({:?})",
-                        e.pos.site("index out of bounds")
+                        "{make_mut}({target}).get_mut(idx_{k}).expect({})",
+                        runtime_site(&e.pos, "index out of bounds")
                     );
                     ty = *item;
                 }
@@ -1416,8 +1448,8 @@ impl Checker<'_> {
     }
 
     fn inferred(&mut self, name: &str, ty: &Type) {
-        if let Some(query) = &mut self.query {
-            query.record(name, ty, self.types.resource(ty));
+        if let Some(bindings) = &mut self.bindings {
+            bindings.record(name, ty, self.types.resource(ty));
         }
     }
 
@@ -1840,39 +1872,10 @@ impl Checker<'_> {
         }
     }
 
-    fn function(&mut self, marker: Option<String>) -> Result<String> {
+    fn function(&mut self) -> Result<String> {
         let f = self.f;
         let mut env = vec![];
         let mut code = String::new();
-        if f.test {
-            writeln!(code, "#[test]\nfn test_{}() {{", f.name).unwrap();
-            let entry = entry_call(&f.name, f.asynchronous);
-            if !f.failures.is_empty() {
-                let out = rust_id("out", &f.name);
-                writeln!(code, "match {entry} {{ {out}::Done(()) => (),").unwrap();
-                for (_, ty) in &f.failures {
-                    writeln!(
-                        code,
-                        "{out}::{}(_) => panic!(\"uncaught {ty}\"),",
-                        rust_id("err", &ty.to_string())
-                    )
-                    .unwrap();
-                }
-                code.push_str("}\n");
-            } else {
-                writeln!(code, "{entry};").unwrap();
-            }
-            if let Some(name) = marker {
-                writeln!(
-                    code,
-                    "if let Ok(exe) = std::env::current_exe() {{
-                    let _ = std::fs::File::create_new(exe.with_file_name({name:?}));
-                }}"
-                )
-                .unwrap();
-            }
-            code.push_str("}\n");
-        }
         if f.asynchronous {
             code.push_str("async ");
         }
@@ -1986,60 +1989,110 @@ fn entry_call(name: &str, asynchronous: bool) -> String {
     }
 }
 
+// Generate the call independently of each client's successful test markers.
+fn test_call(f: &Function) -> String {
+    let mut code = String::new();
+    writeln!(code, "#[test]\nfn test_{}() {{", f.name).unwrap();
+    let entry = entry_call(&f.name, f.asynchronous);
+    if !f.failures.is_empty() {
+        let out = rust_id("out", &f.name);
+        writeln!(code, "match {entry} {{ {out}::Done(()) => (),").unwrap();
+        for (_, ty) in &f.failures {
+            writeln!(
+                code,
+                "{out}::{}(_) => panic!(\"uncaught {ty}\"),",
+                rust_id("err", &ty.to_string())
+            )
+            .unwrap();
+        }
+        code.push_str("}\n");
+    } else {
+        writeln!(code, "{entry};").unwrap();
+    }
+    code
+}
+
+pub fn test_entry(code: &mut String, index: usize, call: &str, tests: Option<&TestPlan>) {
+    if tests.is_some_and(|t| t.cached(index)) {
+        return;
+    }
+    code.push_str(call);
+    if let Some(name) = tests.and_then(|t| t.marker(index)) {
+        writeln!(
+            code,
+            "if let Ok(exe) = std::env::current_exe() {{
+                    let _ = std::fs::File::create_new(exe.with_file_name({name:?}));
+                }}"
+        )
+        .unwrap();
+    }
+    code.push_str("}\n");
+}
+
 pub fn compile(program: &crate::parser::Resolved, executable: bool) -> Result<String> {
-    checked(program, executable).map(|(code, _)| code)
-}
-
-pub fn checked(program: &crate::parser::Resolved, executable: bool) -> Result<(String, Types)> {
     program
         .expand(None, false)
-        .and_then(|(expanded, context, plan)| {
-            check_instances(&expanded, &context, executable, plan, None, None)
+        .and_then(|(expanded, context, _)| {
+            check_instances(&expanded, &context, executable, None, None)
         })
+        .map(|(code, _)| render(&code, None))
         .map_err(Errors::source_names)
 }
 
-pub fn type_query(
+pub fn compile_tests(
     program: &crate::parser::Resolved,
-    symbol: &str,
-    locals: bool,
-    json: bool,
-) -> Result<String> {
-    program
-        .expand(None, false)
-        .and_then(|(expanded, context, plan)| {
-            let mut query = crate::frontend::query::Request::new(program, symbol);
-            check_instances(&expanded, &context, false, plan, None, Some(&mut query))?;
-            query.render(&context, locals, json)
-        })
-        .map_err(Errors::source_names)
-}
-
-pub fn compile_tests<'a>(
-    program: &crate::parser::Resolved,
-    cache: Option<&'a Cache>,
-) -> Result<(String, Option<TestPlan<'a>>)> {
+    cache: Option<Cache>,
+) -> Result<(String, Option<TestPlan>)> {
     program
         .expand(None, true)
         .and_then(|(expanded, context, _)| {
             let tests = cache.map(|c| c.tests(&context));
-            let (code, _) =
-                check_instances(&expanded, &context, false, None, tests.as_ref(), None)?;
-            Ok((code, tests))
+            let (code, _) = check_instances(&expanded, &context, false, tests.as_ref(), None)?;
+            Ok((render(&code, None), tests))
         })
         .map_err(Errors::source_names)
 }
 
-// A hit supplies a local proof and error edges, never executable code.
-pub fn validate(
+// Only in-memory daemon summaries can supply code. Disk proofs never do.
+struct Analysis<'a> {
+    plan: Option<Plan<'a>>,
+    emit: bool,
+    entries: Vec<(usize, String)>,
+    bindings: Vec<query::Bindings>,
+}
+
+// Publish a queryable program only after every local and global check passes.
+pub fn analyze(
     program: &crate::parser::Resolved,
     cache: Option<&mut Cache>,
     tests: bool,
-) -> Result<()> {
+) -> Result<query::Checked> {
+    let emit = cache.as_ref().is_some_and(|c| c.emit);
     program
         .expand(cache, tests)
         .and_then(|(expanded, context, plan)| {
-            check_instances(&expanded, &context, false, plan, None, None).map(|_| ())
+            let mut analysis = Analysis {
+                plan,
+                emit,
+                entries: vec![],
+                bindings: vec![query::Bindings::default(); expanded.functions.len()],
+            };
+            let (mut code, types) =
+                check_instances(&expanded, &context, false, None, Some(&mut analysis))?;
+            if emit && !tests && types.signatures.contains_key("main") {
+                emit_main(&mut code, &types);
+            }
+            if let Some(plan) = analysis.plan {
+                plan.publish();
+            }
+            Ok(query::Checked::new(
+                program,
+                context,
+                &types,
+                analysis.bindings,
+                code,
+                analysis.entries,
+            ))
         })
         .map_err(Errors::source_names)
 }
@@ -2048,47 +2101,60 @@ fn check_instances(
     program: &Program,
     context: &effects::Context,
     executable: bool,
-    mut plan: Option<Plan<'_>>,
-    tests: Option<&TestPlan<'_>>,
-    mut query: Option<&mut crate::frontend::query::Request>,
+    tests: Option<&TestPlan>,
+    mut analysis: Option<&mut Analysis<'_>>,
 ) -> Result<(String, Types)> {
     let mut types = Types::collect(program);
     constraints::prepare(&mut types, program)?;
-    if executable && !types.signatures.contains_key("main") {
-        return Err("expected fn main() with an integer result".into());
-    }
-    let mut code = String::from("#![allow(warnings)]\n");
-    code.push_str(include_str!("runtime.rs"));
-    if program.functions.iter().any(|f| f.asynchronous) {
-        code.push_str(include_str!("async_runtime.rs"));
-    }
     constraints::validate_declarations(program, &types, context)?;
-    types.emit_records(&mut code);
-    for (name, sig) in &types.signatures {
-        if crate::frontend::symbolic(name) {
-            continue;
+    let emit = analysis.as_ref().is_none_or(|a| a.emit);
+    let mut code = String::new();
+    if emit {
+        code.push_str("#![allow(warnings)]\n");
+        code.push_str(include_str!("runtime.rs"));
+        if program.functions.iter().any(|f| f.asynchronous) {
+            code.push_str(include_str!("async_runtime.rs"));
         }
-        effects::emit(&mut code, name, &sig.result, &sig.failures);
+        types.emit_records(&mut code);
+        for (name, sig) in &types.signatures {
+            if !crate::frontend::symbolic(name) {
+                effects::emit(&mut code, name, &sig.result, &sig.failures);
+            }
+        }
     }
     let mut errors = vec![];
     let mut valid = vec![];
     let mut flow = vec![];
     for (index, f) in program.functions.iter().enumerate() {
         if f.external {
-            crate::ffi::emit(f, &mut code);
+            if emit {
+                crate::ffi::emit(f, &mut code);
+            }
             continue;
         }
-        if let Some(effects) = plan.as_mut().and_then(|p| p.reuse(index)) {
-            valid.push((f, effects));
-            continue;
-        }
-        if f.test {
+        if emit && f.test {
             let failures = f
                 .failures
                 .iter()
                 .map(|(_, n)| n.to_string())
                 .collect::<Vec<_>>();
             effects::emit(&mut code, &f.name, &f.result, &failures);
+            let call = test_call(f);
+            if let Some(a) = &mut analysis {
+                a.entries.push((index, call));
+            } else {
+                test_entry(&mut code, index, &call, tests);
+            }
+        }
+        if let Some(a) = &mut analysis {
+            if let Some((effects, inferred)) = a.plan.as_mut().and_then(|p| p.reuse(index)) {
+                if emit {
+                    code.push_str(&inferred.code);
+                }
+                a.bindings[index] = inferred;
+                valid.push((f, effects));
+                continue;
+            }
         }
         let mut checker = Checker {
             types: &types,
@@ -2099,17 +2165,19 @@ fn check_instances(
             checking_constraint: false,
             depth: 0,
             facts: Facts::default(),
-            query: query.as_deref_mut().filter(|q| q.target() == f.name),
+            bindings: analysis.as_mut().map(|a| &mut a.bindings[index]),
         };
         for binding in &f.params {
             checker.validate_refinement(&vec![], &binding.ty)?;
         }
         checker.validate_refinement(&vec![], &f.result)?;
-        match checker.function(tests.and_then(|t| t.marker(index))) {
-            // Test declarations cannot be called. Omit only the harness
-            // entry, retaining all type, effect and ownership checks.
-            Ok(_) if f.test && tests.is_some_and(|t| t.cached(index)) => (),
-            Ok(body) if !crate::frontend::symbolic(&f.name) => code.push_str(&body),
+        match checker.function() {
+            Ok(body) if emit && !crate::frontend::symbolic(&f.name) => {
+                code.push_str(&body);
+                if let Some(bindings) = checker.bindings {
+                    bindings.code = body;
+                }
+            }
             Ok(_) => (),
             Err(e) => {
                 errors.push(e.in_function(&f.name));
@@ -2120,7 +2188,8 @@ fn check_instances(
         valid.push((f, checker.effects));
     }
     if errors.is_empty() {
-        errors.extend(effects::validate(context, &valid, plan.as_mut()));
+        let plan = analysis.as_mut().and_then(|a| a.plan.as_mut());
+        errors.extend(effects::validate(context, &valid, plan));
     }
     for index in flow {
         let (f, effects) = &valid[index];
@@ -2129,23 +2198,32 @@ fn check_instances(
                 .into_iter()
                 .map(|e| e.in_function(&f.name)),
         );
-        if let Some(p) = &mut plan {
-            p.record(effects);
+        if let Some(Analysis {
+            plan: Some(p),
+            bindings,
+            ..
+        }) = analysis.as_deref_mut()
+        {
+            p.record(effects, bindings);
         }
     }
     if !errors.is_empty() {
         return Err(Errors::collect(errors));
     }
-    if let Some(p) = plan {
-        p.publish();
-    }
     if executable {
-        let entry = entry_call("main", types.signatures["main"].asynchronous);
-        writeln!(
-            code,
-            "fn main() {{ install_panic_reporter(); std::process::exit({entry} as i32); }}"
-        )
-        .unwrap();
+        if !types.signatures.contains_key("main") {
+            return Err("expected fn main() with an integer result".into());
+        }
+        emit_main(&mut code, &types);
     }
     Ok((code, types))
+}
+
+fn emit_main(code: &mut String, types: &Types) {
+    let entry = entry_call("main", types.signatures["main"].asynchronous);
+    writeln!(
+        code,
+        "fn main() {{ install_panic_reporter(); std::process::exit({entry} as i32); }}"
+    )
+    .unwrap();
 }

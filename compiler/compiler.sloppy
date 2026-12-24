@@ -1,0 +1,126 @@
+module compiler;
+import ast;
+import cache;
+import effects;
+import generics;
+import incremental;
+import inspect;
+import query;
+import trees;
+import types;
+
+// One successful check. Function indices refer to the expanded program, so a
+// symbolic template and each of its specializations have distinct bindings.
+pub struct Session {
+    private files: [ast.File],
+    private program: generics.Output,
+    private registry: types.Registry,
+    private inferred: [[query.Inferred]],
+    private bodies: [trees.Body],
+    private declarations: inspect.Program,
+    private description: bytes,
+    private tests: bytes,
+}
+
+pub struct Summary {
+    inferred: [query.Inferred],
+    code: bytes,
+}
+
+pub fn checked(files: [ast.File], program: generics.Output, registry: types.Registry, inferred: [[query.Inferred]], bodies: [trees.Body], declarations: inspect.Program) -> Session {
+    assert(len(inferred) == len(program.functions));
+    assert(len(bodies) == 0 || len(bodies) == len(program.functions));
+    return new Session {
+        .files,
+        .program,
+        .registry,
+        .inferred,
+        .bodies,
+        .declarations,
+        description: "",
+        tests: "",
+    };
+}
+
+pub fn interface(s: borrow Session) -> bytes {
+    if len(s.description) == 0 {
+        s.description = inspect.encode(s.declarations);
+    }
+    return s.description;
+}
+
+pub fn query_type(s: borrow Session, symbol: bytes, locals: bool, machine: bool) -> Result<bytes, query.Problem | cache.Invalid> {
+    let target = query.target(files: s.files, .symbol);
+    var inferred: [query.Inferred] = [];
+    for i, f in s.program.functions {
+        if f.item.name == target {
+            assert(i < len(s.inferred));
+            inferred = s.inferred[i];
+            // An incremental hit may have only a header. Restore the exact
+            // current tree once, without checking the function again.
+            if i < len(s.bodies) && len(f.item.body) == 0 && len(s.bodies[i].statements) > 0 {
+                let body = try trees.restore(s.bodies[i]);
+                s.program.functions[i].item.body = body;
+                s.bodies[i].statements = "";
+            }
+            break;
+        }
+    }
+    return try query.render(
+        new query.Input {
+            files: s.files,
+            program: s.program,
+            registry: s.registry,
+            .symbol,
+            .target,
+            .inferred,
+            .locals,
+            .machine,
+        }
+    );
+}
+
+fn read_binding(r: borrow cache.Reader) -> Result<query.Inferred, cache.Invalid> {
+    return new query.Inferred {
+        name: try cache.read_bytes(borrow r),
+        ty: try cache.read_bytes(borrow r),
+        linear: try cache.read_bool(borrow r),
+    };
+}
+
+// The incremental planner moves this whole summary by declaration identity.
+// Never pair old locals with a new body just because its index is unchanged.
+pub fn restore_summary(flow: borrow effects.Flow, data: bytes) -> Result<Summary, cache.Invalid> {
+    var r = cache.reader(data);
+    let sources = try cache.read_bytes(borrow r);
+    let inferred = try cache.read_list<query.Inferred, read_binding>(borrow r);
+    let code = try cache.read_bytes(borrow r);
+    if r.pos != len(data) {
+        return err(new cache.Invalid {});
+    }
+    try effects.restore_sources(borrow .flow, data: sources);
+    return new Summary { .inferred, .code };
+}
+
+pub fn save_summary(summary: effects.Summary, inferred: [query.Inferred], code: bytes) -> bytes {
+    var w = cache.writer(false);
+    cache.write_bytes(borrow .w, v: effects.save_sources(summary));
+    cache.write_list<query.Inferred, write_binding>(borrow .w, items: inferred);
+    cache.write_bytes(borrow .w, v: code);
+    return w.data;
+}
+
+// A test client owns the disk cache and the results of execution. Give it
+// the dependency graph of this exact revision, even on a deferred body hit.
+pub fn test_inputs(s: borrow Session) -> bytes {
+    if len(s.tests) == 0 {
+        s.tests = incremental.test_inputs(program: s.program, bodies: s.bodies);
+    }
+    return s.tests;
+}
+
+fn write_binding(w: borrow cache.Writer, v: query.Inferred) -> void {
+    cache.write_bytes(borrow .w, v: v.name);
+    cache.write_bytes(borrow .w, v: v.ty);
+    cache.write_bool(borrow .w, v: v.linear);
+}

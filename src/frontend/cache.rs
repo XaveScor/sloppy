@@ -33,15 +33,26 @@ fn directory(root: &Path, local_only: bool) -> Option<PathBuf> {
 
 pub struct Cache {
     dir: PathBuf,
+    memory: Option<sM5_cache_Memory>,
+    // Present only while analyzing one project entry. Keep committed Sloppy
+    // snapshots alive for this transaction, never across LRU eviction.
+    peers: Option<Rc<Vec<sM5_cache_Memory>>>,
     cwd: PathBuf,
     root: PathBuf,
     compiler: &'static str,
     stats: bool,
     pub invalid: bool,
+    pub emit: bool,
+    counts: Counts,
+}
+
+#[derive(Default)]
+pub struct Counts {
     files: usize,
     parsed: usize,
     functions: usize,
     checked: usize,
+    shared: usize,
     scopes: usize,
     resolved: usize,
     expanded: usize,
@@ -51,6 +62,31 @@ pub struct Cache {
 }
 
 impl Cache {
+    // A persistent session has its own incremental slots. It works with an
+    // unwritable or disabled disk cache and never publishes into other sessions.
+    pub fn memory(input: &Path, stats: bool) -> Self {
+        let mut cache = Self::empty(input.to_owned(), stats);
+        cache.memory = Some(fM5_cache_memory());
+        cache
+    }
+
+    pub fn daemon(input: &Path, stats: bool) -> Self {
+        let mut cache = Self::memory(input, stats);
+        cache.emit = true;
+        cache
+    }
+
+    pub fn borrow_from<'a>(&mut self, peers: impl Iterator<Item = &'a Cache>) {
+        self.peers = Some(list(peers.filter_map(|c| c.memory.clone())));
+    }
+
+    pub fn finish(&mut self, success: bool) {
+        self.peers = None;
+        if let Some(memory) = &mut self.memory {
+            fM5_cache_finish(memory, success);
+        }
+    }
+
     pub fn open(input: &Path, stats: bool) -> Option<Self> {
         Self::open_in(input, stats, false)
     }
@@ -68,31 +104,60 @@ impl Cache {
         let root = cwd.join(input);
         let dir = directory(&root, local_only)?;
         fs::create_dir_all(&dir).ok()?;
-        Some(Self {
-            dir,
-            cwd,
+        let mut cache = Self::empty(root, stats);
+        cache.dir = dir;
+        cache.cwd = cwd;
+        cache.compiler = compiler;
+        Some(cache)
+    }
+
+    fn empty(root: PathBuf, stats: bool) -> Self {
+        Self {
+            dir: PathBuf::new(),
+            memory: None,
+            peers: None,
+            cwd: PathBuf::new(),
             root,
-            compiler,
+            compiler: "",
             stats,
             invalid: false,
-            files: 0,
-            parsed: 0,
-            functions: 0,
-            checked: 0,
-            scopes: 0,
-            resolved: 0,
-            expanded: 0,
-            units: 0,
-            graphs: 0,
-            validated: 0,
-        })
+            emit: false,
+            counts: Counts::default(),
+        }
     }
 
     fn slot(&self, kind: &str, key: impl Hash) -> PathBuf {
         self.dir.join(format!("{kind}-{:016x}", checksum(key)))
     }
 
-    fn read(&self, slot: &Path, input: &[u8]) -> Option<Str> {
+    fn read(&mut self, slot: &Path, input: &[u8]) -> Option<Str> {
+        if let Some(memory) = &mut self.memory {
+            let key = slot.to_str().unwrap().into();
+            return match fM5_cache_lookup(memory, key, Str::owned(input.to_vec())) {
+                outM5_cache_lookup::Done(value) => Some(value),
+                _ => None,
+            };
+        }
+        self.read_disk(slot, input)
+    }
+
+    fn module(&mut self, slot: &Path, input: &[u8]) -> Option<Str> {
+        if let (Some(memory), Some(peers)) = (&mut self.memory, &self.peers) {
+            let key = slot.to_str().unwrap().into();
+            return match fM5_cache_lookup_shared(
+                memory,
+                peers.clone(),
+                key,
+                Str::owned(input.to_vec()),
+            ) {
+                outM5_cache_lookup_shared::Done(value) => Some(value),
+                _ => None,
+            };
+        }
+        self.read(slot, input)
+    }
+
+    fn read_disk(&self, slot: &Path, input: &[u8]) -> Option<Str> {
         let data = fs::read(slot).ok()?;
         let (tag, rest) = data.split_at_checked(8)?;
         let rest = rest.strip_prefix(&input.len().to_le_bytes())?;
@@ -107,7 +172,16 @@ impl Cache {
         })
     }
 
-    fn write(&self, slot: &Path, input: &[u8], value: &Str) -> std::io::Result<()> {
+    fn write(&mut self, slot: &Path, input: &[u8], value: &Str) -> std::io::Result<()> {
+        if let Some(memory) = &mut self.memory {
+            let key = slot.to_str().unwrap().into();
+            fM5_cache_store(memory, key, Str::owned(input.to_vec()), value.clone());
+            return Ok(());
+        }
+        self.write_disk(slot, input, value)
+    }
+
+    fn write_disk(&self, slot: &Path, input: &[u8], value: &Str) -> std::io::Result<()> {
         let tmp = slot.with_extension(format!("{}.tmp", std::process::id()));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -131,29 +205,45 @@ impl Cache {
         result
     }
 
-    pub fn tests(&self, context: &effects::Context) -> TestPlan<'_> {
+    pub fn tests(self, context: &effects::Context) -> TestPlan {
+        let inputs = fM11_incremental_test_inputs(context.1.clone(), context.2.clone());
+        self.test_plan(inputs).expect("invalid compiler test graph")
+    }
+
+    pub fn remote_tests(self, inputs: Vec<u8>) -> crate::ast::Result<TestPlan> {
+        self.test_plan(Str::owned(inputs))
+    }
+
+    fn test_plan(self, inputs: Str) -> crate::ast::Result<TestPlan> {
         let slot = self.slot("tests", &self.root);
         let input = self.root.as_os_str().as_encoded_bytes();
-        let prior = self.read(&slot, input).unwrap_or_else(|| "".into());
-        let state = fM11_incremental_test_plan(context.1.clone(), prior);
+        let prior = self.read_disk(&slot, input).unwrap_or_else(|| "".into());
+        let outM11_incremental_test_plan::Done(state) = fM11_incremental_test_plan(inputs, prior)
+        else {
+            return Err("invalid test dependency graph".into());
+        };
         let mut hits = Vec::new();
         let mut pending = 0;
-        for (index, f) in context.1.m_functions.iter().enumerate() {
-            if f.m_item.m_testing {
+        for (index, name) in state.m_names.iter().enumerate() {
+            if name.len() > 0 {
                 if state.m_cached[index] {
-                    hits.push(f.m_item.m_name.text().to_owned());
+                    hits.push(
+                        std::str::from_utf8(name.bytes())
+                            .map_err(|_| "invalid test name")?
+                            .to_owned(),
+                    );
                 } else {
                     pending += 1;
                 }
             }
         }
-        TestPlan {
+        Ok(TestPlan {
             cache: self,
             slot,
             state,
             hits,
             pending,
-        }
+        })
     }
 
     pub(super) fn parse(
@@ -164,14 +254,14 @@ impl Cache {
         has_module: bool,
         parse: impl FnOnce() -> crate::ast::Result<sM3_ast_File>,
     ) -> crate::ast::Result<sM5_trees_Tree> {
-        self.files += 1;
+        self.counts.files += 1;
         let slot = self.slot("ast", (self.cwd.join(file), tests, has_module));
-        if let Some(data) = self.read(&slot, input) {
+        if let Some(data) = self.module(&slot, input) {
             if let outM5_trees_load::Done(tree) = fM5_trees_load(data) {
                 return Ok(tree);
             }
         }
-        self.parsed += 1;
+        self.counts.parsed += 1;
         let tree = fM5_trees_store(parse()?);
         let _ = self.write(&slot, input, &tree.m_data);
         Ok(tree)
@@ -192,16 +282,16 @@ impl Cache {
         trees: Vec<sM5_trees_Tree>,
         rewrite: impl FnOnce(Vec<sM3_ast_File>) -> crate::ast::Result<Vec<sM3_ast_File>>,
     ) -> crate::ast::Result<Vec<sM5_trees_Tree>> {
-        self.scopes += 1;
+        self.counts.scopes += 1;
         let slot = self.slot("resolve", (self.cwd.join(file), prefix, trees.len()));
-        if let Some(data) = self.read(&slot, input) {
+        if let Some(data) = self.module(&slot, input) {
             if let outM5_trees_unpack::Done(files) = fM5_trees_unpack(data) {
                 if files.len() == trees.len() {
                     return Ok(Rc::unwrap_or_clone(files));
                 }
             }
         }
-        self.resolved += 1;
+        self.counts.resolved += 1;
         let mut files = vec![];
         for tree in trees {
             let outM5_trees_complete::Done(file) = fM5_trees_complete(tree) else {
@@ -214,14 +304,14 @@ impl Cache {
         Ok(Rc::unwrap_or_clone(resolved))
     }
 
-    pub(super) fn expansion(&self, tests: bool) -> Str {
+    pub(super) fn expansion(&mut self, tests: bool) -> Str {
         let slot = self.slot("expand", (&self.root, tests));
         self.read(&slot, &[]).unwrap_or_else(|| "".into())
     }
 
     pub(super) fn expanded(&mut self, tests: bool, count: usize, output: &s_Expanded) {
-        self.units += count;
-        self.expanded += output.m_expanded as usize;
+        self.counts.units += count;
+        self.counts.expanded += output.m_expanded as usize;
         if output.m_expanded > 0 {
             let slot = self.slot("expand", (&self.root, tests));
             let _ = self.write(&slot, &[], &output.m_replay);
@@ -231,12 +321,34 @@ impl Cache {
     pub(super) fn plan(
         &mut self,
         context: &effects::Context,
-        bodies: Rc<Vec<sM5_trees_Body>>,
         tests: bool,
+        files: impl Iterator<Item = Str>,
     ) -> Plan<'_> {
-        let slot = self.slot("check", (&self.root, tests));
+        let (slot, paths) = if self.emit {
+            (
+                PathBuf::from(if tests { "suite" } else { "check" }),
+                list(files),
+            )
+        } else {
+            (self.slot("check", (&self.root, tests)), Rc::default())
+        };
         let data = self.read(&slot, &[]).unwrap_or_else(|| "".into());
-        let state = f_check_plan(context.1.clone(), bodies, data);
+        let paired = if tests && self.emit {
+            self.read(Path::new("check"), &[])
+                .unwrap_or_else(|| "".into())
+        } else {
+            "".into()
+        };
+        let state = f_check_plan(
+            context.1.clone(),
+            context.2.clone(),
+            data,
+            paths,
+            paired,
+            self.peers.clone().unwrap_or_default(),
+        );
+        self.counts.shared += state.m_shared as usize;
+        let changed = state.m_shared > 0 || (tests && self.emit);
         let summaries = state.m_reuse.as_ref().clone();
         let graph = self.slot("effects", (&self.root, tests));
         Plan {
@@ -246,20 +358,27 @@ impl Cache {
             state,
             summaries,
             restored: vec![],
-            changed: false,
+            changed,
         }
     }
 }
 
-pub struct TestPlan<'a> {
-    cache: &'a Cache,
+pub struct TestPlan {
+    cache: Cache,
     slot: PathBuf,
     state: sM11_incremental_Tests,
     pub hits: Vec<String>,
     pub pending: usize,
 }
 
-impl TestPlan<'_> {
+impl TestPlan {
+    pub fn is_test(&self, index: usize) -> bool {
+        self.state
+            .m_names
+            .get(index)
+            .is_some_and(|name| name.len() > 0)
+    }
+
     pub fn cached(&self, index: usize) -> bool {
         self.state.m_cached[index]
     }
@@ -278,18 +397,43 @@ impl TestPlan<'_> {
         let data = fM11_incremental_test_results(self.state, passed);
         if data.len() > 0 {
             let input = self.cache.root.as_os_str().as_encoded_bytes();
-            let _ = self.cache.write(&self.slot, input, &data);
+            let _ = self.cache.write_disk(&self.slot, input, &data);
         }
+    }
+}
+
+impl Counts {
+    pub fn collect(&mut self, cache: &mut Cache) {
+        let c = std::mem::take(&mut cache.counts);
+        self.files += c.files;
+        self.parsed += c.parsed;
+        self.functions += c.functions;
+        self.checked += c.checked;
+        self.shared += c.shared;
+        self.scopes += c.scopes;
+        self.resolved += c.resolved;
+        self.expanded += c.expanded;
+        self.units += c.units;
+        self.graphs += c.graphs;
+        self.validated += c.validated;
+    }
+
+    pub fn report(&self) -> String {
+        format!(
+            "cache: parsed {}/{} files, checked {}/{} functions, resolved {}/{} modules, expanded {}/{} files, validated {}/{} effect graphs",
+            self.parsed, self.files, self.checked, self.functions, self.resolved, self.scopes, self.expanded, self.units, self.validated, self.graphs
+        )
+    }
+
+    pub fn shared(&self) -> usize {
+        self.shared
     }
 }
 
 impl Drop for Cache {
     fn drop(&mut self) {
         if self.stats {
-            eprintln!(
-                "cache: parsed {}/{} files, checked {}/{} functions, resolved {}/{} modules, expanded {}/{} files, validated {}/{} effect graphs",
-                self.parsed, self.files, self.checked, self.functions, self.resolved, self.scopes, self.expanded, self.units, self.validated, self.graphs
-            );
+            eprintln!("{}", self.counts.report());
         }
     }
 }
@@ -300,7 +444,7 @@ pub struct Plan<'a> {
     graph: PathBuf,
     state: sM11_incremental_Plan,
     summaries: Vec<Str>,
-    restored: Vec<Option<effects::Effects>>,
+    restored: Vec<Option<(effects::Effects, query::Bindings)>>,
     changed: bool,
 }
 
@@ -310,7 +454,7 @@ impl Plan<'_> {
         body: &sM5_trees_Body,
         f: &mut sM3_ast_Function,
     ) -> crate::ast::Result<()> {
-        if body.m_statements.len() > 0 {
+        if f.m_body.is_empty() && body.m_statements.len() > 0 {
             let outM5_trees_restore::Done(statements) = fM5_trees_restore(body.clone()) else {
                 return Err(self.cache.malformed());
             };
@@ -320,7 +464,7 @@ impl Plan<'_> {
     }
 
     pub(super) fn effects_known(&mut self, graph: &Str) -> bool {
-        self.cache.graphs += 1;
+        self.cache.counts.graphs += 1;
         if self
             .cache
             .read(&self.graph, &[])
@@ -328,11 +472,11 @@ impl Plan<'_> {
         {
             return true;
         }
-        self.cache.validated += 1;
+        self.cache.counts.validated += 1;
         false
     }
 
-    pub(super) fn save_effects(&self, graph: &Str) {
+    pub(super) fn save_effects(&mut self, graph: &Str) {
         let _ = self.cache.write(&self.graph, &[], graph);
     }
 
@@ -346,8 +490,8 @@ impl Plan<'_> {
         let mut hit = None;
         if !f.external && data.len() > 0 {
             let mut effects = effects::Effects::new(ctx, f, index);
-            if effects.restore(data.clone()) {
-                hit = Some(effects);
+            if let Some(bindings) = effects.restore(data.clone()) {
+                hit = Some((effects, bindings));
             }
         }
         let reused = hit.is_some();
@@ -355,18 +499,18 @@ impl Plan<'_> {
         reused
     }
 
-    pub fn reuse(&mut self, index: usize) -> Option<effects::Effects> {
-        self.cache.functions += 1;
+    pub fn reuse(&mut self, index: usize) -> Option<(effects::Effects, query::Bindings)> {
+        self.cache.counts.functions += 1;
         let hit = self.restored[index].take();
         if hit.is_none() {
-            self.cache.checked += 1;
+            self.cache.counts.checked += 1;
             self.changed = true;
         }
         hit
     }
 
-    pub fn record(&mut self, effects: &effects::Effects) {
-        self.summaries[effects.index] = effects.save();
+    pub fn record(&mut self, effects: &effects::Effects, bindings: &[query::Bindings]) {
+        self.summaries[effects.index] = effects.save(&bindings[effects.index]);
     }
 
     pub fn publish(self) {

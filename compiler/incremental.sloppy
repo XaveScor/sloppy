@@ -1,4 +1,5 @@
 module incremental;
+import ast;
 import cache;
 import codec;
 import generics;
@@ -25,6 +26,7 @@ pub struct Plan {
     private items: [Item],
     // A nonempty entry holds a local check summary or a passing test marker.
     reuse: [bytes],
+    shared: uint64,
 }
 
 struct Previous {
@@ -35,6 +37,7 @@ struct Previous {
 
 pub struct Tests {
     private state: Plan,
+    names: [bytes],
     cached: [bool],
     record: [bool],
 }
@@ -57,7 +60,7 @@ fn compare(items: [Item], count: uint64, data: bytes) -> Plan {
         (_: cache.Invalid) => [],
     };
     if len(old) == 0 {
-        return new Plan { .items, .reuse };
+        return new Plan { .items, .reuse, shared: 0 };
     }
     // The common edit preserves declaration order. Only build an index
     // when insertions, removals or specialization order require it.
@@ -101,18 +104,36 @@ fn compare(items: [Item], count: uint64, data: bytes) -> Plan {
             }
         }
     }
-    return new Plan { .items, .reuse };
+    return new Plan { .items, .reuse, shared: 0 };
 }
 
-fn declaration(name: bytes, head: cache.Writer, body: cache.Writer) -> Item {
+fn declaration(
+    name: bytes,
+    head: cache.Writer,
+    body: cache.Writer,
+    file: uint64,
+    paths: [bytes]
+) -> Item {
+    var key = head;
+    if len(paths) > 0 {
+        // File indices are local to one expansion. Include stable origins for
+        // all declarations, including types and callbacks of generic instances.
+        assert(file < len(paths));
+        cache.write_bytes(w: borrow key, v: paths[file]);
+    }
     return new Item {
-        key: new Key { .name, head: head.data, body: body.data },
+        key: new Key { .name, head: key.data, body: body.data },
         exposed: head.references,
         internal: body.references,
     };
 }
 
-fn describe(program: generics.Output, bodies: [trees.Body], runtime: bool) -> [Item] {
+fn describe(
+    program: generics.Output,
+    bodies: [trees.Body],
+    runtime: bool,
+    paths: [bytes]
+) -> [Item] {
     var items: [Item] = [];
     var cleanups = set.empty();
     for record in program.records {
@@ -130,14 +151,37 @@ fn describe(program: generics.Output, bodies: [trees.Body], runtime: bool) -> [I
         cache.write_bool(w: borrow head, v: set.contains(s: cleanups, key: f.name));
         // Proofs can inline pure bodies. At runtime every body and all its
         // outgoing calls are observable by transitive callers.
-        if !runtime && !f.is_pure {
-            assert(i < len(bodies));
-            body.data = bodies[i].key;
-            body.references = bodies[i].references;
+        if !f.is_pure {
+            if len(bodies) == 0 {
+                cache.write_list<ast.Stmt, codec.write_stmt>(w: borrow body, items: f.body);
+            } else {
+                assert(i < len(bodies));
+                body.data = bodies[i].key;
+                body.references = bodies[i].references;
+            }
             f.body = [];
         }
         codec.write_function(w: borrow head, v: f);
-        push(items, declaration(name: f.name, .head, .body));
+        if runtime {
+            // Include deferred statements and their calls in the observable
+            // interface, without parsing or lowering their trees again.
+            cache.write_bytes(w: borrow head, v: body.data);
+            for dependency in body.references {
+                push(head.references, dependency);
+            }
+        } else if len(paths) > 0 {
+            // Daemon summaries carry executable code with line and column
+            // numbers. A location change affects this body, not its callers.
+            var exact = cache.writer(false);
+            codec.write_function(w: borrow exact, v: f);
+            assert(i < len(bodies));
+            cache.write_bytes(w: borrow exact, v: bodies[i].statements);
+            body.data = exact.data;
+        }
+        push(
+            items,
+            declaration(name: f.name, .head, .body, file: def.file, .paths)
+        );
     }
     for rec in program.records {
         var record_head = cache.writer(true);
@@ -148,7 +192,13 @@ fn describe(program: generics.Output, bodies: [trees.Body], runtime: bool) -> [I
         }
         push(
             items,
-            declaration(name: rec.item.name, head: record_head, body: cache.writer(true))
+            declaration(
+                name: rec.item.name,
+                head: record_head,
+                body: cache.writer(true),
+                file: rec.file,
+                .paths
+            )
         );
     }
     for nominal in program.nominal {
@@ -157,7 +207,13 @@ fn describe(program: generics.Output, bodies: [trees.Body], runtime: bool) -> [I
         codec.write_nominal(w: borrow callback_head, v: nominal.item);
         push(
             items,
-            declaration(name: nominal.item.name, head: callback_head, body: cache.writer(true))
+            declaration(
+                name: nominal.item.name,
+                head: callback_head,
+                body: cache.writer(true),
+                file: nominal.file,
+                .paths
+            )
         );
     }
     for cb in program.callbacks {
@@ -166,16 +222,66 @@ fn describe(program: generics.Output, bodies: [trees.Body], runtime: bool) -> [I
         codec.write_prototype(w: borrow function_head, v: cb.proto.item);
         push(
             items,
-            declaration(name: cb.name, head: function_head, body: cache.writer(true))
+            declaration(
+                name: cb.name,
+                head: function_head,
+                body: cache.writer(true),
+                file: cb.proto.file,
+                .paths
+            )
         );
     }
     return items;
 }
 
-pub fn plan(program: generics.Output, bodies: [trees.Body], data: bytes) -> Plan {
+pub fn plan(
+    program: generics.Output,
+    bodies: [trees.Body],
+    data: bytes,
+    paths: [bytes],
+    paired: bytes,
+    peers: [cache.Memory]
+) -> Plan {
     assert(len(bodies) == len(program.functions));
-    let items = describe(.program, .bodies, runtime: false);
-    return compare(.items, count: len(program.functions), .data);
+    let items = describe(.program, .bodies, runtime: false, .paths);
+    var state = compare(.items, count: len(program.functions), .data);
+    // load() checks the source in isolation first. Reuse that transaction
+    // even after edits, but only where the combined scope still matches.
+    if len(paired) > 0 {
+        let source = compare(.items, count: len(program.functions), data: paired);
+        for n, summary in source.reuse {
+            assert(n < len(state.reuse));
+            if len(state.reuse[n]) == 0 {
+                state.reuse[n] = summary;
+            }
+        }
+    }
+    if len(paths) == 0 || len(peers) == 0 {
+        return state;
+    }
+    // Declaration keys include file identity. Run the full comparison for
+    // each successful peer before taking any of its remaining matches.
+    var missing: [uint64] = [];
+    for i, def in program.functions {
+        assert(i < len(state.reuse));
+        if !def.item.testing && !def.item.external && len(state.reuse[i]) == 0 {
+            push(missing, i);
+        }
+    }
+    for prior in cache.candidates(.peers, keys: ["check", "suite"]) {
+        if state.shared == len(missing) {
+            break;
+        }
+        let candidate = compare(.items, count: len(program.functions), data: prior);
+        for index in missing {
+            assert(index < len(state.reuse) && index < len(candidate.reuse));
+            if len(state.reuse[index]) == 0 && len(candidate.reuse[index]) > 0 {
+                state.reuse[index] = candidate.reuse[index];
+                state.shared += 1;
+            }
+        }
+    }
+    return state;
 }
 
 fn previous(data: bytes) -> Result<[Previous], cache.Invalid> {
@@ -224,9 +330,8 @@ pub fn save(state: Plan, summaries: [bytes]) -> bytes {
 
 // Work on the resolved, specialized program so callbacks and constants
 // reflect the bindings actually used by each test.
-pub fn test_plan(program: generics.Output, data: bytes) -> Tests {
-    let items = describe(.program, bodies: [], runtime: true);
-    let state = compare(.items, count: len(program.functions), .data);
+pub fn test_inputs(program: generics.Output, bodies: [trees.Body]) -> bytes {
+    let items = describe(.program, .bodies, runtime: true, paths: []);
     var external = set.empty();
     assert(set.insert(s: borrow external, key: "args"));
     for def in program.functions {
@@ -235,16 +340,67 @@ pub fn test_plan(program: generics.Output, data: bytes) -> Tests {
         }
     }
     propagate(.items, changed: borrow external);
-    var cached: [bool] = [];
+    var w = cache.writer(false);
+    cache.write_number(borrow .w, v: len(program.functions));
+    cache.write_number(borrow .w, v: len(items));
+    for i, item in items {
+        cache.write_bytes(borrow .w, v: item.key.name);
+        cache.write_bytes(borrow .w, v: item.key.head);
+        cache.write_list<bytes, cache.write_bytes>(borrow .w, items: item.exposed);
+        if i < len(program.functions) {
+            let testing = program.functions[i].item.testing;
+            cache.write_bool(borrow .w, v: testing);
+            cache.write_bool(
+                borrow .w,
+                v: testing && !set.contains(s: external, key: item.key.name)
+            );
+        }
+    }
+    return w.data;
+}
+
+pub fn test_plan(inputs: bytes, data: bytes) -> Result<Tests, cache.Invalid> {
+    var r = cache.reader(inputs);
+    let count = try cache.read_number(borrow r);
+    let total = try cache.read_number(borrow r);
+    var items: [Item] = [];
+    var names: [bytes] = [];
     var record: [bool] = [];
-    for i, candidate in program.functions {
-        let eligible = candidate.item.testing && !set.contains(s: external, key: candidate.item.name);
+    while r.pos < len(inputs) {
+        let name = try cache.read_bytes(borrow r);
+        let head = try cache.read_bytes(borrow r);
+        let exposed = try cache.read_list<bytes, cache.read_bytes>(borrow r);
+        if len(items) < count {
+            if try cache.read_bool(borrow r) {
+                push(names, name);
+            } else {
+                push(names, b"");
+            }
+            push(record, try cache.read_bool(borrow r));
+        }
+        push(
+            items,
+            new Item {
+                key: new Key { .name, .head, body: "" },
+                .exposed,
+                internal: [],
+            }
+        );
+    }
+    if len(names) != count || len(items) != total {
+        return err(new cache.Invalid {});
+    }
+    let state = compare(.items, .count, .data);
+    var cached: [bool] = [];
+    for i, eligible in record {
         assert(i < len(state.reuse));
         let hit = eligible && state.reuse[i] == "ok";
         push(cached, hit);
-        push(record, eligible && !hit);
+        if hit {
+            record[i] = false;
+        }
     }
-    return new Tests { .state, .cached, .record };
+    return new Tests { .state, .names, .cached, .record };
 }
 
 // Keep earlier hits and only mark tests that actually returned successfully.

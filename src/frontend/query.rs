@@ -1,4 +1,4 @@
-//! Supply the types known only during body checking to Sloppy's query pass.
+//! Bridge from the host body checker to compiler.Session.
 use super::*;
 use crate::ast::{Result, Type};
 
@@ -13,50 +13,75 @@ fn inferred_type(ty: &Type) -> Type {
     }
 }
 
-pub struct Request {
-    files: Rc<Vec<sM3_ast_File>>,
-    symbol: Str,
-    target: Str,
-    inferred: Vec<sM5_query_Inferred>,
+#[derive(Clone, Default)]
+pub struct Bindings {
+    pub(super) inferred: Rc<Vec<sM5_query_Inferred>>,
+    pub code: String,
 }
 
-impl Request {
-    pub fn new(program: &parser::Resolved, symbol: &str) -> Self {
-        let files = program.files();
-        let target = fM5_query_target(files.clone(), symbol.into());
-        Self {
-            files,
-            symbol: symbol.into(),
-            target,
-            inferred: vec![],
-        }
-    }
-
-    pub fn target(&self) -> &str {
-        self.target.text()
-    }
-
+impl Bindings {
     pub fn record(&mut self, name: &str, ty: &Type, resource: bool) {
-        self.inferred.push(sM5_query_Inferred {
+        Rc::make_mut(&mut self.inferred).push(sM5_query_Inferred {
             m_name: name.into(),
             m_ty: inferred_type(ty).to_string().as_str().into(),
             m_linear: resource,
         });
     }
+}
 
-    pub fn render(self, ctx: &effects::Context, locals: bool, json: bool) -> Result<String> {
-        match f_query_type(sM5_query_Input {
-            m_files: self.files,
-            m_program: ctx.1.clone(),
-            m_registry: ctx.0.m_registry.clone(),
-            m_symbol: self.symbol,
-            m_target: self.target,
-            m_inferred: Rc::new(self.inferred),
-            m_locals: locals,
-            m_machine: json,
-        }) {
+pub struct Checked {
+    session: sM8_compiler_Session,
+    pub code: String,
+    pub main: bool,
+    pub entries: Vec<(usize, String)>,
+    pub adapters: Vec<std::path::PathBuf>,
+}
+
+impl Checked {
+    pub fn new(
+        program: &parser::Resolved,
+        ctx: effects::Context,
+        types: &crate::types::Types,
+        bindings: Vec<Bindings>,
+        code: String,
+        entries: Vec<(usize, String)>,
+    ) -> Self {
+        let session = fM8_compiler_checked(
+            program.files(),
+            ctx.1,
+            ctx.0.m_registry,
+            list(bindings.into_iter().map(|b| b.inferred)),
+            ctx.2,
+            inspect::declarations(&program.interface(), types),
+        );
+        Self {
+            session,
+            code,
+            entries,
+            main: types.signatures.contains_key("main"),
+            adapters: program.adapters.clone(),
+        }
+    }
+
+    pub fn test_inputs(&mut self) -> Vec<u8> {
+        fM8_compiler_test_inputs(&mut self.session).bytes().to_vec()
+    }
+
+    pub fn inspect(&mut self) -> String {
+        fM8_compiler_interface(&mut self.session).text().to_owned()
+    }
+
+    pub fn type_query(
+        &mut self,
+        symbol: &str,
+        locals: bool,
+        json: bool,
+        cache: Option<&mut cache::Cache>,
+    ) -> Result<String> {
+        match f_query_type(&mut self.session, symbol.into(), locals, json) {
             out_query_type::Done(data) => Ok(data.text().to_owned()),
             out_query_type::errM5_query_Problem(e) => Err(e.m_message.text().into()),
+            out_query_type::errM5_cache_Invalid(_) => Err(cache.unwrap().malformed()),
         }
     }
 }

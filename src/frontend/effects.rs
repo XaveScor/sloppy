@@ -31,6 +31,7 @@ pub fn emit(code: &mut String, name: &str, ty: &Type, failures: &[String]) {
 pub struct Context(
     pub(super) sM7_effects_Context,
     pub(super) sM8_generics_Output,
+    pub(super) Rc<Vec<sM5_trees_Body>>,
 );
 
 pub struct Effects {
@@ -51,15 +52,22 @@ fn payload(ty: &Type) -> sM7_effects_Payload {
 }
 
 impl Effects {
-    pub(super) fn save(&self) -> Str {
-        fM7_effects_save_sources(self.flow.m_summary.clone())
+    pub(super) fn save(&self, bindings: &query::Bindings) -> Str {
+        fM8_compiler_save_summary(
+            self.flow.m_summary.clone(),
+            bindings.inferred.clone(),
+            bindings.code.as_str().into(),
+        )
     }
 
-    pub(super) fn restore(&mut self, data: Str) -> bool {
-        matches!(
-            fM7_effects_restore_sources(&mut self.flow, data),
-            outM7_effects_restore_sources::Done(())
-        )
+    pub(super) fn restore(&mut self, data: Str) -> Option<query::Bindings> {
+        match fM8_compiler_restore_summary(&mut self.flow, data) {
+            outM8_compiler_restore_summary::Done(values) => Some(query::Bindings {
+                inferred: values.m_inferred,
+                code: std::str::from_utf8(values.m_code.bytes()).ok()?.to_owned(),
+            }),
+            _ => None,
+        }
     }
 
     pub fn new(ctx: &Context, f: &Function, index: usize) -> Self {

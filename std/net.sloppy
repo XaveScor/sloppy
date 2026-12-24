@@ -1,11 +1,15 @@
 module net;
 import std.errno;
+import std.time;
 
 const BLOCK: uint64 = 65536;
 
 pub struct Error {
+    timed_out: bool,
     message: str,
 }
+
+const FOREVER: uint64 = 18446744073709551615;
 
 pub struct ReadChunk {
     data: bytes,
@@ -20,22 +24,37 @@ pub resource TcpStream cleanup dispose_stream {
     private fd: int32,
 }
 
+pub resource UnixListener cleanup dispose_unix_listener {
+    private fd: int32,
+}
+
+pub resource UnixStream cleanup dispose_unix_stream {
+    private fd: int32,
+}
+
 pub async fn accept(listener: borrow TcpListener) -> Result<TcpStream, Error> {
-    let fd = await sl_net_accept(listener.fd);
-    try check(fd);
-    return new TcpStream { .fd };
+    return try tcp_stream(await sl_net_accept(fd: listener.fd, until: FOREVER));
+}
+
+// All *_timeout calls take a single budget in milliseconds. Zero only probes
+// for immediate progress. A timeout leaves the borrowed resource usable.
+pub async fn accept_timeout(listener: borrow TcpListener, timeout_ms: uint64) -> Result<TcpStream, Error> {
+    return try tcp_stream(await sl_net_accept(fd: listener.fd, until: deadline(timeout_ms)));
 }
 
 fn address(host: str) -> Result<bytes, Error> {
     if len(host) == 0 || contains_byte(data: host, needle: 0) {
-        return err(new Error { message: "invalid host" });
+        return err(new Error { timed_out: false, message: "invalid host" });
     }
     return bytes(host);
 }
 
 fn check(code: int32) -> Result<void, Error> {
     if code < 0 {
-        return err(new Error { message: errno.message(int64(code)) });
+        return err(new Error {
+            timed_out: code == sl_net_timed_out(),
+            message: errno.message(int64(code)),
+        });
     }
 }
 
@@ -50,9 +69,28 @@ pub fn close_listener(listener: TcpListener) -> void {
 pub async fn connect(host: str, port: uint16) -> Result<TcpStream, Error>
     satisfies port > 0
 {
-    let fd = await sl_net_connect(host: try address(host), .port);
-    try check(fd);
-    return new TcpStream { .fd };
+    let fd = await sl_net_connect(host: try address(host), .port, until: FOREVER);
+    return try tcp_stream(fd);
+}
+
+// Only numeric IPv4 and IPv6 addresses. Synchronous DNS has no deadline.
+pub async fn connect_timeout(host: str, port: uint16, timeout_ms: uint64) -> Result<TcpStream, Error>
+    satisfies port > 0
+{
+    let fd = await sl_net_connect(host: try address(host), .port, until: deadline(timeout_ms));
+    return try tcp_stream(fd);
+}
+
+// Reserve FOREVER for untimed calls, even if the requested interval overflows.
+fn deadline(timeout_ms: uint64) -> uint64 {
+    if timeout_ms == 0 {
+        return 0;
+    }
+    let now = time.monotonic_ms();
+    if timeout_ms >= FOREVER - now {
+        return FOREVER - 1;
+    }
+    return now + timeout_ms;
 }
 
 fn dispose_listener(listener: borrow TcpListener) -> void {
@@ -60,6 +98,14 @@ fn dispose_listener(listener: borrow TcpListener) -> void {
 }
 
 fn dispose_stream(stream: borrow TcpStream) -> void {
+    sl_net_close(stream.fd);
+}
+
+fn dispose_unix_listener(listener: borrow UnixListener) -> void {
+    sl_net_close(listener.fd);
+}
+
+fn dispose_unix_stream(stream: borrow UnixStream) -> void {
     sl_net_close(stream.fd);
 }
 
@@ -76,26 +122,35 @@ pub fn local_port(listener: borrow TcpListener) -> Result<port: uint16, Error>
     let number = sl_net_port(listener.fd);
     try check(number);
     if number <= 0 || number > 65535 {
-        return err(new Error { message: "invalid TCP port" });
+        return err(new Error { timed_out: false, message: "invalid TCP port" });
     }
     return uint16(number);
 }
 
-// Wait for readiness without passing a borrowed buffer to the event loop.
 // A short read is data. Only a zero-byte read signals the end of the stream.
 pub async fn read_chunk(stream: borrow TcpStream, limit: uint64) -> Result<ReadChunk, Error> {
+    return try await read_from(fd: stream.fd, .limit, until: FOREVER);
+}
+
+pub async fn read_chunk_timeout(stream: borrow TcpStream, limit: uint64, timeout_ms: uint64) -> Result<ReadChunk, Error> {
+    return try await read_from(fd: stream.fd, .limit, until: deadline(timeout_ms));
+}
+
+// Keep the borrowed buffer out of the event loop. Retry spurious readiness
+// with the original deadline.
+async fn read_from(fd: int32, limit: uint64, until: uint64) -> Result<ReadChunk, Error> {
     if limit == 0 {
-        return err(new Error { message: "chunk size must be positive" });
+        return err(new Error { timed_out: false, message: "chunk size must be positive" });
     }
     var capacity = BLOCK;
     if limit < BLOCK {
         capacity = limit;
     }
     let buf = buffer(capacity);
-    var n = sl_net_again();
+    var n = sl_net_read(.fd, data: borrow buf);
     while n == sl_net_again() {
-        try check(await sl_net_readable(stream.fd));
-        n = sl_net_read(fd: stream.fd, data: borrow buf);
+        try check(await sl_net_readable(.fd, .until));
+        n = sl_net_read(.fd, data: borrow buf);
     }
     try check(n);
     if uint64(n) == capacity {
@@ -103,20 +158,20 @@ pub async fn read_chunk(stream: borrow TcpStream, limit: uint64) -> Result<ReadC
     }
     let data = try buffer_prefix(buffer: borrow buf, length: uint64(n)) match {
         (e: BufferError) => {
-            return err(new Error { message: e.message });
+            return err(new Error { timed_out: false, message: e.message });
         },
     };
     release(move buf);
     return new ReadChunk { .data, eof: n == 0 };
 }
 
-extern "C" async fn sl_net_accept(fd: int32) -> int32;
+extern "C" async fn sl_net_accept(fd: int32, until: uint64) -> int32;
 
 extern "C" fn sl_net_again() -> int32;
 
 extern "C" fn sl_net_close(fd: int32) -> void;
 
-extern "C" async fn sl_net_connect(host: bytes, port: uint16) -> int32;
+extern "C" async fn sl_net_connect(host: bytes, port: uint16, until: uint64) -> int32;
 
 extern "C" fn sl_net_listen(host: bytes, port: uint16) -> int32;
 
@@ -124,10 +179,80 @@ extern "C" fn sl_net_port(fd: int32) -> int32;
 
 extern "C" fn sl_net_read(fd: int32, data: borrow Buffer) -> int32;
 
-extern "C" async fn sl_net_readable(fd: int32) -> int32;
+extern "C" async fn sl_net_readable(fd: int32, until: uint64) -> int32;
 
-extern "C" async fn sl_net_write(fd: int32, data: bytes) -> int32;
+extern "C" fn sl_net_timed_out() -> int32;
+
+extern "C" async fn sl_net_unix_connect(path: bytes, until: uint64) -> int32;
+
+extern "C" fn sl_net_unix_listen(path: bytes) -> int32;
+
+extern "C" async fn sl_net_write(fd: int32, data: bytes, until: uint64) -> int32;
+
+fn tcp_stream(fd: int32) -> Result<TcpStream, Error> {
+    try check(fd);
+    return new TcpStream { .fd };
+}
+
+pub async fn unix_accept(listener: borrow UnixListener) -> Result<UnixStream, Error> {
+    return try unix_stream(await sl_net_accept(fd: listener.fd, until: FOREVER));
+}
+
+pub async fn unix_accept_timeout(listener: borrow UnixListener, timeout_ms: uint64) -> Result<UnixStream, Error> {
+    return try unix_stream(await sl_net_accept(fd: listener.fd, until: deadline(timeout_ms)));
+}
+
+pub fn unix_close(stream: UnixStream) -> void {
+    release(move stream);
+}
+
+pub fn unix_close_listener(listener: UnixListener) -> void {
+    release(move listener);
+}
+
+pub async fn unix_connect(path: bytes) -> Result<UnixStream, Error> {
+    return try unix_stream(await sl_net_unix_connect(.path, until: FOREVER));
+}
+
+pub async fn unix_connect_timeout(path: bytes, timeout_ms: uint64) -> Result<UnixStream, Error> {
+    return try unix_stream(await sl_net_unix_connect(.path, until: deadline(timeout_ms)));
+}
+
+// Filesystem paths only. Binding never replaces an existing entry. Closing
+// releases the descriptor and leaves the path for its owner to remove with fs.remove.
+pub fn unix_listen(path: bytes) -> Result<UnixListener, Error> {
+    let fd = sl_net_unix_listen(path);
+    try check(fd);
+    return new UnixListener { .fd };
+}
+
+pub async fn unix_read_chunk(stream: borrow UnixStream, limit: uint64) -> Result<ReadChunk, Error> {
+    return try await read_from(fd: stream.fd, .limit, until: FOREVER);
+}
+
+pub async fn unix_read_chunk_timeout(stream: borrow UnixStream, limit: uint64, timeout_ms: uint64) -> Result<ReadChunk, Error> {
+    return try await read_from(fd: stream.fd, .limit, until: deadline(timeout_ms));
+}
+
+fn unix_stream(fd: int32) -> Result<UnixStream, Error> {
+    try check(fd);
+    return new UnixStream { .fd };
+}
+
+pub async fn unix_write(stream: borrow UnixStream, data: bytes) -> Result<void, Error> {
+    try check(await sl_net_write(fd: stream.fd, .data, until: FOREVER));
+}
+
+// An error, including a timeout, can follow a partial write.
+pub async fn unix_write_timeout(stream: borrow UnixStream, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
+    try check(await sl_net_write(fd: stream.fd, .data, until: deadline(timeout_ms)));
+}
 
 pub async fn write(stream: borrow TcpStream, data: bytes) -> Result<void, Error> {
-    try check(await sl_net_write(fd: stream.fd, .data));
+    try check(await sl_net_write(fd: stream.fd, .data, until: FOREVER));
+}
+
+// An error, including a timeout, can follow a partial write.
+pub async fn write_timeout(stream: borrow TcpStream, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
+    try check(await sl_net_write(fd: stream.fd, .data, until: deadline(timeout_ms)));
 }

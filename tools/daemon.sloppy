@@ -1,0 +1,114 @@
+import std.fs;
+import std.net;
+import std.time;
+
+struct Frame {
+    complete: bool,
+    data: bytes,
+    rest: bytes,
+}
+
+// Socket I/O for the host. A zero budget consumes only bytes already
+// available, so an unfinished request cannot block another client.
+const IO_MS: uint64 = 2000;
+
+const MAX_LINE: uint64 = 65536;
+
+const MAX_REPLY: uint64 = 67108864;
+
+// An open directory lock is released by the OS even on an abrupt exit.
+fn daemon_lock(directory: bytes) -> Result<fs.Lock, fs.FileError> {
+    return try fs.lock(directory);
+}
+
+// CLI replies carry a status byte and may contain multiple lines. The NUL
+// terminator distinguishes a complete reply from a disconnected server.
+async fn exchange(socket: bytes, request: bytes) -> Result<bytes, net.Error> {
+    if len(request) > MAX_LINE || contains_byte(data: request, needle: '\n') {
+        return err(failure("invalid daemon request"));
+    }
+    let stream = try await net.unix_connect_timeout(path: socket, timeout_ms: IO_MS);
+    try await net.unix_write_timeout(borrow .stream, data: request + "\n", timeout_ms: IO_MS);
+    var wait: uint64 = 60000;
+    if request == "status\x00" || request == "stop\x00" {
+        wait = IO_MS;
+    }
+    let reply = try await receive(
+        borrow .stream,
+        pending: "",
+        delimiter: 0,
+        limit: MAX_REPLY,
+        timeout_ms: wait
+    );
+    net.unix_close(move stream);
+    return reply.data;
+}
+
+fn failure(message: str) -> net.Error {
+    return new net.Error { timed_out: false, .message };
+}
+
+fn main() -> uint8 {
+    return 0;
+}
+
+async fn read_line(stream: borrow net.UnixStream, pending: bytes) -> Result<Frame, net.Error> {
+    return try await receive(borrow .stream, .pending, delimiter: '\n', limit: MAX_LINE, timeout_ms: 0);
+}
+
+async fn receive(
+    stream: borrow net.UnixStream,
+    pending: bytes,
+    delimiter: byte,
+    limit: uint64,
+    timeout_ms: uint64
+) -> Result<Frame, net.Error> {
+    let start = time.monotonic_ms();
+    let buf = buffer(0);
+    var chunk = pending;
+    var size: uint64 = 0;
+    while size <= limit {
+        let end: uint64 satisfies end < len(chunk) = find_byte(data: chunk, needle: delimiter, start: 0) else {
+            if len(chunk) > limit - size {
+                return err(failure("frame too large"));
+            }
+            buffer_append(output: borrow buf, data: chunk);
+            size += len(chunk);
+            var wait = timeout_ms;
+            if timeout_ms > 0 {
+                let elapsed = time.monotonic_ms() - start;
+                if elapsed >= timeout_ms {
+                    return err(new net.Error { timed_out: true, message: "read timed out" });
+                }
+                wait -= elapsed;
+            }
+            let piece = try await net.unix_read_chunk_timeout(borrow .stream, limit: 8192, timeout_ms: wait) match {
+                (e: net.Error) => {
+                    if timeout_ms == 0 && e.timed_out {
+                        return new Frame { complete: false, data: "", rest: freeze(move buf) };
+                    }
+                    return err(e);
+                },
+            };
+            if piece.eof {
+                return err(failure("incomplete frame"));
+            }
+            chunk = piece.data;
+            continue;
+        }
+        if end > limit - size {
+            return err(failure("frame too large"));
+        }
+        buffer_append(output: borrow buf, data: chunk[..end]);
+        return new Frame {
+            complete: true,
+            data: freeze(move buf),
+            rest: chunk[end + 1..],
+        };
+    }
+    return err(failure("frame too large"));
+}
+
+async fn write_reply(stream: borrow net.UnixStream, data: bytes) -> Result<void, net.Error> {
+    try await net.unix_write_timeout(borrow .stream, .data, timeout_ms: IO_MS);
+}

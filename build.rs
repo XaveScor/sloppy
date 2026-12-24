@@ -31,6 +31,7 @@ const IMPORTS: &[&str] = &[
     "flow.sloppy",
     "ownership.sloppy",
     "liveness.sloppy",
+    "compiler.sloppy",
     "frontend.sloppy",
 ];
 
@@ -118,6 +119,45 @@ fn frontend(root: &Path, compiler: &Path, out: &Path) {
     fs::write(out.join("frontend.rs"), generated).unwrap();
 }
 
+// A separate Sloppy unit keeps native socket adapters out of the frontend
+// and the intermediate compiler. Capture exactly the objects Sloppy selected.
+fn transport(root: &Path, compiler: &Path, out: &Path) {
+    let mut paths = vec![root.join("bootstrap")];
+    paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+    let unit = out.join("transport.rs");
+    let archive = out.join("libtransport.a");
+    if archive.exists() {
+        fs::remove_file(&archive).unwrap();
+    }
+    assert!(Command::new(compiler)
+        .env("SLOPPY_STD", root.join("std"))
+        .env("SLOPPY_ADAPTER_ARCHIVE", &archive)
+        .env("PATH", env::join_paths(paths).unwrap())
+        .args(["build", "tools/daemon.sloppy", "-o"])
+        .arg(&unit)
+        .status()
+        .unwrap()
+        .success());
+    let source = fs::read_to_string(&unit).unwrap();
+    fs::write(&unit, source.strip_prefix("#![allow(warnings)]\n").unwrap()).unwrap();
+    let signals = out.join("signals.o");
+    assert!(Command::new("cc")
+        .args(["-std=c11", "-O2", "-c", "tools/daemon.unix.c", "-o"])
+        .arg(&signals)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("ar")
+        .arg("rcs")
+        .arg(archive)
+        .arg(signals)
+        .status()
+        .unwrap()
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=transport");
+}
+
 // A package version alone does not distinguish local changes to the checker.
 // Fingerprint both the generated frontend and the host once, at build time.
 fn cache_version(out: &Path) -> u64 {
@@ -140,11 +180,17 @@ fn cache_version(out: &Path) -> u64 {
     env!("CARGO_PKG_VERSION").hash(&mut state);
     env::var("TARGET").unwrap().hash(&mut state);
     fs::read(out.join("frontend.rs")).unwrap().hash(&mut state);
+    if env::var_os("CARGO_CFG_UNIX").is_some() {
+        fs::read(out.join("transport.rs")).unwrap().hash(&mut state);
+        fs::read("tools/daemon.unix.c").unwrap().hash(&mut state);
+        fs::read("std/net.unix.c").unwrap().hash(&mut state);
+    }
     hash_sources(Path::new("src"), &mut state);
     state.finish()
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(sloppy_bootstrap)");
     for file in IMPORTS {
         println!("cargo:rerun-if-changed=compiler/{file}");
     }
@@ -153,6 +199,8 @@ fn main() {
         "std",
         "libs/ebnf-generator",
         "tools/cache_schema.sloppy",
+        "tools/daemon.sloppy",
+        "tools/daemon.unix.c",
         "spec",
         "bootstrap/rustc",
     ] {
@@ -176,7 +224,13 @@ fn main() {
     let compiler = seed.join("sloppy");
     let status = Command::new(env::var_os("RUSTC").unwrap())
         .env("OUT_DIR", &seed)
-        .args(["--edition=2021", "src/main.rs", "-o"])
+        .args([
+            "--edition=2021",
+            "--cfg",
+            "sloppy_bootstrap",
+            "src/main.rs",
+            "-o",
+        ])
         .arg(&compiler)
         .status()
         .expect("cannot compile intermediate compiler");
@@ -191,6 +245,9 @@ fn main() {
         );
     }
     frontend(&root, &compiler, &out);
+    if env::var_os("CARGO_CFG_UNIX").is_some() {
+        transport(&root, &previous, &out);
+    }
     println!(
         "cargo:rustc-env=SLOPPY_CACHE_VERSION={:016x}",
         cache_version(&out)

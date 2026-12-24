@@ -1,5 +1,8 @@
 mod ast;
 mod check;
+mod compiler;
+#[cfg(all(unix, not(sloppy_bootstrap)))]
+mod daemon;
 mod facts;
 mod ffi;
 mod frontend;
@@ -8,17 +11,34 @@ mod modules;
 mod types;
 
 use ast::Result;
-use frontend::{cache::Cache, diagnostic, effects, inspect, parser};
+use compiler::{Request, Session};
+use frontend::{
+    cache::{Cache, TestPlan},
+    diagnostic, effects, parser,
+};
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage:
   sloppy --version
-  sloppy check FILE.sloppy [--json] [--no-cache] [--cache-stats]
-  sloppy inspect FILE.sloppy
-  sloppy type FILE.sloppy SYMBOL [--locals] [--json]
+  sloppy check FILE.sloppy [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
+  sloppy inspect FILE.sloppy [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
+  sloppy type FILE.sloppy SYMBOL [--locals] [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
+  sloppy build FILE.sloppy [-o OUTPUT] [OPTIONS]
+  sloppy run FILE.sloppy [OPTIONS] [-- ARGS...]
+  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [OPTIONS]
+    OPTIONS = [--no-cache | --no-daemon | --socket PATH] [--cache-stats]
+    On Unix these commands start and reuse a project daemon automatically.
+    --no-daemon runs locally. --no-cache also bypasses disk caches.
+    Use --socket only with a trusted daemon. Build tools and programs run locally.
+  sloppy daemon [start | status | stop] [DIRECTORY]
+    See sloppy daemon --help for socket and idle timeout options.
+  sloppy session FILE.sloppy [--cache-stats]
+    One JSON reply per input line (check | type SYMBOL [--locals] | inspect)
   sloppy explain CODE
   sloppy fmt FILE.sloppy [--check]
   sloppy build FILE.sloppy [-o OUTPUT]
@@ -64,40 +84,13 @@ fn source_pair(path: &Path) -> Result<(PathBuf, PathBuf)> {
     ))
 }
 
-fn load(
-    program: &mut parser::Unit,
-    path: &Path,
-    tests: bool,
-    cache: Option<&mut Cache>,
-) -> Result<()> {
-    let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parser::read_with_cache(program, &path.to_string_lossy(), &source, tests, cache)
-}
-
-fn program(path: &Path, tests: bool, mut cache: Option<&mut Cache>) -> Result<parser::Resolved> {
-    let (src, suite) = source_pair(path)?;
-    let mut program = parser::Unit::default();
-    load(&mut program, &src, false, cache.as_deref_mut())?;
-    if tests {
-        // Resolve the unmodified unit separately so tests can't hide errors in the source.
-        let resolved = modules::resolve_with_cache(program.clone(), &src, cache.as_deref_mut())?;
-        check::validate(&resolved, cache.as_deref_mut(), false)?;
-        modules::check_suite(&src, &suite)?;
-        load(&mut program, &suite, true, cache.as_deref_mut())?;
-        if !program.has_tests {
-            return Err(format!("{}: no test declarations", suite.display()).into());
-        }
-    }
-    modules::resolve_with_cache(program, &src, cache)
-}
-
 struct Translation {
     code: String,
     adapters: Vec<PathBuf>,
 }
 
 fn translate(path: &Path) -> Result<Translation> {
-    let program = program(path, false, None)?;
+    let program = compiler::program(path, false)?;
     Ok(Translation {
         code: check::compile(&program, true)?,
         adapters: program.adapters,
@@ -160,7 +153,95 @@ fn discover(dir: &Path, suites: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn test(path: &Path, use_cache: bool, stats: bool) -> Result<u8> {
+#[derive(Default)]
+struct Options {
+    stats: bool,
+    uncached: bool,
+    local: bool,
+    socket: Option<PathBuf>,
+}
+
+#[cfg(all(unix, not(sloppy_bootstrap)))]
+enum Reply {
+    Local,
+    Diagnostic,
+    Data(String),
+}
+
+impl Options {
+    fn flag(&mut self, arg: &OsStr, args: &mut std::slice::Iter<'_, OsString>) -> Result<bool> {
+        match arg.to_str() {
+            Some("--cache-stats") if !self.stats => self.stats = true,
+            Some("--no-cache") if !self.uncached && self.socket.is_none() => self.uncached = true,
+            Some("--no-daemon") if !self.local && self.socket.is_none() => self.local = true,
+            #[cfg(all(unix, not(sloppy_bootstrap)))]
+            Some("--socket") if !self.local && !self.uncached && self.socket.is_none() => {
+                self.socket = Some(PathBuf::from(args.next().ok_or(HELP)?));
+            }
+            Some(flag) if flag.starts_with('-') => return Err(HELP.into()),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    #[cfg(all(unix, not(sloppy_bootstrap)))]
+    fn request(&self, path: &Path, request: Request<'_>, json: bool) -> Result<Reply> {
+        let data = if let Some(socket) = &self.socket {
+            daemon::request(socket, path, request, json, self.stats)?
+        } else if self.local || self.uncached {
+            return Ok(Reply::Local);
+        } else {
+            match daemon::automatic(path, request, json, self.stats) {
+                Ok(data) => data,
+                Err(e) => {
+                    if self.stats {
+                        eprintln!("daemon unavailable, checking locally: {e}");
+                    }
+                    return Ok(Reply::Local);
+                }
+            }
+        };
+        // A server diagnostic is final. Only a transport failure may fall back.
+        Ok(data.map_or(Reply::Diagnostic, Reply::Data))
+    }
+
+    fn translation(
+        &self,
+        path: &Path,
+        tests: bool,
+    ) -> Result<Option<(Translation, Option<TestPlan>)>> {
+        #[cfg(all(unix, not(sloppy_bootstrap)))]
+        let reply = self.request(path, Request::Translate { tests, shown: path }, false)?;
+        #[cfg(all(unix, not(sloppy_bootstrap)))]
+        if matches!(reply, Reply::Diagnostic) {
+            return Ok(None);
+        }
+        let cache = if tests && !self.uncached {
+            Cache::for_tests(path)
+        } else {
+            None
+        };
+        #[cfg(all(unix, not(sloppy_bootstrap)))]
+        if let Reply::Data(data) = reply {
+            return daemon::unit::decode(&data, tests, cache).map(Some);
+        }
+        if !tests {
+            return Ok(Some((translate(path)?, None)));
+        }
+        let program = compiler::program(path, true)?;
+        let (code, plan) = check::compile_tests(&program, cache)?;
+        Ok(Some((
+            Translation {
+                code,
+                adapters: program.adapters,
+            },
+            plan,
+        )))
+    }
+}
+
+fn test(path: &Path, options: &Options) -> Result<u8> {
+    let stats = options.stats;
     let mut suites = vec![];
     if path.is_dir() {
         discover(path, &mut suites).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -174,13 +255,9 @@ fn test(path: &Path, use_cache: bool, stats: bool) -> Result<u8> {
     let mut failed = false;
     for suite in suites {
         println!("{}", suite.display());
-        let cache = if use_cache {
-            Cache::for_tests(&suite)
-        } else {
-            None
+        let Some((unit, plan)) = options.translation(&suite, true)? else {
+            return Ok(2);
         };
-        let program = program(&suite, true, None)?;
-        let (code, plan) = check::compile_tests(&program, cache.as_ref())?;
         if let Some(tests) = &plan {
             for name in &tests.hits {
                 println!("test {name} ... cached");
@@ -199,10 +276,6 @@ fn test(path: &Path, use_cache: bool, stats: bool) -> Result<u8> {
         } else if stats {
             eprintln!("cache: disabled");
         }
-        let unit = Translation {
-            code,
-            adapters: program.adapters,
-        };
         let scratch = Scratch::new()?;
         let output = scratch.0.join("tests");
         native(&unit, true, &output, &scratch)?;
@@ -223,9 +296,102 @@ fn test(path: &Path, use_cache: bool, stats: bool) -> Result<u8> {
     Ok(u8::from(failed))
 }
 
+fn session(input: &Path, stats: bool) -> Result<u8> {
+    let mut session = Session::new(input, Some(Cache::memory(input, stats)))?;
+    let mut output = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let result = session.line(&line, true);
+        writeln!(output, "{}", result.unwrap_or_else(|e| e.json()))
+            .and_then(|_| output.flush())
+            .map_err(|e| e.to_string())?;
+    }
+    if stats {
+        eprintln!("{}", session.stats());
+    }
+    Ok(0)
+}
+
+fn analysis_command(cmd: &str, args: &[std::ffi::OsString]) -> Result<u8> {
+    let json = matches!(cmd, "type" | "check") && args.iter().any(|a| a == "--json");
+    let run = || -> Result<u8> {
+        let mut input = None;
+        let mut symbol = None;
+        let mut locals = false;
+        let mut machine = false;
+        let mut options = Options::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--json") if json && !machine => machine = true,
+                Some("--locals") if cmd == "type" && !locals => locals = true,
+                _ if cmd == "session"
+                    && arg.to_string_lossy().starts_with('-')
+                    && arg != "--cache-stats" =>
+                {
+                    return Err(HELP.into())
+                }
+                _ if options.flag(arg, &mut args)? => (),
+                _ if input.is_none() => input = Some(Path::new(arg)),
+                Some(name) if cmd == "type" && symbol.is_none() => symbol = Some(name),
+                _ => return Err(HELP.into()),
+            }
+        }
+        let path = input.ok_or(HELP)?;
+        let request = match cmd {
+            "session" => return session(path, options.stats),
+            "type" => Request::Type {
+                symbol: symbol.ok_or(HELP)?,
+                locals,
+                json,
+            },
+            "inspect" => Request::Inspect,
+            "check" => Request::Check,
+            _ => unreachable!(),
+        };
+        let (src, _) = source_pair(path)?;
+        #[cfg(all(unix, not(sloppy_bootstrap)))]
+        match options.request(path, request, json)? {
+            Reply::Diagnostic => return Ok(2),
+            Reply::Data(data) => {
+                if cmd != "check" || json {
+                    println!("{data}");
+                }
+                return Ok(0);
+            }
+            Reply::Local => (),
+        }
+        let stats = options.stats;
+        let cache = if options.uncached {
+            None
+        } else {
+            Cache::open(&src, stats)
+        };
+        if stats && cache.is_none() {
+            eprintln!("cache: disabled");
+        }
+        let data = Session::new(path, cache)?.request(request)?;
+        if cmd != "check" || json {
+            println!("{data}");
+        }
+        Ok(0)
+    };
+    match run() {
+        Err(e) if json => {
+            println!("{}", e.json());
+            Ok(2)
+        }
+        result => result,
+    }
+}
+
 fn cli() -> Result<u8> {
     let mut args = env::args_os().skip(1);
     let cmd = args.next().ok_or(HELP)?;
+    #[cfg(all(unix, not(sloppy_bootstrap)))]
+    if cmd == "daemon" || cmd == "deamon" {
+        return daemon::cli(args);
+    }
     if cmd == "--help" || cmd == "-h" {
         println!("{HELP}");
         return Ok(0);
@@ -237,20 +403,8 @@ fn cli() -> Result<u8> {
         println!("sloppy {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
-    if cmd == "test" {
-        let mut path = None;
-        let mut use_cache = true;
-        let mut stats = false;
-        for arg in args {
-            match arg.to_str() {
-                Some("--no-cache") if use_cache => use_cache = false,
-                Some("--cache-stats") if !stats => stats = true,
-                Some(flag) if flag.starts_with('-') => return Err(HELP.into()),
-                _ if path.is_none() => path = Some(PathBuf::from(arg)),
-                _ => return Err(HELP.into()),
-            }
-        }
-        return test(path.as_deref().unwrap_or(Path::new(".")), use_cache, stats);
+    if let Some(command @ ("build" | "run" | "test")) = cmd.to_str() {
+        return execution_command(command, &args.collect::<Vec<_>>());
     }
     if cmd == "explain" {
         let code = args.next().ok_or(HELP)?.into_string().map_err(|_| HELP)?;
@@ -261,144 +415,75 @@ fn cli() -> Result<u8> {
         println!("{explanation}");
         return Ok(0);
     }
-    if cmd == "type" {
-        let args: Vec<_> = args.collect();
-        let json = args.iter().any(|s| s == "--json");
-        let run = || -> Result<String> {
-            let locals = args.iter().any(|s| s == "--locals");
-            let mut positional = args
-                .iter()
-                .filter(|s| !s.as_encoded_bytes().starts_with(b"-"));
-            let input = Path::new(positional.next().ok_or(HELP)?);
-            let symbol = positional.next().and_then(|s| s.to_str()).ok_or(HELP)?;
-            if args.len() != 2 + usize::from(json) + usize::from(locals) {
-                return Err(HELP.into());
-            }
-            let (_, suite) = source_pair(input)?;
-            check::type_query(&program(input, input == suite, None)?, symbol, locals, json)
-        };
-        return match run() {
-            Ok(data) => {
-                println!("{data}");
-                Ok(0)
-            }
-            Err(e) if json => {
-                println!("{}", e.json());
-                Ok(2)
-            }
-            Err(e) => Err(e),
-        };
+    if let Some(command @ ("check" | "inspect" | "type" | "session")) = cmd.to_str() {
+        return analysis_command(command, &args.collect::<Vec<_>>());
     }
-    if cmd == "check" || cmd == "fmt" || cmd == "inspect" {
+    if cmd == "fmt" {
         let args: Vec<_> = args.collect();
-        let json = cmd == "check" && args.iter().any(|s| s == "--json");
-        let verify = cmd == "fmt" && args.iter().any(|s| s == "--check");
-        let uncached = cmd == "check" && args.iter().any(|s| s == "--no-cache");
-        let stats = cmd == "check" && args.iter().any(|s| s == "--cache-stats");
-        let run = || -> Result<()> {
-            if args.len()
-                != 1 + usize::from(json || verify) + usize::from(uncached) + usize::from(stats)
-            {
-                return Err(HELP.into());
-            }
-            let input = Path::new(
-                args.iter()
-                    .find(|a| {
-                        *a != "--json"
-                            && *a != "--check"
-                            && *a != "--no-cache"
-                            && *a != "--cache-stats"
-                    })
-                    .ok_or(HELP)?,
-            );
-            let (src, suite) = source_pair(input)?;
-            let tests = input == suite;
-            if cmd == "fmt" {
-                let source =
-                    fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
-                let formatted = parser::format(&input.to_string_lossy(), &source, tests)?;
-                if formatted != source {
-                    if verify {
-                        return Err(format!("{} needs formatting", input.display()).into());
-                    }
-                    fs::write(input, formatted).map_err(|e| format!("{}: {e}", input.display()))?;
-                }
-            } else if cmd == "check" {
-                let mut cache = if uncached {
-                    None
-                } else {
-                    Cache::open(&src, stats)
-                };
-                if stats && cache.is_none() {
-                    eprintln!("cache: disabled");
-                }
-                let run_check = |mut cache: Option<&mut Cache>| {
-                    let program = program(input, tests, cache.as_deref_mut())?;
-                    check::validate(&program, cache, tests)
-                };
-                let result = run_check(cache.as_mut());
-                if cache.is_some_and(|c| c.invalid) {
-                    run_check(None)?;
-                } else {
-                    result?;
-                }
-            } else {
-                let program = program(input, tests, None)?;
-                let (_, types) = check::checked(&program, false)?;
-                println!("{}", inspect::json(&program.interface(), &types));
-            }
-            Ok(())
-        };
-        let result = run();
-        if json {
-            match result {
-                Ok(()) => {
-                    println!("[]");
-                    return Ok(0);
-                }
-                Err(e) => {
-                    println!("{}", e.json());
-                    return Ok(2);
-                }
-            }
+        let verify = args.iter().any(|s| s == "--check");
+        if args.len() != 1 + usize::from(verify) {
+            return Err(HELP.into());
         }
-        result?;
+        let input = Path::new(args.iter().find(|a| *a != "--check").ok_or(HELP)?);
+        let (_, suite) = source_pair(input)?;
+        let source = fs::read_to_string(input).map_err(|e| format!("{}: {e}", input.display()))?;
+        let formatted = parser::format(&input.to_string_lossy(), &source, input == suite)?;
+        if formatted != source {
+            if verify {
+                return Err(format!("{} needs formatting", input.display()).into());
+            }
+            fs::write(input, formatted).map_err(|e| format!("{}: {e}", input.display()))?;
+        }
         return Ok(0);
     }
-    let input = PathBuf::from(args.next().ok_or(HELP)?);
-    let (src, _) = source_pair(&input)?;
-    if input != src {
+    Err(HELP.into())
+}
+
+fn execution_command(cmd: &str, args: &[OsString]) -> Result<u8> {
+    let mut options = Options::default();
+    let mut input = None;
+    let mut output = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--") if cmd == "run" => break,
+            Some("-o") if cmd == "build" && output.is_none() => {
+                output = Some(PathBuf::from(args.next().ok_or(HELP)?));
+            }
+            _ if options.flag(arg, &mut args)? => (),
+            _ if input.is_none() => input = Some(Path::new(arg)),
+            _ => return Err(HELP.into()),
+        }
+    }
+    if cmd == "test" {
+        return test(input.unwrap_or(Path::new(".")), &options);
+    }
+    let input = input.ok_or(HELP)?;
+    if input != source_pair(input)?.0 {
         return Err("use 'sloppy test' for .test.sloppy files".into());
     }
     let scratch = Scratch::new()?;
-    if cmd == "build" {
-        let output = match args.next() {
-            None => input.with_extension(env::consts::EXE_EXTENSION),
-            Some(flag) if flag == "-o" => PathBuf::from(args.next().ok_or(HELP)?),
-            _ => return Err(HELP.into()),
-        };
-        if args.next().is_some() {
-            return Err(HELP.into());
-        }
+    let output = if cmd == "build" {
+        let output = output.unwrap_or_else(|| input.with_extension(env::consts::EXE_EXTENSION));
         if output.extension().is_some_and(|s| s == "sloppy") {
             return Err("refusing to overwrite Sloppy source".into());
         }
-        native(&translate(&input)?, false, &output, &scratch)?;
+        output
+    } else {
+        scratch.0.join("program")
+    };
+    let Some((unit, _)) = options.translation(input, false)? else {
+        return Ok(2);
+    };
+    native(&unit, false, &output, &scratch)?;
+    if cmd == "build" {
         return Ok(0);
     }
-    if cmd == "run" {
-        let output = scratch.0.join("program");
-        if args.next().is_some_and(|s| s != "--") {
-            return Err(HELP.into());
-        }
-        native(&translate(&input)?, false, &output, &scratch)?;
-        let status = Command::new(output)
-            .args(args)
-            .status()
-            .map_err(|e| e.to_string())?;
-        return Ok(status.code().unwrap_or(1) as u8);
-    }
-    Err(HELP.into())
+    let status = Command::new(output)
+        .args(args)
+        .status()
+        .map_err(|e| e.to_string())?;
+    Ok(status.code().unwrap_or(1) as u8)
 }
 
 fn main() -> ExitCode {
@@ -419,8 +504,12 @@ mod tests {
 
     #[test]
     fn examples_with_adjacent_suites() {
-        assert_eq!(test(Path::new("examples"), false, false).unwrap(), 0);
-        assert_eq!(test(Path::new("std"), false, false).unwrap(), 0);
+        let options = Options {
+            uncached: true,
+            ..Options::default()
+        };
+        assert_eq!(test(Path::new("examples"), &options).unwrap(), 0);
+        assert_eq!(test(Path::new("std"), &options).unwrap(), 0);
         assert!(source_pair(Path::new("unit.txt")).is_err());
         let (source, suite) = source_pair(Path::new("a/b.test.sloppy")).unwrap();
         assert_eq!(source, Path::new("a/b.sloppy"));

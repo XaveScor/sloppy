@@ -78,11 +78,22 @@ fn compiler_reproduces_its_bootstrapped_frontend() {
 }
 
 #[cfg(unix)]
+#[path = "cli/automatic.rs"]
+mod automatic;
+
+#[cfg(unix)]
+#[path = "cli/daemon.rs"]
+mod daemon;
+
+#[cfg(unix)]
 #[path = "cli/io.rs"]
 mod io;
 
 #[path = "cli/library.rs"]
 mod library;
+
+#[path = "cli/session.rs"]
+mod session;
 
 #[test]
 fn changing_ebnf_changes_the_frontend_without_editing_parser_code() {

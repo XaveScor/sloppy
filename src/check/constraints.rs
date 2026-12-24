@@ -294,7 +294,7 @@ pub(super) fn validate_declarations(
             checking_constraint: false,
             depth: 0,
             facts: Facts::default(),
-            query: None,
+            bindings: None,
         };
         checker.validate_refinement(&Vec::new(), ty)
     }
@@ -403,7 +403,8 @@ impl Checker<'_> {
             if !direct && self.facts.truth(&synthetic) != Some(true) {
                 return Err(expr
                     .pos
-                    .issue("E0501", format!("cannot prove postcondition ({})", e.pos)));
+                    .issue("E0501", "cannot prove postcondition")
+                    .contract(&e.pos));
             }
         }
         Ok(())

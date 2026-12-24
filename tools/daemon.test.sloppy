@@ -1,0 +1,55 @@
+import std.process;
+
+async test partial_and_pipelined_lines -> Result<void, net.Error | fs.FileError | process.ProcessError> {
+    let path = try process.env("SLOPPY_TEST_DIR") + "/frames";
+    let listener = try net.unix_listen(path);
+    let sender = try await net.unix_connect(path);
+    let stream = try await net.unix_accept(borrow listener);
+    net.unix_close_listener(move listener);
+    try fs.remove(path);
+    try await net.unix_write(stream: borrow sender, data: "che");
+    let part = try await read_line(borrow .stream, pending: "");
+    assert(!part.complete && part.rest == "che");
+    try await net.unix_write(stream: borrow sender, data: "ck\ntype main\n");
+    let first = try await read_line(borrow .stream, pending: part.rest);
+    assert(first.complete && first.data == "check");
+    let second = try await read_line(borrow .stream, pending: first.rest);
+    assert(second.complete && second.data == "type main" && len(second.rest) == 0);
+    let exact = try await receive(borrow .stream, pending: "123\x00x", delimiter: 0, limit: 3, timeout_ms: 0);
+    assert(exact.complete && exact.data == "123" && exact.rest == "x");
+    let invalid = [b"1234", "1234\n"];
+    for pending in invalid {
+        panic(
+            try await receive(borrow .stream, .pending, delimiter: '\n', limit: 3, timeout_ms: 0) match {
+                (e: net.Error) => {
+                    assert(e.message == "frame too large");
+                    continue;
+                },
+            }.data
+        );
+    }
+    net.unix_close(move sender);
+    panic(
+        try await receive(borrow .stream, pending: "ab", delimiter: 0, limit: 3, timeout_ms: 100) match {
+            (truncated: net.Error) => {
+                assert(truncated.message == "incomplete frame");
+                net.unix_close(move stream);
+                return;
+            },
+        }.data
+    );
+}
+
+async test unsafe_and_oversized_requests_are_rejected_before_connect {
+    let inputs = [b"check\ninspect", freeze(buffer(MAX_LINE + 1))];
+    for request in inputs {
+        panic(
+            try await exchange(socket: "", .request) match {
+                (e: net.Error) => {
+                    assert(e.message == "invalid daemon request");
+                    continue;
+                },
+            }
+        );
+    }
+}

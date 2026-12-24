@@ -1,4 +1,3 @@
-import ast;
 import parser;
 
 fn decode(data: bytes) -> Result<ast.File, cache.Invalid> {
@@ -11,6 +10,24 @@ fn encode(file: ast.File) -> bytes {
     return tree.data;
 }
 
+fn imported(source: bytes, path: bytes, peers: [cache.Memory]) -> Result<Plan, parser.ParseError | generics.Failure> {
+    let parsed = try parser.parse(.source, tests: false, has_module: false, formatting: false);
+    let program = try generics.expand([parsed.file]);
+    var bodies: [trees.Body] = [];
+    var w = cache.writer(false);
+    for f in program.functions {
+        push(bodies, trees.write_expanded(borrow .w, f: f.item));
+    }
+    return plan(
+        .program,
+        .bodies,
+        data: "",
+        paths: [path, "app.sloppy"],
+        paired: "",
+        .peers
+    );
+}
+
 fn rejected(data: bytes) -> void {
     let file = try decode(data) match {
         (_: cache.Invalid) => {
@@ -18,6 +35,60 @@ fn rejected(data: bytes) -> void {
         },
     };
     panic(text(len(file.functions)));
+}
+
+fn suite_graph(source: bytes) -> Result<bytes, parser.ParseError | generics.Failure> {
+    let parsed = try parser.parse(.source, tests: true, has_module: false, formatting: false);
+    var program = try generics.expand([parsed.file]);
+    let direct = test_inputs(.program, bodies: []);
+    var w = cache.writer(false);
+    var bodies: [trees.Body] = [];
+    for i, f in program.functions {
+        push(bodies, trees.write_expanded(borrow .w, f: f.item));
+        program.functions[i].item.body = [];
+    }
+    assert(test_inputs(.program, .bodies) == direct);
+    return direct;
+}
+
+test deferred_graphs_keep_test_dependencies_and_external_inputs -> Result<void, parser.ParseError | generics.Failure | cache.Invalid> {
+    let tests = b"test first {assert(value()==1);} test second {assert(len(args())>0);}";
+    let inputs = try suite_graph(b"fn value()->uint8{return 1;}" + tests);
+    let initial = try test_plan(.inputs, data: "");
+    assert(len(initial.names) == 3 && len(initial.record) == 3);
+    assert(initial.names[1] == "first" && initial.names[2] == "second");
+    assert(initial.record[1] && !initial.record[2]);
+    let data = test_results(tests: initial, passed: [false, true, true]);
+    let prior = try test_plan(.inputs, .data);
+    assert(len(prior.cached) == 3 && prior.cached[1] && !prior.cached[2]);
+    let after = try suite_graph(b"fn value()->uint8{return 2;}" + tests);
+    let changed = try test_plan(inputs: after, .data);
+    assert(len(changed.cached) == 3 && !changed.cached[1] && !changed.cached[2]);
+    for i in uint64(0)..len(inputs) {
+        assert(i <= len(inputs));
+        let bad = try test_plan(inputs: inputs[..i], .data) match {
+            (_: cache.Invalid) => {
+                continue;
+            },
+        };
+        panic(text(len(bad.names)));
+    }
+}
+
+test executable_code_depends_on_the_current_location -> Result<void, parser.ParseError | generics.Failure> {
+    let source = b"fn f()->void{assert(false);}";
+    let path = b"lib.sloppy";
+    let old = try imported(.source, .path, peers: []);
+    var donor = cache.memory();
+    cache.store(
+        m: borrow donor,
+        key: "check",
+        input: "",
+        data: save(state: old, summaries: ["line 1"])
+    );
+    cache.finish(m: borrow donor, success: true);
+    assert(try imported(.source, .path, peers: [donor]).shared == 1);
+    assert(try imported(source: b"\n" + source, .path, peers: [donor]).shared == 0);
 }
 
 test lengths_are_bounded_and_unambiguous -> Result<void, cache.Invalid> {
@@ -38,6 +109,43 @@ test lengths_are_bounded_and_unambiguous -> Result<void, cache.Invalid> {
         },
     };
     panic(text(value));
+}
+
+test shared_proofs_must_match_a_single_dependency_graph -> Result<void, parser.ParseError | generics.Failure> {
+    let before = b"fn g()->uint8{return 1;}";
+    let after = b"fn g()->bool{return true;}";
+    let call = b"fn f()->uint8{return g();}";
+    let path = b"lib.sloppy";
+    let old = try imported(source: before + call, .path, peers: []);
+    let recent = try imported(source: after + "fn f()->uint8{return 2;}", .path, peers: []);
+    var a = cache.memory();
+    var b = cache.memory();
+    cache.store(
+        m: borrow a,
+        key: "check",
+        input: "",
+        data: save(state: old, summaries: ["number", "call"])
+    );
+    cache.store(
+        m: borrow b,
+        key: "suite",
+        input: "",
+        data: save(state: recent, summaries: ["boolean", "literal"])
+    );
+    cache.finish(m: borrow a, success: true);
+    cache.finish(m: borrow b, success: true);
+    // g's signature matches b, while f's body matches a. Neither graph
+    // justifies f for the new signature, irrespective of the search order.
+    let orders = [[a, b], [b, a]];
+    for peers in orders {
+        let mixed = try imported(source: after + call, .path, .peers);
+        assert(mixed.shared == 1 && len(mixed.reuse) == 2);
+        assert(mixed.reuse[0] == "boolean" && mixed.reuse[1] == "");
+        assert(try imported(source: before + call, .path, .peers).shared == 2);
+        assert(
+            try imported(source: before + call, path: "other/lib.sloppy", .peers).shared == 0
+        );
+    }
 }
 
 test syntax_preserves_cursors_docs_and_binary_literals -> Result<void, parser.ParseError | cache.Invalid> {

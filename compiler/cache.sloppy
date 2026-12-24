@@ -1,13 +1,27 @@
 module cache;
 import ast;
 import lexer;
+import std.map;
+import std.optional;
 
 pub struct Invalid {
+}
+
+// Only slots used by the latest successful analysis survive. A broken edit
+// cannot replace the last good summaries or accumulate abandoned imports.
+pub struct Memory {
+    private saved: map.Map<Slot>,
+    private pending: map.Map<Slot>,
 }
 
 pub struct Reader {
     data: bytes,
     pos: uint64,
+}
+
+struct Slot {
+    input: bytes,
+    data: bytes,
 }
 
 // Syntax is lossless. Semantic keys omit positions and documentation, but
@@ -16,6 +30,66 @@ pub struct Writer {
     data: bytes,
     semantic: bool,
     references: [bytes],
+}
+
+// Each candidate is a complete dependency graph, never a union of keys
+// and summaries from different checks.
+pub fn candidates(peers: [Memory], keys: [bytes]) -> [bytes] {
+    var out: [bytes] = [];
+    for peer in peers {
+        for key in keys {
+            if let slot: optional.Some<Slot> = map.get<Slot>(m: peer.saved, .key) {
+                push(out, slot.value.data);
+            }
+        }
+    }
+    return out;
+}
+
+pub fn finish(m: borrow Memory, success: bool) -> void {
+    if success {
+        m.saved = m.pending;
+    }
+    m.pending = map.empty<Slot>();
+}
+
+pub fn lookup(m: borrow Memory, key: bytes, input: bytes) -> Result<bytes, Invalid> {
+    let entry = map.get<Slot>(m: m.pending, .key);
+    if let hit: optional.Some<Slot> = entry {
+        if hit.value.input == input {
+            return hit.value.data;
+        }
+        return err(new Invalid {});
+    }
+    if let old: optional.Some<Slot> = map.get<Slot>(m: m.saved, .key) {
+        if old.value.input == input {
+            assert(map.put<Slot>(m: borrow m.pending, .key, value: old.value));
+            return old.value.data;
+        }
+    }
+    return err(new Invalid {});
+}
+
+// Other entry points lend only committed slots. Copy hits into this entry's
+// transaction so that evicting the lender cannot invalidate a local revision.
+pub fn lookup_shared(m: borrow Memory, peers: [Memory], key: bytes, input: bytes) -> Result<bytes, Invalid> {
+    return try lookup(borrow .m, .key, .input) match {
+        (_: Invalid) => {
+            for peer in peers {
+                if let slot: optional.Some<Slot> = map.get<Slot>(m: peer.saved, .key) {
+                    if slot.value.input == input {
+                        store(borrow .m, .key, .input, data: slot.value.data);
+                        return slot.value.data;
+                    }
+                }
+            }
+            return err(new Invalid {});
+        },
+    };
+}
+
+pub fn memory() -> Memory {
+    return new Memory { saved: map.empty<Slot>(), pending: map.empty<Slot>() };
 }
 
 pub fn read_bool(r: borrow Reader) -> Result<bool, Invalid> {
@@ -98,6 +172,12 @@ pub fn refinement(w: borrow Writer, expr: ast.Expr) -> void {
         if let name: bytes = v {
             push(w.references, name);
         }
+    }
+}
+
+pub fn store(m: borrow Memory, key: bytes, input: bytes, data: bytes) -> void {
+    if !map.put<Slot>(m: borrow m.pending, .key, value: new Slot { .input, .data }) {
+        return;
     }
 }
 

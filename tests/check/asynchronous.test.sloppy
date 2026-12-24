@@ -1,5 +1,7 @@
 import check;
 import cli;
+import std.net;
+import std.process;
 
 test async_modules_main_format_inspect_and_diagnostics {
     check.put(
@@ -187,4 +189,76 @@ test explicit_await_is_required_in_both_directions {
         src: "import std.time; async fn f()->void{await time.sleep(-1);}",
         message: "E0101"
     );
+}
+
+test socket_types_and_timeouts_are_strict {
+    let prefix: bytes = "import std.net; ";
+    check.accepts(prefix + "fn expired(e:net.Error)->bool{return e.timed_out;}");
+    check.rejects(
+        src: prefix + "fn f()->net.UnixListener{return new net.UnixListener{fd:1};}",
+        message: "opaque type"
+    );
+    check.rejects(
+        src: prefix + "fn f()->net.UnixStream{return new net.UnixStream{fd:1};}",
+        message: "opaque type"
+    );
+    check.rejects(
+        src: prefix + "fn f(s:borrow net.UnixListener)->Result<uint16,net.Error>{return try net.local_port(borrow s);}",
+        message: "TcpListener"
+    );
+    check.rejects(
+        src: prefix + "async fn f(s:net.UnixStream)->Result<void,net.Error>{net.unix_close(move s);try await net.unix_write(stream:borrow s,data:\"x\");}",
+        message: "E0701"
+    );
+    check.rejects(
+        src: prefix + "async fn f()->Result<net.UnixStream,net.Error>{return try net.unix_connect(\"sock\");}",
+        message: "requires await"
+    );
+    check.rejects(
+        src: prefix + "async fn f()->Result<net.UnixStream,net.Error>{return try await net.unix_connect_timeout(path:\"sock\",timeout_ms:-1);}",
+        message: "E0101"
+    );
+    check.rejects(
+        src: prefix + "async fn f()->Result<net.TcpStream,net.Error>{return try await net.connect_timeout(host:\"127.0.0.1\",port:0,timeout_ms:1);}",
+        message: "E0501"
+    );
+}
+
+async test unix_socket_between_processes -> Result<void, net.Error | process.ProcessError> {
+    check.put(
+        name: "client.sloppy",
+        src: check.source(
+            [
+                "import std.net;",
+                "async fn main()->uint8{",
+                "let paths=args();assert(len(paths)==1);",
+                "try await exchange(paths[0]) match {(e:net.Error)=>{panic(e.message);}};",
+                "return 0;}",
+                "async fn exchange(path:bytes)->Result<void,net.Error>{",
+                "let s=try await net.unix_connect_timeout(.path,timeout_ms:5000);",
+                "let request=try await net.unix_read_chunk_timeout(stream:borrow s,limit:1,timeout_ms:5000);",
+                "assert(request.data==\"?\");",
+                "try await net.unix_write_timeout(stream:borrow s,data:freeze(buffer(1048576)),timeout_ms:5000);",
+                "net.unix_close(move s);}"
+            ]
+        )
+    );
+    assert(cli.success(["build", "client.sloppy", "-o", "client"]) == "");
+    let path = check.path("socket");
+    let listener = try net.unix_listen(path);
+    let child = try process.spawn(program: check.path("client"), arguments: [path]);
+    let peer = try await net.unix_accept_timeout(borrow .listener, timeout_ms: 5000);
+    net.unix_close_listener(move listener);
+    try await net.unix_write_timeout(stream: borrow peer, data: "?", timeout_ms: 5000);
+    var received: uint64 = 0;
+    while true {
+        let part = try await net.unix_read_chunk_timeout(stream: borrow peer, limit: 65536, timeout_ms: 5000);
+        if part.eof {
+            break;
+        }
+        received += len(part.data);
+    }
+    net.unix_close(move peer);
+    assert(try await process.wait_async(move child).code == 0);
+    assert(received == 1048576);
 }

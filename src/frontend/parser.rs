@@ -421,7 +421,7 @@ impl Source {
         }
     }
 
-    fn append(&self, program: &mut Program, unit: &sM3_ast_File) {
+    fn append(&self, program: &mut Program, unit: &sM3_ast_File, bodies: bool) {
         program
             .constants
             .extend(unit.m_constants.iter().map(|c| Constant {
@@ -439,7 +439,11 @@ impl Source {
         program
             .functions
             .extend(unit.m_functions.iter().map(|f| Function {
-                body: self.block(&f.m_body),
+                body: if bodies {
+                    self.block(&f.m_body)
+                } else {
+                    vec![]
+                },
                 ..self.signature(f)
             }));
     }
@@ -537,7 +541,7 @@ impl Resolved {
             ..Program::default()
         };
         for (source, tree) in &self.files {
-            source.append(&mut out, &tree.m_file);
+            source.append(&mut out, &tree.m_file, false);
         }
         out
     }
@@ -549,7 +553,7 @@ impl Resolved {
     ) -> Result<(Program, effects::Context, Option<cache::Plan<'a>>)> {
         let source = |index: u64| &self.files[index as usize].0;
         let prior = cache
-            .as_ref()
+            .as_deref_mut()
             .map_or_else(|| "".into(), |c| c.expansion(tests));
         let output = match f_expand(
             list(self.files.iter().map(|(_, tree)| tree.clone())),
@@ -590,8 +594,14 @@ impl Resolved {
                 source(p.m_file).prototype(&p.m_item),
             );
         }
-        let mut context = effects::Context(output.m_context, expanded);
-        let mut plan = cache.map(|cache| cache.plan(&context, output.m_bodies.clone(), tests));
+        let mut context = effects::Context(output.m_context, expanded, output.m_bodies);
+        let mut plan = cache.map(|cache| {
+            cache.plan(
+                &context,
+                tests,
+                self.files.iter().map(|(src, _)| Str::from(src.0.as_ref())),
+            )
+        });
         for index in 0..context.1.m_functions.len() {
             let v = &context.1.m_functions[index];
             let src = source(v.m_file);
@@ -603,7 +613,7 @@ impl Resolved {
             if f.pure || !hit {
                 if let Some(p) = &mut plan {
                     let item = &mut Rc::make_mut(&mut context.1.m_functions)[index].m_item;
-                    p.restore_body(&output.m_bodies[index], item)?;
+                    p.restore_body(&context.2[index], item)?;
                 }
                 f.body = src.block(&context.1.m_functions[index].m_item.m_body);
             }
@@ -706,7 +716,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
     program.module = unit.module;
     program.imports.extend(unit.imports);
     for (source, tree) in unit.files {
-        source.append(program, &tree.m_file);
+        source.append(program, &tree.m_file, true);
     }
     Ok(())
 }
