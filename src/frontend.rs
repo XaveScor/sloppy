@@ -57,10 +57,6 @@ impl Str {
     }
 }
 
-pub fn symbolic(name: &str) -> bool {
-    fM8_generics_symbolic(name.into())
-}
-
 #[cfg(test)]
 pub fn rust_id(prefix: &str, name: &str) -> String {
     fM4_rust_id(prefix.into(), name.into()).text().to_owned()

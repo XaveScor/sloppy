@@ -15,9 +15,19 @@ export FORBIDDEN_LOG="$tmp/invoked" PATH="$tmp/bin:$PATH"
 test "$("$compiler" run examples/bytes.sloppy -- Ada)" = 'Hello, Ada!'
 "$compiler" test examples/contracts.sloppy
 "$compiler" test tests/check/ffi.sloppy
+"$compiler" test tests/check/cli.sloppy
+"$compiler" test tests/check/constraints.sloppy
+"$compiler" test tests/check/generics.sloppy
 "$compiler" fmt --check examples/bytes.sloppy
 cd "$tmp"
 mkdir pkg std
+# An acyclic expansion can legitimately consume the full predicate budget.
+awk 'BEGIN {
+    for (i=0; i<254; i++) printf "pure fn p%d()->bool{return p%d();}\n", i, i+1
+    print "pure fn p254()->bool{return true;}"
+    print "type T=x:int64 satisfies p0();"
+}' >deep.sloppy
+"$compiler" check deep.sloppy
 cat >pkg/value.sloppy <<'SLOPPY'
 module value;
 pub fn answer() -> uint8 {

@@ -4,13 +4,31 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 
-// The native bootstrap has no Rust host. Keep canonicalization and creation
-// of private temporary directories at this narrow POSIX boundary.
+// At -O0 LLVM spills large AST values in each frame. Leave room for all
+// 256 predicate nodes, without changing the hard limit or child processes.
+uint64_t sl_host_stack(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit)) return 0;
+    const rlim_t want = 48 * 1024 * 1024;
+    rlim_t old = limit.rlim_cur;
+    if (old >= want || old == limit.rlim_max) return 0;
+    limit.rlim_cur = limit.rlim_max < want ? limit.rlim_max : want;
+    return setrlimit(RLIMIT_STACK, &limit) ? 0 : old;
+}
+
+void sl_host_restore_stack(uint64_t previous) {
+    struct rlimit limit;
+    if (!previous || getrlimit(RLIMIT_STACK, &limit)) return;
+    limit.rlim_cur = previous;
+    setrlimit(RLIMIT_STACK, &limit);
+}
+
 int64_t sl_host_canonical(const char *name, size_t n, uint8_t *dst, size_t cap) {
     if (strlen(name) != n) return -EINVAL;
     if (!n) {

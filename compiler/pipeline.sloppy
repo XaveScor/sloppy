@@ -17,6 +17,7 @@ import predicate;
 import query;
 import rust;
 import signatures;
+import std.set;
 import symbols;
 import trees;
 import types;
@@ -181,7 +182,14 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
     for item in flow_errors {
         push(errors, item);
     }
-    return new Analysis { .unit, .facts, .inferred, .errors, .graph, .validated };
+    return new Analysis {
+        .unit,
+        .facts,
+        .inferred,
+        errors: diagnostics(.input, .errors),
+        .graph,
+        .validated,
+    };
 }
 
 fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Checked) -> [Finding] {
@@ -210,6 +218,40 @@ fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Chec
             out,
             issue(.index, at: item.at, code: "E0401", message: item.message, related: [])
         );
+    }
+    return out;
+}
+
+// Report a broken template once at its declaration. Keep distinct
+// specialization errors when the template itself passed that check.
+fn diagnostics(input: Input, errors: [Finding]) -> [Finding] {
+    var sites = set.empty();
+    var out: [Finding] = [];
+    for templates in [true, false] {
+        for item in errors {
+            assert(item.index < len(input.program.functions));
+            let def = input.program.functions[item.index];
+            if generics.symbolic(def.item.name) != templates {
+                continue;
+            }
+            let at = item.problem.at;
+            assert(def.file < len(input.paths));
+            var file = at.file;
+            if file == "" {
+                file = input.paths[def.file];
+            }
+            let key = file + b"\x00" + bytes(text(at.line)) + ":" + bytes(text(at.column)) + ":" + bytes(item.problem.code);
+            if templates {
+                if set.insert(s: borrow sites, .key) {
+                    push(out, item);
+                }
+            } else if !set.contains(s: sites, .key) {
+                push(out, item);
+            }
+        }
+        if templates && len(out) == 0 {
+            return errors;
+        }
     }
     return out;
 }

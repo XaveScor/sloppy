@@ -91,22 +91,7 @@ impl Errors {
         self
     }
     pub fn collect(errors: Vec<Self>) -> Self {
-        // A broken template can be reached through many specializations.
-        // Report its own diagnostic once at the declaration site.
-        let mut all: Vec<_> = errors.into_iter().flat_map(|e| e.0).collect();
-        let template =
-            |d: &Diagnostic| d.function.as_deref().is_some_and(crate::frontend::symbolic);
-        all.sort_by_key(|d| !template(d));
-        let mut seen = std::collections::BTreeSet::new();
-        all.retain(|d| {
-            let site = (d.pos.clone(), d.code);
-            if template(d) {
-                seen.insert(site)
-            } else {
-                !seen.contains(&site)
-            }
-        });
-        Self(all)
+        Self(errors.into_iter().flat_map(|e| e.0).collect())
     }
     pub fn source_names(mut self) -> Self {
         for d in &mut self.0 {
