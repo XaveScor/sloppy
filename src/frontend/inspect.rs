@@ -1,11 +1,17 @@
 //! Convert checked declarations to the Sloppy interface model.
 use super::*;
 use crate::ast::*;
-use crate::types::Types;
 
-fn number(n: crate::integer::Int) -> sM7_inspect_Number {
+impl sM5_types_Registry {
+    fn resource(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Buffer)
+            || matches!(ty, Type::Record(n) if fM3_stdM3_set_contains(self.m_resources.clone(), n.as_str().into()))
+    }
+}
+
+fn number(n: &sM3_ast_Integer) -> sM7_inspect_Number {
     sM7_inspect_Number {
-        m_decimal: n.to_string().as_str().into(),
+        m_decimal: fM7_actions_decimal(n.clone()),
     }
 }
 
@@ -19,13 +25,13 @@ fn contract(e: &sM3_ast_Expr) -> sM7_inspect_Expr {
     use sM7_inspect_Expr::*;
     match &e.m_kind {
         E::V0(lit) => match lit {
-            L::V0(n) => V1(number(fM4_keys_decode(n.clone()).into())),
+            L::V0(n) => V1(number(n)),
             L::V1(b) => V0(*b),
             L::V2(s) => V3(s.clone()),
             L::V3(b) => V4(b.clone()),
             L::V4(b) => V2(*b),
         },
-        E::V13(c) => V1(number(fM4_keys_decode(c.m_value.clone()).into())),
+        E::V13(c) => V1(number(&c.m_value)),
         E::V1(v) => V5(sM7_inspect_Variable {
             m_name: v.m_name.clone(),
         }),
@@ -51,7 +57,7 @@ fn contract(e: &sM3_ast_Expr) -> sM7_inspect_Expr {
     }
 }
 
-fn bindings(items: &[Binding], env: &Types) -> Rc<Vec<sM7_inspect_Binding>> {
+fn bindings(items: &[Binding], env: &sM5_types_Registry) -> Rc<Vec<sM7_inspect_Binding>> {
     list(items.iter().map(|p| {
         let (ty, loan) = match &p.ty {
             Type::Borrow(t) => (t.as_ref(), true),
@@ -71,7 +77,7 @@ fn signature(
     params: &[Binding],
     result: &Type,
     failures: &[(Pos, Type)],
-    env: &Types,
+    env: &sM5_types_Registry,
 ) -> sM7_inspect_Signature {
     sM7_inspect_Signature {
         m_params: bindings(params, env),
@@ -92,7 +98,12 @@ fn signature(
     }
 }
 
-fn header(name: &str, public: bool, params: &[Generic], env: &Types) -> sM7_inspect_Header {
+fn header(
+    name: &str,
+    public: bool,
+    params: &[Generic],
+    env: &sM5_types_Registry,
+) -> sM7_inspect_Header {
     sM7_inspect_Header {
         m_name: name.into(),
         m_exported: public,
@@ -111,7 +122,7 @@ fn header(name: &str, public: bool, params: &[Generic], env: &Types) -> sM7_insp
     }
 }
 
-pub(super) fn declarations(program: &Program, env: &Types) -> sM7_inspect_Program {
+pub(super) fn declarations(program: &Program, env: &sM5_types_Registry) -> sM7_inspect_Program {
     sM7_inspect_Program {
         m_name: program
             .module
@@ -152,7 +163,7 @@ pub(super) fn declarations(program: &Program, env: &Types) -> sM7_inspect_Progra
             m_name: c.name.as_str().into(),
             m_exported: c.public,
             m_ty: c.kind.name().into(),
-            m_value: number(c.value),
+            m_value: number(&c.value.0),
         })),
     }
 }

@@ -1,9 +1,12 @@
 module symbols;
 import ast;
 import contracts;
+import generics;
 import ir;
+import layout;
 import lexer;
 import predicate;
+import std.byteops;
 import std.map;
 import std.optional;
 import std.set;
@@ -54,6 +57,13 @@ pub struct Table {
     cleanup_fn: set.Set,
 }
 
+fn add_record(table: borrow Table, r: Record) -> void {
+    assert(map.put<Record>(m: borrow table.records, key: r.name, value: r));
+    if r.cleanup_fn != "" && !set.contains(s: table.cleanup_fn, key: r.cleanup_fn) {
+        assert(set.insert(s: borrow table.cleanup_fn, key: r.cleanup_fn));
+    }
+}
+
 pub fn aggregate(table: Table, ty: ir.Type) -> bool {
     if let _: ir.List = ty {
         return true;
@@ -74,6 +84,23 @@ pub fn aggregate(table: Table, ty: ir.Type) -> bool {
     return map.contains<Record>(m: table.records, key: n.name) && !linear(.table, .ty);
 }
 
+fn builtin(
+    name: bytes,
+    labels: [bytes],
+    params: [ir.Type],
+    output: ir.Type,
+    failures: [bytes]
+) -> Signature {
+    return new Signature {
+        .name,
+        .labels,
+        .params,
+        .output,
+        asynchronous: false,
+        .failures,
+    };
+}
+
 pub fn collect(records: [Record], sums: [Sum], functions: [Signature], refinements: [ir.Type]) -> Table {
     var table = new Table {
         records: map.empty<Record>(),
@@ -83,10 +110,7 @@ pub fn collect(records: [Record], sums: [Sum], functions: [Signature], refinemen
         cleanup_fn: set.empty(),
     };
     for r in records {
-        assert(map.put<Record>(m: borrow table.records, key: r.name, value: r));
-        if r.cleanup_fn != "" && !set.contains(s: table.cleanup_fn, key: r.cleanup_fn) {
-            assert(set.insert(s: borrow table.cleanup_fn, key: r.cleanup_fn));
-        }
+        add_record(borrow .table, .r);
     }
     for s in sums {
         assert(map.put<Sum>(m: borrow table.sums, key: s.name, value: s));
@@ -104,6 +128,17 @@ pub fn collect(records: [Record], sums: [Sum], functions: [Signature], refinemen
 
 pub fn error(at: lexer.Cursor, message: bytes) -> predicate.Problem {
     return issue(.at, code: "E0100", .message);
+}
+
+pub fn errors(items: [ast.ErrorType]) -> [bytes] {
+    var names: [bytes] = [];
+    for item in items {
+        let n: ast.Named = item.ty else {
+            panic("expected flattened error");
+        }
+        push(names, n.name);
+    }
+    return names;
 }
 
 pub fn field(table: Table, caller: bytes, at: lexer.Cursor, ty: ir.Type, name: bytes) -> Result<ir.Type, predicate.Problem> {
@@ -170,6 +205,189 @@ fn owner(name: bytes) -> bytes {
     return name[..end];
 }
 
+fn prelude() -> Table {
+    let size = ir.primitive("uint64");
+    let data = ir.primitive("bytes");
+    let string = ir.primitive("str");
+    let unit = ir.primitive("void");
+    let buf = ir.primitive("Buffer");
+    let loan = ir.Type(new ir.Loan { target: buf });
+    let message = new Member { name: "message", ty: string, hidden: false };
+    return collect(
+        records: [
+            new Record {
+                name: "BufferError",
+                fields: [message],
+                linear: false,
+                cleanup_fn: "",
+            },
+            new Record {
+                name: "Utf8Error",
+                fields: [message],
+                linear: false,
+                cleanup_fn: "",
+            },
+            new Record { name: "Success", fields: [], linear: false, cleanup_fn: "" }
+        ],
+        sums: [],
+        functions: [
+            builtin(
+                name: "args",
+                labels: [],
+                params: [],
+                output: ir.sequence(data),
+                failures: []
+            ),
+            builtin(
+                name: "buffer",
+                labels: ["length"],
+                params: [size],
+                output: buf,
+                failures: []
+            ),
+            builtin(
+                name: "buffer_len",
+                labels: ["buffer"],
+                params: [loan],
+                output: size,
+                failures: []
+            ),
+            builtin(
+                name: "buffer_prefix",
+                labels: ["buffer", "length"],
+                params: [loan, size],
+                output: data,
+                failures: ["BufferError"]
+            ),
+            builtin(
+                name: "buffer_append",
+                labels: ["output", "data"],
+                params: [loan, data],
+                output: unit,
+                failures: []
+            ),
+            builtin(
+                name: "freeze",
+                labels: ["buffer"],
+                params: [buf],
+                output: data,
+                failures: []
+            ),
+            builtin(
+                name: "assert",
+                labels: ["condition"],
+                params: [ir.primitive("bool")],
+                output: unit,
+                failures: []
+            ),
+            builtin(
+                name: "utf8",
+                labels: ["data"],
+                params: [data],
+                output: string,
+                failures: ["Utf8Error"]
+            )
+        ],
+        refinements: []
+    );
+}
+
+// Expansion orders refinements after their bases. All other named types
+// are resolved by identity, including recursive and forward references.
+pub fn prepare(program: generics.Output, indirect: [layout.Indirect], paths: [bytes]) -> Table {
+    var table = prelude();
+    for index, def in program.nominal {
+        let n = def.item;
+        assert(def.file < len(paths));
+        let file = paths[def.file];
+        if len(n.conditions) > 0 {
+            assert(len(n.variants) == 1);
+            let layer = new contracts.Layer {
+                .file,
+                name: n.name,
+                binder: n.binder,
+                conditions: n.conditions,
+            };
+            let base = resolve(.table, item: n.variants[0], .file);
+            let value = ir.Type(new ir.Refined { .base, .layer, local: false });
+            assert(map.put<ir.Type>(m: borrow table.refinements, key: n.name, .value));
+            continue;
+        }
+        var variants: [Alternative] = [];
+        for item in n.variants {
+            push(
+                variants,
+                new Alternative { ty: resolve(.table, .item, .file), indirect: false }
+            );
+        }
+        for edge in indirect {
+            if edge.nominal == index {
+                assert(edge.variant < len(variants));
+                variants[edge.variant].indirect = true;
+            }
+        }
+        assert(
+            map.put<Sum>(
+                m: borrow table.sums,
+                key: n.name,
+                value: new Sum { name: n.name, .variants }
+            )
+        );
+    }
+    for rec in program.records {
+        let r = rec.item;
+        assert(rec.file < len(paths));
+        var fields: [Member] = [];
+        for field_item in r.fields {
+            let ty = resolve(.table, item: field_item.ty, file: paths[rec.file]);
+            push(
+                fields,
+                new Member { name: field_item.name, .ty, hidden: field_item.hidden }
+            );
+        }
+        add_record(
+            borrow .table,
+            r: new Record {
+                name: r.name,
+                .fields,
+                linear: r.linear,
+                cleanup_fn: r.cleanup_fn,
+            }
+        );
+    }
+    for cb in program.callbacks {
+        assert(cb.proto.file < len(paths));
+        signature(
+            borrow .table,
+            file: paths[cb.proto.file],
+            name: cb.name,
+            asynchronous: false,
+            proto: cb.proto.item
+        );
+    }
+    for fun in program.functions {
+        let f = fun.item;
+        if !f.testing {
+            assert(fun.file < len(paths));
+            let proto = new ast.Prototype { params: f.params, output: f.output, failures: f.failures };
+            signature(
+                borrow .table,
+                file: paths[fun.file],
+                name: f.name,
+                asynchronous: f.asynchronous,
+                .proto
+            );
+        }
+    }
+    for key in map.keys<Signature>(table.functions) {
+        let hit: optional.Some<Signature> = map.get<Signature>(m: table.functions, .key) else {
+            panic("signature");
+        }
+        statuses(borrow .table, failures: hit.value.failures);
+    }
+    return table;
+}
+
 pub fn resolve(table: Table, item: ast.Type, file: bytes) -> ir.Type {
     match item {
         (p: ast.Primitive) => {
@@ -224,6 +442,60 @@ pub fn scalar(table: Table, ty: ir.Type) -> ir.Type {
         }
     }
     return ir.absent();
+}
+
+fn signature(
+    table: borrow Table,
+    file: bytes,
+    name: bytes,
+    asynchronous: bool,
+    proto: ast.Prototype
+) -> void {
+    var labels: [bytes] = [];
+    var params: [ir.Type] = [];
+    for p in proto.params {
+        push(labels, p.name);
+        push(params, resolve(.table, item: p.ty, .file));
+    }
+    let sig = new Signature {
+        .name,
+        .labels,
+        .params,
+        .asynchronous,
+        output: resolve(.table, item: proto.output, .file),
+        failures: errors(proto.failures),
+    };
+    assert(map.put<Signature>(m: borrow table.functions, key: name, value: sig));
+}
+
+pub fn status(failures: [bytes], group: bool) -> bytes {
+    let prefix = match group {
+        true => b"Success | ",
+        false => b"",
+    };
+    return b"$status<" + prefix + byteops.join(parts: failures, separator: " | ") + ">";
+}
+
+fn statuses(table: borrow Table, failures: [bytes]) -> void {
+    if len(failures) == 0 {
+        return;
+    }
+    for group in [false, true] {
+        let name = status(.failures, .group);
+        if map.contains<Sum>(m: table.sums, key: name) {
+            continue;
+        }
+        var variants: [Alternative] = [];
+        if group {
+            push(variants, new Alternative { ty: ir.named("Success"), indirect: false });
+        }
+        for leaf in failures {
+            push(variants, new Alternative { ty: ir.named(leaf), indirect: false });
+        }
+        assert(
+            map.put<Sum>(m: borrow table.sums, key: name, value: new Sum { .name, .variants })
+        );
+    }
 }
 
 pub fn validate(table: Table, at: lexer.Cursor, ty: ir.Type) -> Result<void, predicate.Problem> {

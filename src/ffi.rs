@@ -1,9 +1,5 @@
 //! Private declarations in the configured std tree are the trust boundary.
-//! The compiler never exposes a pointer as a Sloppy value. Each memory
-//! parameter expands to a pointer and its actual length, for this call only.
-use crate::ast::{Function, Pos, Result, Type};
-use crate::types::rust_id;
-use std::fmt::Write;
+use crate::ast::{Pos, Result};
 use std::path::{Path, PathBuf};
 
 pub fn adapter(pos: &Pos, source: &Path, root: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -29,55 +25,4 @@ pub fn adapter(pos: &Pos, source: &Path, root: Option<&Path>) -> Result<Option<P
         }
     }
     Ok(None)
-}
-
-fn symbol(f: &Function) -> &str {
-    f.name.rsplit('.').next().unwrap()
-}
-
-pub fn emit(f: &Function, code: &mut String) {
-    let mut params = vec![];
-    let mut abi = vec![];
-    let mut setup = String::new();
-    let mut args = vec![];
-    for (i, p) in f.params.iter().enumerate() {
-        params.push(format!("a{i}: {}", p.ty.rust()));
-        match p.ty {
-            Type::List(_) if p.ty.is_bytes() => {
-                // The guard byte is outside the advertised slice. A caller
-                // using a C string API must also reject embedded zeroes.
-                writeln!(setup, "let b{i}=[a{i}.bytes(), &[0]].concat();").unwrap();
-                abi.push(format!("p{i}: *const u8, n{i}: usize"));
-                args.push(format!("b{i}.as_ptr(), a{i}.len()"));
-            }
-            Type::Borrow(_) => {
-                abi.push(format!("p{i}: *mut u8, n{i}: usize"));
-                args.push(format!("a{i}.0.as_mut_ptr(), a{i}.0.len()"));
-            }
-            _ => {
-                abi.push(format!("p{i}: {}", p.ty.rust()));
-                args.push(format!("a{i}"));
-            }
-        }
-    }
-    let result = f.result.rust();
-    let mut call = format!("{setup} unsafe {{ foreign({}) }}", args.join(","));
-    let mut prefix = "";
-    if f.asynchronous {
-        prefix = "async ";
-        params.insert(0, "events: &Events".into());
-        call = format!("wait_native(events, move || {{ {call} }}).await");
-    }
-    writeln!(
-        code,
-        "{prefix}fn {}({}) -> {result} {{
-        extern \"C\" {{ #[link_name = {:?}] fn foreign({}) -> {result}; }}
-        {call}
-    }}",
-        rust_id("f", &f.name),
-        params.join(","),
-        symbol(f),
-        abi.join(","),
-    )
-    .unwrap();
 }

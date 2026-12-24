@@ -5,48 +5,22 @@ import ast;
 import contracts;
 import effects;
 import facts;
+import flow;
 import integer;
 import ir;
 import keys;
 import lexer;
 import operators;
+import patterns;
 import places;
 import predicate;
-import std.byteops;
+import query;
 import std.map;
 import std.optional;
 import std.set;
 import symbols;
 
-pub struct Destination {
-    ty: ir.Type,
-}
-
-pub struct Discard {
-}
-
-pub struct Exit {
-    at: lexer.Cursor,
-    ty: ir.Type,
-}
-
-pub struct Guard {
-    at: lexer.Cursor,
-    ty: ir.Type,
-}
-
-pub struct Infer {
-}
-
-pub struct Integer {
-}
-
 type OptionalBound = ast.Absent | facts.Bound;
-
-pub struct Plain {
-}
-
-pub type Request = Plain | Destination | Infer | Integer | Unpack | Target | Update | Exit | Discard | Guard;
 
 pub struct Scope {
     table: symbols.Table,
@@ -62,6 +36,18 @@ pub struct Scope {
     in_group: bool,
 }
 
+// Proofs are path-sensitive. Inference, error sources and ownership
+// edges accumulate for the whole function, including exiting paths.
+pub struct State {
+    proof: facts.State,
+    flow: effects.Flow,
+    exits: [flow.Exit],
+    unpacked: [flow.Unpack],
+    inferred: [query.Inferred],
+    output: ir.Type,
+    depth: uint64,
+}
+
 struct Subject {
     inputs: [ir.Node],
     domain: ir.Type,
@@ -69,20 +55,7 @@ struct Subject {
     handled: bool,
 }
 
-pub struct Target {
-}
-
-pub struct Unpack {
-}
-
-pub struct Update {
-    lhs: ast.Expr,
-    op: bytes,
-    ty: ir.Type,
-}
-
-// A statement arm is a boundary of expression IR. Retain its entry facts
-// so checking the block later cannot consume evidence from another arm.
+// A call to panic is a terminating block even in expression position.
 fn action_body(action: ast.Consequence) -> ast.Consequence {
     if let e: ast.Expr = action {
         if let c: ast.Call = e.kind {
@@ -98,85 +71,33 @@ fn action_body(action: ast.Consequence) -> ast.Consequence {
     return action;
 }
 
-pub fn analyze(scope: Scope, s: borrow facts.State, item: ast.Expr, request: Request) -> Result<ir.Node, predicate.Problem> {
-    match request {
-        (_: Discard) => {
-            if let _: ast.Choice = item.kind {
-                return try expr(.scope, borrow .s, .item, hint: ir.absent());
-            }
-            let call: ast.Call = item.kind else {
-                return err(symbols.error(at: item.at, message: "expected a call or assignment"));
-            }
-            let result = try typed(.scope, borrow .s, .item, ty: ir.primitive("void"));
-            if call.name == "assert" {
-                assert(len(call.arguments_list) == 1);
-                try contracts.assume(
-                    ctx: scope.ctx,
-                    borrow .s,
-                    item: call.arguments_list[0].value,
-                    value: true
-                );
-            }
-            try contracts.after(ctx: scope.ctx, borrow .s, .item, outputs: []);
-            return result;
-        },
-        (_: Plain) => {
-            return try expr(.scope, borrow .s, .item, hint: ir.absent());
-        },
-        (g: Guard) => {
-            // A failed numeric conversion takes the let-else path.
-            let candidate = try expr(.scope, borrow .s, .item, hint: ir.base(g.ty));
-            if !ir.numeric(candidate.ty) || !ir.numeric(g.ty) {
-                try operators.expect(at: g.at, actual: candidate.ty, expected: g.ty);
-            }
-            return candidate;
-        },
-        (d: Destination) => {
-            return try typed(.scope, borrow .s, .item, ty: d.ty);
-        },
-        (_: Infer) => {
-            return try inferred(.scope, borrow .s, .item);
-        },
-        (_: Integer) => {
-            return try number(.scope, borrow .s, .item);
-        },
-        (_: Unpack) => {
-            if let c: ast.Call = item.kind {
-                if c.name == "$tuple" {
-                    return try tuple(
-                        .scope,
-                        borrow .s,
-                        at: item.at,
-                        items: c.arguments_list,
-                        hint: ir.absent(),
-                        unpack: true
-                    );
-                }
-            }
-            return try expr(.scope, borrow .s, .item, hint: ir.absent());
-        },
-        (_: Target) => {
-            return try place(.scope, borrow .s, .item, loan: false);
-        },
-        (u: Update) => {
-            return try compound(.scope, borrow .s, .item, update: u);
-        },
-        (exit: Exit) => {
-            let value = try typed(.scope, borrow .s, .item, ty: exit.ty);
-            return try operators.restrict(at: exit.at, .value, limits: ir.limits(ir.primitive("uint8"))) match {
-                (_: predicate.Problem) => {
-                    return err(
-                        symbols.issue(at: exit.at, code: "E0101", message: "exit code must be in 0..=255")
-                    );
-                },
-            };
-        },
+fn aggregate(ty: ir.Type) -> bool {
+    if let _: ir.Name = ty {
+        return true;
     }
+    if let _: ir.List = ty {
+        return true;
+    }
+    if let loan: ir.Loan = ty {
+        if let _: ir.List = loan.target {
+            return true;
+        }
+    }
+    return ir.string(ty);
+}
+
+fn annotation(scope: Scope, item: ast.Type, conditions: [ast.Expr], binder: bytes) -> ir.Type {
+    let base = symbols.resolve(table: scope.table, .item, file: scope.file);
+    if len(conditions) == 0 {
+        return base;
+    }
+    let layer = new contracts.Layer { file: scope.file, name: "<local>", .binder, .conditions };
+    return ir.Type(new ir.Refined { .base, .layer, local: true });
 }
 
 fn array(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     items: [ast.Expr],
     hint: ir.Type
@@ -208,12 +129,75 @@ fn array(
     return ir.node(.at, .ty, op: ir.Operation(new ir.Array {}), .inputs);
 }
 
-fn attempt(
-    scope: Scope,
-    s: borrow facts.State,
+fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr) -> Result<ir.Statement, predicate.Problem> {
+    let target = try place(.scope, borrow .s, item: lhs, loan: false);
+    let at = lhs.at;
+    let local = flow.local_path(lhs) != "";
+    if !local && keys.changes(item: rhs, base: lhs) {
+        return err(
+            symbols.issue(.at, code: "E0103", message: "assignment may invalidate the indexed destination")
+        );
+    }
+    let name = places.root(lhs);
+    let root = try symbols.lookup(locals: scope.locals, .at, .name);
+    var ty = target.ty;
+    var write = ir.Write(new ir.Replace {});
+    if op == "push" {
+        let l: ir.List = ty else {
+            return err(symbols.error(.at, message: "push requires a mutable list"));
+        }
+        ty = l.item;
+        write = ir.Write(new ir.Push {});
+    } else if op == "+=" && ir.string(ty) && local && !keys.changes(item: rhs, base: lhs) {
+        write = ir.Write(new ir.Append {});
+    } else if op != "=" {
+        write = ir.Write(new ir.Update {});
+    }
+    let value = match write {
+        (_: ir.Update) => try compound(.scope, borrow .s, item: rhs, .lhs, assignment: op, target: ty),
+        (_: ir.Replace) => try typed(.scope, borrow .s, item: rhs, .ty),
+        (_: ir.Push) => try typed(.scope, borrow .s, item: rhs, .ty),
+        (_: ir.Append) => try typed(.scope, borrow .s, item: rhs, .ty),
+    };
+    if op == "push" {
+        facts.append(s: borrow s.proof, target: lhs);
+    } else {
+        facts.write(s: borrow s.proof, target: lhs);
+    }
+    declare(borrow .s, .name, ty: root.ty);
+    if op != "push" {
+        let path = keys.path(lhs);
+        if value.range.known && path != "" {
+            facts.restrict(s: borrow s.proof, name: path, range: value.range.bounds);
+        }
+        if let _: ast.Variable = lhs.kind {
+            try assume_binding(ctx: scope.ctx, borrow .s, .at, .name, .ty);
+            if op == "=" {
+                facts.rebind(s: borrow s.proof, .name, value: rhs, aggregate: aggregate(ty));
+            }
+        }
+    }
+    return ir.Statement(new ir.Store { .target, .write, .value });
+}
+
+pub fn assume_binding(
+    ctx: contracts.Context,
+    s: borrow State,
     at: lexer.Cursor,
-    items: [ast.Arg]
-) -> Result<Subject, predicate.Problem> {
+    name: bytes,
+    ty: ir.Type
+) -> Result<void, predicate.Problem> {
+    if let _: ir.Refined = ty {
+        try contracts.assume_type(
+            .ctx,
+            s: borrow s.proof,
+            layers: ir.layers(ty),
+            actual: predicate.variable(.at, .name)
+        );
+    }
+}
+
+fn attempt(scope: Scope, s: borrow State, at: lexer.Cursor, items: [ast.Arg]) -> Result<Subject, predicate.Problem> {
     let group = len(items) > 1;
     var inputs: [ir.Node] = [];
     var statuses: [ir.Type] = [];
@@ -256,16 +240,7 @@ fn attempt(
         push(inputs, value);
         push(outputs, value.ty);
         all_void = all_void && ir.is(ty: value.ty, name: "void");
-        let prefix = match group {
-            true => b"Success | ",
-            false => b"",
-        };
-        push(
-            statuses,
-            ir.named(
-                b"$status<" + prefix + byteops.join(parts: sig.failures, separator: " | ") + ">"
-            )
-        );
+        push(statuses, ir.named(symbols.status(failures: sig.failures, .group)));
     }
     if len(outputs) == 0 {
         return err(symbols.issue(.at, code: "E0202", message: "try requires a Result call"));
@@ -293,7 +268,7 @@ fn attempt(
 
 fn binary(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     b: ast.Binary,
     hint: ir.Type,
@@ -318,15 +293,15 @@ fn binary(
         );
     }
     let a = try expr(.scope, borrow .s, item: b.left, hint: expected);
-    let saved = s;
+    let saved = s.proof;
     let short = op == "&&" || op == "||";
     if short {
-        try contracts.assume(ctx: scope.ctx, borrow .s, item: b.left, value: op == "&&");
+        try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: b.left, value: op == "&&");
     }
     let rhs = try expr(.scope, borrow .s, item: b.right, hint: a.ty);
     if short {
-        s = saved;
-        facts.forget_borrows(borrow .s, item: b.right);
+        s.proof = saved;
+        facts.forget_borrows(s: borrow s.proof, item: b.right);
     }
     return try operators.binary(
         table: scope.table,
@@ -339,80 +314,67 @@ fn binary(
     );
 }
 
-fn bind_arm(
+fn bind(
     scope: borrow Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
-    selector: ast.Selector,
-    ty: ir.Type
-) -> Result<void, predicate.Problem> {
-    var name = b"";
-    var target = ty;
-    match selector {
-        (binding: ast.Binding) => {
-            name = binding.name;
-            target = symbols.resolve(table: scope.table, item: binding.ty, file: scope.file);
-            var found = false;
-            if let n: ir.Name = ty {
-                if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: scope.table.sums, key: n.name) {
-                    for alt in sum.value.variants {
-                        found = found || ir.same(a: alt.ty, b: target);
-                    }
-                }
-            }
-            if !found {
-                return err(
-                    symbols.error(
-                        .at,
-                        message: b"'" + ir.display(target) + "' is not an alternative of '" + ir.display(ty) + "'"
-                    )
-                );
-            }
-        },
-        (patterns: [ast.Pattern]) => {
-            if len(patterns) == 1 {
-                if let v: ast.Variable = patterns[0].start.kind {
-                    if let _: ast.Absent = patterns[0].end {
-                        name = v.name;
-                    }
-                }
-            }
-        },
-        (product: ast.Product) => {
-            let parts: [ir.Type] = ty else {
-                return err(symbols.error(.at, message: b"expected tuple, got " + ir.display(ty)));
-            }
-            if len(parts) != len(product.items) {
-                return err(symbols.error(.at, message: "tuple pattern arity mismatch"));
-            }
-            for i, part in product.items {
-                assert(i < len(parts));
-                try bind_arm(borrow .scope, borrow .s, .at, selector: part, ty: parts[i]);
-            }
-        },
+    name: bytes,
+    ty: ir.Type,
+    mutable: bool,
+    item: ast.Expr
+) -> Result<ir.Statement, predicate.Problem> {
+    if let _: ast.Absent = ty {
+        let v = try inferred(.scope, borrow .s, .item);
+        try local_type(.scope, .at, ty: v.ty, .mutable);
+        remember(borrow .s, table: scope.table, .at, items: [v.ty]);
+        return try initialize(
+            borrow .scope,
+            borrow .s,
+            .at,
+            .name,
+            .mutable,
+            .item,
+            value: v,
+            implicit: true
+        );
     }
-    if name != "" && name != "_" {
-        for local in scope.locals {
-            if local.name == name {
-                return err(symbols.error(.at, message: b"duplicate binding '" + name + "'"));
+    try local_type(.scope, .at, .ty, .mutable);
+    try validate(.scope, .ty, initial: s);
+    let value = try typed(.scope, borrow .s, .item, .ty);
+    return try initialize(
+        borrow .scope,
+        borrow .s,
+        .at,
+        .name,
+        .mutable,
+        .item,
+        .value,
+        implicit: false
+    );
+}
+
+fn bind_arm(scope: borrow Scope, s: borrow State, header: ir.Arm) -> Result<void, predicate.Problem> {
+    let at = header.at;
+    match header.pattern {
+        (c: ir.Capture) => {
+            let bound = try capture(borrow .scope, borrow .s, .at, name: c.name, ty: c.ty);
+            assert(!bound.linear);
+        },
+        (a: ir.Alternative) => {
+            let alt = try capture(borrow .scope, borrow .s, .at, name: a.name, ty: a.ty);
+            assert(!alt.linear);
+        },
+        (parts: [ir.Pattern]) => {
+            for part in parts {
+                try bind_arm(borrow .scope, borrow .s, header: new ir.Arm { .at, pattern: part });
             }
-        }
-        push(scope.locals, new symbols.Local { .name, ty: target, mutable: false });
-        if ir.numeric(target) {
-            facts.restrict(borrow .s, .name, range: ir.limits(target));
-        }
-        if let _: ir.Refined = target {
-            try contracts.assume_type(
-                ctx: scope.ctx,
-                borrow .s,
-                layers: ir.layers(target),
-                actual: predicate.variable(.at, .name)
-            );
-        }
+        },
+        (_: ir.Values) => {
+        },
     }
 }
 
-fn brackets(scope: Scope, s: borrow facts.State, at: lexer.Cursor, part: ast.Slice) -> Result<ir.Node, predicate.Problem> {
+fn brackets(scope: Scope, s: borrow State, at: lexer.Cursor, part: ast.Slice) -> Result<ir.Node, predicate.Problem> {
     var items = [new ast.Arg { label: "data", value: part.base }];
     if let start: ast.Expr = part.start {
         push(items, new ast.Arg { label: "start", value: start });
@@ -425,7 +387,7 @@ fn brackets(scope: Scope, s: borrow facts.State, at: lexer.Cursor, part: ast.Sli
 
 fn branch(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     choice: ast.Choice,
     hint: ir.Type,
@@ -435,93 +397,122 @@ fn branch(
     var inputs = subject.inputs;
     var output = subject.output;
     var range = ir.range(output);
-    var after = s;
+    let count = len(subject.inputs);
+    let coverage = try patterns.check(
+        table: scope.table,
+        file: scope.file,
+        .at,
+        ty: subject.domain,
+        cases: choice.cases,
+        group: count > 1,
+        partial: subject.handled && count == 1
+    );
+    if len(coverage.missing) > 0 {
+        assert(len(inputs) == 1);
+        let call: ir.Invoke = inputs[0].op else {
+            panic("expected call");
+        }
+        for tag in coverage.missing {
+            assert(tag < len(call.failures));
+            try effects.call(
+                flow: borrow s.flow,
+                callee: call.name,
+                explicit: true,
+                errors: [call.failures[tag]]
+            ) match {
+                (problem: effects.Problem) => {
+                    return err(symbols.issue(at: inputs[0].at, code: problem.code, message: problem.message));
+                },
+            };
+        }
+        escape(borrow .s, at: inputs[0].at);
+    }
+    let entry = s.proof;
+    var after = entry;
     var falls = subject.handled;
-    var cases: [ir.Arm] = [];
-    for arm in choice.cases {
-        push(cases, new ir.Arm { at: arm.at, selector: arm.selector });
+    for index_in_cases, arm in choice.cases {
+        assert(index_in_cases < len(coverage.arms));
         var inner = scope;
-        var state = s;
-        try bind_arm(
-            scope: borrow inner,
-            s: borrow state,
-            at: arm.at,
-            selector: arm.selector,
-            ty: subject.domain
-        );
+        s.proof = entry;
+        try bind_arm(scope: borrow inner, borrow .s, header: coverage.arms[index_in_cases]);
         let action = action_body(arm.action);
         if let body: [ast.Stmt] = action {
-            let block = new ir.Block {
-                .body,
-                entry: state,
-                in_attempt: scope.in_attempt,
-                in_group: scope.in_group,
-            };
+            let block = try statements(scope: inner, borrow .s, .body);
+            if block.falls && !subject.handled {
+                return err(symbols.error(at: arm.at, message: "match expression block must exit"));
+            }
+            if block.falls && !ir.is(ty: output, name: "void") {
+                return err(symbols.error(at: arm.at, message: "handler must yield a value or exit"));
+            }
             push(
                 inputs,
                 ir.leaf(at: arm.at, ty: ir.primitive("void"), op: ir.Operation(block))
             );
-            // The enclosing statement checker joins only handlers that
-            // actually fall through. An exiting block cannot kill facts.
-            continue;
-        }
-        let item: ast.Expr = action else {
-            panic("expression arm");
-        }
-        var expected = hint;
-        if let _: ast.Absent = expected {
-            expected = output;
-        }
-        if subject.handled {
-            expected = output;
-        }
-        let value = try check(
-            scope: inner,
-            s: borrow state,
-            .item,
-            .expected,
-            destination: subject.handled || destination
-        );
-        push(inputs, value);
-        if !subject.handled {
-            if let _: ast.Absent = output {
-                output = ir.base(value.ty);
-            } else {
-                try operators.expect(at: item.at, actual: value.ty, expected: output);
+            if !block.falls {
+                continue;
             }
-            if value.range.known {
-                if !range.known {
-                    range = value.range;
-                }
-                if integer.less(a: value.range.bounds.lo, b: range.bounds.lo) {
-                    range.bounds.lo = value.range.bounds.lo;
-                }
-                if integer.less(a: range.bounds.hi, b: value.range.bounds.hi) {
-                    range.bounds.hi = value.range.bounds.hi;
-                }
-            }
-        }
-        for i, binding in inner.locals {
-            if i >= len(scope.locals) {
-                facts.forget(s: borrow state, name: binding.name);
-            }
-        }
-        if falls {
-            facts.intersect(s: borrow after, other: state);
         } else {
-            after = state;
+            let item: ast.Expr = action else {
+                panic("expression arm");
+            }
+            var expected = hint;
+            if let _: ast.Absent = expected {
+                expected = output;
+            }
+            if subject.handled {
+                expected = output;
+            }
+            let value = try check(
+                scope: inner,
+                borrow .s,
+                .item,
+                .expected,
+                destination: subject.handled || destination
+            );
+            push(inputs, value);
+            if !subject.handled {
+                if let _: ast.Absent = output {
+                    output = ir.base(value.ty);
+                } else {
+                    try operators.expect(at: item.at, actual: value.ty, expected: output);
+                }
+                if value.range.known {
+                    if !range.known {
+                        range = value.range;
+                    }
+                    if integer.less(a: value.range.bounds.lo, b: range.bounds.lo) {
+                        range.bounds.lo = value.range.bounds.lo;
+                    }
+                    if integer.less(a: range.bounds.hi, b: value.range.bounds.hi) {
+                        range.bounds.hi = value.range.bounds.hi;
+                    }
+                }
+            }
+        }
+        forget(borrow .s, locals: inner.locals, start: len(scope.locals));
+        if falls {
+            facts.intersect(s: borrow after, other: s.proof);
+        } else {
+            after = s.proof;
             falls = true;
         }
     }
     if !falls {
         return err(symbols.error(.at, message: "match expression has no value"));
     }
-    s = after;
+    s.proof = after;
     var status = ir.absent();
     if subject.handled {
         status = subject.domain;
     }
-    let op = ir.Operation(new ir.Branch { .cases, .status, count: len(subject.inputs) });
+    let op = ir.Operation(
+        new ir.Branch {
+            cases: coverage.arms,
+            .status,
+            .count,
+            missing: coverage.missing,
+        }
+    );
     var out = ir.node(.at, ty: output, .op, .inputs);
     out.range = range;
     return out;
@@ -529,7 +520,7 @@ fn branch(
 
 fn builtin(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     call: ast.Call,
     hint: ir.Type
@@ -617,11 +608,28 @@ fn builtin(
     return err(symbols.error(.at, message: b"unknown function '" + name + "'"));
 }
 
+fn capture(
+    scope: borrow Scope,
+    s: borrow State,
+    at: lexer.Cursor,
+    name: bytes,
+    ty: ir.Type
+) -> Result<ir.Binding, predicate.Problem> {
+    if name == "_" {
+        return new ir.Binding { .name, .ty, mutable: false, linear: false };
+    }
+    let binding = try define(borrow .scope, .at, .name, .ty, mutable: false);
+    record_local(borrow .s, .binding);
+    declare(borrow .s, .name, .ty);
+    try assume_binding(ctx: scope.ctx, borrow .s, .at, .name, .ty);
+    return binding;
+}
+
 // A hint guides literals. A destination also requires a proof at the
 // assignment site, including each value-producing arm of a match.
 fn check(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     item: ast.Expr,
     expected: ir.Type,
     destination: bool
@@ -632,7 +640,7 @@ fn check(
         result = try operators.fit(
             table: scope.table,
             ctx: scope.ctx,
-            .s,
+            s: s.proof,
             .item,
             value: result,
             target: expected
@@ -643,23 +651,43 @@ fn check(
 
 // Discarding a result is a statement rule. For a try match, check it only
 // after checking the argument blocks and coverage of the handlers.
-pub fn check_discard(at: lexer.Cursor, ty: ir.Type) -> Result<void, predicate.Problem> {
+fn check_discard(at: lexer.Cursor, ty: ir.Type) -> Result<void, predicate.Problem> {
     if !ir.is(.ty, name: "void") {
         return err(symbols.error(.at, message: "expected void"));
     }
 }
 
-fn compound(scope: Scope, s: borrow facts.State, item: ast.Expr, update: Update) -> Result<ir.Node, predicate.Problem> {
-    let at = update.lhs.at;
-    let target = update.ty;
+// Check both the source clause and its expanded proof. Strict arithmetic
+// applies to the latter so a proof cannot rely on a runtime trap.
+pub fn clause(scope: Scope, s: borrow State, item: contracts.Check) -> Result<void, predicate.Problem> {
+    let ty = ir.primitive("bool");
+    let source = try typed(.scope, borrow .s, item: item.original, .ty);
+    var strict = scope;
+    strict.strict = true;
+    let expanded = try typed(scope: strict, borrow .s, item: item.expanded, .ty);
+    assert(ir.same(a: source.ty, b: expanded.ty));
+    try contracts.accept(s: borrow s.proof, check: item);
+}
+
+fn compound(
+    scope: Scope,
+    s: borrow State,
+    item: ast.Expr,
+    lhs: ast.Expr,
+    assignment: bytes,
+    target: ir.Type
+) -> Result<ir.Node, predicate.Problem> {
+    assert(len(assignment) == 2 && (assignment == "+=" || assignment == "-="));
+    let op = assignment[..1];
+    let at = lhs.at;
     let ty = ir.base(target);
     var saved = ir.leaf(.at, .ty, op: ir.Operation(new ir.Saved {}));
     if saved.range.known {
-        let bounds = facts.read(borrow .s, item: update.lhs, declared: saved.range.bounds);
+        let bounds = facts.read(s: borrow s.proof, item: lhs, declared: saved.range.bounds);
         saved = operators.constrain(value: saved, .bounds);
     }
     let rhs = try typed(.scope, borrow .s, .item, .ty);
-    if !ir.numeric(ty) && !(update.op == "+" && ir.string(ty)) {
+    if !ir.numeric(ty) && !(op == "+" && ir.string(ty)) {
         return err(
             symbols.error(.at, message: b"invalid compound assignment for " + ir.display(target))
         );
@@ -667,21 +695,46 @@ fn compound(scope: Scope, s: borrow facts.State, item: ast.Expr, update: Update)
     let value = try operators.binary(
         table: scope.table,
         .at,
-        op: update.op,
+        .op,
         a: saved,
         b: rhs,
         wrapping: false,
         strict: scope.strict
     );
-    let computed = predicate.binary(.at, left: update.lhs, op: update.op, right: item);
+    let computed = predicate.binary(.at, left: lhs, .op, right: item);
     return try operators.fit(
         table: scope.table,
         ctx: scope.ctx,
-        .s,
+        s: s.proof,
         item: computed,
         .value,
         .target
     );
+}
+
+fn condition(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+    let value = try typed(.scope, borrow .s, .item, ty: ir.primitive("bool"));
+    if let known: bool = facts.truth(s: s.proof, .item) {
+        if !known {
+            return err(
+                symbols.issue(at: item.at, code: "E0402", message: "condition is always false")
+            );
+        }
+    }
+    return value;
+}
+
+fn conditional(scope: Scope, s: borrow State, item: ast.If) -> Result<ir.If, predicate.Problem> {
+    let flag = try condition(.scope, borrow .s, item: item.condition);
+    let entry = s.proof;
+    try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: item.condition, value: true);
+    let yes = try statements(.scope, borrow .s, body: item.yes);
+    let saved = s.proof;
+    s.proof = entry;
+    try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: item.condition, value: false);
+    let no = try statements(.scope, borrow .s, body: item.no);
+    join(borrow .s, .yes, .saved, .no);
+    return new ir.If { condition: flag, .yes, .no };
 }
 
 fn contextual(item: ast.Expr) -> bool {
@@ -698,7 +751,7 @@ fn contextual(item: ast.Expr) -> bool {
 
 fn data_operation(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     name: bytes,
     items: [ast.Arg],
@@ -728,7 +781,7 @@ fn data_operation(
                 }
                 ty = data.ty;
             }
-            length = OptionalBound(contracts.collection(ctx: scope.ctx, .s, .item, .stable));
+            length = OptionalBound(contracts.collection(ctx: scope.ctx, s: s.proof, .item, .stable));
             push(inputs, data);
         } else if arg.label == "needle" {
             push(
@@ -757,14 +810,14 @@ fn data_operation(
         if let high: facts.Bound = end {
             upper = high;
         }
-        try require_bound(.s, .at, a: lo, op: "<=", b: upper);
+        try require_bound(s: s.proof, .at, a: lo, op: "<=", b: upper);
     }
     if let hi: facts.Bound = end {
         let op = match inclusive {
             true => b"<",
             false => b"<=",
         };
-        try require_bound(.s, .at, a: hi, .op, b: limit);
+        try require_bound(s: s.proof, .at, a: hi, .op, b: limit);
     }
     if name == "contains_byte" {
         ty = ir.primitive("bool");
@@ -780,9 +833,93 @@ fn data_operation(
     );
 }
 
+pub fn declare(s: borrow State, name: bytes, ty: ir.Type) -> void {
+    if ir.numeric(ty) {
+        facts.restrict(s: borrow s.proof, .name, range: ir.limits(ty));
+    }
+}
+
+pub fn define(
+    scope: borrow Scope,
+    at: lexer.Cursor,
+    name: bytes,
+    ty: ir.Type,
+    mutable: bool
+) -> Result<ir.Binding, predicate.Problem> {
+    for local in scope.locals {
+        if local.name == name {
+            return err(symbols.error(.at, message: b"duplicate binding '" + name + "'"));
+        }
+    }
+    push(scope.locals, new symbols.Local { .name, .ty, .mutable });
+    return new ir.Binding {
+        .name,
+        .ty,
+        .mutable,
+        linear: symbols.linear(table: scope.table, .ty),
+    };
+}
+
+fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Unpack) -> Result<ir.Statement, predicate.Problem> {
+    if len(u.names) == 1 {
+        return try bind(
+            borrow .scope,
+            borrow .s,
+            .at,
+            name: u.names[0],
+            ty: ir.absent(),
+            mutable: false,
+            item: u.value
+        );
+    }
+    let value = try unpacked(.scope, borrow .s, item: u.value);
+    let parts: [ir.Type] = value.ty else {
+        return err(symbols.error(.at, message: "destructuring requires a tuple"));
+    }
+    if len(parts) != len(u.names) {
+        return err(symbols.error(.at, message: "tuple binding arity mismatch"));
+    }
+    var bindings: [ir.Binding] = [];
+    for i, name in u.names {
+        assert(i < len(parts));
+        let ty = parts[i];
+        if name == "_" && symbols.linear(table: scope.table, .ty) {
+            return err(symbols.issue(.at, code: "E0702", message: "cannot discard a resource"));
+        }
+        if name != "_" && ir.is(.ty, name: "void") {
+            return err(symbols.error(.at, message: "cannot bind void"));
+        }
+        push(bindings, try capture(borrow .scope, borrow .s, .at, .name, .ty));
+    }
+    try contracts.after(ctx: scope.ctx, s: borrow s.proof, item: u.value, outputs: u.names);
+    remember(borrow .s, table: scope.table, .at, items: parts);
+    return ir.Statement(new ir.Unpack { .bindings, .value });
+}
+
+fn discarded(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+    if let _: ast.Choice = item.kind {
+        return try expr(.scope, borrow .s, .item, hint: ir.absent());
+    }
+    let call: ast.Call = item.kind else {
+        return err(symbols.error(at: item.at, message: "expected a call or assignment"));
+    }
+    let result = try typed(.scope, borrow .s, .item, ty: ir.primitive("void"));
+    if call.name == "assert" {
+        assert(len(call.arguments_list) == 1);
+        try contracts.assume(
+            ctx: scope.ctx,
+            s: borrow s.proof,
+            item: call.arguments_list[0].value,
+            value: true
+        );
+    }
+    try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: []);
+    return result;
+}
+
 fn dispatch(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     item: ast.Expr,
     hint: ir.Type,
     destination: bool,
@@ -856,9 +993,41 @@ fn dispatch(
     }
 }
 
+fn endpoints(scope: Scope, s: borrow State, first: ast.Expr, last: ast.Expr) -> Result<(ir.Node, ir.Node), predicate.Problem> {
+    if literal_number(last) && !literal_number(first) {
+        let left = try number(.scope, borrow .s, item: first);
+        return (
+            left,
+            try typed(.scope, borrow .s, item: last, ty: ir.base(left.ty))
+        );
+    }
+    let right = try number(.scope, borrow .s, item: last);
+    return (
+        try typed(.scope, borrow .s, item: first, ty: ir.base(right.ty)),
+        right
+    );
+}
+
+fn error_route(table: symbols.Table, name: bytes, indirect: bool) -> ir.ErrorRoute {
+    var children: [ir.ErrorRoute] = [];
+    if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: name) {
+        for alt in sum.value.variants {
+            push(
+                children,
+                error_route(.table, name: ir.display(alt.ty), indirect: alt.indirect)
+            );
+        }
+    }
+    return new ir.ErrorRoute { .name, .indirect, .children };
+}
+
+fn escape(s: borrow State, at: lexer.Cursor) -> void {
+    push(s.exits, new flow.Exit { line: at.line, column: at.column });
+}
+
 fn evaluate(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     item: ast.Expr,
     hint: ir.Type,
     destination: bool,
@@ -868,26 +1037,118 @@ fn evaluate(
     if let r: ir.Refined = out.ty {
         if !r.local {
             if keys.path(item) != "" {
-                try contracts.assume_type(ctx: scope.ctx, borrow .s, layers: ir.layers(out.ty), actual: item);
+                try contracts.assume_type(
+                    ctx: scope.ctx,
+                    s: borrow s.proof,
+                    layers: ir.layers(out.ty),
+                    actual: item
+                );
             }
             out.refinement = out.ty;
         }
         out.ty = ir.base(out.ty);
     }
     if !wrapping && out.range.known {
-        let bounds = facts.read(borrow .s, .item, declared: out.range.bounds);
+        let bounds = facts.read(s: borrow s.proof, .item, declared: out.range.bounds);
         out = operators.constrain(value: out, .bounds);
     }
     return out;
 }
 
-fn expr(scope: Scope, s: borrow facts.State, item: ast.Expr, hint: ir.Type) -> Result<ir.Node, predicate.Problem> {
+fn expr(scope: Scope, s: borrow State, item: ast.Expr, hint: ir.Type) -> Result<ir.Node, predicate.Problem> {
     return try evaluate(.scope, borrow .s, .item, .hint, destination: false, wrapping: false);
+}
+
+fn failure_block(scope: Scope, s: borrow State, at: lexer.Cursor, body: [ast.Stmt]) -> Result<ir.Block, predicate.Problem> {
+    let success = s.proof;
+    let failure = try statements(.scope, borrow .s, .body);
+    if failure.falls {
+        return err(
+            symbols.issue(.at, code: "E0402", message: "let else must exit the current block")
+        );
+    }
+    s.proof = success;
+    return failure;
+}
+
+fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Result<ir.For, predicate.Problem> {
+    var inner = scope;
+    let name = f.name;
+    facts.forget_borrows(s: borrow s.proof, item: f.value);
+    if let end: ast.Expr = f.end {
+        if f.index != "" {
+            return err(symbols.error(.at, message: "range loops take exactly one binding"));
+        }
+        facts.forget_borrows(s: borrow s.proof, item: end);
+        let (first, last) = try endpoints(.scope, borrow .s, first: f.value, last: end);
+        let ty = ir.base(last.ty);
+        let item = try define(scope: borrow inner, .at, .name, .ty, mutable: false);
+        record_local(borrow .s, binding: item);
+        let after = s.proof;
+        declare(borrow .s, .name, .ty);
+        facts.loop_range(
+            s: borrow s.proof,
+            .name,
+            first: f.value,
+            last: end,
+            inclusive: f.inclusive,
+            lo: first.range.bounds.lo,
+            hi: last.range.bounds.hi
+        );
+        let body = try iteration(scope: inner, borrow .s, .after, body: f.body);
+        return new ir.For {
+            index: "",
+            .item,
+            source: first,
+            iteration: ir.Iteration(new ir.Range { end: last, inclusive: f.inclusive }),
+            .body,
+        };
+    }
+    let source = try expr(.scope, borrow .s, item: f.value, hint: ir.absent());
+    var element = ir.primitive("uint8");
+    if !ir.string(source.ty) {
+        let l: ir.List = source.ty else {
+            return err(symbols.error(.at, message: "for requires a list, bytes, str or range"));
+        }
+        element = l.item;
+    }
+    let entry = s.proof;
+    let binding = try define(scope: borrow inner, .at, .name, ty: element, mutable: false);
+    record_local(borrow .s, .binding);
+    declare(borrow .s, .name, ty: element);
+    if f.index != "" {
+        let idx = try define(
+            scope: borrow inner,
+            .at,
+            name: f.index,
+            ty: ir.primitive("uint64"),
+            mutable: false
+        );
+        record_local(borrow .s, binding: idx);
+        declare(borrow .s, name: f.index, ty: idx.ty);
+        facts.loop_index(s: borrow s.proof, name: f.index, item: f.value);
+    }
+    let block = try iteration(scope: inner, borrow .s, after: entry, body: f.body);
+    return new ir.For {
+        index: f.index,
+        item: binding,
+        .source,
+        iteration: ir.Iteration(new ir.Elements {}),
+        body: block,
+    };
+}
+
+fn forget(s: borrow State, locals: [symbols.Local], start: uint64) -> void {
+    for i, local in locals {
+        if i >= start {
+            facts.forget(s: borrow s.proof, name: local.name);
+        }
+    }
 }
 
 fn function_call(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     call: ast.Call,
     sig: symbols.Signature,
@@ -912,7 +1173,15 @@ fn function_call(
         ranges[k] = child.range;
         push(inputs, child);
     }
-    try contracts.before(ctx: scope.ctx, borrow .s, .at, .name, .items, indices: order, .ranges);
+    try contracts.before(
+        ctx: scope.ctx,
+        s: borrow s.proof,
+        .at,
+        .name,
+        .items,
+        indices: order,
+        .ranges
+    );
     let op = ir.Operation(
         new ir.Invoke {
             .name,
@@ -932,12 +1201,64 @@ fn function_call(
     return value;
 }
 
-fn index(
-    scope: Scope,
-    s: borrow facts.State,
-    at: lexer.Cursor,
-    idx: ast.Subscript
-) -> Result<ir.Node, predicate.Problem> {
+fn guarded(scope: borrow Scope, s: borrow State, at: lexer.Cursor, g: ast.Guard) -> Result<ir.Guard, predicate.Problem> {
+    let name = g.binding.name;
+    let ty = annotation(.scope, item: g.binding.ty, conditions: g.conditions, binder: name);
+    if let _: ir.Refined = ty {
+        try validate(.scope, .ty, initial: s);
+        // A failed numeric conversion takes the let-else path.
+        let candidate = try expr(.scope, borrow .s, item: g.value, hint: ir.base(ty));
+        if !ir.numeric(candidate.ty) || !ir.numeric(ty) {
+            try operators.expect(.at, actual: candidate.ty, expected: ty);
+        }
+        let bad = try failure_block(.scope, borrow .s, .at, body: g.failure);
+        let refined = try refine(.scope, borrow .s, .at, .name, .ty, source: candidate.ty);
+        let bound = try define(borrow .scope, .at, .name, .ty, mutable: false);
+        return new ir.Guard {
+            value: candidate,
+            binding: bound,
+            narrow: refined,
+            failure: bad,
+        };
+    }
+    let value = try expr(.scope, borrow .s, item: g.value, hint: ir.absent());
+    let narrow = try patterns.narrow(table: scope.table, .at, source: value.ty, target: ty);
+    let failure = try failure_block(.scope, borrow .s, .at, body: g.failure);
+    let binding = try capture(borrow .scope, borrow .s, .at, .name, .ty);
+    return new ir.Guard { .value, .binding, .narrow, .failure };
+}
+
+fn if_let(scope: Scope, s: borrow State, item: ast.IfLet) -> Result<ir.IfLet, predicate.Problem> {
+    let value = try expr(.scope, borrow .s, item: item.value, hint: ir.absent());
+    let arm = item.yes;
+    let ty = symbols.resolve(table: scope.table, item: arm.ty, file: scope.file);
+    let entry = s.proof;
+    var narrow = try patterns.narrow(table: scope.table, at: arm.at, source: value.ty, target: ty);
+    if let _: ir.Numeric = narrow {
+        if let _: ir.Refined = ty {
+            var evidence = s;
+            narrow = try refine(
+                .scope,
+                s: borrow evidence,
+                at: arm.at,
+                name: arm.name,
+                .ty,
+                source: value.ty
+            );
+        }
+    }
+    var inner = scope;
+    let binding = try capture(scope: borrow inner, borrow .s, at: arm.at, name: arm.name, .ty);
+    let yes = try statements(scope: inner, borrow .s, body: arm.body);
+    forget(borrow .s, locals: inner.locals, start: len(scope.locals));
+    let saved = s.proof;
+    s.proof = entry;
+    let no = try statements(.scope, borrow .s, body: item.no);
+    join(borrow .s, .yes, .saved, .no);
+    return new ir.IfLet { .value, .binding, .narrow, .yes, .no };
+}
+
+fn index(scope: Scope, s: borrow State, at: lexer.Cursor, idx: ast.Subscript) -> Result<ir.Node, predicate.Problem> {
     let list = try expr(.scope, borrow .s, item: idx.base, hint: ir.absent());
     var ty = ir.primitive("uint8");
     if let l: ir.List = list.ty {
@@ -949,7 +1270,7 @@ fn index(
     return ir.node(.at, .ty, op: ir.Operation(new ir.Index {}), inputs: [list, i]);
 }
 
-fn inferred(scope: Scope, s: borrow facts.State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+fn inferred(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
     var result = try expr(.scope, borrow .s, .item, hint: ir.absent());
     if let r: ir.Refined = result.refinement {
         if r.layer.name != "<element>" {
@@ -959,9 +1280,34 @@ fn inferred(scope: Scope, s: borrow facts.State, item: ast.Expr) -> Result<ir.No
     return result;
 }
 
+fn initialize(
+    scope: borrow Scope,
+    s: borrow State,
+    at: lexer.Cursor,
+    name: bytes,
+    mutable: bool,
+    item: ast.Expr,
+    value: ir.Node,
+    implicit: bool
+) -> Result<ir.Statement, predicate.Problem> {
+    let ty = value.ty;
+    let binding = try define(borrow .scope, .at, .name, .ty, .mutable);
+    if implicit {
+        record_local(borrow .s, .binding);
+    }
+    declare(borrow .s, .name, .ty);
+    facts.bind(s: borrow s.proof, .name, value: item, aggregate: aggregate(ty));
+    try assume_binding(ctx: scope.ctx, borrow .s, .at, .name, .ty);
+    try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: [name]);
+    if value.range.known {
+        facts.restrict(s: borrow s.proof, .name, range: value.range.bounds);
+    }
+    return ir.Statement(new ir.Bind { .binding, .value });
+}
+
 fn inject(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     sum: symbols.Sum,
     arg: ast.Arg
@@ -983,7 +1329,7 @@ fn inject(
             try operators.fit(
                 table: scope.table,
                 ctx: scope.ctx,
-                .s,
+                s: s.proof,
                 .item,
                 value: v,
                 target: sum.variants[tag].ty
@@ -1002,7 +1348,7 @@ fn inject(
 
 fn invoke(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     call: ast.Call,
     hint: ir.Type,
@@ -1063,6 +1409,10 @@ fn invoke(
                 },
             };
         }
+        if call.propagate && !handled {
+            effects.record_call(flow: borrow s.flow, callee: name, errors: sig.failures);
+            escape(borrow .s, .at);
+        }
         return out;
     }
     let result = try builtin(scope: inner, borrow .s, .at, .call, .hint);
@@ -1079,7 +1429,63 @@ fn invoke(
     return result;
 }
 
-fn member(scope: Scope, s: borrow facts.State, at: lexer.Cursor, field: ast.Field) -> Result<ir.Node, predicate.Problem> {
+fn is_exit(kind: ast.Statement) -> bool {
+    if let _: ast.Return = kind {
+        return true;
+    }
+    if let _: ast.ReturnError = kind {
+        return true;
+    }
+    if let _: ast.Break = kind {
+        return true;
+    }
+    if let _: ast.Continue = kind {
+        return true;
+    }
+    return false;
+}
+
+fn iteration(scope: Scope, s: borrow State, after: facts.State, body: [ast.Stmt]) -> Result<ir.Block, predicate.Problem> {
+    let breaks = facts.forget_writes(s: borrow s.proof, .body);
+    let out = try loop_body(.scope, borrow .s, .body);
+    s.proof = after;
+    let exits = facts.forget_writes(s: borrow s.proof, .body);
+    assert(breaks == exits);
+    return out;
+}
+
+fn join(s: borrow State, yes: ir.Block, saved: facts.State, no: ir.Block) -> void {
+    if yes.falls && no.falls {
+        facts.intersect(s: borrow s.proof, other: saved);
+    } else if yes.falls {
+        s.proof = saved;
+    }
+}
+
+fn literal_number(item: ast.Expr) -> bool {
+    if let lit: ast.Literal = item.kind {
+        if let _: ast.Integer = lit {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn local_type(scope: Scope, at: lexer.Cursor, ty: ir.Type, mutable: bool) -> Result<void, predicate.Problem> {
+    try symbols.validate(table: scope.table, .at, .ty);
+    if mutable && symbols.linear(table: scope.table, .ty) {
+        return err(symbols.issue(.at, code: "E0705", message: "linear bindings require let"));
+    }
+}
+
+fn loop_body(scope: Scope, s: borrow State, body: [ast.Stmt]) -> Result<ir.Block, predicate.Problem> {
+    s.depth += 1;
+    let block = try statements(.scope, borrow .s, .body);
+    s.depth -= 1;
+    return block;
+}
+
+fn member(scope: Scope, s: borrow State, at: lexer.Cursor, field: ast.Field) -> Result<ir.Node, predicate.Problem> {
     if let v: ast.Variable = field.base.kind {
         let binding = try symbols.lookup(locals: scope.locals, at: field.base.at, name: v.name);
         var owner = binding.ty;
@@ -1120,7 +1526,7 @@ fn member(scope: Scope, s: borrow facts.State, at: lexer.Cursor, field: ast.Fiel
     );
 }
 
-fn number(scope: Scope, s: borrow facts.State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+fn number(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
     let out = try expr(.scope, borrow .s, .item, hint: ir.absent());
     if !ir.numeric(out.ty) {
         return err(
@@ -1130,12 +1536,12 @@ fn number(scope: Scope, s: borrow facts.State, item: ast.Expr) -> Result<ir.Node
     return out;
 }
 
-fn offset(scope: Scope, s: borrow facts.State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+fn offset(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
     let n = try number(.scope, borrow .s, .item);
     if n.range.bounds.hi.negative {
         return err(symbols.issue(at: item.at, code: "E0101", message: "index out of bounds"));
     }
-    if n.range.bounds.lo.negative || facts.underflow(.s, .item) {
+    if n.range.bounds.lo.negative || facts.underflow(s: s.proof, .item) {
         return err(
             symbols.issue(at: item.at, code: "E0103", message: "cannot prove index is nonnegative")
         );
@@ -1151,7 +1557,7 @@ fn one(at: lexer.Cursor, call: ast.Call, label: bytes) -> Result<ast.Expr, predi
 
 fn overflow(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     call: ast.Call,
     hint: ir.Type
@@ -1172,7 +1578,7 @@ fn overflow(
     );
 }
 
-fn parameter(scope: Scope, s: borrow facts.State, item: ast.Expr, target: ir.Type) -> Result<ir.Node, predicate.Problem> {
+fn parameter(scope: Scope, s: borrow State, item: ast.Expr, target: ir.Type) -> Result<ir.Node, predicate.Problem> {
     if let _: ir.Loan = target {
         let ref: ast.Borrow = item.kind else {
             return err(
@@ -1180,14 +1586,21 @@ fn parameter(scope: Scope, s: borrow facts.State, item: ast.Expr, target: ir.Typ
             );
         }
         let value = try place(.scope, borrow .s, item: ref.value, loan: true);
-        return try operators.fit(table: scope.table, ctx: scope.ctx, .s, .item, .value, .target);
+        return try operators.fit(
+            table: scope.table,
+            ctx: scope.ctx,
+            s: s.proof,
+            .item,
+            .value,
+            .target
+        );
     }
     return try typed(.scope, borrow .s, .item, ty: target);
 }
 
 // An indexed destination keeps the indices as separate operands. They
 // must be evaluated once, before the right hand side of an assignment.
-fn place(scope: Scope, s: borrow facts.State, item: ast.Expr, loan: bool) -> Result<ir.Node, predicate.Problem> {
+fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir.Node, predicate.Problem> {
     let at = item.at;
     var path: [ast.Expr] = [];
     var base = item;
@@ -1275,7 +1688,7 @@ fn place(scope: Scope, s: borrow facts.State, item: ast.Expr, loan: bool) -> Res
     );
 }
 
-fn probe(scope: Scope, s: borrow facts.State, at: lexer.Cursor, b: ast.Binary) -> Result<ir.Node, predicate.Problem> {
+fn probe(scope: Scope, s: borrow State, at: lexer.Cursor, b: ast.Binary) -> Result<ir.Node, predicate.Problem> {
     let ctx = scope.ctx;
     let name = try contracts.tested_type(.ctx, item: b.right);
     let hit: optional.Some<ir.Type> = map.get<ir.Type>(m: scope.table.refinements, key: name) else {
@@ -1285,7 +1698,7 @@ fn probe(scope: Scope, s: borrow facts.State, at: lexer.Cursor, b: ast.Binary) -
     let subject = try typed(.scope, borrow .s, item: b.left, ty: base);
     let layers = ir.layers(hit.value);
     let ty = ir.primitive("bool");
-    if try contracts.proven(.ctx, .s, .layers, actual: b.left) {
+    if try contracts.proven(.ctx, s: s.proof, .layers, actual: b.left) {
         return ir.leaf(.at, .ty, op: ir.Operation(ast.Literal(true)));
     }
     let binder = b"__checked_value";
@@ -1299,9 +1712,28 @@ fn probe(scope: Scope, s: borrow facts.State, at: lexer.Cursor, b: ast.Binary) -
             inputs,
             try typed(scope: inner, s: borrow evidence, item: guard.original, .ty)
         );
-        try contracts.accept(s: borrow evidence, check: guard);
+        try contracts.accept(s: borrow evidence.proof, check: guard);
     }
     return ir.node(.at, .ty, op: ir.Operation(new ir.Test { .binder }), .inputs);
+}
+
+fn raise(scope: Scope, s: borrow State, at: lexer.Cursor, item: ast.Expr) -> Result<ir.Raise, predicate.Problem> {
+    let value = try expr(.scope, borrow .s, .item, hint: ir.absent());
+    var named = false;
+    if let n: ir.Name = value.ty {
+        named = !n.parameter;
+    }
+    let name = ir.display(value.ty);
+    try effects.raise(flow: borrow s.flow, ty: new effects.Payload { .name, .named }) match {
+        (problem: effects.Problem) => {
+            return err(symbols.issue(.at, code: problem.code, message: problem.message));
+        },
+    };
+    escape(borrow .s, .at);
+    return new ir.Raise {
+        .value,
+        route: error_route(table: scope.table, .name, indirect: false),
+    };
 }
 
 fn read_local(scope: Scope, at: lexer.Cursor, name: bytes) -> Result<ir.Node, predicate.Problem> {
@@ -1323,12 +1755,7 @@ fn read_local(scope: Scope, at: lexer.Cursor, name: bytes) -> Result<ir.Node, pr
     );
 }
 
-fn record(
-    scope: Scope,
-    s: borrow facts.State,
-    at: lexer.Cursor,
-    rec: ast.Construct
-) -> Result<ir.Node, predicate.Problem> {
+fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -> Result<ir.Node, predicate.Problem> {
     let table = scope.table;
     let ty = symbols.resolve(.table, item: rec.ty, file: scope.file);
     let n: ir.Name = ty else {
@@ -1390,6 +1817,63 @@ fn record(
     return ir.node(.at, .ty, op: ir.Operation(new ir.Record { .fields }), .inputs);
 }
 
+fn record_local(s: borrow State, binding: ir.Binding) -> void {
+    push(
+        s.inferred,
+        new query.Inferred {
+            name: binding.name,
+            ty: ir.display(visible(binding.ty)),
+            linear: binding.linear,
+        }
+    );
+}
+
+// Bind the candidate as its base type while checking the predicates.
+// Each successful predicate can justify the next one.
+fn refine(
+    scope: Scope,
+    s: borrow State,
+    at: lexer.Cursor,
+    name: bytes,
+    ty: ir.Type,
+    source: ir.Type
+) -> Result<ir.Narrow, predicate.Problem> {
+    var inner = scope;
+    let actual = predicate.variable(.at, .name);
+    let raw = try define(scope: borrow inner, .at, .name, ty: ir.base(ty), mutable: false);
+    var checks: [ir.Node] = [];
+    for guard in try contracts.guards(ctx: scope.ctx, layers: ir.layers(ty), .actual) {
+        push(
+            checks,
+            try typed(scope: inner, borrow .s, item: guard.original, ty: ir.primitive("bool"))
+        );
+        try contracts.accept(s: borrow s.proof, check: guard);
+    }
+    let convert = !ir.same(a: ir.base(source), b: raw.ty);
+    return ir.Narrow(new ir.Refine { .convert, .checks });
+}
+
+fn remember(
+    s: borrow State,
+    table: symbols.Table,
+    at: lexer.Cursor,
+    items: [ir.Type]
+) -> void {
+    var kinds: [flow.Kind] = [];
+    for ty in items {
+        let owned = symbols.linear(.table, .ty);
+        var tracked = owned || symbols.aggregate(.table, .ty);
+        if let _: ir.Loan = ty {
+            tracked = true;
+        }
+        push(kinds, new flow.Kind { .owned, .tracked });
+    }
+    push(
+        s.unpacked,
+        new flow.Unpack { line: at.line, column: at.column, items: kinds }
+    );
+}
+
 fn require_bound(
     s: facts.State,
     at: lexer.Cursor,
@@ -1411,12 +1895,220 @@ fn require_bound(
     }
 }
 
-fn subject_value(
-    scope: Scope,
-    s: borrow facts.State,
-    at: lexer.Cursor,
-    choice: ast.Choice
-) -> Result<Subject, predicate.Problem> {
+fn returned(scope: Scope, s: borrow State, at: lexer.Cursor, r: ast.Return) -> Result<ir.Return, predicate.Problem> {
+    let ty = s.output;
+    let void_result = ir.is(.ty, name: "void");
+    let wrong = symbols.error(.at, message: b"expected return type " + ir.display(ty));
+    let item: ast.Expr = r.value else {
+        if !void_result {
+            return err(wrong);
+        }
+        return new ir.Return { value: ir.ResultValue(new ast.Absent {}) };
+    }
+    if void_result {
+        return err(wrong);
+    }
+    var value = try typed(.scope, borrow .s, .item, .ty);
+    if scope.caller == "main" {
+        value = try operators.restrict(.at, .value, limits: ir.limits(ir.primitive("uint8"))) match {
+            (_: predicate.Problem) => {
+                return err(symbols.issue(.at, code: "E0101", message: "exit code must be in 0..=255"));
+            },
+        };
+    }
+    try contracts.returned(
+        ctx: scope.ctx,
+        state: s.proof,
+        name: scope.caller,
+        .item,
+        range: value.range,
+        aggregate: aggregate(ty)
+    );
+    return new ir.Return { value: ir.ResultValue(value) };
+}
+
+fn select(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -> Result<(ir.Select, bool), predicate.Problem> {
+    let subject = try subject_value(.scope, borrow .s, .at, .choice);
+    assert(!subject.handled && len(subject.inputs) == 1);
+    let coverage = try patterns.check(
+        table: scope.table,
+        file: scope.file,
+        .at,
+        ty: subject.domain,
+        cases: choice.cases,
+        group: false,
+        partial: false
+    );
+    var arms: [ir.Case] = [];
+    let entry = s.proof;
+    var after = facts.empty();
+    var falls = false;
+    for i, arm in choice.cases {
+        assert(i < len(coverage.arms));
+        let header = coverage.arms[i];
+        var inner = scope;
+        s.proof = entry;
+        try bind_arm(scope: borrow inner, borrow .s, .header);
+        let items = match arm.action {
+            (body: [ast.Stmt]) => body,
+            (e: ast.Expr) => [
+                new ast.Stmt {
+                    at: e.at,
+                    kind: ast.Statement(new ast.Invoke { value: e }),
+                }
+            ],
+        };
+        let block = try statements(scope: inner, borrow .s, body: items);
+        push(arms, new ir.Case { .header, body: block });
+        if block.falls {
+            forget(borrow .s, locals: inner.locals, start: len(scope.locals));
+            if falls {
+                facts.intersect(s: borrow after, other: s.proof);
+            } else {
+                after = s.proof;
+                falls = true;
+            }
+        }
+    }
+    s.proof = after;
+    return (new ir.Select { subject: subject.inputs[0], .arms }, falls);
+}
+
+pub fn state(routes: effects.Flow, output: ir.Type) -> State {
+    return new State {
+        proof: facts.empty(),
+        flow: routes,
+        exits: [],
+        unpacked: [],
+        inferred: [],
+        .output,
+        depth: 0,
+    };
+}
+
+fn statement(scope: borrow Scope, s: borrow State, stmt: ast.Stmt) -> Result<(ir.Statement, bool), predicate.Problem> {
+    let at = stmt.at;
+    match stmt.kind {
+        (b: ast.Bind) => {
+            let ty = annotation(.scope, item: b.ty, conditions: b.conditions, binder: b.name);
+            return (
+                try bind(
+                    borrow .scope,
+                    borrow .s,
+                    .at,
+                    name: b.name,
+                    .ty,
+                    mutable: b.mutable,
+                    item: b.value
+                ),
+                true
+            );
+        },
+        (v: ast.InferredVar) => {
+            return (
+                try bind(
+                    borrow .scope,
+                    borrow .s,
+                    .at,
+                    name: v.name,
+                    ty: ir.absent(),
+                    mutable: true,
+                    item: v.value
+                ),
+                true
+            );
+        },
+        (u: ast.Unpack) => {
+            return (try destructure(borrow .scope, borrow .s, .at, .u), true);
+        },
+        (a: ast.Assign) => {
+            return (
+                try assign(.scope, borrow .s, lhs: a.target, op: a.op, rhs: a.value),
+                true
+            );
+        },
+        (p: ast.Push) => {
+            return (
+                try assign(.scope, borrow .s, lhs: p.target, op: "push", rhs: p.item),
+                true
+            );
+        },
+        (c: ast.Invoke) => {
+            let value = try discarded(.scope, borrow .s, item: c.value);
+            try check_discard(at: value.at, ty: value.ty);
+            return (ir.Statement(new ir.Eval { .value }), !flow.calls(item: c.value, name: "panic"));
+        },
+        (r: ast.Return) => {
+            return (ir.Statement(try returned(.scope, borrow .s, .at, .r)), false);
+        },
+        (e: ast.ReturnError) => {
+            return (
+                ir.Statement(try raise(.scope, borrow .s, .at, item: e.value)),
+                false
+            );
+        },
+        (g: ast.Guard) => {
+            return (ir.Statement(try guarded(borrow .scope, borrow .s, .at, .g)), true);
+        },
+        (i: ast.If) => {
+            let cond = try conditional(.scope, borrow .s, item: i);
+            return (ir.Statement(cond), cond.yes.falls || cond.no.falls);
+        },
+        (l: ast.IfLet) => {
+            let narrowed = try if_let(.scope, borrow .s, item: l);
+            return (ir.Statement(narrowed), narrowed.yes.falls || narrowed.no.falls);
+        },
+        (choice: ast.Choice) => {
+            let (selected, falls) = try select(.scope, borrow .s, .at, .choice);
+            return (ir.Statement(selected), falls);
+        },
+        (w: ast.While) => {
+            return (ir.Statement(try while_loop(.scope, borrow .s, item: w)), true);
+        },
+        (f: ast.For) => {
+            return (ir.Statement(try for_loop(.scope, borrow .s, .at, .f)), true);
+        },
+        (_: ast.Break) => {
+            if s.depth == 0 {
+                return err(symbols.error(.at, message: "break or continue outside a loop"));
+            }
+            return (ir.Statement(new ir.Break {}), false);
+        },
+        (_: ast.Continue) => {
+            if s.depth == 0 {
+                return err(symbols.error(.at, message: "break or continue outside a loop"));
+            }
+            return (ir.Statement(new ir.Continue {}), false);
+        },
+    }
+}
+
+pub fn statements(scope: Scope, s: borrow State, body: [ast.Stmt]) -> Result<ir.Block, predicate.Problem> {
+    var inner = scope;
+    var out = new ir.Block { statements: [], falls: true };
+    for stmt in body {
+        let at = stmt.at;
+        if scope.in_group && is_exit(stmt.kind) {
+            return err(
+                symbols.issue(
+                    .at,
+                    code: "E0202",
+                    message: "cannot exit during grouped try argument evaluation"
+                )
+            );
+        }
+        if !out.falls {
+            return err(symbols.issue(.at, code: "E0402", message: "unreachable statement"));
+        }
+        let (kind, falls) = try statement(scope: borrow inner, borrow .s, .stmt);
+        push(out.statements, new ir.Stmt { .at, .kind });
+        out.falls = falls;
+    }
+    forget(borrow .s, locals: inner.locals, start: len(scope.locals));
+    return out;
+}
+
+fn subject_value(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -> Result<Subject, predicate.Problem> {
     if let c: ast.Call = choice.value.kind {
         if c.name == "$try" {
             if len(choice.cases) == 0 {
@@ -1444,21 +2136,16 @@ fn subject_value(
     };
 }
 
-fn subscript(
-    scope: Scope,
-    s: borrow facts.State,
-    at: lexer.Cursor,
-    idx: ast.Subscript
-) -> Result<ir.Node, predicate.Problem> {
+fn subscript(scope: Scope, s: borrow State, at: lexer.Cursor, idx: ast.Subscript) -> Result<ir.Node, predicate.Problem> {
     let i = try offset(.scope, borrow .s, item: idx.index);
     let limit = contracts.collection(
         ctx: scope.ctx,
-        .s,
+        s: s.proof,
         item: idx.base,
         stable: !keys.changes(item: idx.index, base: idx.base)
     );
     try require_bound(
-        .s,
+        s: s.proof,
         .at,
         a: facts.bound(item: idx.index, range: i.range.bounds),
         op: "<",
@@ -1490,7 +2177,7 @@ fn take(scope: Scope, at: lexer.Cursor, item: ast.Expr) -> Result<ir.Node, predi
 
 fn tuple(
     scope: Scope,
-    s: borrow facts.State,
+    s: borrow State,
     at: lexer.Cursor,
     items: [ast.Arg],
     hint: ir.Type,
@@ -1531,6 +2218,111 @@ fn tuple(
     );
 }
 
-fn typed(scope: Scope, s: borrow facts.State, item: ast.Expr, ty: ir.Type) -> Result<ir.Node, predicate.Problem> {
+fn typed(scope: Scope, s: borrow State, item: ast.Expr, ty: ir.Type) -> Result<ir.Node, predicate.Problem> {
     return try check(.scope, borrow .s, .item, expected: ty, destination: true);
+}
+
+fn unpacked(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+    if let c: ast.Call = item.kind {
+        if c.name == "$tuple" {
+            return try tuple(
+                .scope,
+                borrow .s,
+                at: item.at,
+                items: c.arguments_list,
+                hint: ir.absent(),
+                unpack: true
+            );
+        }
+    }
+    return try expr(.scope, borrow .s, .item, hint: ir.absent());
+}
+
+pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predicate.Problem> {
+    if let list: ir.List = ty {
+        try validate(.scope, ty: list.item, .initial);
+    } else if let loan: ir.Loan = ty {
+        try validate(.scope, ty: loan.target, .initial);
+    } else if let parts: [ir.Type] = ty {
+        for part in parts {
+            try validate(.scope, ty: part, .initial);
+        }
+    } else if let r: ir.Refined = ty {
+        let base = ir.base(r.base);
+        try validate(.scope, ty: base, .initial);
+        var copyable = !symbols.linear(table: scope.table, ty: base) && !ir.is(ty: base, name: "void");
+        if let _: ir.Loan = base {
+            copyable = false;
+        }
+        let checks = try contracts.refinement(ctx: scope.ctx, layers: ir.layers(ty), .copyable);
+        var inner = scope;
+        if !r.local {
+            inner.locals = [];
+        }
+        assert(len(r.layer.conditions) > 0);
+        let binding = try define(
+            scope: borrow inner,
+            at: r.layer.conditions[0].at,
+            name: r.layer.binder,
+            ty: r.base,
+            mutable: false
+        );
+        assert(!binding.linear);
+        var evidence = initial;
+        evidence.proof = facts.empty();
+        for item in checks {
+            // Subexpressions can have file-relative cursors. Keep the
+            // declaration's path even when there is no enclosing function.
+            try clause(scope: inner, s: borrow evidence, .item) match {
+                (e: predicate.Problem) => {
+                    var problem = e;
+                    if problem.at.file == "" {
+                        problem.at.file = item.original.at.file;
+                    }
+                    return err(problem);
+                },
+            };
+        }
+    }
+}
+
+fn visible(ty: ir.Type) -> ir.Type {
+    if let r: ir.Refined = ty {
+        if r.local || r.layer.name == "<element>" {
+            return visible(r.base);
+        }
+    }
+    if let l: ir.List = ty {
+        return ir.sequence(visible(l.item));
+    }
+    if let parts: [ir.Type] = ty {
+        var out: [ir.Type] = [];
+        for part in parts {
+            push(out, visible(part));
+        }
+        return ir.Type(out);
+    }
+    return ty;
+}
+
+fn while_loop(scope: Scope, s: borrow State, item: ast.While) -> Result<ir.While, predicate.Problem> {
+    let cond = item.condition;
+    facts.forget_borrows(s: borrow s.proof, item: cond);
+    if let known: bool = facts.truth(s: s.proof, item: cond) {
+        if !known {
+            return err(
+                symbols.issue(at: cond.at, code: "E0402", message: "condition is always false on loop entry")
+            );
+        }
+    }
+    let exits = facts.forget_writes(s: borrow s.proof, body: item.body);
+    let flag = try condition(.scope, borrow .s, item: cond);
+    let after = s.proof;
+    try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: cond, value: true);
+    let body = try loop_body(.scope, borrow .s, body: item.body);
+    s.proof = after;
+    if !exits {
+        try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: cond, value: false);
+    }
+    return new ir.While { condition: flag, .body };
 }

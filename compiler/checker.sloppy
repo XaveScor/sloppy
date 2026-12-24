@@ -1,0 +1,166 @@
+module checker;
+import ast;
+import contracts;
+import effects;
+import flow;
+import generics;
+import ir;
+import layout;
+import predicate;
+import query;
+import std.map;
+import std.optional;
+import symbols;
+import typing;
+
+pub struct Checked {
+    function: ir.Function,
+    inferred: [query.Inferred],
+    exits: [flow.Exit],
+    unpacked: [flow.Unpack],
+    routes: effects.Flow,
+}
+
+pub fn analyze(
+    table: symbols.Table,
+    ctx: contracts.Context,
+    routes: effects.Flow,
+    file: bytes,
+    f: ast.Function
+) -> Result<Checked, predicate.Problem> {
+    var env = scope(.table, .ctx, caller: f.name, .file);
+    env.pure_fn = f.is_pure;
+    env.asynchronous = f.asynchronous;
+    env.declared = routes.summary.declared;
+    let output = symbols.resolve(.table, item: f.output, .file);
+    var s = typing.state(.routes, .output);
+    var params: [ir.Binding] = [];
+    for p in f.params {
+        let ty = symbols.resolve(.table, item: p.ty, .file);
+        try typing.validate(scope: env, .ty, initial: s);
+        var mutable = false;
+        if let loan: ir.Loan = ty {
+            mutable = symbols.aggregate(.table, ty: loan.target);
+        }
+        push(
+            params,
+            try typing.define(scope: borrow env, at: p.at, name: p.name, .ty, .mutable)
+        );
+        typing.declare(borrow .s, name: p.name, .ty);
+    }
+    try typing.validate(scope: env, ty: output, initial: s);
+    for i, param in params {
+        assert(i < len(f.params));
+        try typing.assume_binding(
+            .ctx,
+            borrow .s,
+            at: f.params[i].at,
+            name: param.name,
+            ty: param.ty
+        );
+    }
+    try signature(.env, borrow .s, .f);
+    let body = try typing.statements(scope: env, borrow .s, body: f.body);
+    if body.falls && !ir.is(ty: output, name: "void") {
+        return err(
+            symbols.error(at: f.at, message: b"'" + f.name + "' can end without return")
+        );
+    }
+    let function = new ir.Function {
+        name: f.name,
+        .file,
+        .params,
+        .output,
+        failures: env.declared,
+        asynchronous: f.asynchronous,
+        .body,
+    };
+    return new Checked {
+        .function,
+        inferred: s.inferred,
+        exits: s.exits,
+        unpacked: s.unpacked,
+        routes: s.flow,
+    };
+}
+
+// Type-check refinements at their declaration site, including modules
+// without any functions. The owner determines private field visibility.
+pub fn declarations(
+    ctx: contracts.Context,
+    graph: effects.Context,
+    program: generics.Output,
+    indirect: [layout.Indirect],
+    paths: [bytes]
+) -> Result<symbols.Table, predicate.Problem> {
+    let table = symbols.prepare(.program, .indirect, .paths);
+    let initial = typing.state(
+        routes: effects.begin(ctx: graph, owner: "", declared: []),
+        output: ir.primitive("void")
+    );
+    for def in program.nominal {
+        assert(def.file < len(paths));
+        let file = paths[def.file];
+        let n = def.item;
+        let env = scope(.table, .ctx, caller: n.name, .file);
+        if let t: optional.Some<ir.Type> = map.get<ir.Type>(m: table.refinements, key: n.name) {
+            try typing.validate(scope: env, ty: t.value, .initial);
+        } else {
+            for item in n.variants {
+                try typing.validate(scope: env, ty: symbols.resolve(.table, .item, .file), .initial);
+            }
+        }
+    }
+    for rec in program.records {
+        assert(rec.file < len(paths));
+        let path = paths[rec.file];
+        let owner = scope(.table, .ctx, caller: rec.item.name, file: path);
+        for field in rec.item.fields {
+            try typing.validate(
+                scope: owner,
+                ty: symbols.resolve(.table, item: field.ty, file: path),
+                .initial
+            );
+        }
+    }
+    return table;
+}
+
+fn scope(table: symbols.Table, ctx: contracts.Context, caller: bytes, file: bytes) -> typing.Scope {
+    return new typing.Scope {
+        .table,
+        .ctx,
+        .caller,
+        .file,
+        locals: [],
+        declared: [],
+        pure_fn: false,
+        asynchronous: false,
+        strict: false,
+        in_attempt: false,
+        in_group: false,
+    };
+}
+
+fn signature(env: typing.Scope, s: borrow typing.State, f: ast.Function) -> Result<void, predicate.Problem> {
+    var post = env;
+    for i, name in f.outputs {
+        var ty = s.output;
+        if len(f.outputs) > 1 {
+            let parts: [ir.Type] = ty else {
+                panic("tuple result");
+            }
+            assert(i < len(parts));
+            ty = parts[i];
+        }
+        let binding = try typing.define(scope: borrow post, at: f.at, .name, .ty, mutable: false);
+        assert(binding.name == name);
+    }
+    for item in contracts.clauses(ctx: env.ctx, name: f.name, post: false) {
+        try typing.clause(scope: env, borrow .s, .item);
+    }
+    var evidence = s;
+    for requirement in contracts.clauses(ctx: env.ctx, name: f.name, post: true) {
+        try typing.clause(scope: post, s: borrow evidence, item: requirement);
+    }
+}

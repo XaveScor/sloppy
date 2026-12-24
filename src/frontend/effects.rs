@@ -1,55 +1,21 @@
-//! Emit closed Result alternatives and forward unhandled errors.
+//! Host cache and diagnostic adapters for Sloppy error summaries.
 use super::*;
 use crate::ast::*;
-use crate::types::{rust_id, Types};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 
-#[derive(Default)]
-pub struct Routes {
-    pub unpacked: BTreeMap<Pos, Vec<Type>>,
-    pub escapes: BTreeSet<Pos>,
+pub struct Context {
+    pub(super) indirect: Rc<Vec<sM6_layout_Indirect>>,
+    pub(super) graph: sM7_effects_Context,
+    pub(super) program: sM8_generics_Output,
+    pub(super) bodies: Rc<Vec<sM5_trees_Body>>,
+    pub(super) contracts: sM9_contracts_Context,
+    pub(super) paths: Rc<Vec<Str>>,
 }
-
-pub fn emit(code: &mut String, name: &str, ty: &Type, failures: &[String]) {
-    if failures.is_empty() {
-        return;
-    }
-    writeln!(
-        code,
-        "enum {} {{ Done({}),",
-        rust_id("out", name),
-        ty.rust()
-    )
-    .unwrap();
-    for error in failures {
-        writeln!(code, "{}({}),", rust_id("err", error), rust_id("s", error)).unwrap();
-    }
-    code.push_str("}\n");
-}
-
-pub struct Context(
-    pub(super) sM7_effects_Context,
-    pub(super) sM8_generics_Output,
-    pub(super) Rc<Vec<sM5_trees_Body>>,
-    pub contracts::Context,
-);
 
 pub struct Effects {
     pub(super) flow: sM7_effects_Flow,
     pub(super) index: usize,
-    pub routes: Routes,
-}
-
-fn problem(pos: &Pos, e: sM7_effects_Problem) -> Errors {
-    pos.issue(e.m_code.diagnostic_literal(), e.m_message.text())
-}
-
-fn payload(ty: &Type) -> sM7_effects_Payload {
-    sM7_effects_Payload {
-        m_name: ty.to_string().as_str().into(),
-        m_named: matches!(ty, Type::Record(_)),
-    }
+    pub(super) exits: Rc<Vec<sM4_flow_Exit>>,
+    pub(super) unpacked: Rc<Vec<sM4_flow_Unpack>>,
 }
 
 impl Effects {
@@ -72,105 +38,13 @@ impl Effects {
     }
 
     pub fn new(ctx: &Context, f: &Function, index: usize) -> Self {
-        let declared = list(
-            f.failures
-                .iter()
-                .map(|(_, ty)| ty.to_string().as_str().into()),
-        );
+        let declared = fM7_symbols_errors(ctx.program.m_functions[index].m_item.m_failures.clone());
         Self {
             index,
-            flow: fM7_effects_begin(ctx.0.clone(), f.name.as_str().into(), declared),
-            routes: Routes::default(),
+            flow: fM7_effects_begin(ctx.graph.clone(), f.name.as_str().into(), declared),
+            exits: Default::default(),
+            unpacked: Default::default(),
         }
-    }
-
-    fn jump(&mut self, f: &Function, pos: &Pos, name: &str, value: &str) -> String {
-        self.routes.escapes.insert(pos.clone());
-        format!(
-            "return {}::{}({value})",
-            rust_id("out", &f.name),
-            rust_id("err", name)
-        )
-    }
-
-    pub fn return_error(
-        &mut self,
-        types: &Types,
-        f: &Function,
-        pos: &Pos,
-        ty: &Type,
-        value: &str,
-    ) -> Result<String> {
-        match fM7_effects_raise(&mut self.flow, payload(ty)) {
-            outM7_effects_raise::Done(()) => (),
-            outM7_effects_raise::errM7_effects_Problem(e) => return Err(problem(pos, e)),
-        };
-        Ok(self.error_value(types, f, pos, ty, value))
-    }
-
-    fn error_value(
-        &mut self,
-        types: &Types,
-        f: &Function,
-        pos: &Pos,
-        ty: &Type,
-        value: &str,
-    ) -> String {
-        let Type::Record(name) = ty else {
-            unreachable!()
-        };
-        let Some(variants) = types.nominal.get(name) else {
-            return self.jump(f, pos, name, value);
-        };
-        let mut code = format!("match {value} {{");
-        for (i, v) in variants.iter().enumerate() {
-            let inner = if v.indirect {
-                "Rc::unwrap_or_clone(error)"
-            } else {
-                "error"
-            };
-            let jump = self.error_value(types, f, pos, &v.ty, inner);
-            write!(code, "{}::V{i}(error) => {jump},", ty.rust()).unwrap();
-        }
-        code.push('}');
-        code
-    }
-
-    pub fn forward(&mut self, f: &Function, pos: &Pos, name: &str, error: &str) -> Result<String> {
-        match fM7_effects_call(
-            &mut self.flow,
-            name.into(),
-            true,
-            list(std::iter::once(error.into())),
-        ) {
-            outM7_effects_call::Done(()) => (),
-            outM7_effects_call::errM7_effects_Problem(e) => return Err(problem(pos, e)),
-        };
-        Ok(self.jump(f, pos, error, "error"))
-    }
-
-    pub(super) fn record_call(&mut self, pos: &Pos, op: &sM2_ir_Invoke) {
-        fM7_effects_record_call(&mut self.flow, op.m_name.clone(), op.m_failures.clone());
-        self.routes.escapes.insert(pos.clone());
-    }
-
-    pub(super) fn propagate(
-        &mut self,
-        f: &Function,
-        pos: &Pos,
-        op: &sM2_ir_Invoke,
-        code: String,
-    ) -> String {
-        self.record_call(pos, op);
-        let out = rust_id("out", op.m_name.text());
-        let mut result = format!("match {code} {{ {out}::Done(value) => value,");
-        for error in op.m_failures.iter() {
-            let ty = error.text();
-            let jump = self.jump(f, pos, ty, "error");
-            write!(result, "{out}::{}(error) => {jump},", rust_id("err", ty)).unwrap();
-        }
-        result.push('}');
-        format!("({result})")
     }
 }
 
@@ -182,13 +56,13 @@ pub fn validate(
     let summaries = list(functions.iter().map(|(_, e)| e.flow.m_summary.clone()));
     let graph = plan
         .as_ref()
-        .map(|_| fM7_effects_graph(ctx.0.clone(), summaries.clone()));
+        .map(|_| fM7_effects_graph(ctx.graph.clone(), summaries.clone()));
     if let (Some(p), Some(key)) = (plan.as_deref_mut(), &graph) {
         if p.effects_known(key) {
             return vec![];
         }
     }
-    let unused = fM7_effects_unused(ctx.0.clone(), summaries);
+    let unused = fM7_effects_unused(ctx.graph.clone(), summaries);
     if unused.is_empty() {
         if let (Some(p), Some(key)) = (plan, graph) {
             p.save_effects(&key);

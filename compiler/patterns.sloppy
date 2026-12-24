@@ -1,0 +1,386 @@
+module patterns;
+import ast;
+import integer;
+import ir;
+import keys;
+import lexer;
+import predicate;
+import std.map;
+import std.optional;
+import symbols;
+
+pub struct Coverage {
+    arms: [ir.Arm],
+    missing: [uint64],
+}
+
+struct Matrix {
+    table: symbols.Table,
+    file: bytes,
+    strings: map.Map<uint128>,
+}
+
+struct Row {
+    axes: [integer.Interval],
+}
+
+pub fn check(
+    table: symbols.Table,
+    file: bytes,
+    at: lexer.Cursor,
+    ty: ir.Type,
+    cases: [ast.Case],
+    group: bool,
+    partial: bool
+) -> Result<Coverage, predicate.Problem> {
+    var m = new Matrix { .table, .file, strings: map.empty<uint128>() };
+    var whole = new Row { axes: [] };
+    domain(.table, .ty, row: borrow whole);
+    var remaining: [Row] = [];
+    if group {
+        var success = new Row { axes: [] };
+        for part in whole.axes {
+            assert(!part.lo.negative && part.lo.magnitude == 0);
+            push(success.axes, extent(0));
+        }
+        assert(subtract(row: whole, mask: success, out: borrow remaining));
+    } else {
+        push(remaining, whole);
+    }
+    var arms: [ir.Arm] = [];
+    for arm in cases {
+        var row = new Row { axes: [] };
+        var extra: [Row] = [];
+        let selected = try pattern(
+            borrow .m,
+            at: arm.at,
+            .ty,
+            selector: arm.selector,
+            borrow .row,
+            borrow .extra
+        );
+        push(arms, new ir.Arm { at: arm.at, pattern: selected });
+        var masks = [row];
+        for alt in extra {
+            push(masks, alt);
+        }
+        for mask in masks {
+            let unreachable_arm = symbols.issue(at: arm.at, code: "E0402", message: "unreachable match arm");
+            if len(remaining) == 0 {
+                return err(unreachable_arm);
+            }
+            if let _: ir.Values = selected {
+                var fits = false;
+                for r in remaining {
+                    assert(len(r.axes) > 0 && len(mask.axes) > 0);
+                    let a = r.axes[0];
+                    let b = mask.axes[0];
+                    fits = fits || !integer.less(a: b.lo, b: a.lo) && !integer.less(a: a.hi, b: b.hi);
+                }
+                if !fits {
+                    return err(
+                        symbols.error(at: arm.at, message: "duplicate or overlapping match pattern")
+                    );
+                }
+            }
+            var reached = false;
+            var rest: [Row] = [];
+            for previous in remaining {
+                reached = subtract(row: previous, .mask, out: borrow rest) || reached;
+            }
+            if !reached {
+                return err(unreachable_arm);
+            }
+            remaining = rest;
+        }
+    }
+    if !partial && len(remaining) > 0 {
+        return err(
+            symbols.error(.at, message: b"non-exhaustive match on '" + ir.display(ty) + "'")
+        );
+    }
+    var missing: [uint64] = [];
+    for uncovered in remaining {
+        assert(len(uncovered.axes) == 1);
+        let tags = uncovered.axes[0];
+        for tag in uint64(tags.lo.magnitude)..=uint64(tags.hi.magnitude) {
+            push(missing, tag);
+        }
+    }
+    return new Coverage { .arms, .missing };
+}
+
+fn domain(table: symbols.Table, ty: ir.Type, row: borrow Row) -> void {
+    if let parts: [ir.Type] = ty {
+        for part in parts {
+            domain(.table, ty: part, borrow .row);
+        }
+        return;
+    }
+    if let n: ir.Name = ty {
+        if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: n.name) {
+            assert(len(sum.value.variants) > 0);
+            push(row.axes, extent(uint128(len(sum.value.variants) - 1)));
+            return;
+        }
+    }
+    if ir.is(.ty, name: "bool") {
+        push(row.axes, extent(1));
+    } else if ir.string(ty) {
+        push(row.axes, extent(340282366920938463463374607431768211455));
+    } else if ir.numeric(ty) {
+        push(row.axes, ir.limits(ty));
+    } else {
+        push(row.axes, extent(0));
+    }
+}
+
+fn endpoint(item: ast.Expr, ty: ir.Type) -> Result<integer.Int, predicate.Problem> {
+    if let lit: ast.Literal = item.kind {
+        if let n: ast.Integer = lit {
+            return keys.decode(n);
+        }
+        if let b: byte = lit {
+            if ir.is(ty: ir.base(ty), name: "uint8") {
+                return integer.natural(uint128(b));
+            }
+        }
+    }
+    if let c: ast.Constant = item.kind {
+        if ir.same(a: ir.primitive(c.base), b: ir.base(ty)) {
+            return keys.decode(c.value);
+        }
+    }
+    return err(
+        symbols.error(
+            at: item.at,
+            message: b"expected an integer literal of type " + ir.display(ty)
+        )
+    );
+}
+
+fn extent(last: uint128) -> integer.Interval {
+    return new integer.Interval { lo: integer.natural(0), hi: integer.natural(last) };
+}
+
+fn literal(m: borrow Matrix, ty: ir.Type, p: ast.Pattern) -> Result<(ir.Literal, integer.Interval), predicate.Problem> {
+    let at = p.start.at;
+    if ir.numeric(ty) {
+        let lo = try endpoint(item: p.start, .ty);
+        var hi = lo;
+        if let end: ast.Expr = p.end {
+            hi = try endpoint(item: end, .ty);
+            if !p.inclusive {
+                hi = try integer.constant(a: hi, op: '-', b: integer.natural(1)) match {
+                    (_: integer.Undefined) => {
+                        return err(symbols.issue(.at, code: "E0101", message: "empty match range"));
+                    },
+                };
+            }
+        }
+        let limits = ir.limits(ty);
+        if integer.less(a: lo, b: limits.lo) || integer.less(a: limits.hi, b: hi) {
+            return err(
+                symbols.issue(
+                    .at,
+                    code: "E0101",
+                    message: b"match pattern out of range for " + ir.display(ty)
+                )
+            );
+        }
+        if integer.less(a: hi, b: lo) {
+            return err(symbols.issue(.at, code: "E0101", message: "empty match range"));
+        }
+        let span = new integer.Interval { .lo, .hi };
+        return (ir.Literal(span), span);
+    }
+    let bad = symbols.error(.at, message: b"expected a literal pattern for " + ir.display(ty));
+    let _: ast.Absent = p.end else {
+        return err(bad);
+    }
+    let value: ast.Literal = p.start.kind else {
+        return err(bad);
+    }
+    if let flag: bool = value {
+        if ir.is(.ty, name: "bool") {
+            var bit: uint128 = 0;
+            if flag {
+                bit = 1;
+            }
+            return (ir.Literal(flag), integer.point(integer.natural(bit)));
+        }
+    }
+    if !ir.string(ty) {
+        return err(bad);
+    }
+    let key = match value {
+        (word: str) => bytes(word),
+        (data: bytes) => data,
+        (_: bool) => {
+            return err(bad);
+        },
+        (_: byte) => {
+            return err(bad);
+        },
+        (_: ast.Integer) => {
+            return err(bad);
+        },
+    };
+    if let _: bytes = value {
+        if !ir.raw(ty) {
+            return err(bad);
+        }
+    }
+    var id = uint128(map.count<uint128>(m.strings));
+    if let found: optional.Some<uint128> = map.get<uint128>(m: m.strings, .key) {
+        id = found.value;
+    } else {
+        assert(map.put<uint128>(m: borrow m.strings, .key, value: id));
+    }
+    return (ir.Literal(key), integer.point(integer.natural(id)));
+}
+
+pub fn narrow(
+    table: symbols.Table,
+    at: lexer.Cursor,
+    source: ir.Type,
+    target: ir.Type
+) -> Result<ir.Narrow, predicate.Problem> {
+    if let _: ir.Name = source {
+        return ir.Narrow(try variant(.table, .at, .source, .target));
+    }
+    if !ir.numeric(source) || !ir.numeric(target) || ir.same(a: source, b: target) && ir.same(a: target, b: ir.base(target)) {
+        return err(
+            symbols.error(.at, message: "if let requires a nominal type or a checked numeric narrowing")
+        );
+    }
+    return ir.Narrow(new ir.Numeric { limits: ir.limits(target) });
+}
+
+fn pattern(
+    m: borrow Matrix,
+    at: lexer.Cursor,
+    ty: ir.Type,
+    selector: ast.Selector,
+    row: borrow Row,
+    extra: borrow [Row]
+) -> Result<ir.Pattern, predicate.Problem> {
+    match selector {
+        (product: ast.Product) => {
+            let parts: [ir.Type] = ty else {
+                return err(symbols.error(.at, message: b"expected tuple, got " + ir.display(ty)));
+            }
+            if len(parts) != len(product.items) {
+                return err(symbols.error(.at, message: "tuple pattern arity mismatch"));
+            }
+            var children: [ir.Pattern] = [];
+            for i, part in product.items {
+                assert(i < len(parts));
+                push(
+                    children,
+                    try pattern(
+                        borrow .m,
+                        .at,
+                        ty: parts[i],
+                        selector: part,
+                        borrow .row,
+                        borrow .extra
+                    )
+                );
+            }
+            return ir.Pattern(children);
+        },
+        (b: ast.Binding) => {
+            let target = symbols.resolve(table: m.table, item: b.ty, file: m.file);
+            let tag = try variant(table: m.table, .at, source: ty, .target);
+            push(row.axes, integer.point(integer.natural(uint128(tag.tag))));
+            return ir.Pattern(new ir.Alternative { name: b.name, ty: target, variant: tag });
+        },
+        (patterns_list: [ast.Pattern]) => {
+            if len(patterns_list) == 0 {
+                if let n: ir.Name = ty {
+                    if map.contains<symbols.Sum>(m: m.table.sums, key: n.name) {
+                        return err(symbols.error(.at, message: "nominal match requires explicit alternatives"));
+                    }
+                }
+                domain(table: m.table, .ty, borrow .row);
+                return ir.Pattern(new ir.Capture { name: "_", .ty });
+            }
+            if len(patterns_list) == 1 {
+                if let v: ast.Variable = patterns_list[0].start.kind {
+                    if let _: ast.Absent = patterns_list[0].end {
+                        domain(table: m.table, .ty, borrow .row);
+                        return ir.Pattern(new ir.Capture { name: v.name, .ty });
+                    }
+                }
+            }
+            var items: [ir.Literal] = [];
+            for j, p in patterns_list {
+                let (value, span) = try literal(borrow .m, .ty, .p);
+                push(items, value);
+                if j == 0 {
+                    push(row.axes, span);
+                } else {
+                    push(extra, new Row { axes: [span] });
+                }
+            }
+            return ir.Pattern(new ir.Values { .items });
+        },
+    }
+}
+
+// Subtract a Cartesian product by slicing off disjoint slabs, one
+// dimension at a time. Never enumerate the combinations of error tags.
+fn subtract(row: Row, mask: Row, out: borrow [Row]) -> bool {
+    assert(len(row.axes) == len(mask.axes));
+    for i, span in row.axes {
+        assert(i < len(mask.axes));
+        let cut = mask.axes[i];
+        if integer.less(a: span.hi, b: cut.lo) || integer.less(a: cut.hi, b: span.lo) {
+            push(out, row);
+            return false;
+        }
+    }
+    var rest = row;
+    for j, part in mask.axes {
+        assert(j < len(rest.axes));
+        if integer.less(a: rest.axes[j].lo, b: part.lo) {
+            var left = rest;
+            assert(j < len(left.axes));
+            left.axes[j].hi = integer.offset(a: part.lo, delta: integer.opposite(integer.natural(1)));
+            push(out, left);
+            rest.axes[j].lo = part.lo;
+        }
+        if integer.less(a: part.hi, b: rest.axes[j].hi) {
+            var right = rest;
+            assert(j < len(right.axes));
+            right.axes[j].lo = integer.offset(a: part.hi, delta: integer.natural(1));
+            push(out, right);
+            rest.axes[j].hi = part.hi;
+        }
+    }
+    return true;
+}
+
+pub fn variant(
+    table: symbols.Table,
+    at: lexer.Cursor,
+    source: ir.Type,
+    target: ir.Type
+) -> Result<ir.Variant, predicate.Problem> {
+    if let n: ir.Name = source {
+        if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: n.name) {
+            for i, item in sum.value.variants {
+                if ir.same(a: item.ty, b: target) {
+                    return new ir.Variant { owner: source, tag: i, indirect: item.indirect };
+                }
+            }
+        }
+    }
+    return err(
+        symbols.error(
+            .at,
+            message: b"'" + ir.display(target) + "' is not an alternative of '" + ir.display(source) + "'"
+        )
+    );
+}

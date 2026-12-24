@@ -15,17 +15,14 @@
 include!(concat!(env!("OUT_DIR"), "/frontend.rs"));
 
 pub mod cache;
+pub mod compile;
 pub mod contracts;
 pub mod diagnostic;
 pub mod effects;
-mod emit;
-pub mod facts;
 pub mod flow;
 pub mod inspect;
-pub mod integer;
 pub mod parser;
 pub mod query;
-pub(crate) mod typed;
 
 impl From<&str> for Str {
     fn from(value: &str) -> Self {
@@ -56,4 +53,18 @@ impl Str {
 
 pub fn symbolic(name: &str) -> bool {
     fM8_generics_symbolic(name.into())
+}
+
+#[cfg(test)]
+pub fn rust_id(prefix: &str, name: &str) -> String {
+    fM4_rust_id(prefix.into(), name.into()).text().to_owned()
+}
+
+#[cfg(test)]
+pub fn integer_bounds(name: &str) -> (String, String) {
+    let limits = fM2_ir_limits(fM2_ir_primitive(name.into()));
+    (
+        fM4_keys_decimal(limits.m_lo).text().to_owned(),
+        fM4_keys_decimal(limits.m_hi).text().to_owned(),
+    )
 }

@@ -1,5 +1,4 @@
 mod ast;
-mod check;
 mod compiler;
 #[cfg(all(unix, not(sloppy_bootstrap)))]
 mod daemon;
@@ -7,13 +6,12 @@ mod ffi;
 mod frontend;
 mod integer;
 mod modules;
-mod types;
 
 use ast::Result;
 use compiler::{Request, Session};
 use frontend::{
     cache::{Cache, TestPlan},
-    diagnostic, effects, parser,
+    compile as check, diagnostic, parser,
 };
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -590,8 +588,8 @@ fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
         let code = check::compile(&program, false).unwrap();
         // str and bytes share storage but have distinct Sloppy identities.
         for ty in ["str", "[uint8]"] {
-            let function = crate::types::rust_id("f", &format!("wrap<{ty}>"));
-            let record = crate::types::rust_id("s", &format!("Box<{ty}>"));
+            let function = crate::frontend::rust_id("f", &format!("wrap<{ty}>"));
+            let record = crate::frontend::rust_id("s", &format!("Box<{ty}>"));
             assert_eq!(code.matches(&format!("fn {function}(")).count(), 1);
             assert_eq!(code.matches(&format!("struct {record} ")).count(), 1);
         }
@@ -614,8 +612,7 @@ fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
             ("uint128", "u128"),
             ("byte", "u8"),
         ] {
-            let crate::integer::Interval { lo, hi } =
-                crate::integer::IntKind::parse(name).unwrap().bounds();
+            let (lo, hi) = crate::frontend::integer_bounds(name);
             let src = format!(
                 "type Field = value: {name} satisfies value >= {lo} && value <= {hi};
                  struct Pair {{ field: Field }}

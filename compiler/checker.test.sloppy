@@ -1,0 +1,276 @@
+import parser;
+import resolve;
+import signatures;
+import types;
+
+fn fixture(source: bytes) -> Result<Checked, parser.ParseError | generics.Failure | predicate.Problem> {
+    let file = try parser.parse(.source, tests: false, has_module: false, formatting: false).file;
+    var registry = resolve.begin(registry: resolve.empty(), prefix: "", table: resolve.imports());
+    try resolve.collect(s: borrow registry, .file);
+    let resolved = try resolve.rewrite(s: borrow registry, .file);
+    let expanded = try generics.expand([resolved]);
+    let names = try types.collect(expanded);
+    let checked = try layout.check(program: expanded, registry: names);
+    try signatures.check(program: expanded, registry: names);
+    var program = checked.program;
+    let graph = try effects.prepare(borrow .program, registry: names);
+    let paths: [bytes] = ["unit.sloppy"];
+    let ctx = try contracts.prepare(.program, .paths);
+    let table = try declarations(.ctx, .graph, .program, indirect: checked.indirect, .paths);
+    assert(len(program.functions) > 0);
+    let f = program.functions[len(program.functions) - 1].item;
+    let declared = symbols.errors(f.failures);
+    let routes = effects.begin(ctx: graph, owner: f.name, .declared);
+    return try analyze(.table, .ctx, .routes, file: "unit.sloppy", .f);
+}
+
+test all_collection_writes_and_void_exit_are_distinct -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
+    let checked = try fixture(b"async fn run(n:uint8)->void{var xs:bytes=b\"\"; push(xs,n); xs+=b\"z\"; assert(len(xs)>0); xs[0]=n; assert(len(xs)==2); return;}");
+    let stmts = checked.function.body.statements;
+    assert(checked.function.asynchronous && !checked.function.body.falls && len(stmts) == 7);
+    let push_item: ir.Store = stmts[1].kind else {
+        panic("push store");
+    }
+    let _: ir.Push = push_item.write else {
+        panic("push");
+    }
+    assert(ir.is(ty: push_item.value.ty, name: "uint8"));
+    let append: ir.Store = stmts[2].kind else {
+        panic("append store");
+    }
+    let _: ir.Append = append.write else {
+        panic("append");
+    }
+    assert(ir.raw(append.value.ty));
+    let replace: ir.Store = stmts[4].kind else {
+        panic("replacement store");
+    }
+    let _: ir.Replace = replace.write else {
+        panic("replace");
+    }
+    let eval: ir.Eval = stmts[3].kind else {
+        panic("eval");
+    }
+    let invoke: ir.Invoke = eval.value.op else {
+        panic("invoke");
+    }
+    assert(invoke.name == "assert" && len(eval.value.inputs) == 1);
+    let ret: ir.Return = stmts[6].kind else {
+        panic("return");
+    }
+    let _: ast.Absent = ret.value else {
+        panic("void");
+    }
+}
+
+test declaration_error_keeps_the_file_without_a_caller -> Result<void, parser.ParseError | generics.Failure> {
+    let checked = try fixture("type Bad = x:int8 satisfies x==-129;") match {
+        (e: predicate.Problem) => {
+            assert(e.code == "E0101" && e.at.file == "unit.sloppy");
+            assert(e.at.line == 1 && e.at.column == 32);
+            return;
+        },
+    };
+    panic(checked.function.name);
+}
+
+test error_routes_follow_nested_sum_tags -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
+    let checked = try fixture(b"struct A{} struct B{} struct C{} type Pair=A|B; type All=C|Pair;" + "fn run(e:All)->Result<void,All>{return err(e);}");
+    let body = checked.function.body;
+    assert(!body.falls && len(body.statements) == 1 && len(checked.exits) == 1);
+    let raised: ir.Raise = body.statements[0].kind else {
+        panic("raise");
+    }
+    let route = raised.route;
+    assert(route.name == "All" && len(route.children) == 2 && route.children[0].name == "C");
+    let pair = route.children[1];
+    assert(pair.name == "Pair" && len(pair.children) == 2 && pair.children[0].name == "A" && pair.children[1].name == "B");
+    let errors = checked.function.failures;
+    assert(len(errors) == 3 && errors[0] == "C" && errors[1] == "A" && errors[2] == "B");
+}
+
+test guard_range_destructuring_and_statement_match -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
+    let checked = try fixture(source: b"fn run(x:uint64)->uint8{let i:uint8 satisfies i<10=x else{return 11;}" + "let (a,b)=(i,true); for j in uint8(0)..=a { if j==2 {return j;} }" + "match (a,b) { (0,true)=>return 1, (_,false)=>return 2, else=>return a, }}");
+    let body = checked.function.body;
+    assert(!body.falls && len(body.statements) == 4);
+    let guarded: ir.Guard = body.statements[0].kind else {
+        panic("guard");
+    }
+    let ref: ir.Refine = guarded.narrow else {
+        panic("refinement");
+    }
+    assert(ref.convert && len(ref.checks) == 1 && !guarded.failure.falls);
+    let pair: ir.Unpack = body.statements[1].kind else {
+        panic("unpack");
+    }
+    assert(len(pair.bindings) == 2 && pair.bindings[1].name == "b");
+    let counted: ir.For = body.statements[2].kind else {
+        panic("for");
+    }
+    let range: ir.Range = counted.iteration else {
+        panic("range");
+    }
+    assert(range.inclusive && ir.is(ty: range.end.ty, name: "uint8"));
+    let selected: ir.Select = body.statements[3].kind else {
+        panic("match");
+    }
+    assert(len(selected.arms) == 3 && !selected.arms[2].body.falls);
+    let parts: [ir.Pattern] = selected.arms[0].header.pattern else {
+        panic("product");
+    }
+    assert(len(parts) == 2);
+    let literals: ir.Values = parts[0] else {
+        panic("values");
+    }
+    assert(len(literals.items) == 1);
+}
+
+test handled_blocks_and_partial_forwarding_are_explicit -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
+    let checked = try fixture(source: b"struct Bad{} struct Missing{} fn read()->Result<uint8,Bad|Missing>{return 2;}" + "fn run()->Result<uint8,Missing>{return try read() match {(_:Bad)=>{return 3;}};}");
+    assert(len(checked.exits) == 1 && len(checked.function.body.statements) == 1);
+    let ret: ir.Return = checked.function.body.statements[0].kind else {
+        panic("return");
+    }
+    let value: ir.Node = ret.value else {
+        panic("value");
+    }
+    let branch: ir.Branch = value.op else {
+        panic("branch");
+    }
+    assert(branch.count == 1 && len(branch.missing) == 1 && branch.missing[0] == 1);
+    assert(len(branch.cases) == 1 && len(value.inputs) == 2);
+    let alt: ir.Alternative = branch.cases[0].pattern else {
+        panic("tag");
+    }
+    assert(alt.variant.tag == 0 && !alt.variant.indirect);
+    let block: ir.Block = value.inputs[1].op else {
+        panic("handler");
+    }
+    assert(!block.falls && len(block.statements) == 1);
+    let _: ir.Return = block.statements[0].kind else {
+        panic("return in handler");
+    }
+}
+
+test if_let_keeps_all_refinement_predicates -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
+    let checked = try fixture(b"type Small=n:uint8 satisfies n<5; type NonZero=m:Small satisfies m>0;" + "fn run(x:int64)->uint8{if let v:NonZero=x {return uint8(v);} return 9;}");
+    let stmts = checked.function.body.statements;
+    assert(len(stmts) == 2);
+    let branch: ir.IfLet = stmts[0].kind else {
+        panic("if let");
+    }
+    let ref: ir.Refine = branch.narrow else {
+        panic("refinement");
+    }
+    assert(ref.convert && len(ref.checks) == 2);
+    for condition in ref.checks {
+        assert(ir.is(ty: condition.ty, name: "bool"));
+    }
+}
+
+test loop_edges_and_updates_are_fully_typed -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
+    let checked = try fixture(source: b"fn run(xs:borrow [uint8],limit:uint8)->uint8{var n=uint8(0);" + "for i,x in xs { if x==0 {continue;} xs[i]+=x; n+=x; }" + "while n<limit { n+=1; if n==42 {break;} } return n;}");
+    let f = checked.function;
+    assert(!f.body.falls && f.name == "run" && f.file == "unit.sloppy");
+    assert(len(f.params) == 2 && f.params[0].mutable && !f.params[0].linear);
+    assert(len(checked.inferred) == 3 && checked.inferred[0].ty == "uint8" && checked.inferred[2].name == "i");
+    assert(len(checked.unpacked) == 1 && len(checked.exits) == 0);
+    let stmts = f.body.statements;
+    assert(len(stmts) == 4);
+    let init: ir.Bind = stmts[0].kind else {
+        panic("binding");
+    }
+    assert(init.binding.mutable && ir.is(ty: init.value.ty, name: "uint8"));
+    let loop_item: ir.For = stmts[1].kind else {
+        panic("for");
+    }
+    assert(loop_item.index == "i" && loop_item.item.name == "x" && len(loop_item.body.statements) == 3);
+    let skip: ir.If = loop_item.body.statements[0].kind else {
+        panic("if");
+    }
+    assert(!skip.yes.falls && skip.no.falls && len(skip.yes.statements) == 1);
+    let _: ir.Continue = skip.yes.statements[0].kind else {
+        panic("continue");
+    }
+    let store: ir.Store = loop_item.body.statements[1].kind else {
+        panic("store");
+    }
+    let _: ir.Update = store.write else {
+        panic("update");
+    }
+    let place: ir.Place = store.target.op else {
+        panic("place");
+    }
+    assert(place.through_loan && len(place.steps) == 1 && len(store.target.inputs) == 1);
+    assert(len(store.value.inputs) == 2);
+    let _: ir.Saved = store.value.inputs[0].op else {
+        panic("snapshot");
+    }
+    let w: ir.While = stmts[2].kind else {
+        panic("while");
+    }
+    assert(
+        ir.is(ty: w.condition.ty, name: "bool") && len(w.body.statements) == 2
+    );
+    let stop: ir.If = w.body.statements[1].kind else {
+        panic("stop");
+    }
+    assert(!stop.yes.falls && len(stop.yes.statements) == 1);
+    let _: ir.Break = stop.yes.statements[0].kind else {
+        panic("break");
+    }
+    let ret: ir.Return = stmts[3].kind else {
+        panic("return");
+    }
+    let value: ir.Node = ret.value else {
+        panic("value");
+    }
+    assert(ir.same(a: value.ty, b: f.output));
+}
+
+test nested_return_and_checked_narrowing -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
+    let checked = try fixture(b"fn run(x:uint64,flag:bool)->uint8{if let small:uint8=x {" + "return match flag{true=>small,false=>{return 2;}};} return 3;}");
+    let stmts = checked.function.body.statements;
+    assert(len(stmts) == 2);
+    let branch: ir.IfLet = stmts[0].kind else {
+        panic("if let");
+    }
+    assert(!branch.yes.falls && branch.no.falls && len(branch.yes.statements) == 1);
+    let numeric: ir.Numeric = branch.narrow else {
+        panic("numeric");
+    }
+    assert(numeric.limits.lo.magnitude == 0 && numeric.limits.hi.magnitude == 255);
+    let ret: ir.Return = branch.yes.statements[0].kind else {
+        panic("return");
+    }
+    let value: ir.Node = ret.value else {
+        panic("match");
+    }
+    let choice: ir.Branch = value.op else {
+        panic("branch");
+    }
+    assert(len(choice.cases) == 2 && choice.count == 1 && len(value.inputs) == 3);
+    let block: ir.Block = value.inputs[2].op else {
+        panic("block");
+    }
+    assert(!block.falls && len(block.statements) == 1);
+    let _: ir.Return = block.statements[0].kind else {
+        panic("inner return");
+    }
+}
+
+test overlapping_and_incomplete_products_are_rejected -> Result<void, parser.ParseError | generics.Failure> {
+    for i, cases in [b"(true,_)=>1,(true,1)=>2,else=>3", b"(_,0)=>1,(false,_)=>2"] {
+        let checked = try fixture(b"fn run(b:bool,x:uint8)->uint8{return match (b,x){" + cases + "};}") match {
+            (e: predicate.Problem) => {
+                if i == 0 {
+                    assert(e.code == "E0402" && e.message == "unreachable match arm");
+                } else {
+                    assert(e.code == "E0100" && e.message == "non-exhaustive match on '(bool, uint8)'");
+                }
+                continue;
+            },
+        };
+        panic(checked.function.name);
+    }
+}

@@ -1,4 +1,4 @@
-use crate::integer::{Int, IntKind};
+use crate::integer::IntKind;
 use std::{fmt, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,7 +32,6 @@ pub struct Refinement {
     pub binder: String,
     pub conditions: Vec<Expr>,
     pub base: Type,
-    pub local: bool,
 }
 
 impl PartialEq for Refinement {
@@ -108,8 +107,6 @@ impl fmt::Display for Type {
 
 #[derive(Default)]
 pub struct Program {
-    // Signatures of static callbacks while checking unspecialized bodies.
-    pub callbacks: std::collections::BTreeMap<String, Prototype>,
     pub module: Option<(Pos, String)>,
     pub imports: Vec<(Pos, String)>,
     pub constants: Vec<Constant>,
@@ -122,13 +119,12 @@ pub struct Constant {
     pub public: bool,
     pub name: String,
     pub kind: IntKind,
-    pub value: Int,
+    pub value: crate::frontend::parser::Integer,
 }
 
 #[derive(Clone)]
 pub struct Variant {
     pub ty: Type,
-    pub indirect: bool,
 }
 
 #[derive(Clone)]
@@ -157,7 +153,6 @@ pub struct Prototype {
 pub struct Record {
     pub generics: Vec<Generic>,
     pub resource: bool,
-    pub cleanup: Option<String>,
     pub public: bool,
     pub name: String,
     pub fields: Vec<Binding>,
@@ -166,13 +161,13 @@ pub struct Record {
 #[derive(Clone)]
 pub struct Binding {
     pub private: bool,
-    pub pos: Pos,
     pub name: String,
     pub ty: Type,
 }
 
 #[derive(Clone)]
 pub struct Function {
+    pub test: bool,
     pub pure: bool,
     pub outputs: Vec<String>,
     pub generics: Vec<Generic>,
@@ -186,96 +181,11 @@ pub struct Function {
     pub params: Vec<Binding>,
     pub result: Type,
     pub failures: Vec<(Pos, Type)>,
-    pub body: Block,
-    pub test: bool,
 }
 
-pub type Block = Vec<Stmt>;
-
-#[derive(Clone)]
-pub struct Stmt {
-    pub pos: Pos,
-    pub kind: Statement,
-}
-
-#[derive(Clone)]
-pub struct Arm {
-    pub pos: Pos,
-    pub name: String,
-    pub ty: Type,
-    pub body: Block,
-}
-
-#[derive(Clone)]
-pub struct Pattern {
-    pub start: Expr,
-    pub end: Option<Expr>,
-    pub inclusive: bool,
-}
-
-#[derive(Clone)]
-pub enum Selector {
-    Product(Vec<Selector>),
-    Capture(String),
-    Variant(String, Type),
-    Values(Vec<Pattern>),
-    Else,
-}
-
-#[derive(Clone)]
-pub struct Case<T> {
-    pub pos: Pos,
-    pub selector: Selector,
-    pub action: T,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Assignment {
-    Set,
-    Add,
-    Subtract,
-    Push,
-}
-
-#[derive(Clone)]
-pub enum Statement {
-    ReturnError(Expr),
-    IfLet(Expr, Arm, Block),
-    Unpack(Vec<String>, Expr),
-    Bind(bool, String, Option<Type>, Expr),
-    Guard(String, Type, Expr, Block),
-    Select(Expr, Vec<Case<Block>>),
-    Assign(Expr, Assignment, Expr),
-    Call(Expr),
-    If(Expr, Block, Block),
-    While(Expr, Block, crate::frontend::facts::Statements),
-    For(
-        Option<String>,
-        String,
-        Expr,
-        Option<Expr>,
-        bool,
-        Block,
-        crate::frontend::facts::Statements,
-    ),
-    Return(Option<Expr>),
-    Break,
-    Continue,
-}
-
-// Expressions stay in the Sloppy AST until they are lowered into typed IR.
+// Only declaration predicates cross the host boundary for inspect.
 #[derive(Clone)]
 pub struct Expr {
-    pub tree: Rc<crate::frontend::facts::Tree>,
+    pub tree: Rc<crate::frontend::parser::Tree>,
     pub pos: Pos,
-}
-
-// The pattern matrix needs only literal endpoints.
-pub enum Literal {
-    Int(Int),
-    Constant(IntKind, Int),
-    Bool(bool),
-    Str(Vec<u8>),
-    Bytes(Vec<u8>),
-    Byte(u8),
 }

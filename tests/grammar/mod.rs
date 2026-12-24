@@ -41,7 +41,7 @@ fn repository_sources() {
 #[test]
 fn operator_precedence_and_associativity() {
     use super::sM3_ast_Expression::V10 as Binary;
-    use crate::ast::Statement::Return;
+    use super::{sM3_ast_OptionalExpr::V1 as Value, sM3_ast_Statement::V8 as Return};
     let levels = [
         "||",
         "&&",
@@ -62,12 +62,15 @@ fn operator_precedence_and_associativity() {
     for &(a, left) in &ops {
         for &(b, right) in &ops {
             let source = format!("fn f()->T{{return x {a} y {b} z;}}");
-            let mut program = Program::default();
-            parser::parse(&mut program, "case", &source, false).unwrap();
-            let Return(Some(expr)) = &program.functions[0].body[0].kind else {
+            let mut unit = parser::Unit::default();
+            parser::read(&mut unit, "case", &source, false).unwrap();
+            let Return(ret) = &unit.files[0].1.m_file.m_functions[0].m_body[0].m_kind else {
                 panic!("{source}")
             };
-            let Binary(root) = &expr.tree.0.m_kind else {
+            let Value(expr) = &ret.m_value else {
+                panic!("{source}")
+            };
+            let Binary(root) = &expr.m_kind else {
                 panic!("{source}")
             };
             let (outer, inner, nested) = if left < right {

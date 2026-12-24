@@ -1,44 +1,20 @@
 //! Attach inferred bindings and error exits to the original Sloppy tree.
 use super::*;
 use crate::ast::*;
-use crate::types::Types;
 
-pub fn check(
-    ctx: &effects::Context,
-    f: &Function,
-    types: &Types,
-    effects: &effects::Effects,
-) -> Vec<Errors> {
+pub fn check(ctx: &effects::Context, f: &Function, effects: &effects::Effects) -> Vec<Errors> {
     let input = sM4_flow_Input {
-        m_exits: list(effects.routes.escapes.iter().map(|pos| sM4_flow_Exit {
-            m_line: pos.line as u64,
-            m_column: pos.column as u64,
-        })),
-        m_registry: ctx.0.m_registry.clone(),
-        m_nominal: ctx.1.m_nominal.clone(),
-        m_unpacked: list(
-            effects
-                .routes
-                .unpacked
-                .iter()
-                .map(|(pos, items)| sM4_flow_Unpack {
-                    m_line: pos.line as u64,
-                    m_column: pos.column as u64,
-                    m_items: list(items.iter().map(|ty| sM4_flow_Kind {
-                        m_owned: types.resource(ty),
-                        m_tracked: types.resource(ty)
-                            || types.aggregate(ty)
-                            || matches!(ty, Type::Borrow(_)),
-                    })),
-                }),
-        ),
+        m_exits: effects.exits.clone(),
+        m_unpacked: effects.unpacked.clone(),
+        m_registry: ctx.graph.m_registry.clone(),
+        m_nominal: ctx.program.m_nominal.clone(),
     };
     let pos = |at: &sM5_lexer_Cursor| Pos {
         file: f.pos.file.clone(),
         line: at.m_line as usize,
         column: at.m_column as usize,
     };
-    let tree = &ctx.1.m_functions[effects.index].m_item;
+    let tree = &ctx.program.m_functions[effects.index].m_item;
     match f_check_flow(input, tree.clone()) {
         out_check_flow::Done(errors) => errors
             .iter()

@@ -1,32 +1,11 @@
-//! Bridge from the host body checker to compiler.Session.
+//! Pass checked bindings and the expanded program to compiler.Session.
 use super::*;
-use crate::ast::{Result, Type};
-
-// Anonymous refinements have internal names such as <element>. Inferred
-// values use their underlying types, while named refinements stay nominal.
-fn inferred_type(ty: &Type) -> Type {
-    match ty {
-        Type::Refined(r) if r.local || r.name == "<element>" => inferred_type(&r.base),
-        Type::List(item) => Type::List(Box::new(inferred_type(item))),
-        Type::Tuple(parts) => Type::Tuple(parts.iter().map(inferred_type).collect()),
-        other => other.clone(),
-    }
-}
+use crate::ast::Result;
 
 #[derive(Clone, Default)]
 pub struct Bindings {
     pub(super) inferred: Rc<Vec<sM5_query_Inferred>>,
     pub code: String,
-}
-
-impl Bindings {
-    pub fn record(&mut self, name: &str, ty: &Type, resource: bool) {
-        Rc::make_mut(&mut self.inferred).push(sM5_query_Inferred {
-            m_name: name.into(),
-            m_ty: inferred_type(ty).to_string().as_str().into(),
-            m_linear: resource,
-        });
-    }
 }
 
 pub struct Checked {
@@ -41,24 +20,24 @@ impl Checked {
     pub fn new(
         program: &parser::Resolved,
         ctx: effects::Context,
-        types: &crate::types::Types,
+        main: bool,
         bindings: Vec<Bindings>,
         code: String,
         entries: Vec<(usize, String)>,
     ) -> Self {
         let session = fM8_compiler_checked(
             program.files(),
-            ctx.1,
-            ctx.0.m_registry,
+            ctx.program,
+            ctx.graph.m_registry.clone(),
             list(bindings.into_iter().map(|b| b.inferred)),
-            ctx.2,
-            inspect::declarations(&program.interface(), types),
+            ctx.bodies,
+            inspect::declarations(&program.interface(), &ctx.graph.m_registry),
         );
         Self {
             session,
             code,
             entries,
-            main: types.signatures.contains_key("main"),
+            main,
             adapters: program.adapters.clone(),
         }
     }

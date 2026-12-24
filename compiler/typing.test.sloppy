@@ -1,5 +1,6 @@
 import generics;
 import parser;
+import types;
 
 fn fixture() -> Scope {
     let program = try generics.expand([]) match {
@@ -68,8 +69,24 @@ fn fixture_local(name: bytes, ty: ir.Type) -> symbols.Local {
     return new symbols.Local { .name, .ty, mutable: true };
 }
 
+fn initial_state() -> State {
+    var program = try generics.expand([]) match {
+        (e: generics.Failure) => panic(e.error.message),
+    };
+    let registry = try types.collect(program) match {
+        (bad: generics.Failure) => panic(bad.error.message),
+    };
+    let ctx = try effects.prepare(borrow .program, .registry) match {
+        (failure: generics.Failure) => panic(failure.error.message),
+    };
+    return state(
+        routes: effects.begin(.ctx, owner: "test_fn", declared: ["Bad"]),
+        output: ir.primitive("bool")
+    );
+}
+
 fn rejects(source: bytes, code: str, message: bytes) -> void {
-    var s = facts.empty();
+    var s = initial_state();
     let value = try inferred(scope: fixture(), borrow .s, item: syntax(source)) match {
         (e: predicate.Problem) => {
             assert(e.code == code && e.message == message);
@@ -91,18 +108,18 @@ fn syntax(source: bytes) -> ast.Expr {
     assert(len(parsed.file.functions) == 1);
     let body = parsed.file.functions[0].body;
     assert(len(body) == 1);
-    let returned: ast.Return = body[0].kind else {
+    let ret_stmt: ast.Return = body[0].kind else {
         panic("return");
     }
-    let item: ast.Expr = returned.value else {
+    let item: ast.Expr = ret_stmt.value else {
         panic("value");
     }
     return item;
 }
 
 fn tree(source: bytes) -> ir.Node {
-    var s = facts.empty();
-    return try analyze(scope: fixture(), borrow .s, item: syntax(source), request: Request(new Infer {})) match {
+    var s = initial_state();
+    return try inferred(scope: fixture(), borrow .s, item: syntax(source)) match {
         (e: predicate.Problem) => panic(e.message),
     };
 }
@@ -153,11 +170,11 @@ test lists_tuples_and_indexed_places -> Result<void, predicate.Problem> {
         panic("tuple");
     }
     assert(len(parts) == 2 && ir.raw(parts[0]) && ir.display(parts[1]) == "[bool]");
-    var s = facts.empty();
-    facts.assume(borrow .s, item: syntax("n < len(xs)"), value: true);
+    var s = initial_state();
+    facts.assume(s: borrow s.proof, item: syntax("n < len(xs)"), value: true);
     let scope = fixture();
     let item = syntax("xs[n]");
-    let target = try analyze(.scope, borrow .s, .item, request: Request(new Target {}));
+    let target = try place(.scope, borrow .s, .item, loan: false);
     let path: ir.Place = target.op else {
         panic("place");
     }
@@ -205,12 +222,12 @@ test narrowing_and_shift_guards_precede_the_operation {
 test proofs_require_safe_arithmetic_before_lowering -> Result<void, predicate.Problem> {
     var scope = fixture();
     scope.strict = true;
-    var s = facts.empty();
+    var s = initial_state();
     let item = syntax("8 / x");
     let bad = try inferred(.scope, borrow .s, .item) match {
         (e: predicate.Problem) => {
             assert(e.code == "E0501" && e.message == "possible division by zero in satisfies");
-            facts.assume(borrow .s, item: syntax("x > 0"), value: true);
+            facts.assume(s: borrow s.proof, item: syntax("x > 0"), value: true);
             let safe = try inferred(.scope, borrow .s, .item);
             let op: ir.Binary = safe.op else {
                 panic("division");
@@ -223,7 +240,7 @@ test proofs_require_safe_arithmetic_before_lowering -> Result<void, predicate.Pr
 }
 
 test short_circuit_facts_do_not_escape {
-    var s = facts.empty();
+    var s = initial_state();
     let item = syntax("x != 0 && 8 / x > 1");
     let node = try inferred(scope: fixture(), borrow .s, .item) match {
         (e: predicate.Problem) => panic(e.message),
@@ -233,7 +250,7 @@ test short_circuit_facts_do_not_escape {
         panic("division");
     }
     assert(
-        !division.guard_zero && !facts.known(.s, item: syntax("x != 0"), value: true)
+        !division.guard_zero && !facts.known(s: s.proof, item: syntax("x != 0"), value: true)
     );
     let plain: ir.Binary = tree("8 / x").op else {
         panic("division");
@@ -243,12 +260,12 @@ test short_circuit_facts_do_not_escape {
 
 test short_circuit_loans_invalidate_proofs_on_both_paths -> Result<void, predicate.Problem> {
     for source in [b"b && touch(borrow xs)", b"b || touch(borrow xs)"] {
-        var s = facts.empty();
-        let condition = syntax("n < len(xs)");
-        facts.assume(borrow .s, item: condition, value: true);
-        assert(facts.known(.s, item: condition, value: true));
+        var s = initial_state();
+        let evidence = syntax("n < len(xs)");
+        facts.assume(s: borrow s.proof, item: evidence, value: true);
+        assert(facts.known(s: s.proof, item: evidence, value: true));
         let value = try inferred(scope: fixture(), borrow .s, item: syntax(source));
-        assert(!facts.known(.s, item: condition, value: true));
+        assert(!facts.known(s: s.proof, item: evidence, value: true));
         assert(len(value.inputs) == 2 && len(value.inputs[1].inputs) == 1);
         let loan: ir.Place = value.inputs[1].inputs[0].op else {
             panic("expected loan");

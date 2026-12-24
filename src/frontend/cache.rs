@@ -206,7 +206,7 @@ impl Cache {
     }
 
     pub fn tests(self, context: &effects::Context) -> TestPlan {
-        let inputs = fM11_incremental_test_inputs(context.1.clone(), context.2.clone());
+        let inputs = fM11_incremental_test_inputs(context.program.clone(), context.bodies.clone());
         self.test_plan(inputs).expect("invalid compiler test graph")
     }
 
@@ -340,8 +340,8 @@ impl Cache {
             "".into()
         };
         let state = f_check_plan(
-            context.1.clone(),
-            context.2.clone(),
+            context.program.clone(),
+            context.bodies.clone(),
             data,
             paths,
             paired,

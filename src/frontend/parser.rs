@@ -2,12 +2,11 @@ use super::*;
 use crate::ast::*;
 use crate::integer::IntKind;
 
-fn integer(n: &sM3_ast_Integer) -> crate::integer::Int {
-    crate::integer::Int::new(n.m_negative, n.m_magnitude.text().parse().unwrap())
-}
+#[derive(Clone)]
+pub struct Integer(pub(super) sM3_ast_Integer);
 
 #[derive(Clone)]
-struct Source(Rc<str>, Rc<std::collections::BTreeMap<String, Type>>);
+struct Source(Rc<str>);
 impl Source {
     fn named(&self, n: &sM3_ast_Named) -> Type {
         let name = n.m_name.text().to_owned();
@@ -16,7 +15,7 @@ impl Source {
         } else if n.m_parameter {
             Type::Param(name)
         } else if n.m_arguments_list.is_empty() {
-            self.1.get(&name).cloned().unwrap_or(Type::Record(name))
+            Type::Record(name)
         } else {
             Type::Applied(
                 name,
@@ -30,7 +29,7 @@ impl Source {
         match t {
             V0(p) => match p.m_name.text() {
                 "bool" => Type::Bool,
-                "bytes" => Type::bytes(),
+                "bytes" => Type::List(Box::new(IntKind::U8.ty())),
                 "str" => Type::Str,
                 "void" => Type::Void,
                 "Buffer" => Type::Buffer,
@@ -41,21 +40,13 @@ impl Source {
                 "<element>",
                 list.m_binder.text(),
                 &list.m_conditions,
-                false,
             ))),
             V2(n) => self.named(n),
             V3(loan) => Type::Borrow(Box::new(self.ty(&loan.m_target))),
         }
     }
 
-    fn refined(
-        &self,
-        base: Type,
-        name: &str,
-        binder: &str,
-        items: &[sM3_ast_Expr],
-        local: bool,
-    ) -> Type {
+    fn refined(&self, base: Type, name: &str, binder: &str, items: &[sM3_ast_Expr]) -> Type {
         if items.is_empty() {
             return base;
         }
@@ -63,39 +54,10 @@ impl Source {
             name: name.into(),
             binder: binder.into(),
             base,
-            local,
             conditions: items.iter().map(|e| self.expr(e)).collect(),
         }))
     }
 }
-impl Expr {
-    pub(crate) fn literal(&self) -> Option<Literal> {
-        use sM3_ast_Literal::*;
-        Some(match &self.tree.0.m_kind {
-            sM3_ast_Expression::V0(lit) => match lit {
-                V0(n) => Literal::Int(integer(n)),
-                V1(b) => Literal::Bool(*b),
-                V2(s) => Literal::Str(s.to_vec()),
-                V3(s) => Literal::Bytes(s.to_vec()),
-                V4(b) => Literal::Byte(*b),
-            },
-            sM3_ast_Expression::V13(c) => Literal::Constant(
-                IntKind::parse(c.m_base.text()).unwrap(),
-                integer(&c.m_value),
-            ),
-            _ => return None,
-        })
-    }
-
-    pub(crate) fn is_variable(&self) -> bool {
-        matches!(self.tree.0.m_kind, sM3_ast_Expression::V1(_))
-    }
-
-    pub(crate) fn calls(&self, name: &str) -> bool {
-        fM4_flow_calls(self.original(), name.into())
-    }
-}
-
 impl Source {
     fn pos(&self, at: &sM5_lexer_Cursor) -> Pos {
         Pos {
@@ -118,7 +80,6 @@ impl Source {
         bindings
             .iter()
             .map(|b| Binding {
-                pos: self.pos(&b.m_at),
                 private: b.m_hidden,
                 name: b.m_name.text().into(),
                 ty: self.ty(&b.m_ty),
@@ -156,169 +117,9 @@ impl Source {
 
     fn expr(&self, e: &sM3_ast_Expr) -> Expr {
         Expr {
-            tree: Rc::new(facts::Tree(e.clone())),
+            tree: Rc::new(Tree(e.clone())),
             pos: self.pos(&e.m_at),
         }
-    }
-
-    fn optional_expr(&self, value: &sM3_ast_OptionalExpr) -> Option<Expr> {
-        match value {
-            sM3_ast_OptionalExpr::V0(_) => None,
-            sM3_ast_OptionalExpr::V1(e) => Some(self.expr(e)),
-        }
-    }
-
-    fn selector(&self, selector: &sM3_ast_Selector) -> Selector {
-        match selector {
-            sM3_ast_Selector::V2(p) => {
-                Selector::Product(p.m_items.iter().map(|e| self.selector(e)).collect())
-            }
-            sM3_ast_Selector::V1(items)
-                if items.len() == 1
-                    && matches!(items[0].m_end, sM3_ast_OptionalExpr::V0(_))
-                    && matches!(items[0].m_start.m_kind, sM3_ast_Expression::V1(_)) =>
-            {
-                let sM3_ast_Expression::V1(v) = &items[0].m_start.m_kind else {
-                    unreachable!()
-                };
-                Selector::Capture(v.m_name.text().into())
-            }
-            sM3_ast_Selector::V0(b) => Selector::Variant(b.m_name.text().into(), self.ty(&b.m_ty)),
-            sM3_ast_Selector::V1(items) if items.is_empty() => Selector::Else,
-            sM3_ast_Selector::V1(items) => Selector::Values(
-                items
-                    .iter()
-                    .map(|p| Pattern {
-                        start: self.expr(&p.m_start),
-                        end: self.optional_expr(&p.m_end),
-                        inclusive: p.m_inclusive,
-                    })
-                    .collect(),
-            ),
-        }
-    }
-    fn cases<T>(
-        &self,
-        cases: &[sM3_ast_Case],
-        action: impl Fn(&sM3_ast_Case) -> T,
-    ) -> Vec<Case<T>> {
-        cases
-            .iter()
-            .map(|case| Case {
-                pos: self.pos(&case.m_at),
-                selector: self.selector(&case.m_selector),
-                action: action(case),
-            })
-            .collect()
-    }
-
-    fn block(&self, body: &[sM3_ast_Stmt]) -> Block {
-        use sM3_ast_Statement::*;
-        use Statement as S;
-        body.iter()
-            .map(|s| {
-                let kind = match &s.m_kind {
-                    V0(t) => S::ReturnError(self.expr(&t.m_value)),
-                    V15(b) => S::Bind(true, b.m_name.text().into(), None, self.expr(&b.m_value)),
-                    V14(b) if b.m_names.len() == 1 => S::Bind(
-                        false,
-                        b.m_names[0].text().into(),
-                        None,
-                        self.expr(&b.m_value),
-                    ),
-                    V14(b) => S::Unpack(
-                        b.m_names.iter().map(|s| s.text().into()).collect(),
-                        self.expr(&b.m_value),
-                    ),
-                    V1(b) => S::Bind(
-                        b.m_mutable,
-                        b.m_name.text().into(),
-                        Some(self.refined(
-                            self.ty(&b.m_ty),
-                            "<local>",
-                            b.m_name.text(),
-                            &b.m_conditions,
-                            true,
-                        )),
-                        self.expr(&b.m_value),
-                    ),
-                    V2(a) => S::Assign(
-                        self.expr(&a.m_target),
-                        match a.m_op.text() {
-                            "=" => Assignment::Set,
-                            "+=" => Assignment::Add,
-                            "-=" => Assignment::Subtract,
-                            _ => unreachable!(),
-                        },
-                        self.expr(&a.m_value),
-                    ),
-                    V3(p) => S::Assign(
-                        self.expr(&p.m_target),
-                        Assignment::Push,
-                        self.expr(&p.m_item),
-                    ),
-                    V4(c) => S::Call(self.expr(&c.m_value)),
-                    V5(i) => S::If(
-                        self.expr(&i.m_condition),
-                        self.block(&i.m_yes),
-                        self.block(&i.m_no),
-                    ),
-                    V6(w) => S::While(
-                        self.expr(&w.m_condition),
-                        self.block(&w.m_body),
-                        facts::Statements(w.m_body.clone()),
-                    ),
-                    V7(f) => S::For(
-                        f.m_index.optional(),
-                        f.m_name.text().into(),
-                        self.expr(&f.m_value),
-                        self.optional_expr(&f.m_end),
-                        f.m_inclusive,
-                        self.block(&f.m_body),
-                        facts::Statements(f.m_body.clone()),
-                    ),
-                    V8(r) => S::Return(self.optional_expr(&r.m_value)),
-                    V9(sM3_ast_Break {}) => S::Break,
-                    V10(sM3_ast_Continue {}) => S::Continue,
-                    V11(i) => S::IfLet(
-                        self.expr(&i.m_value),
-                        Arm {
-                            pos: self.pos(&i.m_yes.m_at),
-                            name: i.m_yes.m_name.text().into(),
-                            ty: self.ty(&i.m_yes.m_ty),
-                            body: self.block(&i.m_yes.m_body),
-                        },
-                        self.block(&i.m_no),
-                    ),
-                    V12(g) => S::Guard(
-                        g.m_binding.m_name.text().into(),
-                        self.refined(
-                            self.ty(&g.m_binding.m_ty),
-                            "<local>",
-                            g.m_binding.m_name.text(),
-                            &g.m_conditions,
-                            true,
-                        ),
-                        self.expr(&g.m_value),
-                        self.block(&g.m_failure),
-                    ),
-                    V13(c) => S::Select(
-                        self.expr(&c.m_value),
-                        self.cases(&c.m_cases, |case| match &case.m_action {
-                            sM3_ast_Consequence::V1(body) => self.block(body),
-                            sM3_ast_Consequence::V0(e) => vec![Stmt {
-                                pos: self.pos(&e.m_at),
-                                kind: S::Call(self.expr(e)),
-                            }],
-                        }),
-                    ),
-                };
-                Stmt {
-                    pos: self.pos(&s.m_at),
-                    kind,
-                }
-            })
-            .collect()
     }
 
     fn nominal(&self, n: &sM3_ast_Nominal) -> Nominal {
@@ -329,7 +130,6 @@ impl Source {
                     n.m_name.text(),
                     n.m_binder.text(),
                     &n.m_conditions,
-                    false,
                 )
             }),
             public: n.m_public,
@@ -338,10 +138,7 @@ impl Source {
             variants: n
                 .m_variants
                 .iter()
-                .map(|t| Variant {
-                    ty: self.ty(t),
-                    indirect: false,
-                })
+                .map(|t| Variant { ty: self.ty(t) })
                 .collect(),
         }
     }
@@ -352,7 +149,6 @@ impl Source {
             name: r.m_name.text().into(),
             generics: self.generics(&r.m_generics),
             resource: r.m_linear,
-            cleanup: r.m_cleanup_fn.optional(),
             fields: self.bindings(&r.m_fields),
         }
     }
@@ -374,18 +170,17 @@ impl Source {
             failures: self.effects(&f.m_failures),
             requires: f.m_pre.iter().map(|e| self.expr(e)).collect(),
             ensures: f.m_post.iter().map(|e| self.expr(e)).collect(),
-            body: vec![],
         }
     }
 
-    fn append(&self, program: &mut Program, unit: &sM3_ast_File, bodies: bool) {
+    fn append(&self, program: &mut Program, unit: &sM3_ast_File) {
         program
             .constants
             .extend(unit.m_constants.iter().map(|c| Constant {
                 public: c.m_public,
                 name: c.m_name.text().into(),
                 kind: IntKind::parse(c.m_base.text()).unwrap(),
-                value: integer(&c.m_value),
+                value: Integer(c.m_value.clone()),
             }));
         program
             .nominal
@@ -395,16 +190,12 @@ impl Source {
             .extend(unit.m_records.iter().map(|r| self.record(r)));
         program
             .functions
-            .extend(unit.m_functions.iter().map(|f| Function {
-                body: if bodies {
-                    self.block(&f.m_body)
-                } else {
-                    vec![]
-                },
-                ..self.signature(f)
-            }));
+            .extend(unit.m_functions.iter().map(|f| self.signature(f)));
     }
 }
+
+#[derive(Clone)]
+pub struct Tree(pub(super) sM3_ast_Expr);
 
 // Keep the parsed trees in Sloppy until the loader has visited dependencies.
 // A source and its adjacent suite share a scope but have distinct positions.
@@ -429,7 +220,7 @@ pub fn read_with_cache(
     tests: bool,
     cache: Option<&mut cache::Cache>,
 ) -> Result<()> {
-    let source = Source(file.into(), Default::default());
+    let source = Source(file.into());
     let has_module = unit.module.is_some();
     let parse = || {
         let input = Str::owned(text.as_bytes().to_vec());
@@ -498,7 +289,7 @@ impl Resolved {
             ..Program::default()
         };
         for (source, tree) in &self.files {
-            source.append(&mut out, &tree.m_file, false);
+            source.append(&mut out, &tree.m_file);
         }
         out
     }
@@ -527,35 +318,16 @@ impl Resolved {
         let mut out = Program::default();
         let checked = output.m_checked;
         let expanded = checked.m_program;
-        // Generic expansion emits dependencies before their users.
-        let mut refinements = Rc::new(std::collections::BTreeMap::new());
-        for v in expanded.m_nominal.iter() {
-            let n = Source(source(v.m_file).0.clone(), refinements.clone()).nominal(&v.m_item);
-            if let Some(t) = &n.refinement {
-                Rc::make_mut(&mut refinements).insert(n.name.clone(), t.clone());
-            }
-            out.nominal.push(n);
-        }
-        let source =
-            |index: u64| Source(self.files[index as usize].0 .0.clone(), refinements.clone());
-        for edge in checked.m_indirect.iter() {
-            out.nominal[edge.m_nominal as usize].variants[edge.m_variant as usize].indirect = true;
-        }
-        for v in expanded.m_records.iter() {
-            out.records.push(source(v.m_file).record(&v.m_item));
-        }
-        for cb in expanded.m_callbacks.iter() {
-            let p = &cb.m_proto;
-            out.callbacks.insert(
-                cb.m_name.text().into(),
-                source(p.m_file).prototype(&p.m_item),
-            );
-        }
-        let contracts = contracts::prepare(
-            &expanded,
-            list(self.files.iter().map(|(s, _)| s.0.as_ref().into())),
-        )?;
-        let mut context = effects::Context(output.m_context, expanded, output.m_bodies, contracts);
+        let paths = list(self.files.iter().map(|(s, _)| Str::from(s.0.as_ref())));
+        let contracts = contracts::prepare(&expanded, paths.clone())?;
+        let mut context = effects::Context {
+            graph: output.m_context,
+            indirect: checked.m_indirect,
+            program: expanded,
+            bodies: output.m_bodies,
+            contracts,
+            paths,
+        };
         let mut plan = cache.map(|cache| {
             cache.plan(
                 &context,
@@ -563,20 +335,19 @@ impl Resolved {
                 self.files.iter().map(|(src, _)| Str::from(src.0.as_ref())),
             )
         });
-        for index in 0..context.1.m_functions.len() {
-            let v = &context.1.m_functions[index];
+        for index in 0..context.program.m_functions.len() {
+            let v = &context.program.m_functions[index];
             let src = source(v.m_file);
-            let mut f = src.signature(&v.m_item);
+            let f = src.signature(&v.m_item);
             // Pure definitions are also proof templates for other functions.
             let hit = plan
                 .as_mut()
                 .is_some_and(|p| p.prepare(&context, &f, index));
             if f.pure || !hit {
                 if let Some(p) = &mut plan {
-                    let item = &mut Rc::make_mut(&mut context.1.m_functions)[index].m_item;
-                    p.restore_body(&context.2[index], item)?;
+                    let item = &mut Rc::make_mut(&mut context.program.m_functions)[index].m_item;
+                    p.restore_body(&context.bodies[index], item)?;
                 }
-                f.body = src.block(&context.1.m_functions[index].m_item.m_body);
             }
             out.functions.push(f);
         }
@@ -677,7 +448,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
     program.module = unit.module;
     program.imports.extend(unit.imports);
     for (source, tree) in unit.files {
-        source.append(program, &tree.m_file, true);
+        source.append(program, &tree.m_file);
     }
     Ok(())
 }
@@ -685,9 +456,7 @@ pub fn parse(program: &mut Program, file: &str, text: &str, tests: bool) -> Resu
 pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
     match f_format(Str::owned(text.as_bytes().to_vec()), tests) {
         out_format::Done(formatted) => Ok(formatted.text().to_owned()),
-        out_format::errM6_parser_ParseError(e) => {
-            Err(Source(file.into(), Default::default()).error(e))
-        }
+        out_format::errM6_parser_ParseError(e) => Err(Source(file.into()).error(e)),
         out_format::errM3_fmt_ChangedTokens(_) => {
             Err(format!("{file}: formatting changed tokens").into())
         }
@@ -697,29 +466,3 @@ pub fn format(file: &str, text: &str, tests: bool) -> Result<String> {
 #[cfg(test)]
 #[path = "../../tests/grammar/mod.rs"]
 mod grammar;
-
-// Only values, operators and calls can appear in a predicate. Their types
-// are resolved by the host expression checker in the declaration's scope.
-pub(super) fn predicate(file: &Rc<str>, tree: &sM3_ast_Expr) -> Expr {
-    Source(file.clone(), Default::default()).expr(tree)
-}
-
-pub(super) fn branch_cases(
-    file: &Rc<str>,
-    types: &crate::types::Types,
-    items: &[sM2_ir_Arm],
-) -> Vec<Case<()>> {
-    let source = Source(file.clone(), types.refinements.clone());
-    items
-        .iter()
-        .map(|arm| Case {
-            pos: source.pos(&arm.m_at),
-            selector: source.selector(&arm.m_selector),
-            action: (),
-        })
-        .collect()
-}
-
-pub(super) fn block(file: &Rc<str>, types: &crate::types::Types, body: &[sM3_ast_Stmt]) -> Block {
-    Source(file.clone(), types.refinements.clone()).block(body)
-}
