@@ -26,6 +26,7 @@ struct Local {
 }
 
 struct State {
+    scalar: bool,
     regions: array.InternalArray<bytes>,
     loop_region: uint64,
     pending_calls: array.InternalArray<bytes>,
@@ -588,7 +589,7 @@ fn bit(v: bool) -> bytes {
 fn block(s: borrow State, body: ir.Block) -> void {
     let prior = len(s.regions);
     enter_region(borrow s);
-    scoped_block(borrow .s, .body, params: array.of());
+    scoped_block(borrow .s, .body);
     if s.live {
         leave_regions(borrow .s, offset: prior);
     }
@@ -749,6 +750,15 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
     start(borrow .s, label: finish);
     pop(borrow .s, .roots);
     return load(borrow .s, .t, .address);
+}
+
+fn cleanup_marks(s: borrow State) -> (bytes, bytes) {
+    if s.scalar {
+        return (b"", b"");
+    }
+    let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
+    let depth = load(borrow .s, t: "i64", address: "@sl.depth");
+    return (roots, depth);
 }
 
 fn compare(s: borrow State, ty: ir.Type, op: bytes, a: bytes, b: bytes) -> bytes {
@@ -944,7 +954,9 @@ fn done(s: borrow State, ty: ir.Type, value: bytes) -> void {
 }
 
 fn drain(s: borrow State, depth: bytes) -> void {
-    line(borrow .s, code: b"call void @sl.drain(i64 " + depth + ")");
+    if !s.scalar {
+        line(borrow .s, code: b"call void @sl.drain(i64 " + depth + ")");
+    }
 }
 
 fn element(ty: ir.Type) -> ir.Type {
@@ -1040,6 +1052,10 @@ fn end_iteration(s: borrow State) -> void {
 }
 
 fn enter_region(s: borrow State) -> void {
+    if s.scalar {
+        grow.append(borrow s.regions, "null");
+        return;
+    }
     let token = slot(borrow .s, t: "i8");
     grow.append(borrow s.regions, token);
 }
@@ -1488,8 +1504,7 @@ fn for_loop(s: borrow State, item: ir.For) -> void {
     start(borrow .s, label: body_label);
     // A managed element belongs to the iteration, even if the body is empty.
     let before = len(s.locals);
-    let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
-    let depth = load(borrow .s, t: "i64", address: "@sl.depth");
+    let (roots, depth) = cleanup_marks(borrow s);
     var value = index;
     if data != "" {
         let elem = layout(item.item.ty);
@@ -1607,6 +1622,29 @@ fn fresh(s: borrow State) -> bytes {
 fn function(s: borrow State, f: ir.Function) -> bytes {
     s.entry = "";
     s.regions = array.of();
+    // The caller keeps every argument alive through the call. Without
+    // writable aliases or moved resources, immutable parameters can use
+    // that lifetime directly. A loan could replace an argument's backing
+    // store, so keep independent roots for those signatures.
+    var shared = true;
+    var scalar = !f.asynchronous && len(f.failures) == 0 && lifetime.scalar_type(f.output);
+    for param in f.params {
+        if scalar && (param.needs_drop || !lifetime.scalar_type(param.ty)) {
+            scalar = false;
+        }
+        if param.needs_drop || param.mutable {
+            shared = false;
+        }
+        if let _: ir.Loan = param.ty {
+            shared = false;
+        }
+    }
+    var owned: array.InternalArray<ir.Binding> = array.of();
+    if !shared {
+        owned = f.params;
+    }
+    let plan = lifetime.endings(body: f.body, params: owned, .scalar);
+    s.scalar = plan.scalar;
     enter_region(borrow s);
     s.scratch = map.empty<bytes>();
     s.code = "";
@@ -1626,25 +1664,13 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
         grow.append(borrow params, "ptr %out");
         begin_coroutine(borrow s);
     }
-    line(borrow .s, code: "%roots = load ptr, ptr @sl.roots");
-    line(borrow .s, code: "%depth = load i64, ptr @sl.depth");
+    if !s.scalar {
+        line(borrow .s, code: "%roots = load ptr, ptr @sl.roots");
+        line(borrow .s, code: "%depth = load i64, ptr @sl.depth");
+    }
     if len(f.failures) > 0 {
         line(borrow .s, code: "%frame = load i64, ptr @sl.stamp");
     }
-    // The caller keeps every argument alive through the call. Without
-    // writable aliases or moved resources, immutable parameters can use
-    // that lifetime directly. A loan could replace an argument's backing
-    // store, so keep independent roots for those signatures.
-    var shared = true;
-    for param in f.params {
-        if param.needs_drop || param.mutable {
-            shared = false;
-        }
-        if let _: ir.Loan = param.ty {
-            shared = false;
-        }
-    }
-    var owned: array.InternalArray<ir.Binding> = array.of();
     for i, p in f.params {
         let value = b"%arg" + num(i);
         let t = layout(p.ty);
@@ -1683,7 +1709,6 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             } else {
                 let copy = load(borrow .s, .t, address: value);
                 bind(borrow .s, name: p.name, ty: p.ty, value: copy);
-                grow.append(borrow owned, p);
             }
             continue;
         }
@@ -1703,10 +1728,9 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             );
         } else {
             bind(borrow .s, name: p.name, ty: p.ty, .value);
-            grow.append(borrow owned, p);
         }
     }
-    scoped_block(borrow .s, body: f.body, params: owned);
+    statements(borrow .s, body: f.body, retire: plan.retire);
     if s.live {
         done(borrow .s, ty: f.output, value: "0");
     }
@@ -1763,6 +1787,7 @@ fn indirect_argument(ty: ir.Type, asynchronous: bool) -> bool {
 
 fn initial(table: symbols.Table, external: set.Set) -> State {
     return new State {
+        scalar: false,
         regions: array.of(),
         loop_region: 0,
         pending_calls: array.of(),
@@ -2006,6 +2031,9 @@ fn layout(ty: ir.Type) -> bytes {
 }
 
 fn leave_regions(s: borrow State, offset: uint64) -> void {
+    if s.scalar {
+        return;
+    }
     var i = len(s.regions);
     while i > offset {
         i -= 1;
@@ -2559,51 +2587,9 @@ fn schedule(s: borrow State, name: bytes) -> void {
     }
 }
 
-fn scoped_block(
-    s: borrow State,
-    body: ir.Block,
-    params: array.InternalArray<ir.Binding>
-) -> void {
-    let retire = lifetime.endings(.body, .params);
-    for index, stmt in body.statements {
-        let depth = load(borrow .s, t: "i64", address: "@sl.depth");
-        let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
-        let before = len(s.locals);
-        statement(borrow .s, item: stmt.kind);
-        if s.live {
-            var keep = false;
-            if let _: ir.Bind = stmt.kind {
-                keep = true;
-            }
-            if let _: ir.Unpack = stmt.kind {
-                keep = true;
-            }
-            if let _: ir.Guard = stmt.kind {
-                keep = true;
-            }
-            if !keep && roots_added(borrow .s, offset: before) {
-                pop(borrow .s, .roots);
-            }
-            assert(index < len(retire));
-            for name in array.at(retire, index) {
-                let binding = local(items: s.locals, .name);
-                let visit = visitor(borrow .s, ty: binding.ty);
-                if visit != "null" {
-                    // Preserve root-stack marks on every branch. Clearing just the
-                    // visitor avoids zeroing and revisiting large aggregates at pop.
-                    assert(binding.root != "");
-                    let fn_slot = temp(
-                        borrow .s,
-                        rhs: b"getelementptr %binding, ptr " + binding.root + ", i32 0, i32 2"
-                    );
-                    store_value(borrow .s, t: "ptr", value: "null", address: fn_slot);
-                    line(borrow .s, code: b"call void " + visit + "(ptr " + binding.address + ", i8 3)");
-                }
-            }
-            drain(borrow .s, .depth);
-        }
-    }
-    assert(s.live == body.falls);
+fn scoped_block(s: borrow State, body: ir.Block) -> void {
+    let plan = lifetime.endings(.body, params: array.of(), scalar: false);
+    statements(borrow .s, .body, retire: plan.retire);
 }
 
 fn select_cases(s: borrow State, item: ir.Select) -> void {
@@ -2621,7 +2607,7 @@ fn select_cases(s: borrow State, item: ir.Select) -> void {
             item: arm.header.pattern,
             .reject
         );
-        scoped_block(borrow .s, body: arm.body, params: array.of());
+        scoped_block(borrow .s, body: arm.body);
         if s.live {
             leave_regions(borrow .s, offset: prior);
         }
@@ -2751,7 +2737,7 @@ fn statement(s: borrow State, item: ir.Statement) -> void {
             enter_region(borrow s);
             narrow(borrow .s, node: l.value, binding: l.binding, mode: l.narrow, .reject);
             let merge = fresh(borrow s);
-            scoped_block(borrow .s, body: l.yes, params: array.of());
+            scoped_block(borrow .s, body: l.yes);
             if s.live {
                 leave_regions(borrow .s, offset: prior);
             }
@@ -2804,6 +2790,51 @@ fn statement(s: borrow State, item: ir.Statement) -> void {
             jump(borrow .s, to: again);
         },
     }
+}
+
+fn statements(
+    s: borrow State,
+    body: ir.Block,
+    retire: array.InternalArray<array.InternalArray<bytes>>
+) -> void {
+    for index, stmt in body.statements {
+        let (roots, depth) = cleanup_marks(borrow s);
+        let before = len(s.locals);
+        statement(borrow .s, item: stmt.kind);
+        if s.live {
+            var keep = false;
+            if let _: ir.Bind = stmt.kind {
+                keep = true;
+            }
+            if let _: ir.Unpack = stmt.kind {
+                keep = true;
+            }
+            if let _: ir.Guard = stmt.kind {
+                keep = true;
+            }
+            if !keep && roots_added(borrow .s, offset: before) {
+                pop(borrow .s, .roots);
+            }
+            assert(index < len(retire));
+            for name in array.at(retire, index) {
+                let binding = local(items: s.locals, .name);
+                let visit = visitor(borrow .s, ty: binding.ty);
+                if visit != "null" {
+                    // Preserve root-stack marks on every branch. Clearing just the
+                    // visitor avoids zeroing and revisiting large aggregates at pop.
+                    assert(binding.root != "");
+                    let fn_slot = temp(
+                        borrow .s,
+                        rhs: b"getelementptr %binding, ptr " + binding.root + ", i32 0, i32 2"
+                    );
+                    store_value(borrow .s, t: "ptr", value: "null", address: fn_slot);
+                    line(borrow .s, code: b"call void " + visit + "(ptr " + binding.address + ", i8 3)");
+                }
+            }
+            drain(borrow .s, .depth);
+        }
+    }
+    assert(s.live == body.falls);
 }
 
 fn status(s: borrow State, node: ir.Node, value: bytes, ty: ir.Type, group: bool) -> bytes {
@@ -3022,8 +3053,7 @@ fn while_loop(s: borrow State, item: ir.While) -> void {
     jump(borrow .s, to: head);
     start(borrow .s, label: head);
     let before = len(s.locals);
-    let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
-    let depth = load(borrow .s, t: "i64", address: "@sl.depth");
+    let (roots, depth) = cleanup_marks(borrow s);
     let cond = expr(borrow .s, node: item.condition);
     if roots_added(borrow .s, offset: before) {
         pop(borrow .s, .roots);

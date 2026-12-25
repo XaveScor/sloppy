@@ -1,15 +1,24 @@
 module lifetime;
+import ast;
 import internal.array;
 import ir;
 import std.collections.grow;
 import std.map;
 import std.optional;
 
+pub struct Plan {
+    retire: array.InternalArray<array.InternalArray<bytes>>,
+    scalar: bool,
+    impl Copy {
+    }
+}
+
 // A use in a nested statement keeps its outer binding live through that
 // entire statement, including all iterations and all handler exits.
 struct Uses {
     at: uint64,
     last: map.Map<uint64>,
+    scalar: bool,
     impl Copy {
     }
 }
@@ -22,8 +31,8 @@ fn block(s: borrow Uses, body: ir.Block) -> void {
 
 // Only schedule bindings introduced in this block. A loan uses its
 // caller's lifetime. Drop follows ownership transfers and scope exits.
-pub fn endings(body: ir.Block, params: array.InternalArray<ir.Binding>) -> array.InternalArray<array.InternalArray<bytes>> {
-    var s = new Uses { at: 0, last: map.empty<uint64>() };
+pub fn endings(body: ir.Block, params: array.InternalArray<ir.Binding>, scalar: bool) -> Plan {
+    var s = new Uses { at: 0, last: map.empty<uint64>(), .scalar };
     var out: array.InternalArray<array.InternalArray<bytes>> = array.of();
     var remaining = len(body.statements);
     while remaining > 0 {
@@ -47,7 +56,7 @@ pub fn endings(body: ir.Block, params: array.InternalArray<ir.Binding>) -> array
             schedule(borrow .out, .s, binding: g.binding);
         }
     }
-    return out;
+    return new Plan { retire: out, scalar: s.scalar };
 }
 
 fn narrow(s: borrow Uses, mode: ir.Narrow) -> void {
@@ -59,6 +68,9 @@ fn narrow(s: borrow Uses, mode: ir.Narrow) -> void {
 }
 
 fn node(s: borrow Uses, value: ir.Node) -> void {
+    if s.scalar && !scalar_operation(value) {
+        s.scalar = false;
+    }
     if let r: ir.Read = value.op {
         touch(borrow .s, name: r.name);
     } else if let t: ir.Take = value.op {
@@ -73,6 +85,43 @@ fn node(s: borrow Uses, value: ir.Node) -> void {
     for child in value.inputs {
         node(borrow .s, value: child);
     }
+}
+
+// Check the whole function during the existing last-use walk. A scalar
+// result alone says nothing about allocations in operands or callees.
+fn scalar_operation(value: ir.Node) -> bool {
+    if !scalar_type(value.ty) {
+        return false;
+    }
+    return match value.op {
+        (_: ast.Literal) => true,
+        (_: ir.Read) => true,
+        (_: ir.Saved) => true,
+        (_: ir.Unary) => true,
+        (_: ir.Binary) => true,
+        (_: ir.Bounded) => true,
+        (_: ir.Convert) => true,
+        (p: ir.Place) => !p.through_loan && len(p.steps) == 0,
+        (_: ir.Take) => false,
+        (_: ir.Array) => false,
+        (_: ir.Tuple) => false,
+        (_: ir.Record) => false,
+        (_: ir.Field) => false,
+        (_: ir.Index) => false,
+        (_: ir.Inject) => false,
+        (_: ir.Extract) => false,
+        (_: ir.Remap) => false,
+        (_: ir.Invoke) => false,
+        (_: ir.Builtin) => false,
+        (_: ir.Data) => false,
+        (_: ir.Test) => false,
+        (_: ir.Branch) => false,
+        (_: ir.Block) => false,
+    };
+}
+
+pub fn scalar_type(ty: ir.Type) -> bool {
+    return ir.numeric(ty) || ir.is(.ty, name: "bool") || ir.is(.ty, name: "void");
 }
 
 fn schedule(
@@ -95,9 +144,13 @@ fn schedule(
 fn statement(s: borrow Uses, value: ir.Statement) -> void {
     match value {
         (b: ir.Bind) => {
+            if b.binding.needs_drop {
+                s.scalar = false;
+            }
             node(borrow .s, value: b.value);
         },
         (u: ir.Unpack) => {
+            s.scalar = false;
             node(borrow .s, value: u.value);
         },
         (w: ir.Store) => {
@@ -113,6 +166,7 @@ fn statement(s: borrow Uses, value: ir.Statement) -> void {
             }
         },
         (failure: ir.Raise) => {
+            s.scalar = false;
             node(borrow .s, value: failure.value);
         },
         (cond: ir.If) => {
@@ -121,12 +175,14 @@ fn statement(s: borrow Uses, value: ir.Statement) -> void {
             block(borrow .s, body: cond.no);
         },
         (l: ir.IfLet) => {
+            s.scalar = false;
             node(borrow .s, value: l.value);
             narrow(borrow .s, mode: l.narrow);
             block(borrow .s, body: l.yes);
             block(borrow .s, body: l.no);
         },
         (g: ir.Guard) => {
+            s.scalar = false;
             node(borrow .s, value: g.value);
             narrow(borrow .s, mode: g.narrow);
             block(borrow .s, body: g.failure);
@@ -139,10 +195,13 @@ fn statement(s: borrow Uses, value: ir.Statement) -> void {
             node(borrow .s, value: f.source);
             if let range: ir.Range = f.iteration {
                 node(borrow .s, value: range.end);
+            } else {
+                s.scalar = false;
             }
             block(borrow .s, body: f.body);
         },
         (choice: ir.Select) => {
+            s.scalar = false;
             node(borrow .s, value: choice.subject);
             for arm in choice.arms {
                 block(borrow .s, body: arm.body);
