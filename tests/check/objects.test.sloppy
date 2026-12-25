@@ -1,0 +1,412 @@
+test argument_failure_cancels_only_already_evaluated_transfers {
+    let pre = b"struct Bad{}fn fail()->Result<uint64,Bad>{return err(new Bad{});}fn consume(t:Ticket,n:uint64)->void{assert(t.id==n);}";
+    expect(
+        body: pre + "fn main()->int32{let t=issue(1);consume(t:move t,n:try fail() match{(_:Bad)=>{log(2);return 0;}});return 0;}",
+        output: "12"
+    );
+    expect(
+        body: pre + "fn main()->int32{let t=issue(1);consume(n:try fail() match{(_:Bad)=>{log(2);return 0;}},t:move t);return 0;}",
+        output: "21"
+    );
+    expect(
+        body: pre + "fn see(t:borrow Ticket,n:uint64)->void{assert(t.id==n);}fn main()->int32{var t=issue(1);see(t:borrow t,n:try fail() match{(_:Bad)=>{assert(t.id==1);log(2);return 0;}});return 0;}",
+        output: "21"
+    );
+    check.rejects(src: tickets() + pre + "fn f()->void{let t=issue(1);consume(t:move t,n:try fail() match{(_:Bad)=>{let again=move t;return;}});}", message: "E0701");
+}
+
+test automatic_cleanup_can_own_a_previous_bootstrap_file {
+    check.put(name: "data", src: "ok");
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import std.fs;",
+                "struct Archive{file:fs.File,impl Drop{fn drop(self:borrow Self)->void{let data=try fs.read_all(borrow self.file) match{(e:fs.FileError)=>panic(e.message)};assert(data==b\"ok\");}}}",
+                "fn main()->int32{for i in 0..512{let file=try fs.open_read(\"data\") match{(e:fs.FileError)=>panic(e.message)};if i==0{fs.close(move file);continue;}let a=new Archive{file:move file};}return 0;}"
+            ]
+        )
+    );
+    assert(cli.success(["run", "app.sloppy", "--no-cache"]) == "");
+}
+
+test callback_results_and_accumulator_moves_preserve_ownership {
+    expect(
+        body: "fn map<T:Copy,U,op:fn(T)->U>(xs:[T])->[U]{var out:[U]=[];for x in xs{push(out,op(x));}return move out;}fn main()->int32{let xs=map<uint64,Ticket,issue>([uint64(1),uint64(2),uint64(3)]);return 0;}",
+        output: "321"
+    );
+    expect(
+        body: "fn step<T>(v:T,n:uint64)->T{assert(n<2);return move v;}fn fold<T>(a:T)->T{var acc=move a;for i in uint64(0)..2{acc=step<T>(v:move acc,n:i);}return move acc;}fn main()->int32{let x=fold<Ticket>(issue(1));log(2);return 0;}",
+        output: "21"
+    );
+    expect(
+        body: "fn main()->int32{var b=buffer(0);buffer_append(output:borrow b,data:\"a\");assert(freeze(move b)==b\"a\");let other=buffer(0);return 0;}",
+        output: ""
+    );
+}
+
+test cleanup_stops_on_panic_inside_drop {
+    let out = trace("fn main()->int32{let a=issue(1);let b=issue(9);let c=issue(3);return 0;}");
+    assert(
+        out.code == 101 && out.stdout == "39" && cli.contains(data: out.stderr, part: "drop")
+    );
+}
+
+test conditional_copy_and_drop_are_independent_properties {
+    let src = tickets() + "struct Box<T>{value:T,impl Copy{}}fn dup<T:Copy>(x:T)->T{return x;}";
+    check.accepts(src + "fn f(x:Box<uint64>)->Box<uint64>{return dup<Box<uint64>>(x);}");
+    check.accepts(src + "fn f(x:Box<Ticket>)->Box<Ticket>{return move x;}");
+    check.rejects(
+        src: src + "fn f(x:Box<Ticket>)->Box<Ticket>{return dup<Box<Ticket>>(move x);}",
+        message: "does not implement"
+    );
+    check.rejects(src: src + "struct Bad<T>{id:T,file:Ticket,impl Copy{}}", message: "field 'file'");
+    check.rejects(src: src + "fn f<T>(x:T)->T{return x;}", message: "cannot copy T");
+    check.rejects(
+        src: src + "struct Plain{n:uint64}fn f(x:Plain)->Plain{return x;}",
+        message: "cannot copy Plain"
+    );
+    check.rejects(
+        src: src + "struct Bad{impl Copy{}impl Drop{fn drop(self:borrow Self)->void{}}}",
+        message: "incompatible"
+    );
+    check.rejects(src: src + "fn f(x:Ticket)->void{x.Drop.drop();}", message: "only by the compiler");
+    check.rejects(
+        src: src + "struct Archive{file:Ticket}fn f<T:Drop>(x:T)->T{return move x;}fn g(x:Archive)->Archive{return f<Archive>(move x);}",
+        message: "does not implement"
+    );
+}
+
+test destructuring_requires_all_fields_and_disallows_partial_moves {
+    let src = tickets() + "struct Pair{a:Ticket,b:Ticket}";
+    check.accepts(src + "fn f(p:Pair)->Ticket{let Pair{b,a}=move p;return move b;}");
+    check.rejects(src: src + "fn f(p:Pair)->Ticket{return move p.a;}", message: "E0703");
+    check.rejects(
+        src: src + "fn f(p:Pair)->Ticket{let Pair{a}=move p;return move a;}",
+        message: "every field"
+    );
+    check.rejects(
+        src: src + "fn f(p:Pair)->Ticket{let Pair{a,b}=p;return move a;}",
+        message: "requires move"
+    );
+    check.rejects(
+        src: src + "fn f(p:Pair)->Pair{let Pair{a,b}=move p;return move p;}",
+        message: "E0701"
+    );
+}
+
+test error_after_await_preserves_changes_through_a_loan {
+    expect(
+        body: "struct Bad{}\nasync fn change(t:borrow Ticket)->Result<void,Bad>{t.id=3;return err(new Bad{});}\nasync fn main()->int32{var t=issue(1);try await change(borrow t) match{(_:Bad)=>{assert(t.id==3);}};let b=issue(2);return 0;}",
+        output: "23"
+    );
+}
+
+test error_edges_loans_and_block_exits_keep_the_right_owners {
+    expect(
+        body: "struct Bad{}fn update()->Result<Ticket,Bad>{let t=issue(2);return err(new Bad{});}fn main()->int32{var x=issue(1);x=try update() match{(_:Bad)=>return 0};return 0;}",
+        output: "21"
+    );
+    expect(
+        body: "fn replace(x:borrow Ticket)->void{x=issue(2);}fn main()->int32{var t=issue(1);replace(borrow t);assert(t.id==2);let last=issue(3);return 0;}",
+        output: "132"
+    );
+    expect(
+        body: "fn main()->int32{let a=issue(1);for i in 0..3{let x=issue(2);if i==0{continue;}break;}log(3);return 0;}",
+        output: "2231"
+    );
+    let out = trace("fn main()->int32{let a=issue(1);let b=issue(2);panic(\"test\");}");
+    assert(out.code == 101 && out.stdout == "21");
+}
+
+test generic_methods_preserve_self_across_local_bindings {
+    check.accepts(
+        check.source(
+            [
+                "interface Serializer {",
+                "fn begin_object(name: str) -> Self;",
+                "fn write_uint64(self: Self, key: str, value: uint64) -> Self;",
+                "fn write_str(self: Self, key: str, value: str) -> Self;",
+                "fn finish(self: Self) -> bytes;",
+                "}",
+                "",
+                "interface Serialize {",
+                "fn serialize<S: Serializer>(self: Self) -> bytes;",
+                "}",
+                "",
+                "struct User {",
+                "private id: uint64,",
+                "private name: str,",
+                "",
+                "impl Serialize {",
+                "fn serialize<S: Serializer>(self: Self) -> bytes {",
+                "let s = S.Serializer.begin_object(\"User\");",
+                "let with_id = (move s).Serializer.write_uint64(key: \"id\", value: self.id);",
+                "let with_name = (move with_id).Serializer.write_str(key: \"name\", value: self.name);",
+                "return (move with_name).Serializer.finish();",
+                "}",
+                "}",
+                "}"
+            ]
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "struct Bad{} interface Get{fn get(self:Self)->Result<uint64,Bad>;} struct Ticket{n:uint64, impl Get{fn get(self:Self)->Result<uint64,Bad>{if self.n==0{return err(new Bad{});}return self.n;}}}\nfn main()->int32{let x=new Ticket{n:1};assert(try (move x).Get.get() match{(_:Bad)=>return 1}==1);return 0;}"
+    );
+    assert(cli.success(["run", "app.sloppy", "--no-cache"]) == "");
+}
+
+test interface_factory_dispatch_and_metadata_round_trip {
+    let src = b"interface Make {fn make(id:uint64)->Self;}\ninterface Get {fn get(self:Self)->uint64;}\nstruct Ticket{private id:uint64,impl Make{fn make(id:uint64)->Self{return new Self{.id};}}impl Get{fn get(self:Self)->uint64{return self.id;}}}\nfn read<T:Get>(x:T)->uint64{return (move x).Get.get();}\nfn main()->int32{let a=Ticket.Make.make(3);let b=Ticket.Make.make(4);assert((move a).Get.get()==3);assert(read<Ticket>(move b)==4);return 0;}";
+    check.put(name: "app.sloppy", .src);
+    let formatted = cli.formatted("app.sloppy");
+    cli.includes(
+        data: formatted,
+        parts: ["interface Get", "impl Make", "fn read<T: Get>", "(move x).Get.get()"]
+    );
+    cli.includes(
+        data: cli.success(["inspect", "app.sloppy", "--no-cache"]),
+        parts: ["\"interface\":true", "\"implementations\"", "\"bounds\""]
+    );
+    assert(cli.success(["run", "app.sloppy", "--no-cache"]) == "");
+}
+
+test interface_qualification_distinguishes_equal_method_names {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "interface Display{fn value(self:Self)->uint64;}interface Debug{fn value(self:Self)->uint64;}",
+                "struct Data{n:uint64,impl Copy{}impl Display{fn value(self:Self)->uint64{return self.n;}}impl Debug{fn value(self:Self)->uint64{return self.n+1;}}}",
+                "fn both<T:Copy & Display & Debug>(x:T)->uint64{return x.Display.value()+x.Debug.value();}",
+                "fn main()->int32{let d=new Data{n:2};assert(both<Data>(d)==5);return 0;}"
+            ]
+        )
+    );
+    assert(cli.success(["run", "app.sloppy", "--no-cache"]) == "");
+}
+
+test interfaces_are_constraints_and_only_explicit_implementations_supply_operations {
+    let proto = b"interface Get{fn get(self:Self)->uint64;}interface Tag{}";
+    let item = b"struct Item{value:uint64,impl Get{fn get(self:Self)->uint64{return self.value;}}impl Tag{}}";
+    let read = b"fn read<T:Get & Tag>(x:T)->uint64{return (move x).Get.get();}";
+    check.accepts(proto + item + read + "fn f(x:Item)->uint64{return read<Item>(move x);}");
+    check.rejects(src: proto + "fn f(x:Get)->Get{return move x;}", message: "Get");
+    check.rejects(src: proto + "struct Bad{impl Get{}}", message: "incomplete implementation");
+    check.rejects(
+        src: proto + "struct Bad{impl Tag{}impl Tag{}}",
+        message: "duplicate implementation"
+    );
+    check.rejects(
+        src: proto + "struct Bad{impl Get{fn get(self:Self)->bool{return true;}}}",
+        message: "signature"
+    );
+    check.rejects(
+        src: proto + item + "fn read<T:Tag>(x:T)->uint64{return (move x).Get.get();}",
+        message: "missing interface constraint"
+    );
+    check.rejects(
+        src: proto + item + "fn f<T:Tag & Tag>(x:T)->T{return move x;}",
+        message: "duplicate interface"
+    );
+    check.rejects(
+        src: proto + item + read + "struct Plain{}fn f(x:Plain)->uint64{return read<Plain>(move x);}",
+        message: "does not implement"
+    );
+}
+
+test lists_and_buffers_preserve_unique_owners {
+    let src = tickets() + "fn identity<T>(x:T)->T{return move x;}";
+    check.accepts(src + "fn f()->bytes{var b=buffer(0);buffer_append(output:borrow b,data:\"a\");return freeze(identity<Buffer>(move b));}");
+    check.rejects(
+        src: src + "fn f()->void{let b=buffer(0);buffer_append(output:borrow b,data:\"a\");}",
+        message: "immutable"
+    );
+    check.rejects(
+        src: src + "fn f()->void{var b=buffer(0);buffer_append(output:borrow b,data:freeze(move b));}",
+        message: "E0704"
+    );
+    check.rejects(
+        src: src + "fn f(xs:[Ticket])->Ticket{assert(len(xs)>0);return xs[0];}",
+        message: "E0703"
+    );
+    check.rejects(
+        src: src + "fn f(xs:[Ticket])->Ticket{assert(len(xs)>0);return move xs[0];}",
+        message: "E0703"
+    );
+    check.rejects(src: src + "fn f(xs:[Ticket])->[Ticket]{return xs[..];}", message: "E0703");
+    check.rejects(
+        src: src + "fn f(xs:[Ticket])->void{for x in xs{assert(x.id>0);}}",
+        message: "E0703"
+    );
+    check.rejects(src: src + "fn f(x:Ticket)->void{let a=move x;let b=move x;}", message: "E0701");
+}
+
+test moves_cross_only_consistent_control_flow_edges {
+    let src = tickets() + "struct Point{x:uint64,impl Copy{}}";
+    check.accepts(src + "fn f(flag:bool)->Ticket{var x=issue(1);if flag{let a=move x;}else{let b=move x;}x=issue(2);return move x;}");
+    check.accepts(src + "fn f(flag:bool)->Ticket{var x=issue(1);while flag{let a=move x;x=issue(2);continue;}return move x;}");
+    check.accepts(src + "fn f(x:Ticket,flag:bool)->Ticket{if flag{return move x;}return move x;}");
+    check.rejects(
+        src: src + "fn f(x:Point,flag:bool)->void{if flag{let y=move x;assert(y.x>0);}}",
+        message: "E0706"
+    );
+    check.rejects(
+        src: src + "fn f(x:Ticket,flag:bool)->void{if flag{let y=move x;}}",
+        message: "E0706"
+    );
+    check.rejects(
+        src: src + "fn f(x:Ticket,flag:bool)->void{while flag{let y=move x;continue;}}",
+        message: "E0707"
+    );
+    check.rejects(
+        src: src + "fn f(x:Ticket,flag:bool)->void{while flag{let y=move x;break;}}",
+        message: "E0707"
+    );
+    check.rejects(src: src + "fn f(x:Point)->uint64{let y=move x;return y.x+x.x;}", message: "E0701");
+    check.rejects(src: src + "fn f(x:uint64)->uint64{let y=move x;return y+x;}", message: "E0701");
+    check.rejects(
+        src: src + "fn test_it(x:Ticket)->bool{return x.id>0;}fn f(x:Ticket,flag:bool)->bool{return flag && test_it(move x);}",
+        message: "E0706"
+    );
+}
+
+test mutable_receivers_borrow_the_entire_root {
+    let src = b"interface Bump{fn bump(self:borrow Self)->void;}struct Counter{n:uint64,impl Bump{fn bump(self:borrow Self)->void{self.n+=1;}}}";
+    check.put(
+        name: "app.sloppy",
+        src: src + "fn bump<T:Bump>(c:borrow T)->void{(borrow c).Bump.bump();}fn main()->int32{var c=new Counter{n:1};bump<Counter>(borrow c);assert(c.n==2);return 0;}"
+    );
+    assert(cli.success(["run", "app.sloppy", "--no-cache"]) == "");
+    check.rejects(
+        src: src + "fn use_it(a:borrow Counter,b:uint64)->void{a.n=b;}fn f()->void{var c=new Counter{n:1};use_it(a:borrow c,b:c.n);}",
+        message: "E0704"
+    );
+    check.rejects(
+        src: src + "fn f()->void{let c=new Counter{n:1};(borrow c).Bump.bump();}",
+        message: "immutable"
+    );
+}
+
+test nested_cleanup_and_destructuring_have_distinct_outer_hooks {
+    let pair = b"struct Pair{first:Ticket,second:Ticket,impl Drop{fn drop(self:borrow Self)->void{log(self.first.id+2);}}}";
+    let create = b"fn main()->int32{let p=new Pair{second:issue(2),first:issue(1)};";
+    expect(body: pair + create + "return 0;}", output: "321");
+    expect(body: pair + create + "let Pair{second,first}=move p;return 0;}", output: "21");
+    expect(
+        body: "struct Archive{file:Ticket}fn main()->int32{let a=new Archive{file:issue(1)};let b=issue(2);return 0;}",
+        output: "21"
+    );
+    expect(
+        body: "fn main()->int32{let pair=(issue(1),issue(2));let (a,b)=move pair;return 0;}",
+        output: "21"
+    );
+    expect(
+        body: "fn main()->int32{var xs=[issue(1),issue(2)];xs[0]=issue(3);return 0;}",
+        output: "123"
+    );
+}
+
+test observable_cleanup_follows_acquisition_order_on_each_path {
+    expect(
+        body: "fn main()->int32{var a=issue(1);let b=issue(2);if len(args())==0{let tmp=move a;a=move tmp;}return 0;}",
+        output: "12"
+    );
+    expect(
+        body: "fn main()->int32{var a=issue(1);let b=issue(2);if len(args())>0{let tmp=move a;a=move tmp;}return 0;}",
+        output: "21"
+    );
+    expect(
+        body: "fn main()->int32{var a=issue(1);let b=issue(2);a=issue(3);return 0;}",
+        output: "132"
+    );
+    expect(
+        body: "fn step(a:Ticket)->Ticket{return move a;}fn main()->int32{var a=issue(1);a=step(move a);log(2);return 0;}",
+        output: "21"
+    );
+}
+
+test ordinary_interfaces_named_copy_and_drop_are_not_intrinsics {
+    check.rejects(
+        src: "interface Copy{}struct Token{id:uint64,impl Copy{}}fn f(t:Token)->Token{return t;}",
+        message: "cannot copy Token"
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "interface Drop{fn drop(self:Self)->uint64;}struct Token{id:uint64,impl Drop{fn drop(self:Self)->uint64{return self.id;}}}fn main()->int32{let t=new Token{id:2};assert((move t).Drop.drop()==2);return 0;}"
+    );
+    assert(cli.success(["run", "app.sloppy", "--no-cache"]) == "");
+    check.rejects(src: "struct Bad{impl Drop{fn drop(self:Self)->void{}}}", message: "E0705");
+    check.rejects(src: "struct Bad{impl Copy{fn extra()->void{}}}", message: "marker");
+}
+
+test private_access_belongs_to_the_implementation {
+    let src = b"interface Make{fn make(id:uint64)->Self;}struct Token{private id:uint64,impl Make{fn make(id:uint64)->Self{return new Self{.id};}}}";
+    check.accepts(src + "fn issue()->Token{return Token.Make.make(1);}");
+    check.rejects(src: src + "fn f(x:Token)->uint64{return x.id;}", message: "private field");
+    check.rejects(src: src + "fn f()->Token{return new Token{id:1};}", message: "private field");
+    check.rejects(
+        src: src + "fn f(x:Token)->uint64{let Token{id}=move x;return id;}",
+        message: "private field"
+    );
+}
+
+test pure_functions_may_forward_owners_but_must_not_drop_them {
+    let src = tickets() + "struct Outer{file:Ticket}";
+    check.accepts(src + "pure fn f(x:Outer)->Outer{return move x;}");
+    check.rejects(src: src + "pure fn f(x:Outer)->uint64{return x.file.id;}", message: "E0501");
+    check.rejects(src: src + "pure fn f<T>(x:T)->bool{return true;}", message: "E0501");
+}
+
+test recursive_copy_and_indexed_loans {
+    check.put(
+        name: "app.sloppy",
+        src: "struct Leaf<T>{value:T,impl Copy{}} type Tree<T>=Leaf<T>|[Tree<T>];fn same<T:Copy>(x:Tree<T>)->Tree<T>{return x;}fn main()->int32{let t=Tree<uint64>(new Leaf<uint64>{value:1});let u=same<uint64>(t);if let leaf:Leaf<uint64>=u{assert(leaf.value==1);}return 0;}"
+    );
+    assert(cli.success(["run", "app.sloppy", "--no-cache"]) == "");
+    expect(
+        body: "fn f(t:borrow Ticket)->void{t.id=2;}fn main()->int32{var xs=[issue(1)];f(borrow xs[0]);return 0;}",
+        output: "2"
+    );
+    check.rejects(src: tickets() + "fn f(t:borrow Ticket)->void{t.id=2;}fn g(xs:borrow [Ticket],i:uint64)->void{f(borrow xs[i]);}", message: "E0103");
+    check.rejects(src: tickets() + "struct Loop{next:Loop}", message: "Loop");
+}
+
+test recursive_sums_and_selected_payloads_drop_exactly_once {
+    let sum = b"type Choice=Ticket|bool;";
+    expect(
+        body: sum + "fn main()->int32{let c=Choice(issue(1));if let flag:bool=move c{assert(flag);}else{log(2);}return 0;}",
+        output: "12"
+    );
+    expect(
+        body: sum + "fn main()->int32{let c=Choice(issue(1));match move c{(a:Ticket)=>{let b=move a;},(flag:bool)=>{assert(flag);}}log(2);return 0;}",
+        output: "12"
+    );
+    expect(
+        body: "type Tree=Ticket|[Tree];fn main()->int32{let t=Tree([Tree(issue(1)),Tree(issue(2)),Tree(issue(3))]);return 0;}",
+        output: "321"
+    );
+    check.rejects(src: tickets() + sum + "fn f(c:Choice)->Choice{if let t:Ticket=move c{assert(t.id>0);}return move c;}", message: "E0701");
+    check.rejects(src: tickets() + "type Tree=Ticket|[Tree];fn f(t:Tree)->Tree{return t;}", message: "E0703");
+}
+
+test refinements_transfer_without_copying_the_owner {
+    let valid = b"type Valid=t:Ticket satisfies t.id>0;";
+    check.rejects(src: tickets() + valid + "fn f(t:Ticket)->Valid{return move t;}", message: "cannot prove refinement");
+    expect(
+        body: valid + "fn f(t:Ticket)->Valid{assert(t.id>0);return move t;}fn main()->int32{let t=f(issue(1));log(2);return 0;}",
+        output: "21"
+    );
+}
+
+test suspension_and_empty_destructuring_do_not_trigger_drop {
+    expect(
+        body: "async fn pass(x:Ticket)->Ticket{return move x;}async fn main()->int32{let a=issue(1);let b=await pass(move a);let c=issue(2);return 0;}",
+        output: "21"
+    );
+    expect(
+        body: "struct Token{impl Drop{fn drop(self:borrow Self)->void{log(3);}}}fn main()->int32{let a=new Token{};let Token{}=move a;log(1);let b=new Token{};return 0;}",
+        output: "13"
+    );
+}

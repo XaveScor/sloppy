@@ -84,6 +84,53 @@ test cached_error_sources_participate_in_the_global_fixed_point {
     valid(.file, stats: "validated 0/1 effect graphs");
 }
 
+test changing_an_outer_hook_updates_drop_bounds_even_when_a_child_already_drops {
+    let file = b"own_drop.sloppy";
+    let src = b"struct File{n:uint64,impl Drop{fn drop(self:borrow Self)->void{assert(self.n>0);}}}struct Outer{file:File,impl Drop{fn drop(self:borrow Self)->void{assert(self.file.n>0);}}}fn own<T:Drop>(x:T)->T{return move x;}fn f(x:Outer)->Outer{return own<Outer>(move x);}fn other()->bool{return true;}";
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 6/6 functions");
+    check.put(
+        name: file,
+        src: check.replace(
+            .src,
+            old: "impl Drop{fn drop(self:borrow Self)->void{assert(self.file.n>0);}}",
+            value: ""
+        )
+    );
+    invalid(.file, stats: "checked 0/0 functions", message: "Outer does not implement");
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 0/6 functions");
+}
+
+test cleanup_body_changes_reuse_signatures_and_invalidate_dependent_test_results -> Result<void, fs.FileError> {
+    let file = b"cleanup.sloppy";
+    let src = b"struct File{n:uint64,impl Drop{fn drop(self:borrow Self)->void{assert(self.n>0);}}}struct Outer{file:File}fn held(x:Outer)->void{}fn other()->bool{return true;}";
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 3/3 functions");
+    let changed = check.replace(.src, old: ">0", value: ">1");
+    check.put(name: file, src: changed);
+    valid(.file, stats: "checked 1/3 functions");
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 1/3 functions");
+    let dir = b"nested";
+    try fs.mkdir_all(check.path(dir + "/.astik/local"));
+    check.put(name: dir + "/app.sloppy", .src);
+    check.put(
+        name: dir + "/app.test.sloppy",
+        src: "test owns{let a=new Outer{file:new File{n:1}};}test independent{assert(other());}"
+    );
+    run_suite(.dir, code: 0, parts: ["running 2/2 tests", "2 passed"]);
+    run_suite(.dir, code: 0, parts: ["running 0/2 tests", "2 cached"]);
+    check.put(name: dir + "/app.sloppy", src: changed);
+    run_suite(
+        .dir,
+        code: 1,
+        parts: ["running 1/2 tests", "test independent ... cached", "1 failed"]
+    );
+    check.put(name: dir + "/app.sloppy", .src);
+    run_suite(.dir, code: 0, parts: ["running 0/2 tests", "2 cached"]);
+}
+
 test contracts_pure_bodies_and_nested_types {
     let file: bytes = "proof.sloppy";
     let src: bytes = check.source(
@@ -178,6 +225,74 @@ test disk_hits_recover_all_local_types_and_original_templates {
             parts: ["parsed 0/1 files, checked 0/3 functions", "expanded 0/1 files"]
         );
     }
+}
+
+test edits_to_conditional_copy_match_a_clean_check {
+    let file = b"conditional_copy.sloppy";
+    let src = b"interface Tag{}struct Box<T>{value:T,impl Copy{}}fn use_box(x:Box<uint64>)->Box<uint64>{return x;}fn id<T>(x:T)->T{return move x;}";
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 2/2 functions");
+    check.put(name: file, src: check.replace(.src, old: "impl Copy{}", value: ""));
+    invalid(.file, stats: "checked 1/2 functions", message: "cannot copy Box");
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 0/2 functions");
+}
+
+test edits_to_generic_copy_bound_match_a_clean_check {
+    let file = b"generic_copy_bound.sloppy";
+    let src = b"interface Tag{}fn first<T:Copy>(xs:[T])->T{assert(len(xs)>0);return xs[0];}fn other()->bool{return true;}";
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 2/2 functions");
+    check.put(name: file, src: check.replace(.src, old: ":Copy", value: ""));
+    invalid(.file, stats: "checked 1/2 functions", message: "cannot copy T");
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 0/2 functions");
+}
+
+test edits_to_move_join_match_a_clean_check {
+    let file = b"move_join.sloppy";
+    let src = b"interface Tag{}struct P{x:uint64,impl Copy{}}fn f(c:bool)->P{var x=new P{x:1};if c{let y=move x;x=move y;}return x;}fn other()->bool{return true;}";
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 2/2 functions");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "x=move y;", value: "assert(y.x>0);")
+    );
+    invalid(.file, stats: "checked 1/2 functions", message: "E0706");
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 0/2 functions");
+}
+
+test edits_to_private_pattern_match_a_clean_check {
+    let file = b"private_pattern.sloppy";
+    let src = b"interface Tag{}struct Pair{a:uint64,b:uint64}fn f(p:Pair)->uint64{let Pair{b,a}=move p;return a+b;}fn other()->bool{return true;}";
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 2/2 functions");
+    check.put(
+        name: file,
+        src: check.replace(.src, old: "a:uint64", value: "private a:uint64")
+    );
+    invalid(.file, stats: "checked 1/2 functions", message: "private field");
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 0/2 functions");
+}
+
+test edits_to_recursive_cleanup_match_a_clean_check {
+    let file = b"recursive_cleanup.sloppy";
+    let src = b"interface Tag{}struct File{n:uint64,impl Drop{fn drop(self:borrow Self)->void{assert(self.n>0);}}}type Tree=File|[Tree];fn hold(x:Tree)->void{}fn other()->bool{return true;}";
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 3/3 functions");
+    check.put(
+        name: file,
+        src: check.replace(
+            .src,
+            old: "impl Drop{fn drop(self:borrow Self)->void{assert(self.n>0);}}",
+            value: ""
+        )
+    );
+    invalid(.file, stats: "checked 1/2 functions", message: "unused parameter");
+    check.put(name: file, .src);
+    valid(.file, stats: "checked 0/3 functions");
 }
 
 test exported_constants_and_unused_imports {

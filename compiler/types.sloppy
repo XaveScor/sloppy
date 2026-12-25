@@ -3,10 +3,13 @@ import ast;
 import generics;
 import lexer;
 import parser;
+import properties;
+import std.byteops;
 import std.map;
 import std.set;
 
 pub struct Registry {
+    info: properties.Info,
     records: set.Set,
     resources: set.Set,
     nominal: map.Map<uint64>,
@@ -18,6 +21,7 @@ pub fn builtin_records() -> [bytes] {
 
 pub fn collect(program: generics.Output) -> Result<Registry, generics.Failure> {
     var registry = new Registry {
+        info: properties.analyze(program),
         records: set.empty(),
         resources: set.empty(),
         nominal: map.empty<uint64>(),
@@ -69,6 +73,19 @@ pub fn collect(program: generics.Output) -> Result<Registry, generics.Failure> {
     }
     for rec in program.records {
         for member_field in rec.item.fields {
+            let owner = rec.item.name;
+            if set.contains(s: registry.info.implementations, key: owner + "$#Copy") && (
+                !byteops.contains(data: owner, pattern: "<") || generics.symbolic(owner)
+            ) && properties.has(items: registry.info.blocked, item: member_field.ty) {
+                return err(
+                    issue(
+                        file: rec.file,
+                        at: member_field.at,
+                        code: "E0901",
+                        message: b"field '" + member_field.name + "' prevents Copy for '" + owner + "'"
+                    )
+                );
+            }
             try member(
                 .registry,
                 file: rec.file,
@@ -96,6 +113,28 @@ pub fn collect(program: generics.Output) -> Result<Registry, generics.Failure> {
                         at: definition.item.at,
                         code: "E0100",
                         message: b"duplicate alternative '" + label + "' in '" + definition.item.name + "'"
+                    )
+                );
+            }
+        }
+    }
+    for f in program.functions {
+        if generics.symbolic(f.item.name) {
+            continue;
+        }
+        for bound in f.item.requirements {
+            let id = generics.spelling(item: bound.ty, key: true);
+            var valid = set.contains(s: registry.info.implementations, key: id + "$" + bound.bound);
+            if bound.bound == "#Copy" {
+                valid = !properties.has(items: registry.info.blocked, item: bound.ty);
+            }
+            if !valid {
+                return err(
+                    issue(
+                        file: f.file,
+                        at: bound.at,
+                        code: "E0901",
+                        message: id + " does not implement " + bound.bound
                     )
                 );
             }
@@ -134,7 +173,7 @@ fn member(
     owner: bytes
 ) -> Result<void, generics.Failure> {
     try validate(.registry, .file, .at, .item);
-    if is_resource(.registry, .item) {
+    if !registry.info.model && is_resource(.registry, .item) {
         return err(
             issue(
                 .file,
@@ -158,7 +197,7 @@ pub fn validate(registry: Registry, file: uint64, at: lexer.Cursor, item: ast.Ty
         ty = list.item;
     }
     if nested {
-        if is_resource(.registry, item: ty) {
+        if !registry.info.model && is_resource(.registry, item: ty) {
             return err(
                 issue(.file, .at, code: "E0705", message: "a list cannot contain linear values")
             );
@@ -168,7 +207,7 @@ pub fn validate(registry: Registry, file: uint64, at: lexer.Cursor, item: ast.Ty
         if n.name == "$tuple" {
             for arg in n.arguments_list {
                 try validate(.registry, .file, .at, item: arg);
-                if is_resource(.registry, item: arg) {
+                if !registry.info.model && is_resource(.registry, item: arg) {
                     return err(
                         issue(.file, .at, code: "E0705", message: "cannot store a resource in a tuple")
                     );

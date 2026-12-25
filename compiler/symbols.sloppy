@@ -6,6 +6,7 @@ import ir;
 import layout;
 import lexer;
 import predicate;
+import properties;
 import std.byteops;
 import std.map;
 import std.optional;
@@ -50,6 +51,7 @@ pub struct Sum {
 }
 
 pub struct Table {
+    info: properties.Info,
     records: map.Map<Record>,
     sums: map.Map<Sum>,
     functions: map.Map<Signature>,
@@ -103,6 +105,7 @@ fn builtin(
 
 pub fn collect(records: [Record], sums: [Sum], functions: [Signature], refinements: [ir.Type]) -> Table {
     var table = new Table {
+        info: properties.empty(),
         records: map.empty<Record>(),
         sums: map.empty<Sum>(),
         functions: map.empty<Signature>(),
@@ -126,6 +129,52 @@ pub fn collect(records: [Record], sums: [Sum], functions: [Signature], refinemen
     return table;
 }
 
+pub fn copyable(table: Table, ty: ir.Type, proofs: [ast.Requirement]) -> bool {
+    let base = ir.base(ty);
+    if let list: ir.List = base {
+        return copyable(.table, ty: list.item, .proofs);
+    }
+    if let tuple: [ir.Type] = base {
+        for part in tuple {
+            if !copyable(.table, ty: part, .proofs) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if let n: ir.Name = base {
+        if n.parameter {
+            for proof in proofs {
+                if proof.bound == "#Copy" && generics.spelling(item: proof.ty, key: true) == b"@{}" + n.name {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return properties.supports(info: table.info, name: n.name, .proofs);
+    }
+    return !ir.is(ty: base, name: "Buffer");
+}
+
+pub fn drops(table: Table, ty: ir.Type) -> bool {
+    let base = ir.base(ty);
+    if let list: ir.List = base {
+        return drops(.table, ty: list.item);
+    }
+    if let tuple: [ir.Type] = base {
+        for part in tuple {
+            if drops(.table, ty: part) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if let n: ir.Name = base {
+        return set.contains(s: table.info.drops, key: n.name);
+    }
+    return ir.is(ty: base, name: "Buffer");
+}
+
 pub fn error(at: lexer.Cursor, message: bytes) -> predicate.Problem {
     return issue(.at, code: "E0100", .message);
 }
@@ -147,7 +196,12 @@ pub fn field(table: Table, caller: bytes, at: lexer.Cursor, ty: ir.Type, name: b
             if let rec: optional.Some<Record> = map.get<Record>(m: table.records, key: n.name) {
                 for member in rec.value.fields {
                     if member.name == name {
-                        if member.hidden && !local(a: caller, b: n.name) {
+                        if member.hidden && !properties.accessible(
+                            info: table.info,
+                            owner: n.name,
+                            .caller,
+                            local: local(a: caller, b: n.name)
+                        ) {
                             return err(
                                 issue(.at, code: "E0601", message: b"private field '" + n.name + "." + name + "'")
                             );
@@ -504,12 +558,12 @@ pub fn validate(table: Table, at: lexer.Cursor, ty: ir.Type) -> Result<void, pre
     } else if let items: [ir.Type] = ty {
         for item in items {
             try validate(.table, .at, ty: item);
-            if linear(.table, ty: item) {
+            if !table.info.model && linear(.table, ty: item) {
                 return err(issue(.at, code: "E0705", message: "cannot store linear values in a tuple"));
             }
         }
     } else if let l: ir.List = ty {
-        if linear(.table, ty: l.item) {
+        if !table.info.model && linear(.table, ty: l.item) {
             return err(issue(.at, code: "E0705", message: "a list cannot contain linear values"));
         }
         try validate(.table, .at, ty: l.item);

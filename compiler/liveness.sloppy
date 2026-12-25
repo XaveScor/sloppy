@@ -3,7 +3,6 @@ import ast;
 import flow;
 import lexer;
 import std.set;
-import types;
 
 struct Analysis {
     input: flow.Input,
@@ -58,7 +57,7 @@ fn assign(
     if path != "" {
         key = path;
     }
-    if !used(.live, name: key) {
+    if !used(.live, name: key) && !(a.input.model && used(live: a.outputs, .name)) {
         push(a.errors, new Problem { .at, message: b"unread assignment to '" + key + "'" });
     }
     flow.add(s: borrow live.mutations, key: name);
@@ -135,6 +134,8 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
                 expr(borrow .a, borrow .live, item: v.value);
             },
             (variable: ast.InferredVar) => {
+                let inferred = flow.inferred(input: a.input, .at);
+                assert(len(inferred) == 1);
                 binding(
                     borrow .a,
                     borrow .live,
@@ -142,7 +143,7 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
                     name: variable.name,
                     kind: "binding",
                     mutable: true,
-                    owned: false,
+                    owned: inferred[0].owned,
                     loan: false
                 );
                 expr(borrow .a, borrow .live, item: variable.value);
@@ -294,6 +295,11 @@ pub fn check(input: flow.Input, f: ast.Function, writes: set.Set) -> [Problem] {
         expr(borrow .a, borrow .live, item: post);
     }
     for p in f.params {
+        // A required receiver can be unused, for example an empty marker
+        // whose destructor only records the end of its lifetime.
+        if input.model && p.name == "self" && contains_byte(data: f.name, needle: '$') {
+            continue;
+        }
         typed(
             borrow .a,
             borrow .live,
@@ -519,7 +525,7 @@ fn typed(
     mutable: bool,
     ty: ast.Type
 ) -> void {
-    let owned = types.is_resource(registry: a.input.registry, item: ty);
+    let owned = flow.classify(input: a.input, item: ty).owned;
     if let _: ast.Loan = ty {
         binding(
             borrow .a,

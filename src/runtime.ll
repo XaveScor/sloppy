@@ -247,7 +247,8 @@ define internal ptr @sl.alloc(i64 %count, i64 %size, ptr %visit) {
 ; payload preceded by this header. The list is ordered by ownership
 ; transfer, not allocation. A Result edge unwinds to the stamp saved
 ; before accepting owned parameters, leaving callers' loans intact.
-%owner = type {ptr, ptr, ptr, i64, ptr, i64}
+%owner = type {ptr, ptr, ptr, i64, ptr, ptr}
+@sl.dropping = internal global i1 false
 @sl.head = internal global ptr null
 @sl.stamp = internal global i64 0
 
@@ -301,6 +302,8 @@ done:
   store ptr %drop, ptr %fn
   %field = getelementptr %owner, ptr %p, i32 0, i32 4
   store ptr %visit, ptr %field
+  %scope = getelementptr %owner, ptr %p, i32 0, i32 5
+  store ptr null, ptr %scope
   call void @sl.link(ptr %p)
   ret ptr %p
 }
@@ -311,13 +314,62 @@ define internal void @sl.move(ptr %p) {
   ret void
 }
 
+; A block token survives moves to and from nested blocks. Relinking the
+; leaves before the parent makes the list itself the destruction order.
+define internal void @sl.adopt(ptr %p, ptr %region) {
+  %scope = getelementptr %owner, ptr %p, i32 0, i32 5
+  store ptr %region, ptr %scope
+  call void @sl.move(ptr %p)
+  ret void
+}
+
+define internal void @sl.leave(ptr %region) {
+entry:
+  br label %restart
+restart:
+  %first = load ptr, ptr @sl.head
+  br label %loop
+loop:
+  %p = phi ptr [ %first, %restart ], [ %next, %skip ]
+  %end = icmp eq ptr %p, null
+  br i1 %end, label %done, label %test
+test:
+  %scope = getelementptr %owner, ptr %p, i32 0, i32 5
+  %owner = load ptr, ptr %scope
+  %match = icmp eq ptr %owner, %region
+  br i1 %match, label %drop, label %skip
+skip:
+  %next = load ptr, ptr %p
+  br label %loop
+drop:
+  call void @sl.release(ptr %p)
+  br label %restart
+done:
+  ret void
+}
+
 define internal void @sl.release(ptr %p) {
   call void @sl.unlink(ptr %p)
   %fn = getelementptr %owner, ptr %p, i32 0, i32 2
   %cleanup = load ptr, ptr %fn
   %ref = alloca ptr
   store ptr %p, ptr %ref
+  %before = load i1, ptr @sl.dropping
+  store i1 true, ptr @sl.dropping
   call i8 %cleanup(ptr %ref)
+  store i1 %before, ptr @sl.dropping
+  call void @sl.free.owner(ptr %p)
+  ret void
+}
+
+; A full destructure transfers all fields and suppresses the outer hook.
+define internal void @sl.forget(ptr %p) {
+  call void @sl.unlink(ptr %p)
+  call void @sl.free.owner(ptr %p)
+  ret void
+}
+
+define internal void @sl.free.owner(ptr %p) {
   %field = getelementptr %owner, ptr %p, i32 0, i32 4
   %visit = load ptr, ptr %field
   %plain = icmp eq ptr %visit, null
@@ -404,7 +456,12 @@ define internal void @sl.fail(%seq %site, %seq %msg) noreturn {
   %b = extractvalue %seq %site, 1
   call i64 @write(i32 2, ptr %a, i64 %b)
   call void @sl.write.line(i32 2, %seq %msg)
+  %active = load i1, ptr @sl.dropping
+  br i1 %active, label %stop, label %cleanup
+cleanup:
   call void @sl.clear()
+  br label %stop
+stop:
   call void @exit(i32 101)
   unreachable
 }

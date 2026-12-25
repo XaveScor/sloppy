@@ -1,0 +1,163 @@
+module protocols;
+import ast;
+import lexer;
+import parser;
+import std.map;
+import std.optional;
+import std.set;
+
+pub fn check(all: map.Map<ast.Protocol>, owner: ast.Record) -> Result<void, parser.ParseError> {
+    var copy = false;
+    for implementation in owner.implementations {
+        let name = implementation.name;
+        let methods = implementation.methods;
+        if name == "#Copy" {
+            copy = true;
+            if len(methods) > 0 {
+                return err(
+                    problem(at: implementation.at, message: "Copy is a marker without operations")
+                );
+            }
+            continue;
+        }
+        if name == "#Drop" {
+            if len(methods) != 1 || methods[0].name != "drop" || len(methods[0].params) != 1 || methods[0].params[0].name != "self" || len(methods[0].generics) != len(owner.generics) {
+                return err(
+                    problem(
+                        at: implementation.at,
+                        message: "Drop requires fn drop(self: borrow Self) -> void"
+                    )
+                );
+            }
+            continue;
+        }
+        let protocol: optional.Some<ast.Protocol> = map.get<ast.Protocol>(m: all, key: name) else {
+            return err(problem(at: implementation.at, message: b"unknown interface '" + name + "'"));
+        }
+        if len(methods) != len(protocol.value.methods) {
+            return err(
+                problem(at: implementation.at, message: b"incomplete implementation of '" + name + "'")
+            );
+        }
+        for op in protocol.value.methods {
+            var found = false;
+            for actual in methods {
+                if actual.name == op.name {
+                    found = matches(.owner, a: op, b: actual);
+                    break;
+                }
+            }
+            if !found {
+                return err(
+                    problem(
+                        at: implementation.at,
+                        message: b"expected signature of '" + name + "." + op.name + "'"
+                    )
+                );
+            }
+        }
+    }
+    if copy && owner.cleanup_fn != "" {
+        return err(problem(at: owner.at, message: "Copy and Drop are incompatible"));
+    }
+}
+
+// Self is resolved in the implementation's module, before specialization.
+fn compatible(expected: ast.Type, actual: ast.Type, owner: ast.Record) -> bool {
+    match expected {
+        (p: ast.Primitive) => {
+            let q: ast.Primitive = actual else {
+                return false;
+            }
+            return p.name == q.name;
+        },
+        (l: ast.Loan) => {
+            let loan: ast.Loan = actual else {
+                return false;
+            }
+            return compatible(expected: l.target, actual: loan.target, .owner);
+        },
+        (list: ast.List) => {
+            let other: ast.List = actual else {
+                return false;
+            }
+            return compatible(expected: list.item, actual: other.item, .owner);
+        },
+        (n: ast.Named) => {
+            let m: ast.Named = actual else {
+                return false;
+            }
+            if n.parameter && n.name == "Self" {
+                if m.name != owner.name || len(m.arguments_list) != len(owner.generics) {
+                    return false;
+                }
+                for j, param in owner.generics {
+                    assert(j < len(m.arguments_list));
+                    let target: ast.Named = m.arguments_list[j] else {
+                        return false;
+                    }
+                    if !target.parameter || target.name != param.name {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if n.parameter != m.parameter || n.name != m.name || len(n.arguments_list) != len(m.arguments_list) {
+                return false;
+            }
+            for i, arg in n.arguments_list {
+                assert(i < len(m.arguments_list));
+                if !compatible(expected: arg, actual: m.arguments_list[i], .owner) {
+                    return false;
+                }
+            }
+            return true;
+        },
+    }
+}
+
+pub fn known(all: map.Map<ast.Protocol>, name: bytes) -> bool {
+    return name == "#Copy" || name == "#Drop" || map.contains<ast.Protocol>(m: all, key: name);
+}
+
+fn matches(owner: ast.Record, a: ast.Function, b: ast.Function) -> bool {
+    let offset = len(owner.generics);
+    if len(a.params) != len(b.params) || len(a.failures) != len(b.failures) || len(a.generics) + offset != len(b.generics) {
+        return false;
+    }
+    for i, param in a.generics {
+        let index = i + offset;
+        assert(index < len(b.generics));
+        let other = b.generics[index];
+        if param.name != other.name || len(param.bounds) != len(other.bounds) {
+            return false;
+        }
+        var required = set.empty();
+        for bound in param.bounds {
+            assert(set.insert(s: borrow required, key: bound));
+        }
+        for id in other.bounds {
+            if !set.contains(s: required, key: id) {
+                return false;
+            }
+        }
+    }
+    for j, arg in a.params {
+        assert(j < len(b.params));
+        let p = b.params[j];
+        if p.name != arg.name || !compatible(expected: arg.ty, actual: p.ty, .owner) {
+            return false;
+        }
+    }
+    for k, error in a.failures {
+        assert(k < len(b.failures));
+        if !compatible(expected: error.ty, actual: b.failures[k].ty, .owner) {
+            return false;
+        }
+    }
+    return compatible(expected: a.output, actual: b.output, .owner);
+}
+
+fn problem(at: lexer.Cursor, message: bytes) -> parser.ParseError {
+    return new parser.ParseError { .at, code: "E0901", .message };
+}

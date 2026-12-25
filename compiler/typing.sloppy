@@ -15,6 +15,7 @@ import patterns;
 import places;
 import predicate;
 import query;
+import std.byteops;
 import std.map;
 import std.optional;
 import std.set;
@@ -31,6 +32,8 @@ pub struct Scope {
     file: bytes,
     pure_fn: bool,
     asynchronous: bool,
+    model: bool,
+    proofs: [ast.Requirement],
     strict: bool,
     in_attempt: bool,
     in_group: bool,
@@ -207,9 +210,10 @@ fn attempt(scope: Scope, s: borrow State, at: lexer.Cursor, items: [ast.Arg]) ->
     inner.in_group = group;
     for arg in items {
         let site = arg.value.at;
-        let call: ast.Call = arg.value.kind else {
+        let original: ast.Call = arg.value.kind else {
             return err(symbols.error(at: site, message: "expected a Result call"));
         }
+        let call = try method_call(.scope, borrow .s, at: site, call: original);
         if group && call.propagate {
             return err(symbols.issue(at: site, code: "E0202", message: "nested try"));
         }
@@ -233,7 +237,7 @@ fn attempt(scope: Scope, s: borrow State, at: lexer.Cursor, items: [ast.Arg]) ->
             scope: inner,
             borrow .s,
             at: site,
-            .call,
+            original: call,
             hint: ir.absent(),
             handled: true
         );
@@ -358,11 +362,11 @@ fn bind_arm(scope: borrow Scope, s: borrow State, header: ir.Arm) -> Result<void
     match header.pattern {
         (c: ir.Capture) => {
             let bound = try capture(borrow .scope, borrow .s, .at, name: c.name, ty: c.ty);
-            assert(!bound.linear);
+            assert(scope.model || !bound.linear);
         },
         (a: ir.Alternative) => {
             let alt = try capture(borrow .scope, borrow .s, .at, name: a.name, ty: a.ty);
-            assert(!alt.linear);
+            assert(scope.model || !alt.linear);
         },
         (parts: [ir.Pattern]) => {
             for part in parts {
@@ -449,6 +453,9 @@ fn branch(
                 ir.leaf(at: arm.at, ty: ir.primitive("void"), op: ir.Operation(block))
             );
             if !block.falls {
+                if subject.handled && scope.model {
+                    escape(borrow .s, at: arm.at);
+                }
                 continue;
             }
         } else {
@@ -567,6 +574,11 @@ fn builtin(
         return ir.node(.at, ty: ir.primitive("str"), .op, inputs: [n]);
     }
     if name == "release" {
+        if scope.model {
+            return err(
+                symbols.issue(.at, code: "E0705", message: "release is unavailable with automatic cleanup")
+            );
+        }
         let owned = try one(.at, .call, label: "resource");
         let v = try expr(.scope, borrow .s, item: owned, hint: ir.absent());
         if !symbols.linear(table: scope.table, ty: v.ty) {
@@ -589,7 +601,7 @@ fn builtin(
             else => b"data",
         };
         let item = try one(.at, .call, .label);
-        let data = try expr(.scope, borrow .s, .item, hint: ir.absent());
+        let data = try view(.scope, borrow .s, .item);
         if !ir.string(data.ty) {
             let _: ir.List = data.ty else {
                 return err(symbols.error(.at, message: b"'" + name + "' requires str or bytes"));
@@ -856,11 +868,48 @@ pub fn define(
         .name,
         .ty,
         .mutable,
-        linear: symbols.linear(table: scope.table, .ty),
+        linear: symbols.linear(table: scope.table, .ty) || scope.model && symbols.drops(table: scope.table, .ty),
     };
 }
 
 fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Unpack) -> Result<ir.Statement, predicate.Problem> {
+    if len(u.record) > 0 {
+        let _: ast.Move = u.value.kind else {
+            return err(
+                symbols.issue(.at, code: "E0703", message: "record destructuring requires move")
+            );
+        }
+        let target = symbols.resolve(table: scope.table, item: u.record[0], file: scope.file);
+        let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: scope.table.records, key: ir.display(target)) else {
+            return err(symbols.error(.at, message: "expected a struct pattern"));
+        }
+        if len(u.names) != len(rec.value.fields) || rec.value.linear {
+            return err(
+                symbols.issue(.at, code: "E0703", message: "destructuring must bind every field")
+            );
+        }
+        let source = try typed(.scope, borrow .s, item: u.value, ty: target);
+        var named = set.empty();
+        var field_types: [ir.Type] = [];
+        for label in u.names {
+            if label == "_" || !set.insert(s: borrow named, key: label) {
+                return err(symbols.error(.at, message: "expected each field exactly once"));
+            }
+            push(
+                field_types,
+                try symbols.field(table: scope.table, caller: scope.caller, .at, ty: target, name: label)
+            );
+        }
+        var results: [ir.Binding] = [];
+        for field in rec.value.fields {
+            push(
+                results,
+                try capture(borrow .scope, borrow .s, .at, name: field.name, ty: field.ty)
+            );
+        }
+        remember(borrow .s, table: scope.table, .at, items: field_types);
+        return ir.Statement(new ir.Unpack { bindings: results, value: source });
+    }
     if len(u.names) == 1 {
         return try bind(
             borrow .scope,
@@ -985,7 +1034,7 @@ fn dispatch(
             if call.name == "$tuple" {
                 return try tuple(.scope, borrow .s, .at, items: call.arguments_list, .hint, unpack: false);
             }
-            return try invoke(.scope, borrow .s, .at, .call, .hint, handled: false);
+            return try invoke(.scope, borrow .s, .at, original: call, .hint, handled: false);
         },
         (choice: ast.Choice) => {
             return try branch(.scope, borrow .s, .at, .choice, .hint, .destination);
@@ -1034,6 +1083,30 @@ fn evaluate(
     wrapping: bool
 ) -> Result<ir.Node, predicate.Problem> {
     var out = try dispatch(.scope, borrow .s, .item, .hint, .destination, .wrapping);
+    if scope.model && !symbols.copyable(table: scope.table, ty: out.ty, proofs: scope.proofs) {
+        var read = false;
+        if let _: ir.Read = out.op {
+            read = true;
+        }
+        if let _: ir.Field = out.op {
+            read = true;
+        }
+        if let _: ir.Index = out.op {
+            read = true;
+        }
+        if let _: ast.Slice = item.kind {
+            read = true;
+        }
+        if read {
+            return err(
+                symbols.issue(
+                    at: item.at,
+                    code: "E0703",
+                    message: b"cannot copy " + ir.display(out.ty) + ", use move on a whole binding or require Copy"
+                )
+            );
+        }
+    }
     if let r: ir.Refined = out.ty {
         if !r.local {
             if keys.path(item) != "" {
@@ -1259,7 +1332,7 @@ fn if_let(scope: Scope, s: borrow State, item: ast.IfLet) -> Result<ir.IfLet, pr
 }
 
 fn index(scope: Scope, s: borrow State, at: lexer.Cursor, idx: ast.Subscript) -> Result<ir.Node, predicate.Problem> {
-    let list = try expr(.scope, borrow .s, item: idx.base, hint: ir.absent());
+    let list = try view(.scope, borrow .s, item: idx.base);
     var ty = ir.primitive("uint8");
     if let l: ir.List = list.ty {
         ty = l.item;
@@ -1350,10 +1423,11 @@ fn invoke(
     scope: Scope,
     s: borrow State,
     at: lexer.Cursor,
-    call: ast.Call,
+    original: ast.Call,
     hint: ir.Type,
     handled: bool
 ) -> Result<ir.Node, predicate.Problem> {
+    let call = try method_call(.scope, borrow .s, .at, call: original);
     let name = call.name;
     if scope.pure_fn {
         try contracts.pure_call(ctx: scope.ctx, .name, .at);
@@ -1473,7 +1547,7 @@ fn literal_number(item: ast.Expr) -> bool {
 
 fn local_type(scope: Scope, at: lexer.Cursor, ty: ir.Type, mutable: bool) -> Result<void, predicate.Problem> {
     try symbols.validate(table: scope.table, .at, .ty);
-    if mutable && symbols.linear(table: scope.table, .ty) {
+    if mutable && !scope.model && symbols.linear(table: scope.table, .ty) {
         return err(symbols.issue(.at, code: "E0705", message: "linear bindings require let"));
     }
 }
@@ -1505,7 +1579,7 @@ fn member(scope: Scope, s: borrow State, at: lexer.Cursor, field: ast.Field) -> 
             op: ir.Operation(new ir.Field { root: v.name, name: field.name })
         );
     }
-    let value = try expr(.scope, borrow .s, item: field.base, hint: ir.absent());
+    let value = try view(.scope, borrow .s, item: field.base);
     if symbols.linear(table: scope.table, ty: value.ty) {
         return err(
             symbols.issue(.at, code: "E0702", message: "bind the resource before accessing its fields")
@@ -1524,6 +1598,35 @@ fn member(scope: Scope, s: borrow State, at: lexer.Cursor, field: ast.Field) -> 
         op: ir.Operation(new ir.Field { root: "", name: field.name }),
         inputs: [value]
     );
+}
+
+fn method_call(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Call, predicate.Problem> {
+    let name = call.name;
+    if len(name) > 2 && name[0] == '$' && contains_byte(data: name[1..], needle: '$') {
+        assert(len(call.arguments_list) > 0);
+        var base = call.arguments_list[0].value;
+        if let moved: ast.Move = base.kind {
+            base = moved.value;
+        } else if let loan: ast.Borrow = base.kind {
+            base = loan.value;
+        }
+        let receiver = try view(.scope, borrow .s, item: base);
+        let owner = ir.display(receiver.ty);
+        let start = byteops.find(data: owner, pattern: "<", start: 0);
+        var resolved = call;
+        resolved.name = owner + name;
+        if start >= 0 {
+            assert(uint64(start) < len(owner));
+            resolved.name = owner[..uint64(start)] + name + owner[uint64(start)..];
+        }
+        if !map.contains<symbols.Signature>(m: scope.table.functions, key: resolved.name) {
+            return err(
+                symbols.issue(.at, code: "E0901", message: owner + " does not implement " + name)
+            );
+        }
+        return resolved;
+    }
+    return call;
 }
 
 fn number(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
@@ -1634,7 +1737,7 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
     if let _: ir.Refined = ty {
         try contracts.mutation(.at, .loan, projected: false);
     }
-    if !binding.mutable && !(loan && len(path) == 0 && symbols.linear(.table, .ty)) {
+    if !binding.mutable && !(scope.model && through_loan || loan && len(path) == 0 && (!scope.model || through_loan) && symbols.linear(.table, .ty)) {
         if loan {
             return err(
                 symbols.issue(.at, code: "E0704", message: b"cannot borrow immutable '" + root.name + "'")
@@ -1861,7 +1964,7 @@ fn remember(
 ) -> void {
     var kinds: [flow.Kind] = [];
     for ty in items {
-        let owned = symbols.linear(.table, .ty);
+        let owned = symbols.linear(.table, .ty) || symbols.drops(.table, .ty);
         var tracked = owned || symbols.aggregate(.table, .ty);
         if let _: ir.Loan = ty {
             tracked = true;
@@ -2166,7 +2269,7 @@ fn take(scope: Scope, at: lexer.Cursor, item: ast.Expr) -> Result<ir.Node, predi
                 )
             );
         }
-        if symbols.linear(table: scope.table, ty: binding.ty) {
+        if scope.model || symbols.linear(table: scope.table, ty: binding.ty) {
             return ir.leaf(.at, ty: binding.ty, op: ir.Operation(new ir.Take { name: v.name }));
         }
     }
@@ -2203,7 +2306,7 @@ fn tuple(
         }
         assert(i < len(inputs));
         let t = inputs[i].ty;
-        if ir.is(ty: t, name: "void") || !unpack && symbols.linear(table: scope.table, ty: t) {
+        if ir.is(ty: t, name: "void") || !scope.model && !unpack && symbols.linear(table: scope.table, ty: t) {
             return err(symbols.issue(at: e.at, code: "E0705", message: "invalid tuple element"));
         }
         if let _: ir.Loan = t {
@@ -2250,7 +2353,7 @@ pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predi
     } else if let r: ir.Refined = ty {
         let base = ir.base(r.base);
         try validate(.scope, ty: base, .initial);
-        var copyable = !symbols.linear(table: scope.table, ty: base) && !ir.is(ty: base, name: "void");
+        var copyable = (scope.model || !symbols.linear(table: scope.table, ty: base)) && !ir.is(ty: base, name: "void");
         if let _: ir.Loan = base {
             copyable = false;
         }
@@ -2267,7 +2370,7 @@ pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predi
             ty: r.base,
             mutable: false
         );
-        assert(!binding.linear);
+        assert(scope.model || !binding.linear);
         var evidence = initial;
         evidence.proof = facts.empty();
         for item in checks {
@@ -2284,6 +2387,22 @@ pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predi
             };
         }
     }
+}
+
+fn view(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
+    if scope.model {
+        var n = try dispatch(
+            .scope,
+            borrow .s,
+            .item,
+            hint: ir.absent(),
+            destination: false,
+            wrapping: false
+        );
+        n.ty = ir.base(n.ty);
+        return n;
+    }
+    return try expr(.scope, borrow .s, .item, hint: ir.absent());
 }
 
 fn visible(ty: ir.Type) -> ir.Type {

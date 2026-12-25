@@ -3,6 +3,7 @@ import ast;
 import cache;
 import codec;
 import generics;
+import std.byteops;
 import std.map;
 import std.optional;
 import std.set;
@@ -161,6 +162,19 @@ fn describe(
             }
             f.body = [];
         }
+        // A local inferred receiver is resolved by typing, after these
+        // keys are built. Include every candidate for that operation.
+        if f.model {
+            for reference in body.references {
+                if len(reference) > 1 && reference[0] == '$' && contains_byte(data: reference[1..], needle: '$') {
+                    for method in program.functions {
+                        if byteops.contains(data: method.item.name, pattern: reference) {
+                            push(body.references, method.item.name);
+                        }
+                    }
+                }
+            }
+        }
         codec.write_function(w: borrow head, v: f);
         if runtime {
             // Include deferred statements and their calls in the observable
@@ -286,6 +300,9 @@ pub fn plan(
 
 fn previous(data: bytes) -> Result<[Previous], cache.Invalid> {
     var r = cache.reader(data);
+    if try cache.read_number(borrow r) != cache.ANALYSIS_FORMAT {
+        return err(new cache.Invalid {});
+    }
     var entries: [Previous] = [];
     while r.pos < len(data) {
         let name = try cache.read_bytes(borrow r);
@@ -315,6 +332,7 @@ fn propagate(items: [Item], changed: borrow set.Set) -> void {
 // Only publish complete programs after local flow and global effects pass.
 pub fn save(state: Plan, summaries: [bytes]) -> bytes {
     var w = cache.writer(false);
+    cache.write_number(borrow .w, v: cache.ANALYSIS_FORMAT);
     for i, item in state.items {
         cache.write_bytes(borrow .w, v: item.key.name);
         cache.write_bytes(borrow .w, v: item.key.head);

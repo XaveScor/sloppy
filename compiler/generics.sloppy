@@ -4,6 +4,7 @@ import cache;
 import codec;
 import lexer;
 import parser;
+import protocols;
 import std.byteops;
 import std.map;
 import std.optional;
@@ -18,6 +19,9 @@ struct Batch {
 }
 
 struct Bindings {
+    model: bool,
+    receivers: map.Map<ast.Type>,
+    requirements: [ast.Requirement],
     types: map.Map<ast.Type>,
     functions: map.Map<bytes>,
 }
@@ -64,6 +68,8 @@ pub struct Replay {
 }
 
 struct State {
+    protocols: map.Map<ast.Protocol>,
+    caller: bytes,
     records: map.Map<Located<ast.Record>>,
     nominal: map.Map<Located<ast.Nominal>>,
     functions: map.Map<Located<ast.Function>>,
@@ -92,7 +98,9 @@ fn actual_callback(s: borrow State, at: lexer.Cursor, name: bytes) -> Result<Loc
         );
     }
     let item = new ast.Prototype { params: f.params, output: f.output, failures: f.failures };
-    return try prototype(borrow .s, at: f.at, .item, env: empty(), file: def.value.file);
+    var env = empty();
+    env.model = f.model;
+    return try prototype(borrow .s, at: f.at, .item, .env, file: def.value.file);
 }
 
 fn append(s: borrow State, all: borrow Output, part: Output, restored: bool) -> void {
@@ -164,6 +172,7 @@ fn bind(
 ) -> Result<Bindings, parser.ParseError> {
     try arity(.at, .name, expected: len(params), got: len(items));
     var env = empty();
+    env.model = s.env.model;
     for i, p in params {
         assert(i < len(items));
         if let _: ast.Prototype = p.callback {
@@ -174,6 +183,15 @@ fn bind(
         } else {
             let value = try ty(borrow .s, .at, item: items[i]);
             try value_type(.s, .at, item: value);
+            if let abstract: ast.Named = value {
+                if abstract.parameter {
+                    for bound in p.bounds {
+                        if !guaranteed(env: s.env, name: abstract.name, .bound) {
+                            return err(issue(.at, message: b"missing constraint on '" + abstract.name + "'"));
+                        }
+                    }
+                }
+            }
             assert(map.put<ast.Type>(m: borrow env.types, key: p.name, .value));
         }
     }
@@ -194,6 +212,25 @@ fn bind(
 
 fn binding(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void, parser.ParseError> {
     let name = local.name;
+    if s.env.model {
+        var receiver = ast.Type(new ast.Primitive { name: "void" });
+        if let decl: ast.Unpack = local.origin {
+            if len(decl.names) == 1 && len(decl.record) == 0 {
+                receiver = try receiver_type(borrow .s, item: decl.value);
+            }
+        } else if let variable: ast.InferredVar = local.origin {
+            receiver = try receiver_type(borrow .s, item: variable.value);
+        } else if let explicit: ast.Bind = local.origin {
+            receiver = try ty(borrow .s, .at, item: explicit.ty);
+        } else if let pattern: ast.Type = local.origin {
+            receiver = try ty(borrow .s, .at, item: pattern);
+        }
+        if let _: ast.Named = receiver {
+            if !map.put<ast.Type>(m: borrow s.env.receivers, key: name, value: receiver) {
+                return err(issue(.at, message: b"duplicate binding '" + name + "'"));
+            }
+        }
+    }
     if map.contains<ast.Type>(m: s.env.types, key: name) || map.contains<bytes>(m: s.env.functions, key: name) {
         return err(issue(.at, message: b"binding shadows generic parameter '" + name + "'"));
     }
@@ -274,6 +311,115 @@ fn canonical(name: bytes) -> bytes {
     };
 }
 
+// Concrete calls with inferred receivers are finished by the expression
+// checker. An opaque receiver can use only its declared operations.
+fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Call, parser.ParseError> {
+    var v = call;
+    assert(len(v.name) > 1);
+    let static_call = v.name[0] == '!';
+    var receiver = ast.Type(new ast.Primitive { name: "void" });
+    if static_call {
+        assert(len(v.types) > 0);
+        receiver = try ty(borrow .s, .at, item: v.types[len(v.types) - 1]);
+        v.types = v.types[..len(v.types) - 1];
+        v.name = v.name[1..];
+    } else {
+        assert(len(v.arguments_list) > 0);
+        var base = v.arguments_list[0].value;
+        if let moved: ast.Move = base.kind {
+            base = moved.value;
+        } else if let loan: ast.Borrow = base.kind {
+            base = loan.value;
+        }
+        if let local: ast.Variable = base.kind {
+            if let hit: optional.Some<ast.Type> = map.get<ast.Type>(m: s.env.receivers, key: local.name) {
+                receiver = hit.value;
+                if let ref: ast.Loan = receiver {
+                    receiver = ref.target;
+                }
+            }
+        }
+    }
+    let parts = v.name;
+    assert(len(parts) > 1);
+    let split = uint64(find_byte(data: parts, needle: '$', start: 1));
+    assert(split > 0 && split < len(parts));
+    let id = parts[1..split];
+    let method = parts[split + 1..];
+    let protocol: optional.Some<ast.Protocol> = map.get<ast.Protocol>(m: s.protocols, key: id) else {
+        return err(issue(.at, message: b"unknown interface '" + id + "'"));
+    }
+    for op in protocol.value.methods {
+        if op.name != method {
+            continue;
+        }
+        let instance_call = len(op.params) > 0 && op.params[0].name == "self";
+        if static_call == instance_call {
+            return err(issue(.at, message: b"invalid receiver for '" + method + "'"));
+        }
+        if instance_call && len(v.arguments_list) == 2 && len(op.params) == 2 && len(v.arguments_list[1].label) == 0 {
+            v.arguments_list[1].label = op.params[1].name;
+        }
+        try arity(.at, name: method, expected: len(op.generics), got: len(v.types));
+        if let owner: ast.Named = receiver {
+            if owner.parameter {
+                if !guaranteed(env: s.env, name: owner.name, bound: id) {
+                    return err(
+                        issue(.at, message: b"missing interface constraint '" + id + "' on " + owner.name)
+                    );
+                }
+                let origin = s.file;
+                var args_env = try bind(
+                    borrow .s,
+                    .at,
+                    name: method,
+                    params: op.generics,
+                    items: v.types,
+                    file: origin
+                );
+                assert(
+                    map.put<ast.Type>(m: borrow args_env.types, key: "Self", value: receiver)
+                );
+                let abstract_name = instance(
+                    env: args_env,
+                    name: b"@{" + s.caller + "}" + owner.name + parts,
+                    params: op.generics
+                );
+                if !map.contains<Located<ast.Prototype>>(m: s.callbacks, key: abstract_name) {
+                    let abstract_op = new ast.Prototype {
+                        params: op.params,
+                        output: op.output,
+                        failures: op.failures,
+                    };
+                    let proto = try prototype(borrow .s, .at, item: abstract_op, env: args_env, file: origin);
+                    assert(
+                        map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: abstract_name, value: proto)
+                    );
+                    push(s.out.callbacks, new Callback { name: abstract_name, .proto });
+                }
+                v.name = abstract_name;
+                v.types = [];
+                return v;
+            }
+            if !contains_byte(data: owner.name, needle: '<') {
+                v.name = try called(borrow .s, .at, name: owner.name + parts, items: v.types);
+                v.types = [];
+                return v;
+            }
+        }
+        if len(v.types) != 0 {
+            return err(
+                issue(.at, message: "generic method requires a statically declared receiver type")
+            );
+        }
+        if static_call {
+            v.name = spelling(item: receiver, key: true) + parts;
+        }
+        return v;
+    }
+    return err(issue(.at, message: b"unknown interface operation '" + method + "'"));
+}
+
 // Only seen and callbacks persist between files. The environment already
 // covers callback prototypes. Match the set of newly emitted names before
 // allowing a later file to reuse a previous specialization.
@@ -297,6 +443,9 @@ fn emitted(part: Output) -> bytes {
 
 fn empty() -> Bindings {
     return new Bindings {
+        model: false,
+        receivers: map.empty<ast.Type>(),
+        requirements: [],
         types: map.empty<ast.Type>(),
         functions: map.empty<bytes>(),
     };
@@ -329,6 +478,7 @@ fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> Result<
 fn environment(files: [ast.File]) -> bytes {
     var w = cache.writer(false);
     for unit in files {
+        cache.write_list<ast.Protocol, codec.write_protocol>(borrow .w, items: unit.protocols);
         cache.write_list<ast.Record, codec.write_record>(borrow .w, items: unit.records);
         cache.write_list<ast.Nominal, codec.write_nominal>(borrow .w, items: unit.nominal);
         cache.write_number(borrow .w, v: len(unit.functions));
@@ -451,13 +601,37 @@ fn function(
     s.file = def.file;
     var v = def.item;
     v.name = name;
+    // An older generic library can still be called until bootstrap moves
+    // forward. Its specialization must not silently copy a new owner.
+    v.model = v.model || env.model && len(v.generics) > 0;
+    s.env.model = v.model;
+    for param in v.generics {
+        for bound in param.bounds {
+            if !protocols.known(all: s.protocols, name: bound) {
+                return err(issue(at: param.at, message: b"unknown interface '" + bound + "'"));
+            }
+            let actual = lookup<ast.Type>(m: env.types, key: param.name);
+            push(v.requirements, new ast.Requirement { at: param.at, ty: actual, .bound });
+        }
+    }
+    s.env.requirements = v.requirements;
     v.generics = [];
     v.params = try bindings(borrow .s, items: v.params, callback: false);
+    if v.model {
+        for arg in v.params {
+            assert(
+                map.put<ast.Type>(m: borrow s.env.receivers, key: arg.name, value: arg.ty)
+            );
+        }
+    }
     v.output = try ty(borrow .s, at: v.at, item: v.output);
     v.failures = try failures(borrow .s, items: v.failures);
     v.pre = try walk.expressions<State, ty, head, binding>(borrow .s, items: v.pre);
     v.post = try walk.expressions<State, ty, head, binding>(borrow .s, items: v.post);
+    let saved_name = s.caller;
+    s.caller = name;
     v.body = try walk.block<State, ty, head, binding>(borrow .s, items: v.body);
+    s.caller = saved_name;
     push(s.out.functions, new Located<ast.Function> { file: def.file, item: v });
     s.env = outer;
     s.file = caller;
@@ -485,11 +659,25 @@ fn functions(s: borrow State, file: uint64, unit: ast.File) -> Result<void, pars
     }
 }
 
+fn guaranteed(env: Bindings, name: bytes, bound: bytes) -> bool {
+    for r in env.requirements {
+        if let n: ast.Named = r.ty {
+            if r.bound == bound && n.parameter && n.name == name {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
     let original: ast.Call = kind else {
         return kind;
     }
     var v = original;
+    if len(v.name) > 1 && (v.name[0] == '!' || v.name[0] == '$' && contains_byte(data: v.name[1..], needle: '$')) {
+        return ast.Expression(try dispatch(borrow .s, .at, call: v));
+    }
     v.name = try called(borrow .s, .at, name: v.name, items: v.types);
     v.types = [];
     return ast.Expression(v);
@@ -497,6 +685,8 @@ fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
 
 fn index(files: [ast.File]) -> State {
     var s = new State {
+        protocols: map.empty<ast.Protocol>(),
+        caller: "",
         nominal: map.empty<Located<ast.Nominal>>(),
         records: map.empty<Located<ast.Record>>(),
         functions: map.empty<Located<ast.Function>>(),
@@ -512,6 +702,11 @@ fn index(files: [ast.File]) -> State {
             let value = new Located<ast.Nominal> { .file, .item };
             assert(
                 map.put<Located<ast.Nominal>>(m: borrow s.nominal, key: item.name, .value)
+            );
+        }
+        for declared in unit.protocols {
+            assert(
+                map.put<ast.Protocol>(m: borrow s.protocols, key: declared.name, value: declared)
             );
         }
         for rec in unit.records {
@@ -671,6 +866,63 @@ fn prototype(
     return new Located<ast.Prototype> { .file, item: p };
 }
 
+// Preserve receiver evidence when an initializer returns Self. This is
+// needed while checking an opaque template, before its concrete calls exist.
+fn receiver_type(s: borrow State, item: ast.Expr) -> Result<ast.Type, parser.ParseError> {
+    let at = item.at;
+    if let m: ast.Move = item.kind {
+        return try receiver_type(borrow .s, item: m.value);
+    }
+    if let b: ast.Borrow = item.kind {
+        return try receiver_type(borrow .s, item: b.value);
+    }
+    if let v: ast.Variable = item.kind {
+        if let hit: optional.Some<ast.Type> = map.get<ast.Type>(m: s.env.receivers, key: v.name) {
+            if let loan: ast.Loan = hit.value {
+                return loan.target;
+            }
+            return hit.value;
+        }
+    }
+    if let rec: ast.Construct = item.kind {
+        return try ty(borrow .s, .at, item: rec.ty);
+    }
+    if let call: ast.Call = item.kind {
+        let name = call.name;
+        if len(name) > 2 && (name[0] == '!' || name[0] == '$') {
+            var parts = name;
+            if name[0] == '!' {
+                parts = name[1..];
+            }
+            assert(len(parts) > 1);
+            let split = find_byte(data: parts, needle: '$', start: 1);
+            if split > 0 && uint64(split) < len(parts) {
+                let pos = uint64(split);
+                assert(pos > 0 && pos < len(parts));
+                let id = parts[1..pos];
+                if let proto: optional.Some<ast.Protocol> = map.get<ast.Protocol>(m: s.protocols, key: id) {
+                    for op in proto.value.methods {
+                        if op.name == parts[pos + 1..] && spelling(item: op.output, key: true) == "@{}Self" {
+                            if name[0] == '!' && len(call.types) > 0 {
+                                return try ty(borrow .s, .at, item: call.types[len(call.types) - 1]);
+                            }
+                            if len(call.arguments_list) > 0 {
+                                return try receiver_type(borrow .s, item: call.arguments_list[0].value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let f: optional.Some<Located<ast.Function>> = map.get<Located<ast.Function>>(m: s.functions, key: name) {
+            if len(f.value.item.generics) == 0 {
+                return try ty(borrow .s, .at, item: f.value.item.output);
+            }
+        }
+    }
+    return ast.Type(new ast.Primitive { name: "void" });
+}
+
 fn record(
     s: borrow State,
     at: lexer.Cursor,
@@ -688,7 +940,24 @@ fn record(
     var v = def.item;
     v.name = name;
     v.generics = [];
+    s.env.model = v.model;
     v.fields = try bindings(borrow .s, items: v.fields, callback: false);
+    if len(def.item.generics) > 0 {
+        for implementation in v.implementations {
+            for op in implementation.methods {
+                if len(op.generics) == len(def.item.generics) {
+                    let target_fn = lookup<Located<ast.Function>>(
+                        m: s.functions,
+                        key: def.item.name + "$" + implementation.name + "$" + op.name
+                    );
+                    let op_name = try function(borrow .s, .at, def: target_fn, .env);
+                    if implementation.name == "#Drop" {
+                        v.cleanup_fn = op_name;
+                    }
+                }
+            }
+        }
+    }
     push(s.out.records, new Located<ast.Record> { file: def.file, item: v });
     s.env = outer;
     s.file = caller;
@@ -901,9 +1170,53 @@ fn type_templates(s: borrow State, files: [ast.File]) -> Result<void, parser.Par
             assert(len(name) > 0);
         }
     }
+    for source, unit_file in files {
+        s.file = source;
+        for proto in unit_file.protocols {
+            for method in proto.methods {
+                var signature_env = opaque(name: proto.name, params: method.generics);
+                signature_env.model = true;
+                let own = ast.Type(new ast.Named { name: "Self", parameter: true, arguments_list: [] });
+                if !map.put<ast.Type>(m: borrow signature_env.types, key: "Self", value: own) {
+                    return err(issue(at: method.at, message: "reserved Self parameter"));
+                }
+                for param in method.generics {
+                    for id in param.bounds {
+                        if !protocols.known(all: s.protocols, name: id) {
+                            return err(issue(at: param.at, message: b"unknown interface '" + id + "'"));
+                        }
+                    }
+                }
+                let sig = new ast.Prototype {
+                    params: method.params,
+                    output: method.output,
+                    failures: method.failures,
+                };
+                let checked = try prototype(borrow .s, at: method.at, item: sig, env: signature_env, file: source);
+                assert(checked.file == source);
+                for k, arg in method.params {
+                    if arg.name == "self" {
+                        var recv = arg.ty;
+                        if let loan: ast.Loan = recv {
+                            recv = loan.target;
+                        }
+                        if k != 0 || spelling(item: recv, key: true) != "@{}Self" {
+                            return err(
+                                issue(
+                                    at: arg.at,
+                                    message: "self must be the first parameter with type Self or borrow Self"
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     for record_file, record_unit in files {
         s.file = record_file;
         for rec in record_unit.records {
+            try protocols.check(all: s.protocols, owner: rec);
             let record_env = opaque(name: rec.name, params: rec.generics);
             let record_def = new Located<ast.Record> { file: record_file, item: rec };
             let record_name = try record(borrow .s, at: rec.at, def: record_def, env: record_env);
@@ -968,7 +1281,7 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> Result<void, parser
             return;
         }
         if let r: optional.Some<Located<ast.Record>> = map.get<Located<ast.Record>>(m: s.records, key: n.name) {
-            if !r.value.item.linear {
+            if s.env.model || !r.value.item.linear {
                 return;
             }
         } else {
@@ -979,7 +1292,7 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> Result<void, parser
         }
     }
     if let p: ast.Primitive = item {
-        if p.name != "Buffer" && p.name != "void" {
+        if (s.env.model || p.name != "Buffer") && p.name != "void" {
             return;
         }
     }

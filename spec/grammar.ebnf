@@ -51,6 +51,7 @@ definition : actions.Declaration =
       @c constant {{ = actions.Declaration(c) }}
     | @n nominal {{ = actions.Declaration(n) }}
     | @r record {{ = actions.Declaration(r) }}
+    | @p protocol {{ = actions.Declaration(p) }}
     | @f function {{ = actions.Declaration(f) }} ;
 constant : ast.Constant = 'const' @id name ':' @base integer_type '=' @value endpoint ';'
     {{ let at = peg.location(borrow .s, pos: m.pos); }}
@@ -60,12 +61,23 @@ nominal : ast.Nominal = 'type' @id name {{ var params: [ast.Generic] = []; }}
     ( @b binding @cs restrictions {{ binder = b.name; push(variants, b.ty); conditions = cs; }}
     | @head type {{ push(variants, head); }} { '|' @v type {{ push(variants, v); }} } ) ';'
     {{ = new ast.Nominal { documentation: [], at: peg.location(borrow .s, pos: m.pos), public: false, name: id, generics: params, .binder, .conditions, .variants } }} ;
+protocol : ast.Protocol = 'interface' @id name '{' {{ var methods: [ast.Function] = []; }}
+    { @method operation ';' {{ push(methods, method); }} }
+    '}' {{ = new ast.Protocol { at: peg.location(borrow .s, pos: m.pos), name: id, public: false, .methods } }} ;
+operation : ast.Function = 'fn' @id name {{ var parameters_list: [ast.Generic] = []; }}
+    [ @params generics {{ parameters_list = params; }} ] @sig signature
+    {{ var f = sig; f.name = id; f.at = peg.location(borrow .s, pos: m.pos); f.generics = parameters_list; f.model = true; }} {{ = f }} ;
+implementation : ast.Protocol = 'impl' @id qualified '{' {{ var methods: [ast.Function] = []; }}
+    { @method operation @body block {{ var f = method; f.body = body; push(methods, f); }} }
+    '}' {{ = new ast.Protocol { at: peg.location(borrow .s, pos: m.pos), name: id, public: false, .methods } }} ;
 record : ast.Record =
     {{ var id = b""; var linear = false; var cleanup_fn = b""; var params: [ast.Generic] = []; var fields: [ast.Binding] = []; }}
     ( 'struct' @n name [ @p type_params {{ params = p; }} ] {{ id = n; }}
     | 'resource' @r name [ 'cleanup' @c name {{ cleanup_fn = c; }} ] {{ id = r; linear = true; }} )
-    '{' [ @head field {{ var items = [head]; }} { ',' @f field {{ push(items, f); }} } [ ',' ] {{ fields = items; }} ] '}'
-    {{ = actions.record(at: peg.location(borrow .s, pos: m.pos), .linear, .id, .params, .cleanup_fn, .fields) }} ;
+    '{' [ @head field {{ var items = [head]; }} { ',' @f field {{ push(items, f); }} } [ ',' ] {{ fields = items; }} ]
+    {{ var impls: [ast.Protocol] = []; }}
+    { @impl_item implementation {{ push(impls, impl_item); }} } '}'
+    {{ var computed_record = actions.record(at: peg.location(borrow .s, pos: m.pos), .linear, .id, .params, .cleanup_fn, .fields); computed_record.implementations = impls; }} {{ = computed_record }} ;
 field : ast.Binding = {{ var hidden = false; }} [ 'private' {{ hidden = true; }} ] @b binding
     {{ var computed = b; computed.hidden = hidden; computed.documentation = actions.docs(borrow .s, pos: m.pos); }} {{ = computed }} ;
 binding : ast.Binding = @id name ':' @ty type
@@ -106,18 +118,19 @@ errors : [ast.ErrorType] = @head error_type {{ var computed = [head]; }}
 error_type : ast.ErrorType = @ty named {{ = new ast.ErrorType { at: peg.location(borrow .s, pos: m.pos), ty: ast.Type(ty) } }} ;
 generics : [ast.Generic] = {{ actions.bracket(borrow s); }} '<' @head generic {{ var computed = [head]; }}
     { ',' @item generic {{ push(computed, item); }} } [ ',' ] close {{ = computed }} ;
-generic : ast.Generic = @id name {{ var callback = ast.Callback(new ast.Absent {}); }}
+generic : ast.Generic = @id name {{ var bounds: [bytes] = []; var callback = ast.Callback(new ast.Absent {}); }}
     [ ':' 'fn' '(' {{ var params: [ast.Binding] = []; }}
       [ ( @ps parameters {{ params = ps; }} | @p anonymous [ ',' ] {{ push(params, p); }} ) ]
       ')' '->' @out output {{ let output = out.output; let failures = out.failures; }}
-      {{ callback = ast.Callback(new ast.Prototype { .params, .output, .failures }); }} ]
-    {{ = new ast.Generic { at: peg.location(borrow .s, pos: m.pos), name: id, .callback } }} ;
+      {{ callback = ast.Callback(new ast.Prototype { .params, .output, .failures }); }}
+    | ':' @first qualified {{ push(bounds, first); }} { '&' @another qualified {{ push(bounds, another); }} } ]
+    {{ = new ast.Generic { .bounds, at: peg.location(borrow .s, pos: m.pos), name: id, .callback } }} ;
 anonymous : ast.Binding = @ty parameter_type
     {{ = new ast.Binding { documentation: [], at: peg.location(borrow .s, pos: m.pos), name: "", .ty, hidden: false } }} ;
 type_params : [ast.Generic] = {{ actions.bracket(borrow s); }} '<' @head type_param {{ var computed = [head]; }}
     { ',' @p type_param {{ push(computed, p); }} } [ ',' ] close {{ = computed }} ;
 type_param : ast.Generic = @id name
-    {{ = new ast.Generic { at: peg.location(borrow .s, pos: m.pos), name: id, callback: ast.Callback(new ast.Absent {}) } }} ;
+    {{ = new ast.Generic { bounds: [], at: peg.location(borrow .s, pos: m.pos), name: id, callback: ast.Callback(new ast.Absent {}) } }} ;
 type_args : [ast.Type] = {{ actions.bracket(borrow s); }} '<' @head type {{ var computed = [head]; }}
     { ',' @item type {{ push(computed, item); }} } [ ',' ] close {{ = computed }} ;
 close = ?angle? ;
@@ -149,10 +162,14 @@ statement_kind : ast.Statement =
     | 'for' @id name {{ var second = b""; }} [ ',' @n name {{ second = n; }} ] 'in' @bounds pattern @body block
       {{ = actions.loop_stmt(.id, .second, .bounds, .body) }}
     | @choice match_expr {{ = ast.Statement(choice) }}
+    | 'let' @record_type named '{' {{ var members: [bytes] = []; }}
+      [ @first_member name {{ push(members, first_member); }} { ',' @member name {{ push(members, member); }} } [ ',' ] ]
+      '}' '=' @source expr ';'
+      {{ s.user.model = true; }} {{ = ast.Statement(new ast.Unpack { record: [ast.Type(record_type)], names: members, value: source }) }}
     | 'let' @local_name name '=' @init expr ';'
-      {{ let single = [local_name]; }} {{ = ast.Statement(new ast.Unpack { names: single, value: init }) }}
+      {{ let single = [local_name]; }} {{ = ast.Statement(new ast.Unpack { record: [], names: single, value: init }) }}
     | 'let' @names unpack '=' @tuple_value expr ';'
-      {{ = ast.Statement(new ast.Unpack { .names, value: tuple_value }) }}
+      {{ = ast.Statement(new ast.Unpack { record: [], .names, value: tuple_value }) }}
     | 'let' @b binding {{ var conditions: [ast.Expr] = []; }} [ @cs restrictions {{ conditions = cs; }} ] '=' @value expr {{ var computed = actions.bind(.b, .value, mutable: false, .conditions); }}
       ( 'else' @failure block {{ computed = ast.Statement(new ast.Guard { .conditions, binding: b, .value, .failure }); }} | ';' ) {{ = computed }}
     | @item simple ';' {{ = item }} ;
@@ -232,7 +249,9 @@ prefix : ast.Expr =
     | @op unary @value prefix {{ = actions.unary(at: peg.location(borrow .s, pos: m.pos), .op, .value) }}
     | @base primary {{ var current = base; }}
       { {{ let at = peg.here(borrow s); }}
-        ( '.' @id name ! call_start {{ current = new ast.Expr { .at, kind: ast.Expression(new ast.Field { base: current, name: id }) }; }}
+        ( '.' @trait name '.' @method name @op_call call
+          {{ current = actions.operation(borrow .s,.at, receiver: current, protocol: trait, .method, call: op_call); }}
+        | '.' @id name ! call_start {{ current = new ast.Expr { .at, kind: ast.Expression(new ast.Field { base: current, name: id }) }; }}
         | '[' @item subscript ']' {{ current = actions.index_expr(.at, base: current, .item); }} ) } {{ = current }} ;
 unary = 'move' | 'borrow' | '-' | '!' | '~' ;
 subscript : actions.Index = @prefix_slice slice {{ = new actions.Index { start: ast.OptionalExpr(new ast.Absent {}), bounds: prefix_slice, single: false } }}
@@ -269,8 +288,12 @@ primary : ast.Expr =
 attempt : ast.Expr = 'try' @arguments_list attempts {{ let at = peg.location(borrow .s, pos: m.pos); var cases: [ast.Case] = []; }}
       [ 'match' @arms branches {{ cases = arms; }} ] {{ = actions.attempt(.at, .arguments_list, .cases) }} ;
 attempts : [ast.Arg] = @group tuple {{ = group }}
+    | @receiver method_receiver '.' @iface name '.' @method name @op_call call
+      {{ var op = op_call; op.propagate = true; let method_site = peg.location(borrow .s, pos: m.pos); let method_value = actions.operation(borrow .s, at: method_site, .receiver, protocol: iface, .method, call: op); let method_items = [new ast.Arg { label: "", value: method_value }]; }} {{ = method_items }}
     | {{ var awaited = false; }} [ 'await' {{ awaited = true; }} ] @id qualified @suffix call
       {{ let value = actions.invoke(at: peg.location(borrow .s, pos: m.pos), .id, call: suffix, propagate: true, .awaited); let items = [new ast.Arg { label: "", .value }]; }} {{ = items }} ;
+method_receiver : ast.Expr = @id name {{ = actions.variable(at: peg.location(borrow .s, pos: m.pos), .id) }}
+    | '(' @receiver expr ')' {{ = receiver }} ;
 tuple : [ast.Arg] = '(' @a expr ',' @b expr {{ var arguments_list = [new ast.Arg { label: "", value: a }, new ast.Arg { label: "", value: b }]; }}
     { ',' @value expr {{ push(arguments_list, new ast.Arg { label: "", .value }); }} } [ ',' ] ')' {{ = arguments_list }} ;
 boolean = 'true' | 'false' ;

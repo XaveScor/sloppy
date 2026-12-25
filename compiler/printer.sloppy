@@ -165,6 +165,21 @@ fn expression(x: ast.Expr) -> bytes {
             return b"new " + ty(construct.ty) + "{" + args_text(xs: construct.fields, fields: true) + "}";
         },
         (call: ast.Call) => {
+            if len(call.name) > 1 && call.name[0] == '$' && len(call.arguments_list) > 0 {
+                let sep = find_byte(data: call.name, needle: '$', start: 1);
+                if sep > 0 && uint64(sep) < len(call.name) {
+                    let pos = uint64(sep);
+                    assert(pos > 0 && pos < len(call.name));
+                    var receiver = expression(call.arguments_list[0].value);
+                    if let _: ast.Move = call.arguments_list[0].value.kind {
+                        receiver = b"(" + receiver + ")";
+                    }
+                    if let _: ast.Borrow = call.arguments_list[0].value.kind {
+                        receiver = b"(" + receiver + ")";
+                    }
+                    return when(flag: call.propagate, value: "try ") + receiver + "." + call.name[1..pos] + "." + call.name[pos + 1..] + parameters(call.types) + "(" + args_text(xs: call.arguments_list[1..], fields: false) + ")";
+                }
+            }
             let parameters_text = b"(" + args_text(xs: call.arguments_list, fields: false) + ")";
             if call.name == "$tuple" {
                 return parameters_text;
@@ -195,6 +210,9 @@ fn generics(xs: [ast.Generic]) -> bytes {
     var parts: [bytes] = [];
     for x in xs {
         var value = x.name;
+        if len(x.bounds) > 0 {
+            value += b": " + byteops.join(parts: x.bounds, separator: " & ");
+        }
         if let p: ast.Prototype = x.callback {
             value += ": fn(" + bindings(p.params) + ")" + output(t: p.output, names: [], failures: p.failures);
         }
@@ -442,18 +460,43 @@ pub fn source(file: ast.File) -> bytes {
             }
         );
     }
+    for proto in file.protocols {
+        var declaration = when(flag: proto.public, value: "pub ") + "interface " + proto.name + "{";
+        for method in proto.methods {
+            declaration += signature(method) + ";";
+        }
+        push(
+            items,
+            new Item {
+                key: b"2" + proto.name,
+                at: proto.at.offset,
+                data: declaration + "}",
+            }
+        );
+    }
     for r in file.records {
         var head = b"struct ";
         if r.linear {
             head = "resource ";
         }
         head += r.name + generics(r.generics) + when(flag: len(r.cleanup_fn) > 0, value: b" cleanup " + r.cleanup_fn);
+        head += "{" + bindings(r.fields);
+        if len(r.fields) > 0 && len(r.implementations) > 0 {
+            head += ",";
+        }
+        for implementation in r.implementations {
+            head += b"impl " + implementation.name + "{";
+            for op in implementation.methods {
+                head += function(op);
+            }
+            head += "}";
+        }
         push(
             items,
             new Item {
                 key: b"2" + r.name,
                 at: r.at.offset,
-                data: when(flag: r.public, value: "pub ") + head + "{" + bindings(r.fields) + "}",
+                data: when(flag: r.public, value: "pub ") + head + "}",
             }
         );
     }
@@ -510,7 +553,9 @@ fn statement(s: ast.Statement) -> bytes {
         },
         (u: ast.Unpack) => {
             var names = comma(u.names);
-            if len(u.names) > 1 {
+            if len(u.record) > 0 {
+                names = ty(u.record[0]) + "{" + names + "}";
+            } else if len(u.names) > 1 {
                 names = b"(" + names + ")";
             }
             return b"let " + names + " = " + expression(u.value) + ";";

@@ -26,6 +26,7 @@ struct Slot {
     name: bytes,
     origin: lexer.Cursor,
     owned: bool,
+    implicit: bool,
     moved: optional.Optional<lexer.Cursor>,
     loan: optional.Optional<lexer.Cursor>,
 }
@@ -88,13 +89,17 @@ fn available(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
 }
 
 fn bind(s: borrow State, at: lexer.Cursor, name: bytes, kind: flow.Kind) -> void {
-    if kind.tracked {
+    if s.input.model && kind.owned {
+        flow.add(s: borrow s.writes, key: name);
+    }
+    if kind.tracked || s.input.model {
         push(
             s.slots,
             new Slot {
                 .name,
                 origin: at,
-                owned: kind.owned,
+                owned: kind.owned && (!s.input.model || s.input.pure_fn),
+                implicit: s.input.model,
                 moved: optional.none<lexer.Cursor>(),
                 loan: optional.none<lexer.Cursor>(),
             }
@@ -131,6 +136,22 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
             },
             (assignment: ast.Assign) => {
                 write(borrow .s, place: assignment.target);
+                if s.input.model && assignment.op == "=" {
+                    if let local: ast.Variable = assignment.target.kind {
+                        try expr(borrow .s, item: assignment.value);
+                        for index, owner in s.slots {
+                            if owner.name == local.name {
+                                if let _: optional.Some<lexer.Cursor> = owner.loan {
+                                    try available(slot: owner, .at);
+                                }
+                                try consumed(slot: owner, .at);
+                                s.slots[index].moved = optional.none<lexer.Cursor>();
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 try expr(borrow .s, item: assignment.target);
                 try expr(borrow .s, item: assignment.value);
             },
@@ -170,6 +191,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
             (narrowed: ast.IfLet) => {
                 if !try branches(
                     borrow .s,
+                    captures: [narrowed.yes],
                     condition: narrowed.value,
                     yes: narrowed.yes.body,
                     no: narrowed.no,
@@ -181,6 +203,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
             (conditional: ast.If) => {
                 if !try branches(
                     borrow .s,
+                    captures: [],
                     condition: conditional.condition,
                     yes: conditional.yes,
                     no: conditional.no,
@@ -198,7 +221,15 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
                 try expr(borrow .s, item: for_loop.value);
                 try maybe(borrow .s, item: for_loop.end);
                 let loop_slots = s.slots;
+                if s.input.model {
+                    let counter = new flow.Kind { tracked: true, owned: false };
+                    bind(borrow .s, .at, name: for_loop.name, kind: counter);
+                    if for_loop.index != "" {
+                        bind(borrow .s, .at, name: for_loop.index, kind: counter);
+                    }
+                }
                 try loop_body(borrow .s, body: for_loop.body, .at, next: loop_slots);
+                s.slots = loop_slots;
             },
             (_: ast.Break) => {
                 assert(len(s.loops) > 0);
@@ -223,6 +254,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
 
 fn branches(
     s: borrow State,
+    captures: [ast.Arm],
     condition: ast.Expr,
     yes: [ast.Stmt],
     no: [ast.Stmt],
@@ -230,7 +262,16 @@ fn branches(
 ) -> Result<bool, Problem> {
     try expr(borrow .s, item: condition);
     let before = s.slots;
+    for arm in captures {
+        if s.input.model && arm.name != "_" {
+            let kind = flow.classify(input: s.input, item: arm.ty);
+            bind(borrow .s, at: arm.at, name: arm.name, .kind);
+        }
+    }
     let first = try block(borrow .s, body: yes);
+    if first {
+        try truncate(borrow .s, offset: len(before), .at);
+    }
     let after = s.slots;
     s.slots = before;
     let second = try block(borrow .s, body: no);
@@ -255,7 +296,7 @@ pub fn check(input: flow.Input, f: ast.Function) -> Result<set.Set, Problem> {
     for p in f.params {
         if let loan: ast.Loan = p.ty {
             let target = flow.classify(.input, item: loan.target);
-            if target.tracked && !target.owned {
+            if target.tracked && (!target.owned || input.model) {
                 flow.add(s: borrow s.loans, key: p.name);
             }
         }
@@ -280,6 +321,16 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
     var falls = expression && flow.calls(item: v.value, name: "$try");
     for arm in v.cases {
         s.slots = before;
+        if s.input.model {
+            if flow.escapes(input: s.input, at: arm.at) {
+                // This handler leaves the enclosing expression, so none of
+                // the loans reserved for the cancelled call survive.
+                for index in 0..len(s.slots) {
+                    s.slots[index].loan = optional.none<lexer.Cursor>();
+                }
+            }
+            pattern(borrow .s, at: arm.at, item: arm.selector);
+        }
         if let body: [ast.Stmt] = arm.action {
             if !try block(borrow .s, .body) {
                 continue;
@@ -293,6 +344,7 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
                 continue;
             }
         }
+        try truncate(borrow .s, offset: len(before), at: arm.at);
         if falls {
             if expression {
                 try merge(before: after, after: s.slots, at: arm.at, looping: false);
@@ -311,6 +363,18 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
 fn consumed(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
     if slot.owned {
         if let _: optional.None = slot.moved {
+            if slot.implicit {
+                return err(
+                    problem(
+                        .slot,
+                        .at,
+                        code: "E0501",
+                        message: b"pure function may invoke Drop for '" + slot.name + "'",
+                        label: "",
+                        site: at
+                    )
+                );
+            }
             return err(
                 problem(
                     .slot,
@@ -477,6 +541,32 @@ fn merge(before: [Slot], after: [Slot], at: lexer.Cursor, looping: bool) -> Resu
     }
 }
 
+fn pattern(s: borrow State, at: lexer.Cursor, item: ast.Selector) -> void {
+    if let b: ast.Binding = item {
+        if b.name != "_" {
+            let kind = flow.classify(input: s.input, item: b.ty);
+            bind(borrow .s, .at, name: b.name, .kind);
+        }
+    } else if let parts: ast.Product = item {
+        for p in parts.items {
+            pattern(borrow .s, .at, item: p);
+        }
+    } else if let values: [ast.Pattern] = item {
+        if len(values) == 1 {
+            if let v: ast.Variable = values[0].start.kind {
+                if v.name != "_" {
+                    bind(
+                        borrow .s,
+                        .at,
+                        name: v.name,
+                        kind: new flow.Kind { owned: false, tracked: true }
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn problem(
     slot: Slot,
     at: lexer.Cursor,
@@ -490,6 +580,15 @@ fn problem(
         push(related, new Related { .label, at: site });
     }
     return new Problem { .at, .code, .message, .related };
+}
+
+fn truncate(s: borrow State, offset: uint64, at: lexer.Cursor) -> Result<void, Problem> {
+    if offset < len(s.slots) {
+        for i in offset..len(s.slots) {
+            try consumed(slot: s.slots[i], .at);
+        }
+        s.slots = s.slots[..offset];
+    }
 }
 
 // Record writes through aggregate parameters during the forward walk.

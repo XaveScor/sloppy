@@ -1,0 +1,230 @@
+module properties;
+import ast;
+import generics;
+import std.byteops;
+import std.map;
+import std.optional;
+import std.set;
+
+struct Graph {
+    parents: map.Map<[bytes]>,
+    parameters: set.Set,
+    names: [bytes],
+}
+
+// The same graph describes fields, list elements, tuple positions, refinements
+// and alternatives. Propagate evidence towards owners, including through cycles.
+pub struct Info {
+    model: bool,
+    functions: set.Set,
+    strict: set.Set,
+    implementations: set.Set,
+    blocked: set.Set,
+    drops: set.Set,
+    parameters: map.Map<[bytes]>,
+}
+
+pub fn accessible(info: Info, owner: bytes, caller: bytes, local: bool) -> bool {
+    if !set.contains(s: info.strict, key: owner) {
+        return local;
+    }
+    let end = byteops.find(data: owner, pattern: "<", start: 0);
+    var name = owner;
+    if end >= 0 {
+        assert(uint64(end) < len(owner));
+        name = owner[..uint64(end)];
+    }
+    return byteops.find(data: caller, pattern: name + "$", start: 0) == 0;
+}
+
+pub fn analyze(program: generics.Output) -> Info {
+    var info = empty();
+    var g = new Graph {
+        parents: map.empty<[bytes]>(),
+        parameters: set.empty(),
+        names: [],
+    };
+    var blocked: [bytes] = ["Buffer"];
+    var drops: [bytes] = ["Buffer"];
+    for f in program.functions {
+        if f.item.model {
+            info.model = true;
+            assert(set.insert(s: borrow info.functions, key: f.item.name));
+        }
+    }
+    if !info.model {
+        for rec in program.records {
+            if rec.item.model {
+                info.model = true;
+                break;
+            }
+        }
+        if !info.model {
+            return info;
+        }
+    }
+    for r in program.records {
+        let name = r.item.name;
+        if r.item.model {
+            info.model = true;
+            assert(set.insert(s: borrow info.strict, key: name));
+        }
+        var copy = !r.item.model;
+        for impl_item in r.item.implementations {
+            assert(
+                set.insert(s: borrow info.implementations, key: name + "$" + impl_item.name)
+            );
+            if impl_item.name == "#Copy" {
+                copy = true;
+            }
+        }
+        if !copy || r.item.linear {
+            push(blocked, name);
+        }
+        if r.item.cleanup_fn != "" {
+            push(drops, name);
+        }
+        for field in r.item.fields {
+            connect(borrow .g, owner: name, item: field.ty);
+        }
+    }
+    for n in program.nominal {
+        for t in n.item.variants {
+            connect(borrow .g, owner: n.item.name, item: t);
+        }
+    }
+    info.blocked = propagate(.g, seeds: blocked);
+    info.drops = propagate(.g, seeds: drops);
+    for param in g.names {
+        let affected = propagate(.g, seeds: [param]);
+        for node in set.values(affected) {
+            append(m: borrow info.parameters, key: node, value: param);
+        }
+    }
+    return info;
+}
+
+fn append(m: borrow map.Map<[bytes]>, key: bytes, value: bytes) -> void {
+    if let old: optional.Some<[bytes]> = map.get<[bytes]>(.m, .key) {
+        var list = old.value;
+        push(list, value);
+        assert(!map.put<[bytes]>(borrow .m, .key, value: list));
+    } else {
+        assert(map.put<[bytes]>(borrow .m, .key, value: [value]));
+    }
+}
+
+fn connect(g: borrow Graph, owner: bytes, item: ast.Type) -> void {
+    var deps: [bytes] = [];
+    dependencies(.item, out: borrow deps);
+    for name in deps {
+        append(m: borrow g.parents, key: name, value: owner);
+        if len(name) > 3 && name[..3] == "@{}" && set.insert(s: borrow g.parameters, key: name) {
+            push(g.names, name);
+        }
+    }
+}
+
+fn dependencies(item: ast.Type, out: borrow [bytes]) -> void {
+    if let n: ast.Named = item {
+        if n.name == "$tuple" {
+            for arg in n.arguments_list {
+                dependencies(item: arg, borrow .out);
+            }
+        } else {
+            push(out, generics.spelling(.item, key: true));
+        }
+    } else if let l: ast.List = item {
+        dependencies(item: l.item, borrow .out);
+    } else if let p: ast.Primitive = item {
+        if p.name == "Buffer" {
+            push(out, p.name);
+        }
+    }
+}
+
+pub fn empty() -> Info {
+    return new Info {
+        model: false,
+        functions: set.empty(),
+        strict: set.empty(),
+        implementations: set.empty(),
+        blocked: set.empty(),
+        drops: set.empty(),
+        parameters: map.empty<[bytes]>(),
+    };
+}
+
+pub fn has(items: set.Set, item: ast.Type) -> bool {
+    var deps: [bytes] = [];
+    dependencies(.item, out: borrow deps);
+    for name in deps {
+        if set.contains(s: items, key: name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn possible(info: Info, item: ast.Type, proofs: [ast.Requirement]) -> bool {
+    var deps: [bytes] = [];
+    dependencies(.item, out: borrow deps);
+    for name in deps {
+        if set.contains(s: info.drops, key: name) || !proven(.info, .name, .proofs) {
+            return true;
+        }
+        if generics.symbolic(name) && !map.contains<[bytes]>(m: info.parameters, key: name) {
+            var known = false;
+            for proof in proofs {
+                if proof.bound == "#Copy" && generics.spelling(item: proof.ty, key: true) == name {
+                    known = true;
+                    break;
+                }
+            }
+            if !known {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn propagate(g: Graph, seeds: [bytes]) -> set.Set {
+    var seen = set.empty();
+    var pending = seeds;
+    var i: uint64 = 0;
+    while i < len(pending) {
+        let name = pending[i];
+        i += 1;
+        if set.insert(s: borrow seen, key: name) {
+            if let parents: optional.Some<[bytes]> = map.get<[bytes]>(m: g.parents, key: name) {
+                for owner in parents.value {
+                    push(pending, owner);
+                }
+            }
+        }
+    }
+    return seen;
+}
+
+fn proven(info: Info, name: bytes, proofs: [ast.Requirement]) -> bool {
+    if let deps: optional.Some<[bytes]> = map.get<[bytes]>(m: info.parameters, key: name) {
+        for dep in deps.value {
+            var known = false;
+            for proof in proofs {
+                if proof.bound == "#Copy" && generics.spelling(item: proof.ty, key: true) == dep {
+                    known = true;
+                    break;
+                }
+            }
+            if !known {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn supports(info: Info, name: bytes, proofs: [ast.Requirement]) -> bool {
+    return !set.contains(s: info.blocked, key: name) && proven(.info, .name, .proofs);
+}

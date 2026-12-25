@@ -17,6 +17,7 @@ pub struct Imports {
 // Only qualified names cross module boundaries.
 pub struct Registry {
     private exports: set.Set,
+    private models: set.Set,
     private constants: map.Map<ast.Constant>,
 }
 
@@ -27,6 +28,8 @@ pub struct Scope {
     private used: set.Set,
     private locals: set.Set,
     private in_function: bool,
+    private model: bool,
+    private receiver: [ast.Type],
     private function_names: set.Set,
     private params: set.Set,
     private outputs: set.Set,
@@ -42,6 +45,16 @@ pub fn add_import(table: borrow Imports, alias: bytes, path: bytes) -> bool {
 }
 
 pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
+    var model = false;
+    if set.count(registry.models) > 0 {
+        for alias in map.keys<bytes>(table.paths) {
+            if let path: optional.Some<bytes> = map.get<bytes>(m: table.paths, key: alias) {
+                if set.contains(s: registry.models, key: path.value + ".") {
+                    model = true;
+                }
+            }
+        }
+    }
     return new Scope {
         .registry,
         .prefix,
@@ -49,6 +62,8 @@ pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
         used: set.empty(),
         locals: set.empty(),
         in_function: false,
+        .model,
+        receiver: [],
         function_names: set.empty(),
         params: set.empty(),
         outputs: set.empty(),
@@ -102,6 +117,13 @@ fn bindings(s: borrow Scope, items: [ast.Binding], public: bool, parameters: boo
     return out;
 }
 
+fn bound(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<bytes, parser.ParseError> {
+    if (name == "Copy" || name == "Drop") && !set.contains(s: s.locals, key: name) {
+        return b"#" + name;
+    }
+    return try qualify(borrow .s, .at, .name, .public);
+}
+
 pub fn builtin(name: bytes) -> bool {
     return match name {
         "$tuple", "$try", "Success" => true,
@@ -115,7 +137,15 @@ pub fn builtin(name: bytes) -> bool {
 
 // Register all declarations before visiting any body, including adjacent tests.
 pub fn collect(s: borrow Scope, file: ast.File) -> Result<void, parser.ParseError> {
+    for p in file.protocols {
+        s.model = true;
+        try declare(borrow .s, at: p.at, name: p.name, public: p.public);
+        try identifier(at: p.at, name: p.name, style: "PascalCase");
+    }
     for d in file.records {
+        if len(d.implementations) > 0 || d.model {
+            s.model = true;
+        }
         try declare(borrow .s, at: d.at, name: d.name, public: d.public);
         try identifier(at: d.at, name: d.name, style: "PascalCase");
     }
@@ -146,6 +176,14 @@ pub fn collect(s: borrow Scope, file: ast.File) -> Result<void, parser.ParseErro
         try identifier(at: nominal_decl.at, name: nominal_decl.name, style: "PascalCase");
     }
     for function_decl in file.functions {
+        if function_decl.model {
+            s.model = true;
+        }
+        for param in function_decl.generics {
+            if len(param.bounds) > 0 {
+                s.model = true;
+            }
+        }
         try declare(
             borrow .s,
             at: function_decl.at,
@@ -171,6 +209,7 @@ fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Resu
 pub fn empty() -> Registry {
     return new Registry {
         exports: set.empty(),
+        models: set.empty(),
         constants: map.empty<ast.Constant>(),
     };
 }
@@ -186,7 +225,11 @@ fn failures(s: borrow Scope, items: [ast.ErrorType], public: bool) -> Result<[as
 }
 
 pub fn finish(s: Scope) -> Registry {
-    return s.registry;
+    var result = s.registry;
+    if s.model {
+        assert(set.insert(s: borrow result.models, key: s.prefix));
+    }
+    return result;
 }
 
 fn generic_error(at: lexer.Cursor, message: bytes) -> parser.ParseError {
@@ -210,6 +253,17 @@ fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> Result<[ast.
     var out: [ast.Generic] = [];
     for original in items {
         var resolved_param = original;
+        var required = set.empty();
+        for i, constraint in original.bounds {
+            let id = try bound(borrow .s, at: original.at, name: constraint, .public);
+            if !set.insert(s: borrow required, key: id) {
+                return err(
+                    generic_error(at: original.at, message: b"duplicate interface '" + constraint + "'")
+                );
+            }
+            assert(i < len(resolved_param.bounds));
+            resolved_param.bounds[i] = id;
+        }
         if let proto: ast.Prototype = resolved_param.callback {
             var p = proto;
             p.params = try bindings(borrow .s, items: p.params, .public, parameters: true);
@@ -272,7 +326,35 @@ fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
     }
     if let original: ast.Call = kind {
         var call = original;
-        if !set.contains(s: s.params, key: call.name) {
+        let op_name = call.name;
+        assert(len(op_name) > 0);
+        let separator = find_byte(data: op_name, needle: '$', start: 1);
+        if len(op_name) > 1 && op_name[0] == '$' && separator > 0 {
+            let pos = uint64(separator);
+            assert(pos > 0 && pos < len(op_name));
+            let contract = try bound(borrow .s, .at, name: op_name[1..pos], public: false);
+            if contract == "#Drop" {
+                return err(generic_error(.at, message: "Drop.drop is invoked only by the compiler"));
+            }
+            call.name = b"$" + contract + op_name[pos..];
+            if len(call.arguments_list) > 0 {
+                if let target: ast.Variable = call.arguments_list[0].value.kind {
+                    if len(target.name) > 0 && target.name[0] >= 'A' && target.name[0] <= 'Z' {
+                        let static_owner = try named(
+                            borrow .s,
+                            .at,
+                            item: new ast.Named { name: target.name, parameter: false, arguments_list: [] },
+                            public: false
+                        );
+                        call.types = try types(borrow .s, .at, items: call.types, public: false);
+                        push(call.types, ast.Type(static_owner));
+                        call.arguments_list = call.arguments_list[1..];
+                        call.name = b"!" + call.name;
+                        return ast.Expression(call);
+                    }
+                }
+            }
+        } else if !set.contains(s: s.params, key: call.name) {
             call.name = try qualify(borrow .s, .at, name: call.name, public: false);
         }
         call.types = try types(borrow .s, .at, items: call.types, public: false);
@@ -337,7 +419,19 @@ fn local_type(s: borrow Scope, at: lexer.Cursor, item: ast.Type) -> Result<ast.T
     return try ty(borrow .s, .at, .item, public: false);
 }
 
+// qualify only observes exported names. head also substitutes the full
+// constant node, including its declaration site, into the importing tree.
+pub fn modern(s: Scope) -> bool {
+    return s.model;
+}
+
 fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> Result<ast.Named, parser.ParseError> {
+    if item.name == "Self" && len(item.arguments_list) == 0 && len(s.receiver) == 1 {
+        let this: ast.Named = s.receiver[0] else {
+            panic("receiver type");
+        }
+        return this;
+    }
     if len(item.arguments_list) == 0 && set.contains(s: s.params, key: item.name) {
         return new ast.Named { parameter: true, name: item.name, arguments_list: [] };
     }
@@ -391,6 +485,7 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
         imports: file.imports,
         constants: [],
         nominal: [],
+        protocols: [],
         records: [],
         functions: [],
     };
@@ -410,6 +505,24 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
         n.name = s.prefix + n.name;
         push(out.nominal, n);
     }
+    for declaration in file.protocols {
+        var protocol = declaration;
+        protocol.name = s.prefix + declaration.name;
+        protocol.methods = [];
+        s.receiver = [self_type(name: "Self", params: [])];
+        var names = set.empty();
+        for op in declaration.methods {
+            try identifier(at: op.at, name: op.name, style: "snake_case");
+            if !set.insert(s: borrow names, key: op.name) {
+                return err(issue(at: op.at, message: b"duplicate operation '" + op.name + "'"));
+            }
+            var method = try routine(borrow .s, original: op);
+            method.name = op.name;
+            push(protocol.methods, method);
+        }
+        s.receiver = [];
+        push(out.protocols, protocol);
+    }
     for record_decl in file.records {
         var r = record_decl;
         r.generics = try generics(borrow .s, items: r.generics, public: r.public);
@@ -418,66 +531,125 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
             r.cleanup_fn = s.prefix + r.cleanup_fn;
         }
         r.name = s.prefix + r.name;
+        r.model = s.model;
+        r.implementations = [];
+        var implemented = set.empty();
+        s.receiver = [self_type(name: r.name, params: r.generics)];
+        for source in record_decl.implementations {
+            var impl_item = source;
+            let id = try bound(borrow .s, at: source.at, name: source.name, public: false);
+            if r.linear || !set.insert(s: borrow implemented, key: id) {
+                return err(
+                    issue(
+                        at: source.at,
+                        message: b"invalid or duplicate implementation of '" + source.name + "'"
+                    )
+                );
+            }
+            impl_item.name = id;
+            impl_item.methods = [];
+            var seen = set.empty();
+            for original_op in source.methods {
+                try identifier(at: original_op.at, name: original_op.name, style: "snake_case");
+                if !set.insert(s: borrow seen, key: original_op.name) {
+                    return err(
+                        issue(at: original_op.at, message: b"duplicate operation '" + original_op.name + "'")
+                    );
+                }
+                var method_source = original_op;
+                method_source.generics = record_decl.generics;
+                for parameter in original_op.generics {
+                    push(method_source.generics, parameter);
+                }
+                var operation = try routine(borrow .s, original: method_source);
+                operation.name = r.name + "$" + id + "$" + original_op.name;
+                if id == "#Drop" {
+                    r.cleanup_fn = operation.name;
+                }
+                push(out.functions, operation);
+                operation.body = [];
+                operation.name = original_op.name;
+                push(impl_item.methods, operation);
+            }
+            push(r.implementations, impl_item);
+        }
+        s.receiver = [];
         push(out.records, r);
     }
     for original in file.functions {
-        var f = original;
-        f.generics = try generics(borrow .s, items: f.generics, public: f.public);
-        for output_name in f.outputs {
-            try binding_name(borrow .s, at: f.at, name: output_name);
-        }
-        s.in_function = true;
-        s.function_names = set.empty();
-        f.params = try bindings(borrow .s, items: f.params, public: f.public, parameters: true);
-        f.output = try ty(borrow .s, at: f.at, item: f.output, public: f.public);
-        f.failures = try failures(borrow .s, items: f.failures, public: f.public);
-        // Classify during name resolution. Argument labels and field names
-        // do not count as references to an output.
-        for name in f.outputs {
-            if !set.insert(s: borrow s.outputs, key: name) {
-                return err(
-                    new parser.ParseError {
-                        at: f.at,
-                        code: "E0501",
-                        message: "output conflicts with another output",
-                    }
-                );
-            }
-            try reserve(borrow .s, at: f.at, .name);
-        }
-        for param in f.params {
-            if set.contains(s: s.outputs, key: param.name) {
-                return err(
-                    new parser.ParseError {
-                        at: param.at,
-                        code: "E0501",
-                        message: "output conflicts with parameter",
-                    }
-                );
-            }
-            try reserve(borrow .s, at: param.at, name: param.name);
-            if let _: ast.Loan = param.ty {
-                assert(set.insert(s: borrow s.loans, key: param.name));
-            }
-        }
-        f.pre = [];
-        for item in original.pre {
-            s.postcondition = false;
-            let e = try walk.expr<Scope, local_type, head, binding>(borrow .s, .item);
-            if s.postcondition {
-                push(f.post, e);
-            } else {
-                push(f.pre, e);
-            }
-        }
-        s.outputs = set.empty();
-        s.loans = set.empty();
-        f.body = try walk.block<Scope, local_type, head, binding>(borrow .s, items: f.body);
-        s.in_function = false;
-        f.name = s.prefix + f.name;
-        push(out.functions, f);
+        push(out.functions, try routine(borrow .s, .original));
     }
     return out;
+}
+
+fn routine(s: borrow Scope, original: ast.Function) -> Result<ast.Function, parser.ParseError> {
+    var f = original;
+    f.generics = try generics(borrow .s, items: f.generics, public: f.public);
+    for output_name in f.outputs {
+        try binding_name(borrow .s, at: f.at, name: output_name);
+    }
+    s.in_function = true;
+    s.function_names = set.empty();
+    f.params = try bindings(borrow .s, items: f.params, public: f.public, parameters: true);
+    f.output = try ty(borrow .s, at: f.at, item: f.output, public: f.public);
+    f.failures = try failures(borrow .s, items: f.failures, public: f.public);
+    // Classify during name resolution. Argument labels and field names
+    // do not count as references to an output.
+    for name in f.outputs {
+        if !set.insert(s: borrow s.outputs, key: name) {
+            return err(
+                new parser.ParseError {
+                    at: f.at,
+                    code: "E0501",
+                    message: "output conflicts with another output",
+                }
+            );
+        }
+        try reserve(borrow .s, at: f.at, .name);
+    }
+    for param in f.params {
+        if set.contains(s: s.outputs, key: param.name) {
+            return err(
+                new parser.ParseError {
+                    at: param.at,
+                    code: "E0501",
+                    message: "output conflicts with parameter",
+                }
+            );
+        }
+        try reserve(borrow .s, at: param.at, name: param.name);
+        if let _: ast.Loan = param.ty {
+            assert(set.insert(s: borrow s.loans, key: param.name));
+        }
+    }
+    f.pre = [];
+    for item in original.pre {
+        s.postcondition = false;
+        let e = try walk.expr<Scope, local_type, head, binding>(borrow .s, .item);
+        if s.postcondition {
+            push(f.post, e);
+        } else {
+            push(f.pre, e);
+        }
+    }
+    s.outputs = set.empty();
+    s.loans = set.empty();
+    f.body = try walk.block<Scope, local_type, head, binding>(borrow .s, items: f.body);
+    s.in_function = false;
+    f.name = s.prefix + f.name;
+    f.model = original.model || s.model;
+    return f;
+}
+
+fn self_type(name: bytes, params: [ast.Generic]) -> ast.Type {
+    var arguments_list: [ast.Type] = [];
+    for param in params {
+        push(
+            arguments_list,
+            ast.Type(new ast.Named { parameter: true, name: param.name, arguments_list: [] })
+        );
+    }
+    return ast.Type(new ast.Named { parameter: name == "Self", .name, .arguments_list });
 }
 
 fn spelling(name: bytes, style: bytes) -> bool {
@@ -505,8 +677,6 @@ fn spelling(name: bytes, style: bytes) -> bool {
     return !boundary;
 }
 
-// qualify only observes exported names. head also substitutes the full
-// constant node, including its declaration site, into the importing tree.
 pub fn surface(file: ast.File) -> bytes {
     var w = cache.writer(false);
     for c in file.constants {
@@ -525,6 +695,12 @@ pub fn surface(file: ast.File) -> bytes {
         if n.public {
             push(w.data, 2);
             cache.write_bytes(borrow .w, v: n.name);
+        }
+    }
+    for proto in file.protocols {
+        if proto.public {
+            push(w.data, 4);
+            cache.write_bytes(borrow .w, v: proto.name);
         }
     }
     for f in file.functions {
