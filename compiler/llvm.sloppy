@@ -70,17 +70,7 @@ fn active_region(s: State) -> bytes {
     return b"null";
 }
 
-fn address_at(
-    s: borrow State,
-    at: lexer.Cursor,
-    t: bytes,
-    seq: bytes,
-    index: bytes,
-    container: bytes
-) -> bytes {
-    let size = extract(borrow .s, t: container, value: seq, index: 1);
-    let valid = temp(borrow .s, rhs: b"icmp ult i64 " + index + ", " + size);
-    require(borrow .s, .at, cond: valid, message: "index out of bounds");
+fn address_at(s: borrow State, t: bytes, seq: bytes, index: bytes, container: bytes) -> bytes {
     let data = extract(borrow .s, t: container, value: seq, index: 0);
     return pointer(borrow .s, .t, .data, .index);
 }
@@ -279,26 +269,9 @@ fn array_builtin(
         array_owner(borrow .s, node: array.at(node.inputs, 1));
         return b"0";
     }
-    let array_value = load(borrow .s, t: "%fixed", address: first);
-    let n = extract(borrow .s, t: "%fixed", value: array_value, index: 1);
     let adding = name == "internal.array.initialize_next";
     let taking = name == "internal.array.take_last";
-    var position = n;
-    var limit = n;
-    if adding {
-        limit = extract(borrow .s, t: "%fixed", value: array_value, index: 2);
-    } else if taking {
-        position = temp(borrow .s, rhs: b"sub i64 " + n + ", 1");
-    } else {
-        assert(len(values) == 3 && len(node.inputs) == 3);
-        position = index64(
-            borrow .s,
-            node: array.at(node.inputs, 1),
-            value: array.at(values, 1)
-        );
-    }
-    let valid = temp(borrow .s, rhs: b"icmp ult i64 " + position + ", " + limit);
-    require(borrow .s, at: node.at, cond: valid, message: "array bound");
+    let position = array_position(borrow .s, .node, .values, .adding, .taking);
     let data = temp(borrow .s, rhs: b"call ptr @sl.fixed.unique(ptr " + first + ")");
     let address = pointer(borrow .s, .t, .data, index: position);
     var result = b"0";
@@ -323,7 +296,7 @@ fn array_builtin(
         store_value(borrow .s, .t, .value, .address);
         references(borrow .s, ty: item, .value, mode: "1");
         if adding {
-            let size = temp(borrow .s, rhs: b"add i64 " + n + ", 1");
+            let size = temp(borrow .s, rhs: b"add i64 " + position + ", 1");
             line(
                 borrow .s,
                 code: b"call void @sl.fixed.length(ptr " + first + ", i64 " + size + ")"
@@ -381,6 +354,36 @@ fn array_owner(s: borrow State, node: ir.Node) -> void {
     if symbols.drops(table: s.table, ty: root.ty) {
         adopt(borrow .s, ty: root.ty, address: root.address, region: root.token);
     }
+}
+
+fn array_position(
+    s: borrow State,
+    node: ir.Node,
+    values: array.InternalArray<bytes>,
+    adding: bool,
+    taking: bool
+) -> bytes {
+    if !adding && !taking {
+        assert(len(values) == 3 && len(node.inputs) == 3);
+        return index64(
+            borrow .s,
+            node: array.at(node.inputs, 1),
+            value: array.at(values, 1)
+        );
+    }
+    assert(len(values) > 0);
+    let array_value = load(borrow .s, t: "%fixed", address: array.at(values, 0));
+    let n = extract(borrow .s, t: "%fixed", value: array_value, index: 1);
+    var position = n;
+    var limit = n;
+    if adding {
+        limit = extract(borrow .s, t: "%fixed", value: array_value, index: 2);
+    } else {
+        position = temp(borrow .s, rhs: b"sub i64 " + n + ", 1");
+    }
+    let valid = temp(borrow .s, rhs: b"icmp ult i64 " + position + ", " + limit);
+    require(borrow .s, at: node.at, cond: valid, message: "array bound");
+    return position;
 }
 
 // Grouped try evaluates every call in source order. Success bypasses
@@ -802,7 +805,7 @@ fn data_op(
         } else if label == "needle" {
             needle = array.at(values, i);
         } else {
-            let idx = index64(
+            let idx = offset64(
                 borrow .s,
                 node: array.at(node.inputs, i),
                 value: array.at(values, i)
@@ -1266,7 +1269,6 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
             let index = index64(borrow .s, node: array.at(inputs, 1), value: array.at(values, 1));
             let address = address_at(
                 borrow .s,
-                .at,
                 .t,
                 seq: array.at(values, 0),
                 .index,
@@ -1745,13 +1747,10 @@ fn in_range(s: borrow State, ty: ir.Type, value: bytes, limits: integer.Interval
     return temp(borrow .s, rhs: b"and i1 " + low_test + ", " + upper);
 }
 
+// Element indices already satisfy 0 <= i < len, so even a wider source
+// fits the uint64 length domain. Slice and search offsets use offset64.
 fn index64(s: borrow State, node: ir.Node, value: bytes) -> bytes {
-    let ty = ir.primitive("uint64");
-    if ir.width(node.ty) > 64 || signed(node.ty) {
-        let ok = in_range(borrow .s, ty: node.ty, .value, limits: ir.limits(ty));
-        require(borrow .s, at: node.at, cond: ok, message: "index out of bounds");
-    }
-    return cast(borrow .s, .value, source: node.ty, target: ty);
+    return cast(borrow .s, .value, source: node.ty, target: ir.primitive("uint64"));
 }
 
 // Keep aggregate arguments out of the platform's scalar calling convention.
@@ -2176,6 +2175,15 @@ fn num(n: uint64) -> bytes {
     return bytes(text(n));
 }
 
+fn offset64(s: borrow State, node: ir.Node, value: bytes) -> bytes {
+    let ty = ir.primitive("uint64");
+    if ir.width(node.ty) > 64 || signed(node.ty) {
+        let ok = in_range(borrow .s, ty: node.ty, .value, limits: ir.limits(ty));
+        require(borrow .s, at: node.at, cond: ok, message: "index out of bounds");
+    }
+    return cast(borrow .s, .value, source: node.ty, target: ty);
+}
+
 // A distinct helper per concrete type, registered before descending through
 // arrays and boxed alternatives so recursive types refer to the same helper.
 fn owner_visitor(s: borrow State, ty: ir.Type) -> bytes {
@@ -2351,7 +2359,7 @@ fn place(
                 }
             }
             let seq = load(borrow .s, t: container, .address);
-            address = address_at(borrow .s, at: step.at, .t, .seq, .index, .container);
+            address = address_at(borrow .s, .t, .seq, .index, .container);
         }
         ty = step.ty;
     }
