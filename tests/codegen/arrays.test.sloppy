@@ -1,0 +1,153 @@
+import std.byteops;
+
+test at_uses_the_proved_index {
+    proven_index(statement: "return array.at(xs,i);", value: "5");
+}
+
+test collection_get_uses_its_precondition {
+    let source = codegen.program(
+        array.of(
+            "import std.collections.array;",
+            "fn probe(xs:array.Array<uint64>)->uint64 {",
+            "    var sum:uint64=0;",
+            "    for index in uint64(0)..len(xs.storage) {",
+            "        sum=number_overflow(sum+array.get<uint64>(.xs,.index));",
+            "    }",
+            "    return sum;",
+            "}",
+            "fn main()->uint8{let xs=array.filled<uint64>(count:3,value:2);assert(probe(xs)==6);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let ir = codegen.compile(source);
+    let caller = codegen.function(.ir, name: "probe");
+    codegen.absent(body: caller, pattern: "@sl.fail(");
+    if byteops.contains(data: caller, pattern: "@\"sl.fn.std.collections.array.get<uint64>\"(") {
+        let getter = codegen.function(.ir, name: "std.collections.array.get<uint64>");
+        codegen.absent(body: getter, pattern: "@sl.fail(");
+    }
+}
+
+test element_assignment_preserves_the_proof {
+    let source = indexed(
+        statement: "assert(i<len(xs));array.at(xs,i)=number_overflow(array.at(xs,i)+1);return array.at(xs,i);",
+        guard: "",
+        expected: "result==6 && len(xs)==1 && array.at(xs,0)==6"
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "getelementptr i64, ptr ");
+    // The explicit assertion is the sole possible failure.
+    codegen.count(.body, pattern: "@sl.fail(", expected: 1);
+}
+
+test get_uses_the_proved_index {
+    proven_index(statement: "return array.get(xs,i);", value: "5");
+}
+
+test initialize_next_requires_spare_capacity {
+    codegen.rejects(
+        source: storage(
+            statement: "array.initialize_next(borrow xs,7);return 0;",
+            initial: "array.allocate<uint64>(1)",
+            expected: "result==0"
+        ),
+        code: "E0103"
+    );
+}
+
+test loop_range_proves_each_index {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn probe(xs:array.InternalArray<uint64>)->uint64 {",
+            "    var sum:uint64=0;",
+            "    for i in uint64(0)..len(xs) {sum=number_overflow(sum+array.at(xs,i));}",
+            "    return sum;",
+            "}",
+            "fn main()->uint8{assert(probe(array.of(uint64(2),uint64(3)))==5);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "getelementptr i64, ptr ");
+    codegen.absent(.body, pattern: "@sl.fail(");
+}
+
+test nonempty_proof_eliminates_the_take_last_check {
+    let source = storage(
+        statement: "if len(xs)>0{return array.take_last(borrow xs);}return 0;",
+        initial: "array.of(uint64(7))",
+        expected: "result==7 && len(xs)==0"
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "getelementptr i64, ptr ");
+    codegen.absent(.body, pattern: "@sl.fail(");
+}
+
+test replace_uses_the_proved_index {
+    proven_index(statement: "return array.replace(borrow xs,i,6);", value: "6");
+}
+
+test set_uses_the_proved_index {
+    proven_index(statement: "array.set(borrow xs,i,6);return 5;", value: "6");
+}
+
+test spare_capacity_proof_eliminates_the_second_check {
+    let source = storage(
+        statement: "if len(xs)<array.capacity(xs){array.initialize_next(borrow xs,7);}return 0;",
+        initial: "array.allocate<uint64>(1)",
+        expected: "result==0 && len(xs)==1 && array.at(xs,0)==7"
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "getelementptr i64, ptr ");
+    codegen.absent(.body, pattern: "@sl.fail(");
+}
+
+test take_last_requires_a_nonempty_array {
+    codegen.rejects(
+        source: storage(
+            statement: "return array.take_last(borrow xs);",
+            initial: "array.of(uint64(7))",
+            expected: "result==7"
+        ),
+        code: "E0103"
+    );
+}
+
+test transfer_moves_the_initialized_prefix {
+    codegen.runs(transfer("if len(dst)!=0{return;}if len(src)>array.capacity(dst){return;}"));
+}
+
+test transfer_requires_both_proofs {
+    codegen.rejects(source: transfer("if len(dst)!=0{return;}"), code: "E0103");
+    codegen.rejects(source: transfer("if len(src)>array.capacity(dst){return;}"), code: "E0103");
+}
+
+test transfer_uses_proved_capacity_and_empty_destination {
+    let ir = codegen.compile(transfer("if len(dst)!=0{return;}if len(src)>array.capacity(dst){return;}"));
+    let body = codegen.function(.ir, name: "probe");
+    codegen.absent(.body, pattern: "@sl.fail(");
+    // The generic runtime helper has a single panic path for these two conditions.
+    // Inspect it only when called by this function, never just because it exists.
+    if byteops.contains(data: body, pattern: "@sl.fixed.transfer(") {
+        let helper = codegen.definition(.ir, symbol: "@sl.fixed.transfer");
+        codegen.absent(body: helper, pattern: "@sl.oom(");
+    }
+}
+
+test unknown_indices_are_rejected {
+    for statement in array.of(
+        b"return array.at(xs,i);",
+        "return array.get(xs,i);",
+        "array.set(borrow xs,i,6);return 5;",
+        "return array.replace(borrow xs,i,6);"
+    ) {
+        codegen.rejects(
+            source: indexed(.statement, guard: "", expected: "result==5"),
+            code: "E0103"
+        );
+    }
+}

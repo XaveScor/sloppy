@@ -1,0 +1,135 @@
+module codegen;
+import internal.array;
+import std.byteops;
+import std.collections.grow;
+import std.fs;
+import std.lines;
+import std.process;
+
+pub fn absent(body: bytes, pattern: bytes) -> void {
+    count(.body, .pattern, expected: 0);
+}
+
+// Check the emitter's own output. Clang can remove redundant checks at -O2.
+pub fn compile(source: bytes) -> bytes {
+    return invoke(
+        .source,
+        arguments: array.of("build", "app.sloppy", "--emit-llvm", "--no-cache", "-o", "-"),
+        expected: 0
+    ).stdout;
+}
+
+pub fn count(body: bytes, pattern: bytes, expected: uint64) -> void {
+    assert(len(pattern) > 0);
+    var start: uint64 = 0;
+    var actual: uint64 = 0;
+    while start < len(body) {
+        let pos = byteops.find(data: body, .pattern, .start);
+        if pos < 0 {
+            break;
+        }
+        start = uint64(pos) + len(pattern);
+        actual += 1;
+    }
+    if actual != expected {
+        panic(b"expected " + bytes(text(expected)) + " occurrences of " + pattern + ", got " + bytes(text(actual)) + "\n" + body);
+    }
+}
+
+// Match a definition, never a call, a declaration, or a similarly named symbol.
+// Only a standalone closing brace ends a function (aggregate types also use braces).
+pub fn definition(ir: bytes, symbol: bytes) -> bytes {
+    let marker = b" " + symbol + "(";
+    var start: uint64 = 0;
+    while start < len(ir) {
+        let header = lines.next(data: ir, .start);
+        if byteops.find(data: header.data, pattern: "define ", start: 0) == 0 && byteops.contains(data: header.data, pattern: marker) {
+            var pos = header.next;
+            while pos < len(ir) {
+                let line = lines.next(data: ir, start: pos);
+                if line.data == "}" {
+                    assert(start <= pos && pos < len(ir));
+                    return array.section(ir, .start, end: pos);
+                }
+                pos = line.next;
+            }
+            panic(b"unterminated LLVM definition " + symbol);
+        }
+        start = header.next;
+    }
+    panic(b"missing LLVM definition " + symbol);
+}
+
+pub fn function(ir: bytes, name: bytes) -> bytes {
+    return definition(.ir, symbol: b"@\"sl.fn." + name + "\"");
+}
+
+pub fn invoke(source: bytes, arguments: array.InternalArray<bytes>, expected: int32) -> process.Output {
+    let dir = variable("SLOPPY_TEST_DIR");
+    try fs.write(path: dir + "/app.sloppy", data: source) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    var argv = array.of(b"-C", dir, "SLOPPY_CACHE_DIR=cache", variable("SLOPPY_EXE"));
+    for arg in arguments {
+        grow.append(borrow argv, arg);
+    }
+    let out = try process.output(program: "env", arguments: argv) match {
+        (error: process.ProcessError) => panic(error.message),
+    };
+    if out.status.signal != 0 || out.status.code != expected {
+        let reason = b"expected exit " + bytes(text(expected)) + ", got " + bytes(text(out.status.code)) + " signal " + bytes(text(out.status.signal));
+        panic(program(array.of(reason, out.stderr, out.stdout, source)));
+    }
+    return out;
+}
+
+pub fn present(body: bytes, pattern: bytes) -> void {
+    assert(len(pattern) > 0);
+    if !byteops.contains(data: body, .pattern) {
+        panic(b"missing " + pattern + "\n" + body);
+    }
+}
+
+pub fn probe(source: bytes) -> bytes {
+    return function(ir: compile(source), name: "probe");
+}
+
+pub fn program(rows: array.InternalArray<bytes>) -> bytes {
+    return byteops.join(parts: rows, separator: "\n");
+}
+
+pub fn rejects(source: bytes, code: bytes) -> void {
+    let out = invoke(
+        .source,
+        arguments: array.of("check", "app.sloppy", "--no-cache"),
+        expected: 2
+    );
+    present(body: out.stderr, pattern: b": " + code + " ");
+}
+
+pub fn runs(source: bytes) -> void {
+    let result = invoke(
+        .source,
+        arguments: array.of("run", "app.sloppy", "--no-cache"),
+        expected: 0
+    );
+    assert(result.stdout == "" && result.stderr == "");
+}
+
+pub fn traps(source: bytes, message: bytes) -> void {
+    let out = invoke(
+        .source,
+        arguments: array.of("run", "app.sloppy", "--no-cache"),
+        expected: 101
+    );
+    present(body: out.stderr, pattern: "panic: ");
+    present(body: out.stderr, pattern: message);
+}
+
+fn variable(name: bytes) -> bytes {
+    let value = try process.env(name) match {
+        (e: process.ProcessError) => panic(e.message),
+    };
+    assert(len(value) > 0);
+    return value;
+}
