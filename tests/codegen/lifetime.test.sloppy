@@ -1,4 +1,5 @@
 import internal.array;
+import std.byteops;
 
 test allocated_temporary_is_cleaned_up {
     let source = b"import internal.array;\nfn probe(n:uint64)->uint64{let xs=array.allocate<uint64>(n);return array.capacity(xs);}\nfn main()->uint8{assert(probe(3)==3);return 0;}";
@@ -19,6 +20,81 @@ test cleanup_inlines_only_the_empty_stack_checks {
         let slow = codegen.definition(.ir, symbol: name + ".slow");
         codegen.present(body: slow, pattern: "noinline");
     }
+}
+
+test indexed_reads_of_shared_storage_need_no_cleanup {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn probe(xs:array.InternalArray<uint64>)->uint64{",
+            "    var sum:uint64=0;",
+            "    for i in uint64(0)..len(xs){sum+=array.at(xs,i);}",
+            "    return sum+array.capacity(xs);",
+            "}",
+            "fn main()->uint8{assert(probe(array.of(uint64(3),uint64(4)))==9);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "getelementptr i64");
+    codegen.absent(.body, pattern: "@sl.drain(");
+    codegen.absent(.body, pattern: "@sl.depth");
+}
+
+test iteration_keeps_the_source_pin_outside_the_body {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn probe(xs:array.InternalArray<uint64>)->uint64{",
+            "    var n:uint64=0;",
+            "    for x in xs{if x==1{continue;}if x==3{break;}n+=x;}",
+            "    return n;",
+            "}",
+            "fn main()->uint8{assert(probe(array.of(uint64(1),uint64(2),uint64(3)))==2);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "@sl.box.ref(");
+    // Just one statement mark for the source. No per-element or exit marks.
+    codegen.count(.body, pattern: "@sl.drain(i64 %v", expected: 1);
+}
+
+test last_use_of_a_local_requires_cleanup_even_on_a_metadata_read {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn probe(n:uint64)->uint64{",
+            "    let xs=array.allocate<uint64>(n);let size=array.capacity(xs);",
+            "    var i:uint64=0;while i<size{i+=1;}return i;",
+            "}",
+            "fn main()->uint8{assert(probe(4)==4);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "i8 3)");
+    // The allocation and retirement both push work. The while loop does not.
+    codegen.count(.body, pattern: "@sl.drain(i64 %v", expected: 2);
+}
+
+test managed_elements_are_popped_on_continue_and_break {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn probe(xs:array.InternalArray<bytes>)->uint64{",
+            "    var n:uint64=0;",
+            "    for x in xs{if len(x)==1{continue;}n+=len(x);if n>2{break;}}",
+            "    return n;",
+            "}",
+            "fn main()->uint8{let xs=array.of(bytes(text(uint64(1))),bytes(text(uint64(123))));",
+            "    assert(probe(xs)==3 && probe(xs)==3);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "@sl.pop(");
+    codegen.present(.body, pattern: "@sl.drain(");
 }
 
 test scalar_loop_exits_need_no_cleanup {
@@ -45,4 +121,24 @@ test scalar_return_does_not_hide_a_call_in_a_branch {
 
 test scalar_statement_needs_no_drain {
     scalar_only(statements: "let next=number_overflow(n+1);return next;", expected: "5");
+}
+
+test while_condition_is_cleaned_even_with_a_scalar_body {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn probe(n:uint64)->uint64{",
+            "    var i:uint64=0;",
+            "    while i<array.capacity(array.allocate<uint64>(n)){i+=1;if i==2{break;}}",
+            "    return i;",
+            "}",
+            "fn main()->uint8{assert(probe(0)==0 && probe(3)==2);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    let allocated = byteops.find(data: body, pattern: "@sl.fixed.new(", start: 0);
+    let drained = byteops.find(data: body, pattern: "@sl.drain(i64 %v", start: 0);
+    let branch = byteops.find(data: body, pattern: "br i1 ", start: 0);
+    assert(allocated >= 0 && allocated < drained && drained < branch);
 }

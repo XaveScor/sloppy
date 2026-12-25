@@ -26,7 +26,7 @@ struct Local {
 }
 
 struct State {
-    scalar: bool,
+    cleanup: bool,
     regions: array.InternalArray<bytes>,
     loop_region: uint64,
     pending_calls: array.InternalArray<bytes>,
@@ -652,8 +652,6 @@ fn c_attr(ty: ir.Type) -> bytes {
     };
 }
 
-// An index expression that cannot write to the array between reading its
-// descriptor and loading the element. Calls and handler blocks are excluded.
 // A synchronous callee with shared parameters and a scalar result
 // cannot keep the argument. Require stable inputs in source order:
 // even a read-only callee can receive f(xs, edit(borrow xs)).
@@ -662,7 +660,7 @@ fn can_share_reads(calls: set.Set, name: bytes, inputs: array.InternalArray<ir.N
         return false;
     }
     for input in inputs {
-        if !stable_input(input) {
+        if !lifetime.stable_input(input) {
             return false;
         }
     }
@@ -770,8 +768,8 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
     return load(borrow .s, .t, .address);
 }
 
-fn cleanup_marks(s: borrow State) -> (bytes, bytes) {
-    if s.scalar {
+fn cleanup_marks(s: borrow State, needed: bool) -> (bytes, bytes) {
+    if !needed {
         return (b"", b"");
     }
     let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
@@ -972,7 +970,7 @@ fn done(s: borrow State, ty: ir.Type, value: bytes) -> void {
 }
 
 fn drain(s: borrow State, depth: bytes) -> void {
-    if !s.scalar {
+    if depth != "" {
         line(borrow .s, code: b"call void @sl.drain(i64 " + depth + ")");
     }
 }
@@ -1073,7 +1071,7 @@ fn end_iteration(s: borrow State) -> void {
 }
 
 fn enter_region(s: borrow State) -> void {
-    if s.scalar {
+    if !s.cleanup {
         grow.append(borrow s.regions, "null");
         return;
     }
@@ -1154,14 +1152,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     if let choice: ir.Branch = node.op {
         return choose(borrow .s, .node, .choice);
     }
-    var inspect = false;
-    if let intrinsic: ir.Builtin = node.op {
-        inspect = intrinsic.name == "len" || intrinsic.name == "internal.array.length" || intrinsic.name == "internal.array.capacity";
-    }
-    if let _: ir.Index = node.op {
-        assert(len(inputs) == 2);
-        inspect = stable_input(array.at(inputs, 1));
-    }
+    let inspect = lifetime.inspect_first(node);
     var share_reads = false;
     if let callee: ir.Invoke = node.op {
         share_reads = can_share_reads(calls: s.shared_calls, name: callee.name, .inputs);
@@ -1498,7 +1489,7 @@ fn finish_call(s: borrow State, t: bytes, value: bytes) -> void {
     }
 }
 
-fn for_loop(s: borrow State, item: ir.For) -> void {
+fn for_loop(s: borrow State, item: ir.For, iteration: bool) -> void {
     let source = expr(borrow .s, node: item.source);
     var ty = ir.primitive("uint64");
     var inclusive = false;
@@ -1534,7 +1525,7 @@ fn for_loop(s: borrow State, item: ir.For) -> void {
     start(borrow .s, label: body_label);
     // A managed element belongs to the iteration, even if the body is empty.
     let before = len(s.locals);
-    let (roots, depth) = cleanup_marks(borrow s);
+    let (roots, depth) = cleanup_marks(borrow .s, needed: iteration);
     var value = index;
     if data != "" {
         let elem = layout(item.item.ty);
@@ -1653,21 +1644,12 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     s.entry = "";
     s.regions = array.of();
     let shared = shared_parameters(f.params);
-    var scalar = !f.asynchronous && len(f.failures) == 0 && lifetime.scalar_type(f.output);
-    if scalar {
-        for param in f.params {
-            if param.needs_drop || !lifetime.scalar_type(param.ty) {
-                scalar = false;
-                break;
-            }
-        }
-    }
     var owned: array.InternalArray<ir.Binding> = array.of();
     if !shared {
         owned = f.params;
     }
-    let plan = lifetime.endings(body: f.body, params: owned, .scalar);
-    s.scalar = plan.scalar;
+    let plan = lifetime.endings(body: f.body, params: owned);
+    s.cleanup = plan.may_defer || f.asynchronous || len(f.failures) > 0 || !lifetime.scalar_type(f.output);
     enter_region(borrow s);
     s.scratch = map.empty<bytes>();
     s.code = "";
@@ -1687,7 +1669,7 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
         grow.append(borrow params, "ptr %out");
         begin_coroutine(borrow s);
     }
-    if !s.scalar {
+    if s.cleanup {
         line(borrow .s, code: "%roots = load ptr, ptr @sl.roots");
         line(borrow .s, code: "%depth = load i64, ptr @sl.depth");
     }
@@ -1753,7 +1735,7 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             bind(borrow .s, name: p.name, ty: p.ty, .value);
         }
     }
-    statements(borrow .s, body: f.body, retire: plan.retire);
+    statements(borrow .s, body: f.body, reversed: plan.reversed);
     if s.live {
         done(borrow .s, ty: f.output, value: "0");
     }
@@ -1810,7 +1792,7 @@ fn indirect_argument(ty: ir.Type, asynchronous: bool) -> bool {
 
 fn initial(table: symbols.Table, external: set.Set) -> State {
     return new State {
-        scalar: false,
+        cleanup: true,
         regions: array.of(),
         loop_region: 0,
         pending_calls: array.of(),
@@ -2055,7 +2037,7 @@ fn layout(ty: ir.Type) -> bytes {
 }
 
 fn leave_regions(s: borrow State, offset: uint64) -> void {
-    if s.scalar {
+    if !s.cleanup {
         return;
     }
     var i = len(s.regions);
@@ -2419,6 +2401,7 @@ fn pointer(s: borrow State, t: bytes, data: bytes, index: bytes) -> bytes {
 }
 
 fn pop(s: borrow State, roots: bytes) -> void {
+    assert(roots != "");
     line(borrow .s, code: b"call void @sl.pop(ptr " + roots + ")");
 }
 
@@ -2612,8 +2595,8 @@ fn schedule(s: borrow State, name: bytes) -> void {
 }
 
 fn scoped_block(s: borrow State, body: ir.Block) -> void {
-    let plan = lifetime.endings(.body, params: array.of(), scalar: false);
-    statements(borrow .s, .body, retire: plan.retire);
+    let plan = lifetime.endings(.body, params: array.of());
+    statements(borrow .s, .body, reversed: plan.reversed);
 }
 
 fn select_cases(s: borrow State, item: ir.Select) -> void {
@@ -2694,31 +2677,13 @@ fn slot(s: borrow State, t: bytes) -> bytes {
     return address;
 }
 
-fn stable_input(node: ir.Node) -> bool {
-    if let _: ast.Literal = node.op {
-        return true;
-    }
-    if let _: ir.Read = node.op {
-        return true;
-    }
-    if let _: ir.Binary = node.op {
-        for child in node.inputs {
-            if !stable_input(child) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
 fn start(s: borrow State, label: bytes) -> void {
     assert(!s.live);
     s.code += label + ":\n";
     s.live = true;
 }
 
-fn statement(s: borrow State, item: ir.Statement) -> void {
+fn statement(s: borrow State, item: ir.Statement, step: lifetime.Step) -> void {
     match item {
         (b: ir.Bind) => {
             let init = expr(borrow .s, node: b.value);
@@ -2803,10 +2768,10 @@ fn statement(s: borrow State, item: ir.Statement) -> void {
             start(borrow .s, label: good);
         },
         (loop_item: ir.While) => {
-            while_loop(borrow .s, item: loop_item);
+            while_loop(borrow .s, item: loop_item, .step);
         },
         (f: ir.For) => {
-            for_loop(borrow .s, item: f);
+            for_loop(borrow .s, item: f, iteration: step.iteration);
         },
         (choice: ir.Select) => {
             select_cases(borrow .s, item: choice);
@@ -2831,12 +2796,16 @@ fn statement(s: borrow State, item: ir.Statement) -> void {
 fn statements(
     s: borrow State,
     body: ir.Block,
-    retire: array.InternalArray<array.InternalArray<bytes>>
+    reversed: array.InternalArray<lifetime.Step>
 ) -> void {
     for index, stmt in body.statements {
-        let (roots, depth) = cleanup_marks(borrow s);
+        assert(index < len(reversed));
+        let pos = len(reversed) - 1 - index;
+        assert(pos < len(reversed));
+        let step = array.at(reversed, pos);
+        let (roots, depth) = cleanup_marks(borrow .s, needed: step.may_defer);
         let before = len(s.locals);
-        statement(borrow .s, item: stmt.kind);
+        statement(borrow .s, item: stmt.kind, .step);
         if s.live {
             var keep = false;
             if let _: ir.Bind = stmt.kind {
@@ -2851,8 +2820,7 @@ fn statements(
             if !keep && roots_added(borrow .s, offset: before) {
                 pop(borrow .s, .roots);
             }
-            assert(index < len(retire));
-            for name in array.at(retire, index) {
+            for name in step.retire {
                 let binding = local(items: s.locals, .name);
                 let visit = visitor(borrow .s, ty: binding.ty);
                 if visit != "null" {
@@ -3027,7 +2995,9 @@ fn transfer(s: borrow State, ty: ir.Type, value: bytes) -> void {
     if roots_added(borrow .s, offset: 0) {
         pop(borrow .s, roots: "%roots");
     }
-    drain(borrow .s, depth: "%depth");
+    if s.cleanup {
+        drain(borrow .s, depth: "%depth");
+    }
     references(borrow .s, .ty, .value, mode: "0");
 }
 
@@ -3082,19 +3052,21 @@ fn visitor(s: borrow State, ty: ir.Type) -> bytes {
     return b"null";
 }
 
-fn while_loop(s: borrow State, item: ir.While) -> void {
+fn while_loop(s: borrow State, item: ir.While, step: lifetime.Step) -> void {
     let head = fresh(borrow s);
     let body_label = fresh(borrow s);
     let finish = fresh(borrow s);
     jump(borrow .s, to: head);
     start(borrow .s, label: head);
     let before = len(s.locals);
-    let (roots, depth) = cleanup_marks(borrow s);
+    let (roots, depth) = cleanup_marks(borrow .s, needed: step.condition || step.iteration);
     let cond = expr(borrow .s, node: item.condition);
     if roots_added(borrow .s, offset: before) {
         pop(borrow .s, .roots);
     }
-    drain(borrow .s, .depth);
+    if step.condition {
+        drain(borrow .s, .depth);
+    }
     branch(borrow .s, .cond, yes: body_label, no: finish);
     start(borrow .s, label: body_label);
     let after_condition = len(s.locals);
@@ -3102,7 +3074,10 @@ fn while_loop(s: borrow State, item: ir.While) -> void {
         borrow .s,
         .roots,
         before: after_condition,
-        .depth,
+        depth: match step.iteration {
+            true => depth,
+            false => b"",
+        },
         body: item.body,
         leave: finish,
         again: head

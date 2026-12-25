@@ -7,8 +7,20 @@ import std.map;
 import std.optional;
 
 pub struct Plan {
-    retire: array.InternalArray<array.InternalArray<bytes>>,
-    scalar: bool,
+    // Stored in the order of the backwards last-use walk.
+    reversed: array.InternalArray<Step>,
+    may_defer: bool,
+    impl Copy {
+    }
+}
+
+// The source of a for loop can be pinned until the loop exits, even
+// when each iteration (including break and continue) needs no drain.
+pub struct Step {
+    retire: array.InternalArray<bytes>,
+    may_defer: bool,
+    condition: bool,
+    iteration: bool,
     impl Copy {
     }
 }
@@ -18,7 +30,9 @@ pub struct Plan {
 struct Uses {
     at: uint64,
     last: map.Map<uint64>,
-    scalar: bool,
+    may_defer: bool,
+    condition: bool,
+    iteration: bool,
     impl Copy {
     }
 }
@@ -29,67 +43,20 @@ fn block(s: borrow Uses, body: ir.Block) -> void {
     }
 }
 
-// Only schedule bindings introduced in this block. A loan uses its
-// caller's lifetime. Drop follows ownership transfers and scope exits.
-pub fn endings(body: ir.Block, params: array.InternalArray<ir.Binding>, scalar: bool) -> Plan {
-    var s = new Uses { at: 0, last: map.empty<uint64>(), .scalar };
-    var out: array.InternalArray<array.InternalArray<bytes>> = array.of();
-    var remaining = len(body.statements);
-    while remaining > 0 {
-        remaining -= 1;
-        assert(remaining < len(body.statements));
-        s.at = remaining;
-        statement(borrow .s, value: array.at(body.statements, remaining).kind);
-        grow.append(borrow out, array.of());
-    }
-    for param in params {
-        schedule(borrow .out, .s, binding: param);
-    }
-    for stmt in body.statements {
-        if let b: ir.Bind = stmt.kind {
-            schedule(borrow .out, .s, binding: b.binding);
-        } else if let u: ir.Unpack = stmt.kind {
-            for item in u.bindings {
-                schedule(borrow .out, .s, binding: item);
-            }
-        } else if let g: ir.Guard = stmt.kind {
-            schedule(borrow .out, .s, binding: g.binding);
+// The last-use walk checks operands separately, including those of
+// immediate reads. A scalar result alone never proves a clean expression.
+fn clean_operation(value: ir.Node, immediate: bool) -> bool {
+    if immediate {
+        if let _: ir.Read = value.op {
+            return true;
+        }
+        if let _: ir.Field = value.op {
+            return true;
+        }
+        if let _: ir.Index = value.op {
+            return true;
         }
     }
-    return new Plan { retire: out, scalar: s.scalar };
-}
-
-fn narrow(s: borrow Uses, mode: ir.Narrow) -> void {
-    if let ref: ir.Refine = mode {
-        for predicate in ref.checks {
-            node(borrow .s, value: predicate);
-        }
-    }
-}
-
-fn node(s: borrow Uses, value: ir.Node) -> void {
-    if s.scalar && !scalar_operation(value) {
-        s.scalar = false;
-    }
-    if let r: ir.Read = value.op {
-        touch(borrow .s, name: r.name);
-    } else if let t: ir.Take = value.op {
-        touch(borrow .s, name: t.name);
-    } else if let p: ir.Place = value.op {
-        touch(borrow .s, name: p.root);
-    } else if let field: ir.Field = value.op {
-        touch(borrow .s, name: field.root);
-    } else if let body: ir.Block = value.op {
-        block(borrow .s, .body);
-    }
-    for child in value.inputs {
-        node(borrow .s, value: child);
-    }
-}
-
-// Check the whole function during the existing last-use walk. A scalar
-// result alone says nothing about allocations in operands or callees.
-fn scalar_operation(value: ir.Node) -> bool {
     if !scalar_type(value.ty) {
         return false;
     }
@@ -106,13 +73,13 @@ fn scalar_operation(value: ir.Node) -> bool {
         (_: ir.Array) => false,
         (_: ir.Tuple) => false,
         (_: ir.Record) => false,
-        (_: ir.Field) => false,
-        (_: ir.Index) => false,
+        (_: ir.Field) => true,
+        (_: ir.Index) => true,
         (_: ir.Inject) => false,
         (_: ir.Extract) => false,
         (_: ir.Remap) => false,
         (_: ir.Invoke) => false,
-        (_: ir.Builtin) => false,
+        (b: ir.Builtin) => metadata(b.name),
         (_: ir.Data) => false,
         (_: ir.Test) => false,
         (_: ir.Branch) => false,
@@ -120,16 +87,113 @@ fn scalar_operation(value: ir.Node) -> bool {
     };
 }
 
+// Only schedule bindings introduced in this block. A loan uses its
+// caller's lifetime. Drop follows ownership transfers and scope exits.
+pub fn endings(body: ir.Block, params: array.InternalArray<ir.Binding>) -> Plan {
+    var s = new Uses {
+        at: 0,
+        last: map.empty<uint64>(),
+        may_defer: false,
+        condition: false,
+        iteration: false,
+    };
+    var out = array.allocate<Step>(len(body.statements));
+    var cleanup = false;
+    var remaining = len(body.statements);
+    while remaining > 0 {
+        remaining -= 1;
+        assert(remaining < len(body.statements));
+        s.at = len(out);
+        s.may_defer = false;
+        s.condition = false;
+        s.iteration = false;
+        statement(borrow .s, value: array.at(body.statements, remaining).kind);
+        grow.append(
+            borrow out,
+            new Step {
+                retire: array.of(),
+                may_defer: s.may_defer,
+                condition: s.condition,
+                iteration: s.iteration,
+            }
+        );
+        cleanup = cleanup || s.may_defer;
+    }
+    for param in params {
+        // Even an unused, owned parameter can be retired by the final pop.
+        cleanup = cleanup || param.needs_drop || !scalar_type(param.ty);
+        schedule(borrow .out, .s, binding: param);
+    }
+    for stmt in body.statements {
+        if let b: ir.Bind = stmt.kind {
+            schedule(borrow .out, .s, binding: b.binding);
+        } else if let u: ir.Unpack = stmt.kind {
+            for item in u.bindings {
+                schedule(borrow .out, .s, binding: item);
+            }
+        } else if let g: ir.Guard = stmt.kind {
+            schedule(borrow .out, .s, binding: g.binding);
+        }
+    }
+    return new Plan { reversed: out, may_defer: cleanup };
+}
+
+// Classify the same direct reads as the emitter. Their source stays live
+// through the operation, so the access itself never pins a snapshot.
+pub fn inspect_first(value: ir.Node) -> bool {
+    if let intrinsic: ir.Builtin = value.op {
+        return metadata(intrinsic.name);
+    }
+    if let _: ir.Index = value.op {
+        assert(len(value.inputs) == 2);
+        return stable_input(array.at(value.inputs, 1));
+    }
+    return false;
+}
+
+fn metadata(name: bytes) -> bool {
+    return name == "len" || name == "internal.array.length" || name == "internal.array.capacity";
+}
+
+fn narrow(s: borrow Uses, mode: ir.Narrow) -> void {
+    if let ref: ir.Refine = mode {
+        for predicate in ref.checks {
+            node(borrow .s, value: predicate);
+        }
+    }
+}
+
+fn node(s: borrow Uses, value: ir.Node) -> void {
+    operand(borrow .s, .value, immediate: false);
+}
+
+fn operand(s: borrow Uses, value: ir.Node, immediate: bool) -> void {
+    if !s.may_defer && !clean_operation(.value, .immediate) {
+        s.may_defer = true;
+    }
+    if let r: ir.Read = value.op {
+        touch(borrow .s, name: r.name);
+    } else if let t: ir.Take = value.op {
+        touch(borrow .s, name: t.name);
+    } else if let p: ir.Place = value.op {
+        touch(borrow .s, name: p.root);
+    } else if let field: ir.Field = value.op {
+        touch(borrow .s, name: field.root);
+    } else if let body: ir.Block = value.op {
+        block(borrow .s, .body);
+    }
+    let inspect = !s.may_defer && inspect_first(value);
+    for i, child in value.inputs {
+        operand(borrow .s, value: child, immediate: inspect && i == 0);
+    }
+}
+
 pub fn scalar_type(ty: ir.Type) -> bool {
     return ir.numeric(ty) || ir.is(.ty, name: "bool") || ir.is(.ty, name: "void");
 }
 
-fn schedule(
-    out: borrow array.InternalArray<array.InternalArray<bytes>>,
-    s: Uses,
-    binding: ir.Binding
-) -> void {
-    if binding.name == "_" || binding.needs_drop {
+fn schedule(out: borrow array.InternalArray<Step>, s: Uses, binding: ir.Binding) -> void {
+    if binding.name == "_" || binding.needs_drop || scalar_type(binding.ty) {
         return;
     }
     if let _: ir.Loan = binding.ty {
@@ -137,20 +201,41 @@ fn schedule(
     }
     if let hit: optional.Some<uint64> = map.get<uint64>(m: s.last, key: binding.name) {
         assert(hit.value < len(out));
-        grow.append(borrow array.at(out, hit.value), binding.name);
+        // Retiring the last reference may push work even after a pure read.
+        array.at(out, hit.value).may_defer = true;
+        grow.append(borrow array.at(out, hit.value).retire, binding.name);
     }
+}
+
+// No call or write can invalidate an earlier descriptor during evaluation.
+pub fn stable_input(value: ir.Node) -> bool {
+    if let _: ast.Literal = value.op {
+        return true;
+    }
+    if let _: ir.Read = value.op {
+        return true;
+    }
+    if let _: ir.Binary = value.op {
+        for child in value.inputs {
+            if !stable_input(child) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 fn statement(s: borrow Uses, value: ir.Statement) -> void {
     match value {
         (b: ir.Bind) => {
-            if b.binding.needs_drop {
-                s.scalar = false;
+            if b.binding.needs_drop || !scalar_type(b.binding.ty) {
+                s.may_defer = true;
             }
             node(borrow .s, value: b.value);
         },
         (u: ir.Unpack) => {
-            s.scalar = false;
+            s.may_defer = true;
             node(borrow .s, value: u.value);
         },
         (w: ir.Store) => {
@@ -166,7 +251,7 @@ fn statement(s: borrow Uses, value: ir.Statement) -> void {
             }
         },
         (failure: ir.Raise) => {
-            s.scalar = false;
+            s.may_defer = true;
             node(borrow .s, value: failure.value);
         },
         (cond: ir.If) => {
@@ -175,33 +260,40 @@ fn statement(s: borrow Uses, value: ir.Statement) -> void {
             block(borrow .s, body: cond.no);
         },
         (l: ir.IfLet) => {
-            s.scalar = false;
+            s.may_defer = true;
             node(borrow .s, value: l.value);
             narrow(borrow .s, mode: l.narrow);
             block(borrow .s, body: l.yes);
             block(borrow .s, body: l.no);
         },
         (g: ir.Guard) => {
-            s.scalar = false;
+            s.may_defer = true;
             node(borrow .s, value: g.value);
             narrow(borrow .s, mode: g.narrow);
             block(borrow .s, body: g.failure);
         },
         (loop_item: ir.While) => {
             node(borrow .s, value: loop_item.condition);
+            let condition = s.may_defer;
+            s.may_defer = false;
             block(borrow .s, body: loop_item.body);
+            s.condition = condition;
+            s.iteration = s.may_defer;
+            s.may_defer = condition || s.iteration;
         },
         (f: ir.For) => {
             node(borrow .s, value: f.source);
             if let range: ir.Range = f.iteration {
                 node(borrow .s, value: range.end);
-            } else {
-                s.scalar = false;
             }
+            let header = s.may_defer;
+            s.may_defer = f.item.needs_drop || !scalar_type(f.item.ty);
             block(borrow .s, body: f.body);
+            s.iteration = s.may_defer;
+            s.may_defer = header || s.iteration;
         },
         (choice: ir.Select) => {
-            s.scalar = false;
+            s.may_defer = true;
             node(borrow .s, value: choice.subject);
             for arm in choice.arms {
                 block(borrow .s, body: arm.body);
