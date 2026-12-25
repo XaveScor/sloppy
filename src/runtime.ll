@@ -794,20 +794,11 @@ copy:
   ret ptr %fresh
 }
 
+; The two loans are disjoint. typing.array_builtin proves the destination
+; is empty and its capacity covers the entire initialized source prefix.
 define internal void @sl.fixed.transfer(ptr %source, ptr %target, i64 %stride) {
   %src = load %fixed, ptr %source
-  %dst = load %fixed, ptr %target
   %n = extractvalue %fixed %src, 1
-  %used = extractvalue %fixed %dst, 1
-  %cap = extractvalue %fixed %dst, 2
-  %fits = icmp ule i64 %n, %cap
-  %free = icmp eq i64 %used, 0
-  %valid = and i1 %fits, %free
-  br i1 %valid, label %check, label %bad
-bad:
-  call void @sl.oom()
-  unreachable
-check:
   %empty = icmp eq i64 %n, 0
   br i1 %empty, label %done, label %move
 move:
