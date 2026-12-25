@@ -2,6 +2,7 @@ module parser;
 import ast;
 import dfa;
 import generated;
+import internal.array;
 import lexer;
 import peg;
 import std.ascii;
@@ -18,8 +19,8 @@ pub struct ParseError {
 
 pub struct Parsed {
     file: ast.File,
-    spelling: [Span],
-    angles: [lexer.Cursor],
+    spelling: array.InternalArray<Span>,
+    angles: array.InternalArray<lexer.Cursor>,
     impl Copy {
     }
 }
@@ -31,12 +32,12 @@ pub struct Span {
     }
 }
 
-fn diagnostic(s: peg.State, items: [peg.Input]) -> ParseError {
+fn diagnostic(s: peg.State, items: array.InternalArray<peg.Input>) -> ParseError {
     let pos = s.far;
     var p = part(.items, .pos);
     if s.far_offset > 0 {
         assert(s.far_offset < len(p.raw));
-        p.raw = p.raw[s.far_offset..];
+        p.raw = array.section(p.raw, start: s.far_offset);
         p.at.offset += s.far_offset;
         p.at.column += s.far_offset;
     }
@@ -116,10 +117,10 @@ fn issue(at: lexer.Cursor, code: str, message: bytes) -> ParseError {
 pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> Result<Parsed, ParseError> {
     var scan = dfa.scanner(source);
     var cursor = lexer.start();
-    var spelling: [Span] = [];
-    var tokens: [peg.Input] = [];
+    var spelling: array.InternalArray<Span> = array.of();
+    var tokens: array.InternalArray<peg.Input> = array.of();
     var user = syntax.new_context(formatting);
-    var pending: [bytes] = [];
+    var pending: array.InternalArray<bytes> = array.of();
     var previous: uint64 = 0;
     while true {
         let t = try lexer.next_token(s: borrow scan, borrow .cursor) match {
@@ -131,23 +132,23 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
             },
         };
         if formatting && t.start.offset < cursor.offset {
-            push(spelling, new Span { start: t.start, end: cursor.offset });
+            array.extend(borrow spelling, new Span { start: t.start, end: cursor.offset });
         }
         // Collect only standalone lines adjacent to the next token. The
         // grammar decides which token positions can own documentation.
         if t.start.line != previous + 1 {
-            pending = [];
+            pending = array.of();
         }
         if let _: token.Comment = t.kind {
             if t.start.line > previous {
                 let start = t.start.offset;
                 assert(start <= cursor.offset && cursor.offset <= len(source));
-                let raw = trim_comment(source[start..cursor.offset]);
+                let raw = trim_comment(array.section(source, .start, end: cursor.offset));
                 assert(len(raw) >= 2);
-                if len(raw) > 2 && raw[2] == ' ' {
-                    push(pending, raw[3..]);
+                if len(raw) > 2 && array.at(raw, 2) == ' ' {
+                    array.extend(borrow pending, array.section(raw, start: 3));
                 } else {
-                    push(pending, raw[2..]);
+                    array.extend(borrow pending, array.section(raw, start: 2));
                 }
             }
             previous = cursor.line;
@@ -155,13 +156,16 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
         }
         previous = cursor.line;
         if len(pending) > 0 {
-            push(user.docs, new syntax.Documentation { pos: len(tokens), lines: pending });
-            pending = [];
+            array.extend(
+                borrow user.docs,
+                new syntax.Documentation { pos: len(tokens), lines: pending }
+            );
+            pending = array.of();
         }
         assert(t.start.offset <= cursor.offset && cursor.offset <= len(source));
-        let word = source[t.start.offset..cursor.offset];
+        let word = array.section(source, start: t.start.offset, end: cursor.offset);
         if word == "Result" {
-            if len(tokens) == 0 || tokens[len(tokens) - 1].raw != "->" {
+            if len(tokens) == 0 || array.at(tokens, len(tokens) - 1).raw != "->" {
                 return err(
                     syntax_error(at: t.start, message: "Result is only allowed as a function result")
                 );
@@ -171,7 +175,10 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
         if len(word) == 0 {
             kind = 0;
         }
-        push(tokens, new peg.Input { raw: word, .kind, at: t.start, value: t.kind });
+        array.extend(
+            borrow tokens,
+            new peg.Input { raw: word, .kind, at: t.start, value: t.kind }
+        );
         if len(word) == 0 {
             break;
         }
@@ -190,7 +197,7 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
             return new Parsed {
                 .file,
                 .spelling,
-                angles: s.user.angles[..s.user.count],
+                angles: array.section(s.user.angles, end: s.user.count),
             };
         }
     }
@@ -209,9 +216,9 @@ pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> 
     return err(diagnostic(.s, items: tokens));
 }
 
-fn part(items: [peg.Input], pos: uint64) -> peg.Input {
+fn part(items: array.InternalArray<peg.Input>, pos: uint64) -> peg.Input {
     assert(pos < len(items));
-    return items[pos];
+    return array.at(items, pos);
 }
 
 fn recognize(s: borrow peg.State, tests: bool, has_module: bool) -> peg.Parsed<ast.File> {
@@ -233,28 +240,28 @@ pub fn trim_comment(raw: bytes) -> bytes {
     while end > 0 {
         assert(end <= len(raw));
         var start = end - 1;
-        while start > 0 && start < len(raw) && raw[start] & 192 == 128 {
+        while start > 0 && start < len(raw) && array.at(raw, start) & 192 == 128 {
             start -= 1;
         }
         assert(start <= end && end <= len(raw));
-        if !whitespace(raw[start..end]) {
+        if !whitespace(array.section(raw, .start, .end)) {
             break;
         }
         end = start;
     }
     assert(end <= len(raw));
-    return raw[..end];
+    return array.section(raw, .end);
 }
 
 // Comments may end in Unicode whitespace, even though the lexer only
 // allows ASCII whitespace between tokens.
 fn whitespace(s: bytes) -> bool {
     if len(s) == 1 {
-        return ascii.is_space(s[0]);
+        return ascii.is_space(array.at(s, 0));
     }
     return match s {
         b"", b" ", b" ", b"　" => true,
         b" ", b" ", b" ", b" " => true,
-        else => len(s) == 3 && s[..2] == b"\xe2\x80" && s[2] >= 128 && s[2] <= 138,
+        else => len(s) == 3 && array.section(s, end: 2) == b"\xe2\x80" && array.at(s, 2) >= 128 && array.at(s, 2) <= 138,
     };
 }

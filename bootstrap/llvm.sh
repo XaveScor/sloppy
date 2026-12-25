@@ -62,6 +62,8 @@ wait_all() {
     [ "$failed" = 0 ]
 }
 parallel_build() {
+    input=$1
+    level=$2
     # Optimize the small, frequently called runtime while the other jobs
     # lower independent groups of functions without expensive optimizations.
     # Bound the number of Clang processes and copies of the shared IR.
@@ -70,23 +72,23 @@ parallel_build() {
     while [ "$#" -lt "$jobs" ] && [ "$#" -lt 9 ]; do
         set -- "$@" "$stage/part$#.ll"
     done
-    "$stage/partition" "$stage/first.ll" "$@"
+    "$stage/partition" "$stage/$input.ll" "$@"
     pids=
     opt=-O1
     for file do
         clang -Wno-override-module "$opt" -c "$file" -o "${file%.ll}.o" &
         pids="$pids $!"
-        opt=-O0
+        opt=$level
     done
     wait_all $pids
-    native -O0 "$stage"/*.o -o "$stage/first"
+    native -O0 "$stage"/*.o -o "$stage/$input"
 }
 generator "$seed" tools/partition.sloppy "$stage/partition" &
 partition_pid=$!
 generate "$seed" "$stage/src" &
 wait_all "$partition_pid" "$!"
 emit "$seed" first
-parallel_build
+parallel_build first -O0
 result=first
 generated="$stage/src"
 if [ "${1:-}" = --verify ]; then
@@ -99,7 +101,7 @@ if [ "${1:-}" = --verify ]; then
     done
     emit "$stage/second" third
     cmp "$stage/second.ll" "$stage/third.ll"
-    native -O1 -fno-inline-functions "$stage/third.ll" -o "$stage/third"
+    parallel_build third -O1
     result=third
     generated="$stage/replay"
 fi

@@ -1,5 +1,6 @@
 module cache;
 import ast;
+import internal.array;
 import lexer;
 import std.map;
 import std.optional;
@@ -41,19 +42,19 @@ pub struct Slot {
 pub struct Writer {
     data: bytes,
     semantic: bool,
-    references: [bytes],
+    references: array.InternalArray<bytes>,
     impl Copy {
     }
 }
 
 // Each candidate is a complete dependency graph, never a union of keys
 // and summaries from different checks.
-pub fn candidates(peers: [Memory], keys: [bytes]) -> [bytes] {
-    var out: [bytes] = [];
+pub fn candidates(peers: array.InternalArray<Memory>, keys: array.InternalArray<bytes>) -> array.InternalArray<bytes> {
+    var out: array.InternalArray<bytes> = array.of();
     for peer in peers {
         for key in keys {
             if let slot: optional.Some<Slot> = map.get<Slot>(m: peer.saved, .key) {
-                push(out, slot.value.data);
+                array.extend(borrow out, slot.value.data);
             }
         }
     }
@@ -86,7 +87,12 @@ pub fn lookup(m: borrow Memory, key: bytes, input: bytes) -> Result<bytes, Inval
 
 // Other entry points lend only committed slots. Copy hits into this entry's
 // transaction so that evicting the lender cannot invalidate a local revision.
-pub fn lookup_shared(m: borrow Memory, peers: [Memory], key: bytes, input: bytes) -> Result<bytes, Invalid> {
+pub fn lookup_shared(
+    m: borrow Memory,
+    peers: array.InternalArray<Memory>,
+    key: bytes,
+    input: bytes
+) -> Result<bytes, Invalid> {
     return try lookup(borrow .m, .key, .input) match {
         (_: Invalid) => {
             for peer in peers {
@@ -120,7 +126,7 @@ pub fn read_byte(r: borrow Reader) -> Result<byte, Invalid> {
         return err(new Invalid {});
     }
     r.pos += 1;
-    return r.data[i];
+    return array.at(r.data, i);
 }
 
 pub fn read_bytes(r: borrow Reader) -> Result<bytes, Invalid> {
@@ -132,7 +138,7 @@ pub fn read_bytes(r: borrow Reader) -> Result<bytes, Invalid> {
     let end = start + n;
     assert(start <= end && end <= len(r.data));
     r.pos = end;
-    return r.data[start..end];
+    return array.section(r.data, .start, .end);
 }
 
 pub fn read_cursor(r: borrow Reader) -> Result<lexer.Cursor, Invalid> {
@@ -144,11 +150,11 @@ pub fn read_cursor(r: borrow Reader) -> Result<lexer.Cursor, Invalid> {
     };
 }
 
-pub fn read_list<T: Copy, get: fn(r: borrow Reader) -> Result<T, Invalid>>(r: borrow Reader) -> Result<[T], Invalid> {
+pub fn read_list<T: Copy, get: fn(r: borrow Reader) -> Result<T, Invalid>>(r: borrow Reader) -> Result<array.InternalArray<T>, Invalid> {
     let n = try read_number(borrow r);
-    var items: [T] = [];
+    var items: array.InternalArray<T> = array.of();
     while len(items) < n {
-        push(items, try get(borrow r));
+        array.extend(borrow items, try get(borrow r));
     }
     return items;
 }
@@ -185,7 +191,7 @@ pub fn reader(data: bytes) -> Reader {
 pub fn refinement(w: borrow Writer, expr: ast.Expr) -> void {
     if let v: ast.Literal = expr.kind {
         if let name: bytes = v {
-            push(w.references, name);
+            array.extend(borrow w.references, name);
         }
     }
 }
@@ -198,14 +204,14 @@ pub fn store(m: borrow Memory, key: bytes, input: bytes, data: bytes) -> void {
 
 pub fn write_bool(w: borrow Writer, v: bool) -> void {
     if v {
-        push(w.data, 1);
+        array.extend(borrow w.data, 1);
     } else {
-        push(w.data, 0);
+        array.extend(borrow w.data, 0);
     }
 }
 
 pub fn write_byte(w: borrow Writer, v: byte) -> void {
-    push(w.data, v);
+    array.extend(borrow w.data, v);
 }
 
 pub fn write_bytes(w: borrow Writer, v: bytes) -> void {
@@ -221,7 +227,7 @@ pub fn write_cursor(w: borrow Writer, v: lexer.Cursor) -> void {
     }
 }
 
-pub fn write_list<T: Copy, put: fn(w: borrow Writer, v: T) -> void>(w: borrow Writer, items: [T]) -> void {
+pub fn write_list<T: Copy, put: fn(w: borrow Writer, v: T) -> void>(w: borrow Writer, items: array.InternalArray<T>) -> void {
     write_number(borrow .w, v: len(items));
     for v in items {
         put(borrow .w, .v);
@@ -231,10 +237,10 @@ pub fn write_list<T: Copy, put: fn(w: borrow Writer, v: T) -> void>(w: borrow Wr
 pub fn write_number(w: borrow Writer, v: uint64) -> void {
     var n = v;
     while n >= 128 {
-        push(w.data, byte(n & 127 | 128));
+        array.extend(borrow w.data, byte(n & 127 | 128));
         n = n >> 7;
     }
-    push(w.data, byte(n));
+    array.extend(borrow w.data, byte(n));
 }
 
 pub fn write_str(w: borrow Writer, v: str) -> void {
@@ -242,5 +248,5 @@ pub fn write_str(w: borrow Writer, v: str) -> void {
 }
 
 pub fn writer(semantic: bool) -> Writer {
-    return new Writer { data: "", .semantic, references: [] };
+    return new Writer { data: "", .semantic, references: array.of() };
 }

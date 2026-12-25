@@ -2,6 +2,7 @@ module effects;
 import ast;
 import cache;
 import generics;
+import internal.array;
 import resolve;
 import std.byteops;
 import std.map;
@@ -11,14 +12,14 @@ import types;
 
 pub struct Context {
     registry: types.Registry,
-    nominal: [generics.Located<ast.Nominal>],
+    nominal: array.InternalArray<generics.Located<ast.Nominal>>,
     callbacks: set.Set,
     impl Copy {
     }
 }
 
 struct Declaration {
-    items: [ast.ErrorType],
+    items: array.InternalArray<ast.ErrorType>,
     names: set.Set,
     impl Copy {
     }
@@ -54,8 +55,8 @@ pub struct Source {
 
 pub struct Summary {
     owner: bytes,
-    declared: [bytes],
-    sources: [Source],
+    declared: array.InternalArray<bytes>,
+    sources: array.InternalArray<Source>,
     impl Copy {
     }
 }
@@ -68,14 +69,19 @@ pub struct Unused {
     }
 }
 
-pub fn begin(ctx: Context, owner: bytes, declared: [bytes]) -> Flow {
+pub fn begin(ctx: Context, owner: bytes, declared: array.InternalArray<bytes>) -> Flow {
     return new Flow {
         .ctx,
-        summary: new Summary { .owner, .declared, sources: [] },
+        summary: new Summary { .owner, .declared, sources: array.of() },
     };
 }
 
-pub fn call(flow: borrow Flow, callee: bytes, explicit: bool, errors: [bytes]) -> Result<void, Problem> {
+pub fn call(
+    flow: borrow Flow,
+    callee: bytes,
+    explicit: bool,
+    errors: array.InternalArray<bytes>
+) -> Result<void, Problem> {
     try validate_call(
         owner: flow.summary.owner,
         declared: flow.summary.declared,
@@ -88,15 +94,15 @@ pub fn call(flow: borrow Flow, callee: bytes, explicit: bool, errors: [bytes]) -
 
 // Visit in declaration order, including the first invalid alternative.
 // Reuse stack slots so popping does not copy the remaining work.
-fn cases(ctx: Context, ty: Payload) -> Result<[bytes], Problem> {
-    var pending = [ty];
+fn cases(ctx: Context, ty: Payload) -> Result<array.InternalArray<bytes>, Problem> {
+    var pending = array.of(ty);
     var depth: uint64 = 1;
     var seen = set.empty();
-    var leaves: [bytes] = [];
+    var leaves: array.InternalArray<bytes> = array.of();
     while depth > 0 {
         depth = depth - 1;
         assert(depth < len(pending));
-        let current = pending[depth];
+        let current = array.at(pending, depth);
         if !current.named {
             return err(invalid(message: b"error must be a struct, got '" + current.name + "'"));
         }
@@ -105,17 +111,17 @@ fn cases(ctx: Context, ty: Payload) -> Result<[bytes], Problem> {
         }
         if let hit: optional.Some<uint64> = map.get<uint64>(m: ctx.registry.nominal, key: current.name) {
             assert(hit.value < len(ctx.nominal));
-            let variants = ctx.nominal[hit.value].item.variants;
+            let variants = array.at(ctx.nominal, hit.value).item.variants;
             var i = len(variants);
             while i > 0 {
                 i = i - 1;
                 assert(i < len(variants));
-                let child = payload(variants[i]);
+                let child = payload(array.at(variants, i));
                 if depth < len(pending) {
-                    pending[depth] = child;
+                    array.at(pending, depth) = child;
                 } else {
                     assert(depth == len(pending));
-                    push(pending, child);
+                    array.extend(borrow pending, child);
                 }
                 depth += 1;
             }
@@ -123,13 +129,13 @@ fn cases(ctx: Context, ty: Payload) -> Result<[bytes], Problem> {
             if current.name == "Success" || !set.contains(s: ctx.registry.records, key: current.name) {
                 return err(invalid(message: b"error must be a struct, got '" + current.name + "'"));
             }
-            push(leaves, current.name);
+            array.extend(borrow leaves, current.name);
         }
     }
     return leaves;
 }
 
-fn declared_error(owner: bytes, declared: [bytes], name: bytes) -> Result<void, Problem> {
+fn declared_error(owner: bytes, declared: array.InternalArray<bytes>, name: bytes) -> Result<void, Problem> {
     for alternative in declared {
         if name == alternative {
             return;
@@ -138,9 +144,9 @@ fn declared_error(owner: bytes, declared: [bytes], name: bytes) -> Result<void, 
     return err(unhandled(b"unhandled error '" + name + "' in '" + owner + "'"));
 }
 
-fn flatten(ctx: Context, file: uint64, items: [ast.ErrorType]) -> Result<Declaration, generics.Failure> {
+fn flatten(ctx: Context, file: uint64, items: array.InternalArray<ast.ErrorType>) -> Result<Declaration, generics.Failure> {
     var seen = set.empty();
-    var out: [ast.ErrorType] = [];
+    var out: array.InternalArray<ast.ErrorType> = array.of();
     for e in items {
         let leaves = try cases(.ctx, ty: payload(e.ty)) match {
             (problem: Problem) => {
@@ -155,8 +161,8 @@ fn flatten(ctx: Context, file: uint64, items: [ast.ErrorType]) -> Result<Declara
                     types.issue(.file, at: e.at, code: "E0202", message: b"duplicate error '" + leaf + "'")
                 );
             }
-            let ty = ast.Type(new ast.Named { parameter: false, name: leaf, arguments_list: [] });
-            push(out, new ast.ErrorType { at: e.at, .ty });
+            let ty = ast.Type(new ast.Named { parameter: false, name: leaf, arguments_list: array.of() });
+            array.extend(borrow out, new ast.ErrorType { at: e.at, .ty });
         }
     }
     return new Declaration { items: out, names: seen };
@@ -165,7 +171,7 @@ fn flatten(ctx: Context, file: uint64, items: [ast.ErrorType]) -> Result<Declara
 // These are precisely the inputs of unused(), apart from the builtin table
 // which is part of the compiler version. An unchanged signature alone cannot
 // prove that a forwarding cycle still has a concrete source.
-pub fn graph(ctx: Context, functions: [Summary]) -> bytes {
+pub fn graph(ctx: Context, functions: array.InternalArray<Summary>) -> bytes {
     var w = cache.writer(false);
     cache.write_list<bytes, cache.write_bytes>(borrow .w, items: set.values(ctx.callbacks));
     for f in functions {
@@ -217,24 +223,24 @@ pub fn prepare(program: borrow generics.Output, registry: types.Registry) -> Res
     }
     // Updating a list while iterating its snapshot can copy every signature
     // for each declaration. Build both lists once and publish them together.
-    var callbacks: [generics.Callback] = [];
+    var callbacks: array.InternalArray<generics.Callback> = array.of();
     for cb in program.callbacks {
         assert(set.insert(s: borrow ctx.callbacks, key: cb.name));
         let callback_decl = try flatten(.ctx, file: cb.proto.file, items: cb.proto.item.failures);
         var callback = cb;
         callback.proto.item.failures = callback_decl.items;
-        push(callbacks, callback);
+        array.extend(borrow callbacks, callback);
     }
-    var functions: [generics.Located<ast.Function>] = [];
+    var functions: array.InternalArray<generics.Located<ast.Function>> = array.of();
     for def in program.functions {
         var updated = def;
         if len(def.item.failures) > 0 {
             let decl = try flatten(.ctx, file: def.file, items: def.item.failures);
             updated.item.failures = decl.items;
         }
-        push(functions, updated);
+        array.extend(borrow functions, updated);
     }
-    program.checks = [];
+    program.checks = array.of();
     program.callbacks = callbacks;
     program.functions = functions;
     return ctx;
@@ -244,24 +250,24 @@ pub fn raise(flow: borrow Flow, ty: Payload) -> Result<void, Problem> {
     let leaves = try cases(ctx: flow.ctx, .ty);
     for leaf in leaves {
         try declared_error(owner: flow.summary.owner, declared: flow.summary.declared, name: leaf);
-        push(flow.summary.sources, new Source { name: leaf, callee: "" });
+        array.extend(borrow flow.summary.sources, new Source { name: leaf, callee: "" });
     }
 }
 
-pub fn record_call(flow: borrow Flow, callee: bytes, errors: [bytes]) -> void {
+pub fn record_call(flow: borrow Flow, callee: bytes, errors: array.InternalArray<bytes>) -> void {
     for name in errors {
-        push(flow.summary.sources, new Source { .name, .callee });
+        array.extend(borrow flow.summary.sources, new Source { .name, .callee });
     }
 }
 
 pub fn restore_sources(flow: borrow Flow, data: bytes) -> Result<void, cache.Invalid> {
     var r = cache.reader(data);
     let count = try cache.read_number(borrow r);
-    var sources: [Source] = [];
+    var sources: array.InternalArray<Source> = array.of();
     while len(sources) < count {
         let name = try cache.read_bytes(borrow r);
         let callee = try cache.read_bytes(borrow r);
-        push(sources, new Source { .name, .callee });
+        array.extend(borrow sources, new Source { .name, .callee });
     }
     if r.pos != len(data) {
         return err(new cache.Invalid {});
@@ -299,7 +305,7 @@ fn unhandled(message: bytes) -> Problem {
 
 // A cycle of forwarding calls cannot justify a declaration. Seed the fixed
 // point with direct errors, builtins and abstract callback contracts only.
-pub fn unused(ctx: Context, functions: [Summary]) -> [Unused] {
+pub fn unused(ctx: Context, functions: array.InternalArray<Summary>) -> array.InternalArray<Unused> {
     var known = set.empty();
     var changed = true;
     while changed {
@@ -315,12 +321,12 @@ pub fn unused(ctx: Context, functions: [Summary]) -> [Unused] {
             }
         }
     }
-    var out: [Unused] = [];
+    var out: array.InternalArray<Unused> = array.of();
     for function, candidate in functions {
         for index, name in candidate.declared {
             if !set.contains(s: known, key: key(owner: candidate.owner, .name)) {
-                push(
-                    out,
+                array.extend(
+                    borrow out,
                     new Unused {
                         .function,
                         .index,
@@ -337,10 +343,10 @@ pub fn unused(ctx: Context, functions: [Summary]) -> [Unused] {
 // Recording uses is separate so expression typing never emits backend code.
 pub fn validate_call(
     owner: bytes,
-    declared: [bytes],
+    declared: array.InternalArray<bytes>,
     callee: bytes,
     explicit: bool,
-    errors: [bytes]
+    errors: array.InternalArray<bytes>
 ) -> Result<void, Problem> {
     if len(errors) == 0 && explicit {
         return err(invalid(message: b"'" + callee + "' does not return Result"));

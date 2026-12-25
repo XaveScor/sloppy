@@ -7,6 +7,7 @@ import contracts;
 import effects;
 import flow;
 import generics;
+import internal.array;
 import ir;
 import layout;
 import lexer;
@@ -23,9 +24,9 @@ import types;
 
 pub struct Analysis {
     unit: Unit,
-    facts: [Fact],
-    inferred: [[query.Inferred]],
-    errors: [Finding],
+    facts: array.InternalArray<Fact>,
+    inferred: array.InternalArray<array.InternalArray<query.Inferred>>,
+    errors: array.InternalArray<Finding>,
     graph: bytes,
     validated: bool,
     impl Copy {
@@ -44,8 +45,8 @@ pub struct Entry {
 pub struct Fact {
     index: uint64,
     summary: effects.Summary,
-    inferred: [query.Inferred],
-    body: [ir.Function],
+    inferred: array.InternalArray<query.Inferred>,
+    body: array.InternalArray<ir.Function>,
     handle: uint64,
     fresh: bool,
     impl Copy {
@@ -55,14 +56,14 @@ pub struct Fact {
 pub struct Finding {
     index: uint64,
     problem: predicate.Problem,
-    related: [ownership.Related],
+    related: array.InternalArray<ownership.Related>,
     impl Copy {
     }
 }
 
 pub struct Generated {
     code: bytes,
-    entries: [Entry],
+    entries: array.InternalArray<Entry>,
     impl Copy {
     }
 }
@@ -71,9 +72,9 @@ pub struct Input {
     graph: effects.Context,
     registry: types.Registry,
     program: generics.Output,
-    indirect: [layout.Indirect],
-    bodies: [trees.Body],
-    paths: [bytes],
+    indirect: array.InternalArray<layout.Indirect>,
+    bodies: array.InternalArray<trees.Body>,
+    paths: array.InternalArray<bytes>,
     contracts: contracts.Context,
     impl Copy {
     }
@@ -81,10 +82,10 @@ pub struct Input {
 
 pub struct Unit {
     table: symbols.Table,
-    paths: [bytes],
-    functions: [ir.Function],
-    externals: [bytes],
-    tests: [Entry],
+    paths: array.InternalArray<bytes>,
+    functions: array.InternalArray<ir.Function>,
+    externals: array.InternalArray<bytes>,
+    tests: array.InternalArray<Entry>,
     has_main: bool,
     impl Copy {
     }
@@ -92,7 +93,13 @@ pub struct Unit {
 
 // Fresh and reused functions go through the same global effects check.
 // Keep diagnostic order stable even when only some bodies were restored.
-pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep: bool) -> Result<Analysis, predicate.Problem> {
+pub fn analyze(
+    input: Input,
+    prior: array.InternalArray<Fact>,
+    cached: bool,
+    previous: bytes,
+    keep: bool
+) -> Result<Analysis, predicate.Problem> {
     let table = try checker.declarations(
         ctx: input.contracts,
         graph: input.graph,
@@ -104,16 +111,16 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
     var unit = new Unit {
         .table,
         paths: input.paths,
-        functions: [],
-        externals: [],
-        tests: [],
+        functions: array.of(),
+        externals: array.of(),
+        tests: array.of(),
         has_main: false,
     };
-    var facts: [Fact] = [];
-    var summaries: [effects.Summary] = [];
-    var inferred: [[query.Inferred]] = [];
-    var errors: [Finding] = [];
-    var flow_errors: [Finding] = [];
+    var facts: array.InternalArray<Fact> = array.of();
+    var summaries: array.InternalArray<effects.Summary> = array.of();
+    var inferred: array.InternalArray<array.InternalArray<query.Inferred>> = array.of();
+    var errors: array.InternalArray<Finding> = array.of();
+    var flow_errors: array.InternalArray<Finding> = array.of();
     var cursor: uint64 = 0;
     for index, def in input.program.functions {
         let f = def.item;
@@ -121,13 +128,13 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
             unit.has_main = true;
         }
         if f.external {
-            push(unit.externals, f.name);
-            push(inferred, []);
+            array.extend(borrow unit.externals, f.name);
+            array.extend(borrow inferred, array.of());
             continue;
         }
         if hit(.prior, .cursor, .index) {
             assert(cursor < len(prior));
-            push(facts, prior[cursor]);
+            array.extend(borrow facts, array.at(prior, cursor));
             cursor += 1;
         } else {
             assert(def.file < len(input.paths));
@@ -136,23 +143,23 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
                 .table,
                 ctx: input.contracts,
                 routes: current,
-                file: input.paths[def.file],
+                file: array.at(input.paths, def.file),
                 .f
             ) match {
                 (problem: predicate.Problem) => {
-                    push(errors, new Finding { .index, .problem, related: [] });
+                    array.extend(borrow errors, new Finding { .index, .problem, related: array.of() });
                     continue;
                 },
             };
             for finding in check_flow(.input, .index, .f, result: checked) {
-                push(flow_errors, finding);
+                array.extend(borrow flow_errors, finding);
             }
-            var body: [ir.Function] = [];
+            var body: array.InternalArray<ir.Function> = array.of();
             if keep && !generics.symbolic(f.name) {
-                push(body, checked.function);
+                array.extend(borrow body, checked.function);
             }
-            push(
-                facts,
+            array.extend(
+                borrow facts,
                 new Fact {
                     .index,
                     summary: checked.routes.summary,
@@ -164,13 +171,13 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
             );
         }
         assert(len(facts) > 0);
-        let fact = facts[len(facts) - 1];
-        push(inferred, fact.inferred);
-        push(summaries, fact.summary);
+        let fact = array.at(facts, len(facts) - 1);
+        array.extend(borrow inferred, fact.inferred);
+        array.extend(borrow summaries, fact.summary);
         if len(fact.body) > 0 {
-            push(unit.functions, fact.body[0]);
+            array.extend(borrow unit.functions, array.at(fact.body, 0));
             if f.testing {
-                push(unit.tests, new Entry { .index, name: f.name });
+                array.extend(borrow unit.tests, new Entry { .index, name: f.name });
             }
         }
     }
@@ -186,7 +193,7 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
         }
     }
     for item in flow_errors {
-        push(errors, item);
+        array.extend(borrow errors, item);
     }
     return new Analysis {
         .unit,
@@ -198,7 +205,7 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
     };
 }
 
-fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Checked) -> [Finding] {
+fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Checked) -> array.InternalArray<Finding> {
     let context = new flow.Input {
         pure_fn: f.is_pure,
         proofs: f.requirements,
@@ -209,7 +216,7 @@ fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Chec
     };
     let writes = try ownership.check(input: context, .f) match {
         (e: ownership.Problem) => {
-            return [
+            return array.of(
                 issue(
                     .index,
                     at: e.at,
@@ -217,14 +224,20 @@ fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Chec
                     message: e.message,
                     related: e.related
                 )
-            ];
+            );
         },
     };
-    var out: [Finding] = [];
+    var out: array.InternalArray<Finding> = array.of();
     for item in liveness.check(input: context, .f, .writes) {
-        push(
-            out,
-            issue(.index, at: item.at, code: "E0401", message: item.message, related: [])
+        array.extend(
+            borrow out,
+            issue(
+                .index,
+                at: item.at,
+                code: "E0401",
+                message: item.message,
+                related: array.of()
+            )
         );
     }
     return out;
@@ -232,13 +245,13 @@ fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Chec
 
 // Report a broken template once at its declaration. Keep distinct
 // specialization errors when the template itself passed that check.
-fn diagnostics(input: Input, errors: [Finding]) -> [Finding] {
+fn diagnostics(input: Input, errors: array.InternalArray<Finding>) -> array.InternalArray<Finding> {
     var sites = set.empty();
-    var out: [Finding] = [];
-    for templates in [true, false] {
+    var out: array.InternalArray<Finding> = array.of();
+    for templates in array.of(true, false) {
         for item in errors {
             assert(item.index < len(input.program.functions));
-            let def = input.program.functions[item.index];
+            let def = array.at(input.program.functions, item.index);
             if generics.symbolic(def.item.name) != templates {
                 continue;
             }
@@ -246,15 +259,15 @@ fn diagnostics(input: Input, errors: [Finding]) -> [Finding] {
             assert(def.file < len(input.paths));
             var file = at.file;
             if file == "" {
-                file = input.paths[def.file];
+                file = array.at(input.paths, def.file);
             }
             let key = file + b"\x00" + bytes(text(at.line)) + ":" + bytes(text(at.column)) + ":" + bytes(item.problem.code);
             if templates {
                 if set.insert(s: borrow sites, .key) {
-                    push(out, item);
+                    array.extend(borrow out, item);
                 }
             } else if !set.contains(s: sites, .key) {
-                push(out, item);
+                array.extend(borrow out, item);
             }
         }
         if templates && len(out) == 0 {
@@ -269,7 +282,7 @@ pub fn generate(
     suite: bool,
     runtime: bytes,
     async_runtime: bytes,
-    shown: [bytes]
+    shown: array.InternalArray<bytes>
 ) -> Result<Generated, llvm.Unsupported> {
     if suite && len(unit.tests) == 0 {
         return err(new llvm.Unsupported { message: "no tests found" });
@@ -277,9 +290,9 @@ pub fn generate(
     if !suite && !unit.has_main {
         return err(new llvm.Unsupported { message: "expected fn main() with an integer result" });
     }
-    var names: [bytes] = [];
+    var names: array.InternalArray<bytes> = array.of();
     for test_entry in unit.tests {
-        push(names, test_entry.name);
+        array.extend(borrow names, test_entry.name);
     }
     let module_text = try llvm.emit(
         table: unit.table,
@@ -294,8 +307,8 @@ pub fn generate(
     return new Generated { code: module_text, entries: unit.tests };
 }
 
-fn hit(prior: [Fact], cursor: uint64, index: uint64) -> bool {
-    return cursor < len(prior) && prior[cursor].index == index;
+fn hit(prior: array.InternalArray<Fact>, cursor: uint64, index: uint64) -> bool {
+    return cursor < len(prior) && array.at(prior, cursor).index == index;
 }
 
 fn issue(
@@ -303,17 +316,23 @@ fn issue(
     at: lexer.Cursor,
     code: str,
     message: bytes,
-    related: [ownership.Related]
+    related: array.InternalArray<ownership.Related>
 ) -> Finding {
-    let problem = new predicate.Problem { .at, .code, .message, via: [], related: [] };
+    let problem = new predicate.Problem {
+        .at,
+        .code,
+        .message,
+        via: array.of(),
+        related: array.of(),
+    };
     return new Finding { .index, .problem, .related };
 }
 
 // Populate deferred bodies only where needed. Pure functions serve as
 // proof templates even when their own checks can be reused.
-pub fn materialize(input: borrow Input, prior: [Fact]) -> Result<void, cache.Invalid> {
+pub fn materialize(input: borrow Input, prior: array.InternalArray<Fact>) -> Result<void, cache.Invalid> {
     var cursor: uint64 = 0;
-    var functions: [generics.Located<ast.Function>] = [];
+    var functions: array.InternalArray<generics.Located<ast.Function>> = array.of();
     for index, def in input.program.functions {
         let reuse = hit(.prior, .cursor, .index);
         if reuse {
@@ -322,17 +341,21 @@ pub fn materialize(input: borrow Input, prior: [Fact]) -> Result<void, cache.Inv
         var updated = def;
         if !reuse || def.item.is_pure {
             assert(index < len(input.bodies));
-            let body = input.bodies[index];
+            let body = array.at(input.bodies, index);
             if len(def.item.body) == 0 && len(body.statements) > 0 {
                 updated.item.body = try trees.restore(body);
             }
         }
-        push(functions, updated);
+        array.extend(borrow functions, updated);
     }
     input.program.functions = functions;
 }
 
-pub fn prepare(program: generics.Output, bodies: [trees.Body], paths: [bytes]) -> Result<Input, generics.Failure | predicate.Problem> {
+pub fn prepare(
+    program: generics.Output,
+    bodies: array.InternalArray<trees.Body>,
+    paths: array.InternalArray<bytes>
+) -> Result<Input, generics.Failure | predicate.Problem> {
     let registry = try types.collect(program);
     var checked = try layout.check(.program, .registry);
     try signatures.check(.program, .registry);
@@ -351,13 +374,13 @@ pub fn prepare(program: generics.Output, bodies: [trees.Body], paths: [bytes]) -
 
 pub fn restore(input: Input, index: uint64, data: bytes) -> Result<Fact, cache.Invalid> {
     assert(index < len(input.program.functions));
-    var current = routes(.input, f: input.program.functions[index].item);
+    var current = routes(.input, f: array.at(input.program.functions, index).item);
     let saved = try compiler.restore_summary(flow: borrow current, .data);
     return new Fact {
         .index,
         summary: current.summary,
         inferred: saved.inferred,
-        body: [],
+        body: array.of(),
         handle: saved.handle,
         fresh: false,
     };
@@ -367,22 +390,26 @@ fn routes(input: Input, f: ast.Function) -> effects.Flow {
     return effects.begin(ctx: input.graph, owner: f.name, declared: symbols.errors(f.failures));
 }
 
-fn unused(input: Input, facts: [Fact], summaries: [effects.Summary]) -> [Finding] {
-    var errors: [Finding] = [];
+fn unused(
+    input: Input,
+    facts: array.InternalArray<Fact>,
+    summaries: array.InternalArray<effects.Summary>
+) -> array.InternalArray<Finding> {
+    var errors: array.InternalArray<Finding> = array.of();
     for e in effects.unused(ctx: input.graph, functions: summaries) {
         assert(e.function < len(facts));
-        let index = facts[e.function].index;
+        let index = array.at(facts, e.function).index;
         assert(index < len(input.program.functions));
-        let failures = input.program.functions[index].item.failures;
+        let failures = array.at(input.program.functions, index).item.failures;
         assert(e.index < len(failures));
-        push(
-            errors,
+        array.extend(
+            borrow errors,
             issue(
                 .index,
-                at: failures[e.index].at,
+                at: array.at(failures, e.index).at,
                 code: "E0202",
                 message: e.message,
-                related: []
+                related: array.of()
             )
         );
     }

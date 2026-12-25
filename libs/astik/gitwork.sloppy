@@ -1,4 +1,5 @@
 module gitwork;
+import internal.array;
 import std.fs;
 import std.path;
 import std.process;
@@ -6,8 +7,8 @@ import store;
 import vault;
 import wire;
 
-pub fn command(repo: bytes, argv: [bytes]) -> Result<bytes, vault.Error> {
-    return try run(.repo, .argv, input: "", env: []);
+pub fn command(repo: bytes, argv: array.InternalArray<bytes>) -> Result<bytes, vault.Error> {
+    return try run(.repo, .argv, input: "", env: array.of());
 }
 
 // Git HEAD is the commit point. After a crash, publish the prepared Astik
@@ -35,18 +36,18 @@ pub fn complete(repo: bytes, dir: bytes) -> Result<void, store.Failure> {
         try fs.write_atomic(path: state, data: generation);
         return;
     }
-    let head = try command(.repo, argv: ["rev-parse", "--revs-only", "HEAD"]);
+    let head = try command(.repo, argv: array.of("rev-parse", "--revs-only", "HEAD"));
     let previous = wire.get(t: journal, k: "head");
     if head == previous {
         return;
     }
     let expected = wire.get(t: journal, k: "tree");
-    if try command(.repo, argv: ["rev-parse", "HEAD^{tree}"]) != expected || try command(.repo, argv: ["show", "-s", "--format=%P", "HEAD"]) != previous {
+    if try command(.repo, argv: array.of("rev-parse", "HEAD^{tree}")) != expected || try command(.repo, argv: array.of("show", "-s", "--format=%P", "HEAD")) != previous {
         return err(store.error("Git HEAD differs from pending Astik snapshot"));
     }
-    let index = try command(.repo, argv: ["write-tree"]);
+    let index = try command(.repo, argv: array.of("write-tree"));
     if index == wire.get(t: journal, k: "index") && index != expected {
-        if len(try command(.repo, argv: ["read-tree", expected])) > 0 {
+        if len(try command(.repo, argv: array.of("read-tree", expected))) > 0 {
             return err(store.error("unexpected read-tree output"));
         }
     }
@@ -60,7 +61,7 @@ pub fn finish_adopt(dir: bytes) -> Result<void, store.Failure> {
     if !store.hash(id) || !try store.exists(dir + "/segments/" + id) {
         return err(store.error("invalid adoption journal"));
     }
-    let names = [b"meta", "revision", "snapshot"];
+    let names = array.of(b"meta", "revision", "snapshot");
     for name in names {
         let source = path.join(base: path.parent(dir), .name);
         if try store.exists(source) {
@@ -76,25 +77,33 @@ pub fn finish_adopt(dir: bytes) -> Result<void, store.Failure> {
 
 pub fn pointer(repo: bytes, ref: bytes) -> Result<bytes, vault.Error> {
     if ref == "HEAD" {
-        return try command(.repo, argv: ["symbolic-ref", "HEAD"]);
+        return try command(.repo, argv: array.of("symbolic-ref", "HEAD"));
     }
-    let rows = try command(.repo, argv: ["for-each-ref", "--format=%(refname) %(objectname)", ref]);
+    let rows = try command(
+        .repo,
+        argv: array.of("for-each-ref", "--format=%(refname) %(objectname)", ref)
+    );
     for line in store.split(data: rows, sep: '\n') {
         let fields = store.split(data: line, sep: ' ');
-        if len(fields) == 2 && fields[0] == ref {
-            return fields[1];
+        if len(fields) == 2 && array.at(fields, 0) == ref {
+            return array.at(fields, 1);
         }
     }
     return "";
 }
 
-pub fn run(repo: bytes, argv: [bytes], input: bytes, env: [bytes]) -> Result<bytes, vault.Error> {
-    var arguments = [b"-C", repo];
-    if len(repo) >= 17 && repo[len(repo) - 17..] == "/.astik/local/git" {
-        push(arguments, "--git-dir=.");
+pub fn run(
+    repo: bytes,
+    argv: array.InternalArray<bytes>,
+    input: bytes,
+    env: array.InternalArray<bytes>
+) -> Result<bytes, vault.Error> {
+    var arguments = array.of(b"-C", repo);
+    if len(repo) >= 17 && array.section(repo, start: len(repo) - 17) == "/.astik/local/git" {
+        array.extend(borrow arguments, "--git-dir=.");
     }
     for arg in argv {
-        push(arguments, arg);
+        array.extend(borrow arguments, arg);
     }
     let out = try process.execute(program: "git", .arguments, .input, environment: env) match {
         (e: process.ProcessError) => {
@@ -102,14 +111,14 @@ pub fn run(repo: bytes, argv: [bytes], input: bytes, env: [bytes]) -> Result<byt
         },
     };
     // check-ignore returns one when no path matched an exclusion.
-    if len(argv) > 0 && argv[0] == "check-ignore" && out.status.code == 1 {
+    if len(argv) > 0 && array.at(argv, 0) == "check-ignore" && out.status.code == 1 {
         return "";
     }
     if out.status.code != 0 {
         return err(store.error(b"git failed: " + out.stderr + out.stdout));
     }
-    if len(out.stdout) > 0 && out.stdout[len(out.stdout) - 1] == '\n' {
-        return out.stdout[..len(out.stdout) - 1];
+    if len(out.stdout) > 0 && array.at(out.stdout, len(out.stdout) - 1) == '\n' {
+        return array.section(out.stdout, end: len(out.stdout) - 1);
     }
     return out.stdout;
 }

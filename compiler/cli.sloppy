@@ -1,4 +1,5 @@
 module cli;
+import internal.array;
 import std.ascii;
 import std.byteops;
 import std.path;
@@ -8,7 +9,7 @@ pub struct Command {
     input: bytes,
     output: bytes,
     symbol: bytes,
-    arguments: [bytes],
+    arguments: array.InternalArray<bytes>,
     socket: bytes,
     local: bool,
     uncached: bool,
@@ -25,7 +26,7 @@ pub struct Command {
 
 pub struct Native {
     source: bytes,
-    arguments: [bytes],
+    arguments: array.InternalArray<bytes>,
     impl Copy {
     }
 }
@@ -44,25 +45,25 @@ pub struct Problem {
     }
 }
 
-fn daemon(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
+fn daemon(command: borrow Command, argv: array.InternalArray<bytes>) -> Result<void, Problem> {
     let invalid = problem(daemon_help());
     var action = b"status";
     if len(argv) > 1 {
-        action = argv[1];
+        action = array.at(argv, 1);
     }
     var i: uint64 = 2;
     while i < len(argv) {
-        let arg = argv[i];
+        let arg = array.at(argv, i);
         i += 1;
         if arg == "--socket" && (action == "serve" || action == "stop") && command.socket == "" && i < len(argv) {
-            command.socket = argv[i];
+            command.socket = array.at(argv, i);
             i += 1;
         } else if arg == "--idle-timeout" && action == "start" && command.idle == 0 && i < len(argv) {
-            command.idle = try seconds(argv[i]);
+            command.idle = try seconds(array.at(argv, i));
             i += 1;
         } else if arg == "--cache-stats" && action == "serve" && !command.stats {
             command.stats = true;
-        } else if command.input == "" && len(arg) > 0 && arg[0] != '-' {
+        } else if command.input == "" && len(arg) > 0 && array.at(arg, 0) != '-' {
             command.input = arg;
         } else {
             return err(invalid);
@@ -96,7 +97,7 @@ fn daemon(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
 
 pub fn daemon_help() -> bytes {
     return byteops.join(
-        parts: [
+        parts: array.of(
             "Usage:",
             "  sloppy daemon start [DIRECTORY] [--idle-timeout SECONDS]",
             "  sloppy daemon status [DIRECTORY]",
@@ -115,7 +116,7 @@ pub fn daemon_help() -> bytes {
             "  inspect FILE.sloppy",
             "Paths are relative to the project. Each reply is a JSON line.",
             "In single-file mode omit FILE.sloppy from socket commands."
-        ],
+        ),
         separator: "\n"
     );
 }
@@ -133,12 +134,12 @@ fn ends(value: bytes, suffix: bytes) -> bool {
     }
     let start = len(value) - len(suffix);
     assert(start <= len(value));
-    return value[start..] == suffix;
+    return array.section(value, .start) == suffix;
 }
 
 pub fn help() -> bytes {
     return byteops.join(
-        parts: [
+        parts: array.of(
             "Usage:",
             "  sloppy --version",
             "  sloppy check FILE.sloppy [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
@@ -158,29 +159,34 @@ pub fn help() -> bytes {
             "    One JSON reply per input line (check | type SYMBOL [--locals] | inspect)",
             "  sloppy explain CODE",
             "  sloppy fmt FILE.sloppy [--check]"
-        ],
+        ),
         separator: "\n"
     );
 }
 
 // Only persistent builds pay for full optimization. Both run and test
 // produce temporary executables, often for just a single invocation.
-pub fn native(operation: bytes, scratch: bytes, output: bytes, adapters: [bytes]) -> Native {
+pub fn native(
+    operation: bytes,
+    scratch: bytes,
+    output: bytes,
+    adapters: array.InternalArray<bytes>
+) -> Native {
     let source = path.join(base: scratch, name: "program.ll");
     let opt = match operation == "build" {
         true => b"-O2",
         false => b"-O0",
     };
-    var clang_args: [bytes] = [opt, "-Wno-override-module", source];
+    var clang_args: array.InternalArray<bytes> = array.of(opt, "-Wno-override-module", source);
     for file in adapters {
-        push(clang_args, file);
+        array.extend(borrow clang_args, file);
     }
-    push(clang_args, "-o");
-    push(clang_args, output);
+    array.extend(borrow clang_args, "-o");
+    array.extend(borrow clang_args, output);
     return new Native { .source, arguments: clang_args };
 }
 
-fn options(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
+fn options(command: borrow Command, argv: array.InternalArray<bytes>) -> Result<void, Problem> {
     let op = command.operation;
     let build = op == "build";
     let execute = build || op == "run" || op == "test";
@@ -191,30 +197,30 @@ fn options(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
     var backend = b"";
     var i: uint64 = 1;
     while i < len(argv) {
-        let arg = argv[i];
+        let arg = array.at(argv, i);
         i += 1;
         if op == "run" && arg == "--" {
             assert(i <= len(argv));
-            command.arguments = argv[i..];
+            command.arguments = array.section(argv, start: i);
             break;
         } else if build && arg == "-o" && command.output == "" && i < len(argv) {
-            command.output = argv[i];
+            command.output = array.at(argv, i);
             i += 1;
             if command.output == "" {
                 return err(usage());
             }
         } else if build && arg == "--emit-llvm" && !command.emit {
             command.emit = true;
-        } else if execute && backend == "" && (arg == "--backend" || len(arg) >= 10 && arg[..10] == "--backend=") {
+        } else if execute && backend == "" && (arg == "--backend" || len(arg) >= 10 && array.section(arg, end: 10) == "--backend=") {
             if arg == "--backend" {
                 if i >= len(argv) {
                     return err(usage());
                 }
-                backend = argv[i];
+                backend = array.at(argv, i);
                 i += 1;
             } else {
                 assert(len(arg) >= 10);
-                backend = arg[10..];
+                backend = array.section(arg, start: 10);
             }
             if backend != "llvm" {
                 return err(problem(b"unknown backend '" + backend + "', expected llvm"));
@@ -232,12 +238,12 @@ fn options(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
         } else if (execute || analysis || op == "inspect") && arg == "--no-daemon" && !command.local && command.socket == "" {
             command.local = true;
         } else if (execute || analysis || op == "inspect") && arg == "--socket" && command.socket == "" && !command.local && !command.uncached && i < len(argv) {
-            command.socket = argv[i];
+            command.socket = array.at(argv, i);
             i += 1;
             if command.socket == "" {
                 return err(usage());
             }
-        } else if len(arg) == 0 || arg[0] == '-' {
+        } else if len(arg) == 0 || array.at(arg, 0) == '-' {
             return err(usage());
         } else if command.input == "" {
             command.input = arg;
@@ -264,7 +270,7 @@ fn options(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
         if command.output == "" {
             let file = command.input;
             assert(len(file) > 7);
-            command.output = file[..len(file) - 7];
+            command.output = array.section(file, end: len(file) - 7);
             if command.emit {
                 command.output += ".ll";
             }
@@ -290,21 +296,21 @@ pub fn pair(value: bytes) -> Result<Pair, Problem> {
     assert(len(suffix) <= len(value));
     let limit = len(value) - len(suffix);
     assert(limit <= len(value));
-    let stem = value[..limit];
+    let stem = array.section(value, end: limit);
     return new Pair { source: stem + ".sloppy", suite: stem + ".test.sloppy" };
 }
 
-pub fn parse(argv: [bytes], version: bytes) -> Result<Command, Problem> {
+pub fn parse(argv: array.InternalArray<bytes>, version: bytes) -> Result<Command, Problem> {
     if len(argv) == 0 {
         return err(usage());
     }
-    let op = argv[0];
+    let op = array.at(argv, 0);
     var command = new Command {
         operation: op,
         input: "",
         output: "",
         symbol: "",
-        arguments: [],
+        arguments: array.of(),
         socket: "",
         local: false,
         uncached: false,
@@ -323,7 +329,7 @@ pub fn parse(argv: [bytes], version: bytes) -> Result<Command, Problem> {
         command.operation = "message";
         command.output = b"sloppy " + version;
     } else if op == "explain" && len(argv) == 2 {
-        command.symbol = argv[1];
+        command.symbol = array.at(argv, 1);
     } else if op == "daemon" || op == "deamon" {
         command.operation = "daemon";
         try daemon(borrow .command, .argv);

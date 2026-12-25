@@ -1,5 +1,6 @@
 module automata;
 import grammar;
+import internal.array;
 import std.ascii;
 import std.byteops;
 
@@ -15,17 +16,17 @@ struct Edge {
 
 struct Machine {
     count: uint64,
-    edges: [Edge],
+    edges: array.InternalArray<Edge>,
     impl Copy {
     }
 }
 
-pub fn alternatives(g: grammar.Grammar) -> Result<[grammar.Term], grammar.Error> {
+pub fn alternatives(g: grammar.Grammar) -> Result<array.InternalArray<grammar.Term>, grammar.Error> {
     assert(len(g.options.roots) == 1);
-    let index = try grammar.lookup(.g, name: g.options.roots[0]);
+    let index = try grammar.lookup(.g, name: array.at(g.options.roots, 0));
     assert(index < len(g.rules));
-    let root = g.rules[index];
-    var options = [root];
+    let root = array.at(g.rules, index);
+    var options = array.of(root);
     if root.op == '|' {
         options = root.children;
     }
@@ -34,34 +35,34 @@ pub fn alternatives(g: grammar.Grammar) -> Result<[grammar.Term], grammar.Error>
 
 pub fn automaton(g: grammar.Grammar, module_name: bytes) -> Result<bytes, grammar.Error> {
     let options = try alternatives(g);
-    var n = new Machine { count: 1, edges: [] };
-    var ends: [uint64] = [];
-    var multiline: [bytes] = [];
+    var n = new Machine { count: 1, edges: array.of() };
+    var ends: array.InternalArray<uint64> = array.of();
+    var multiline: array.InternalArray<bytes> = array.of();
     for option in options {
         if option.op != '@' {
             return err(new grammar.Error { message: "token alternatives must name lexical rules" });
         }
         let end = fresh(borrow n);
-        push(ends, end);
+        array.extend(borrow ends, end);
         let first_edge = len(n.edges);
-        try connect(.g, borrow .n, t: option, from: 0, to: end, path: []);
+        try connect(.g, borrow .n, t: option, from: 0, to: end, path: array.of());
         // Every token expands into its own subgraph. If no edge can
         // consume LF the lexer can advance its column in one operation.
         for edge_index in first_edge..len(n.edges) {
-            if contains_byte(data: n.edges[edge_index].label, needle: '\n') {
-                push(multiline, b"K_" + grammar.uppercase(option.value));
+            if contains_byte(data: array.at(n.edges, edge_index).label, needle: '\n') {
+                array.extend(borrow multiline, b"K_" + grammar.uppercase(option.value));
                 break;
             }
         }
     }
     var blank = b"";
     while len(blank) < n.count {
-        push(blank, 0);
+        array.extend(borrow blank, 0);
     }
-    var states = [blank];
+    var states = array.of(blank);
     var start = blank;
     assert(len(start) > 0);
-    start[0] = 1;
+    array.at(start, 0) = 1;
     assert(intern(.n, borrow .states, seed: start) == 1);
     if len(options) > 255 {
         return err(new grammar.Error { message: "too many token classes" });
@@ -80,15 +81,15 @@ pub fn automaton(g: grammar.Grammar, module_name: bytes) -> Result<bytes, gramma
     var accepts = b"        match state {\n";
     var cursor: uint64 = 1;
     while cursor < len(states) {
-        let set = states[cursor];
+        let set = array.at(states, cursor);
         let code = transition(.n, borrow .states, .set, .blank);
         if len(code) > 0 {
             steps += "        " + grammar.number(cursor) + " => " + code + ",\n";
         }
         for j, accepting in ends {
             assert(accepting < len(set) && j < len(options));
-            if set[accepting] == 1 {
-                let kind = options[j].value;
+            if array.at(set, accepting) == 1 {
+                let kind = array.at(options, j).value;
                 accepts += "            " + grammar.number(cursor) + " => {\n";
                 if grammar.slot(names: g.options.reject, name: kind) < len(g.options.reject) {
                     accepts += "                end = s.pos;\n";
@@ -107,8 +108,8 @@ pub fn automaton(g: grammar.Grammar, module_name: bytes) -> Result<bytes, gramma
     }
     steps += "        else => 0,\n    };\n}\n\n";
     accepts += "            0 => {\n                break;\n            },\n            else => {\n            },\n        }\n";
-    let header = b"module " + module_name + ";\n\n" + constants + "pub struct Scanner {\n    data: bytes,\n    pos: uint64,\n    kind: byte,\n    impl Copy {}\n}\n\npub fn scanner(data: bytes) -> Scanner {\n    return new Scanner { .data, pos: 0, kind: 0 };\n}\n\n";
-    let scan = b"pub fn lex_token(s: borrow Scanner) -> bool {\n    var state: uint64 = 1;\n    var pos = s.pos;\n    var end = pos;\n    var accepted: uint64 = 0;\n    while pos < len(s.data) {\n        state = step(.state, b: s.data[pos]);\n        pos += 1;\n";
+    let header = b"module " + module_name + ";\nimport internal.array;\n\n" + constants + "pub struct Scanner {\n    data: bytes,\n    pos: uint64,\n    kind: byte,\n    impl Copy {}\n}\n\npub fn scanner(data: bytes) -> Scanner {\n    return new Scanner { .data, pos: 0, kind: 0 };\n}\n\n";
+    let scan = b"pub fn lex_token(s: borrow Scanner) -> bool {\n    var state: uint64 = 1;\n    var pos = s.pos;\n    var end = pos;\n    var accepted: uint64 = 0;\n    while pos < len(s.data) {\n        state = step(.state, b: array.at(s.data,pos));\n        pos += 1;\n";
     return header + steps + scan + accepts + "    }\n    if end == s.pos {\n        return false;\n    }\n" + kinds + "        else => 0,\n    };\n    s.pos = end;\n    return true;\n}\n";
 }
 
@@ -118,7 +119,7 @@ fn connect(
     t: grammar.Term,
     from: uint64,
     to: uint64,
-    path: [bytes]
+    path: array.InternalArray<bytes>
 ) -> Result<void, grammar.Error> {
     if t.op == '@' {
         if grammar.slot(names: path, name: t.value) < len(path) {
@@ -127,8 +128,15 @@ fn connect(
         let rule_index = try grammar.lookup(.g, name: t.value);
         assert(rule_index < len(g.rules));
         var nested = path;
-        push(nested, t.value);
-        try connect(.g, borrow .n, t: g.rules[rule_index], .from, .to, path: nested);
+        array.extend(borrow nested, t.value);
+        try connect(
+            .g,
+            borrow .n,
+            t: array.at(g.rules, rule_index),
+            .from,
+            .to,
+            path: nested
+        );
     } else if t.op == '=' {
         var a = from;
         for i, b in t.value {
@@ -136,22 +144,22 @@ fn connect(
             if i + 1 < len(t.value) {
                 z = fresh(borrow n);
             }
-            edge(borrow .n, from: a, to: z, label: [b]);
+            edge(borrow .n, from: a, to: z, label: array.of(b));
             a = z;
         }
-    } else if t.op == '?' || t.op == '&' && len(t.children) == 2 && t.children[0].op == '!' {
+    } else if t.op == '?' || t.op == '&' && len(t.children) == 2 && array.at(t.children, 0).op == '!' {
         var label = b"";
         for octet in byte(0)..=255 {
             if t.op == '?' {
                 if try matches_byte(.t, b: octet) {
-                    push(label, octet);
+                    array.extend(borrow label, octet);
                 }
             } else {
                 assert(len(t.children) == 2);
-                let predicate = t.children[0];
+                let predicate = array.at(t.children, 0);
                 assert(len(predicate.children) == 1);
-                if try matches_byte(t: t.children[1], b: octet) && !try matches_byte(t: predicate.children[0], b: octet) {
-                    push(label, octet);
+                if try matches_byte(t: array.at(t.children, 1), b: octet) && !try matches_byte(t: array.at(predicate.children, 0), b: octet) {
+                    array.extend(borrow label, octet);
                 }
             }
         }
@@ -182,7 +190,7 @@ fn connect(
         try connect(
             .g,
             borrow .n,
-            t: t.children[0],
+            t: array.at(t.children, 0),
             from: loop_start,
             to: loop_end,
             .path
@@ -197,7 +205,7 @@ fn connect(
 }
 
 fn edge(n: borrow Machine, from: uint64, to: uint64, label: bytes) -> void {
-    push(n.edges, new Edge { .from, .to, .label });
+    array.extend(borrow n.edges, new Edge { .from, .to, .label });
 }
 
 fn fresh(n: borrow Machine) -> uint64 {
@@ -206,22 +214,22 @@ fn fresh(n: borrow Machine) -> uint64 {
 }
 
 // Intern each epsilon-closed subset once. State zero is the dead state.
-fn intern(n: Machine, states: borrow [bytes], seed: bytes) -> uint64 {
+fn intern(n: Machine, states: borrow array.InternalArray<bytes>, seed: bytes) -> uint64 {
     var set = seed;
     var changed = true;
     while changed {
         changed = false;
         for e in n.edges {
             assert(e.from < len(set) && e.to < len(set));
-            if len(e.label) == 0 && set[e.from] == 1 && set[e.to] == 0 {
-                set[e.to] = 1;
+            if len(e.label) == 0 && array.at(set, e.from) == 1 && array.at(set, e.to) == 0 {
+                array.at(set, e.to) = 1;
                 changed = true;
             }
         }
     }
     let id = grammar.slot(names: states, name: set);
     if id == len(states) {
-        push(states, set);
+        array.extend(borrow states, set);
     }
     return id;
 }
@@ -236,7 +244,7 @@ fn matches_byte(t: grammar.Term, b: byte) -> Result<bool, grammar.Error> {
         return false;
     }
     if t.op == '=' && len(t.value) == 1 {
-        return b == t.value[0];
+        return b == array.at(t.value, 0);
     }
     if t.op != '?' {
         return err(new grammar.Error { message: "expected a single byte class" });
@@ -253,14 +261,19 @@ fn matches_byte(t: grammar.Term, b: byte) -> Result<bool, grammar.Error> {
     };
 }
 
-fn transition(n: Machine, states: borrow [bytes], set: bytes, blank: bytes) -> bytes {
-    var labels: [[bytes]] = [];
-    var targets: [bytes] = [];
-    var outgoing: [Edge] = [];
+fn transition(
+    n: Machine,
+    states: borrow array.InternalArray<bytes>,
+    set: bytes,
+    blank: bytes
+) -> bytes {
+    var labels: array.InternalArray<array.InternalArray<bytes>> = array.of();
+    var targets: array.InternalArray<bytes> = array.of();
+    var outgoing: array.InternalArray<Edge> = array.of();
     for e in n.edges {
         assert(e.from < len(set));
-        if set[e.from] == 1 && len(e.label) > 0 {
-            push(outgoing, e);
+        if array.at(set, e.from) == 1 && len(e.label) > 0 {
+            array.extend(borrow outgoing, e);
         }
     }
     if len(outgoing) == 0 {
@@ -271,22 +284,22 @@ fn transition(n: Machine, states: borrow [bytes], set: bytes, blank: bytes) -> b
         for transition_edge in outgoing {
             if contains_byte(data: transition_edge.label, needle: b) {
                 assert(transition_edge.to < len(seed));
-                seed[transition_edge.to] = 1;
+                array.at(seed, transition_edge.to) = 1;
             }
         }
         let target = grammar.number(intern(.n, borrow .states, .seed));
         let index = grammar.slot(names: targets, name: target);
         if index == len(targets) {
-            push(targets, target);
-            push(labels, []);
+            array.extend(borrow targets, target);
+            array.extend(borrow labels, array.of());
         }
         assert(index < len(labels));
-        push(labels[index], grammar.number(uint64(b)));
+        array.extend(borrow array.at(labels, index), grammar.number(uint64(b)));
     }
     var largest: uint64 = 0;
     for i, group_labels in labels {
         assert(largest < len(labels));
-        if len(group_labels) > len(labels[largest]) {
+        if len(group_labels) > len(array.at(labels, largest)) {
             largest = i;
         }
     }
@@ -294,9 +307,9 @@ fn transition(n: Machine, states: borrow [bytes], set: bytes, blank: bytes) -> b
     for group_index, matching_labels in labels {
         if group_index != largest {
             assert(group_index < len(targets));
-            code += "            " + byteops.join(parts: matching_labels, separator: ", ") + " => " + targets[group_index] + ",\n";
+            code += "            " + byteops.join(parts: matching_labels, separator: ", ") + " => " + array.at(targets, group_index) + ",\n";
         }
     }
     assert(largest < len(targets));
-    return code + "            else => " + targets[largest] + ",\n        }";
+    return code + "            else => " + array.at(targets, largest) + ",\n        }";
 }

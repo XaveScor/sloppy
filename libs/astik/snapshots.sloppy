@@ -1,5 +1,6 @@
 module snapshots;
 import checkout;
+import internal.array;
 import objects;
 import parser;
 import projection;
@@ -30,7 +31,7 @@ fn commit(db: borrow sqlite.Database, entries: wire.Table, meta: wire.Table) -> 
     var previous = wire.empty();
     let ancestors = parents(c: meta);
     if len(ancestors) > 0 {
-        previous = try snapshot(borrow .db, rev: ancestors[0]);
+        previous = try snapshot(borrow .db, rev: array.at(ancestors, 0));
     }
     var saved = wire.empty();
     for id in wire.keys(entries) {
@@ -78,21 +79,21 @@ fn entry(name: bytes, mode: bytes, kind: bytes, content: bytes) -> bytes {
     return wire.encode(e);
 }
 
-pub fn history(db: borrow sqlite.Database, rev: bytes) -> Result<[bytes], objects.Failure> {
-    var pending = [rev];
+pub fn history(db: borrow sqlite.Database, rev: bytes) -> Result<array.InternalArray<bytes>, objects.Failure> {
+    var pending = array.of(rev);
     var seen = set.empty();
-    var out: [bytes] = [];
+    var out: array.InternalArray<bytes> = array.of();
     var i: uint64 = 0;
     while i < len(pending) {
-        let key = pending[i];
+        let key = array.at(pending, i);
         i += 1;
         if !set.insert(s: borrow seen, .key) {
             continue;
         }
-        push(out, key);
+        array.extend(borrow out, key);
         let c = try load(borrow .db, kind: "commit", id: key);
         for p in parents(c) {
-            push(pending, p);
+            array.extend(borrow pending, p);
         }
     }
     return out;
@@ -100,14 +101,14 @@ pub fn history(db: borrow sqlite.Database, rev: bytes) -> Result<[bytes], object
 
 pub fn ingest(
     db: borrow sqlite.Database,
-    files: [checkout.File],
+    files: array.InternalArray<checkout.File>,
     meta: wire.Table,
     archive: bool
 ) -> Result<bytes, objects.Failure> {
     let ancestors = parents(meta);
     var parent = b"";
     if len(ancestors) > 0 {
-        parent = ancestors[0];
+        parent = array.at(ancestors, 0);
     }
     let old = try snapshot(borrow .db, rev: parent);
     let previous = try load(borrow .db, kind: "commit", id: parent);
@@ -125,8 +126,8 @@ pub fn ingest(
     }
     var aliases = wire.empty();
     var fresh = wire.empty();
-    var fragments: [Fragment] = [];
-    var text_rules: [rules.Rule] = [];
+    var fragments: array.InternalArray<Fragment> = array.of();
+    var text_rules: array.InternalArray<rules.Rule> = array.of();
     for file in files {
         if file.name == ".astikattributes" {
             text_rules = rules.parse(data: file.data, attributes: true);
@@ -154,8 +155,8 @@ pub fn ingest(
                         wire.set(t: borrow items, k: wire.get(t: item, k: "key"), v: value);
                     }
                 }
-                push(
-                    fragments,
+                array.extend(
+                    borrow fragments,
                     new Fragment {
                         target: source_file.name,
                         .kind,
@@ -192,8 +193,8 @@ pub fn ingest(
                 target = path.join(base: path.parent(source_file.name), name: unit.name + ".sloppy");
                 wire.set(t: borrow aliases, k: test_path(source_file.name), v: test_path(target));
             }
-            push(
-                fragments,
+            array.extend(
+                borrow fragments,
                 new Fragment { .target, .kind, mode: source_file.mode, items: unit.items }
             );
             continue;
@@ -295,16 +296,16 @@ pub fn load(db: borrow sqlite.Database, kind: bytes, id: bytes) -> Result<wire.T
     return try wire.decode(data);
 }
 
-pub fn materialize(db: borrow sqlite.Database, rev: bytes) -> Result<[checkout.File], objects.Failure> {
+pub fn materialize(db: borrow sqlite.Database, rev: bytes) -> Result<array.InternalArray<checkout.File>, objects.Failure> {
     let revision = try load(borrow .db, kind: "commit", id: rev);
     let entries = try snapshot(borrow .db, .rev);
     try validate(entries);
-    var files: [checkout.File] = [];
+    var files: array.InternalArray<checkout.File> = array.of();
     for id in wire.keys(entries) {
         let e = try wire.decode(wire.get(t: entries, k: id));
         let data = try materialize_entry(borrow .db, .e, .revision);
-        push(
-            files,
+        array.extend(
+            borrow files,
             new checkout.File {
                 name: wire.get(t: e, k: "key"),
                 mode: wire.get(t: e, k: "mode"),
@@ -354,10 +355,10 @@ pub fn merge(db: borrow sqlite.Database, left: bytes, right: bytes) -> Result<by
     wire.set(
         t: borrow meta,
         k: "parents",
-        v: byteops.join(parts: [left, right], separator: " ")
+        v: byteops.join(parts: array.of(left, right), separator: " ")
     );
     wire.set(t: borrow meta, k: "message", v: b"merge " + right);
-    let revisions = [common, left, right];
+    let revisions = array.of(common, left, right);
     for rev in revisions {
         let c = try load(borrow .db, kind: "commit", id: rev);
         if len(rev) > 0 && wire.get(t: c, k: "schema") != version.schema() {
@@ -429,10 +430,10 @@ fn merge_entry(db: borrow sqlite.Database, a: bytes, b: bytes, c: bytes) -> Resu
     return entry(.name, .mode, .kind, content: chosen);
 }
 
-pub fn parents(c: wire.Table) -> [bytes] {
+pub fn parents(c: wire.Table) -> array.InternalArray<bytes> {
     let data = wire.get(t: c, k: "parents");
     if len(data) == 0 {
-        return [];
+        return array.of();
     }
     return store.split(.data, sep: ' ');
 }
@@ -448,12 +449,12 @@ fn suffix(name: bytes, tail: bytes) -> bool {
     }
     let pos = len(name) - len(tail);
     assert(pos <= len(name));
-    return name[pos..] == tail;
+    return array.section(name, start: pos) == tail;
 }
 
 fn test_path(name: bytes) -> bytes {
     assert(len(name) >= 7);
-    return name[..len(name) - 7] + ".test.sloppy";
+    return array.section(name, end: len(name) - 7) + ".test.sloppy";
 }
 
 fn validate(entries: wire.Table) -> Result<void, vault.Error> {

@@ -1,33 +1,42 @@
 module fixture;
+import internal.array;
 import std.byteops;
 import std.fs;
 import std.lines;
 import std.process;
 import std.time;
 
-pub fn append(argv: [bytes], extra: [bytes]) -> [bytes] {
+pub fn append(argv: array.InternalArray<bytes>, extra: array.InternalArray<bytes>) -> array.InternalArray<bytes> {
     var result = argv;
     for arg in extra {
-        push(result, arg);
+        array.extend(borrow result, arg);
     }
     return result;
 }
 
-pub fn at(p: bytes, vars: [bytes], argv: [bytes]) -> [bytes] {
-    var args_list = append(argv: ["env", "-C", p], extra: vars);
-    push(args_list, exe());
+pub fn at(
+    p: bytes,
+    vars: array.InternalArray<bytes>,
+    argv: array.InternalArray<bytes>
+) -> array.InternalArray<bytes> {
+    var args_list = append(argv: array.of("env", "-C", p), extra: vars);
+    array.extend(borrow args_list, exe());
     return append(argv: args_list, extra: argv);
 }
 
-pub fn call(argv: [bytes]) -> process.Output {
+pub fn call(argv: array.InternalArray<bytes>) -> process.Output {
     let out = execute(.argv, input: "");
     expect(.out, code: 0);
     return out;
 }
 
-pub fn compare(p: bytes, argv: [bytes], options: [bytes]) -> process.Output {
+pub fn compare(
+    p: bytes,
+    argv: array.InternalArray<bytes>,
+    options: array.InternalArray<bytes>
+) -> process.Output {
     let actual = invoke(.p, argv: append(.argv, extra: options));
-    let fresh = invoke(.p, argv: append(.argv, extra: ["--no-cache"]));
+    let fresh = invoke(.p, argv: append(.argv, extra: array.of("--no-cache")));
     if actual.status.signal != 0 || actual.status.code != fresh.status.code || actual.stdout != fresh.stdout || actual.stderr != fresh.stderr {
         panic(
             byteops.join(parts: argv, separator: " ") + "\nremote\n" + actual.stderr + actual.stdout + "\nfresh\n" + fresh.stderr + fresh.stdout
@@ -45,7 +54,7 @@ pub fn copy_compiler(p: bytes) -> void {
     for name in files {
         put(file: p + "/" + name, data: read(b"compiler/" + name));
     }
-    for module_name in [b"dfa", b"peg", b"generated", b"codec"] {
+    for module_name in array.of(b"dfa", b"peg", b"generated", b"codec") {
         let file = b"/" + module_name + ".sloppy";
         put(file: p + file, data: read(generated() + file));
     }
@@ -73,8 +82,8 @@ pub async fn exchange(p: bytes, writer: borrow fs.File, request: bytes, line: bo
     while time.monotonic_ms() - start < 10000 {
         if exists(p + "/reply") {
             let reply = read(p + "/reply");
-            if len(reply) > offset && (!line || reply[len(reply) - 1] == '\n') {
-                return reply[offset..];
+            if len(reply) > offset && (!line || array.at(reply, len(reply) - 1) == '\n') {
+                return array.section(reply, start: offset);
             }
         }
         await time.sleep(2);
@@ -86,11 +95,16 @@ pub fn exe() -> bytes {
     return env("SLOPPY_EXE");
 }
 
-pub fn execute(argv: [bytes], input: bytes) -> process.Output {
+pub fn execute(argv: array.InternalArray<bytes>, input: bytes) -> process.Output {
     assert(len(argv) > 0);
-    return try process.execute(program: argv[0], arguments: argv[1..], .input, environment: []) match {
+    return try process.execute(
+        program: array.at(argv, 0),
+        arguments: array.section(argv, start: 1),
+        .input,
+        environment: array.of()
+    ) match {
         (e: process.ProcessError) => {
-            panic(argv[0] + ": " + bytes(e.message));
+            panic(array.at(argv, 0) + ": " + bytes(e.message));
         },
     };
 }
@@ -159,7 +173,7 @@ pub fn has(data: bytes, part: bytes) -> bool {
     return byteops.contains(.data, pattern: part);
 }
 
-pub fn includes(data: bytes, parts: [bytes]) -> void {
+pub fn includes(data: bytes, parts: array.InternalArray<bytes>) -> void {
     for part in parts {
         if !has(.data, .part) {
             panic(b"missing " + part + " in\n" + data);
@@ -169,21 +183,21 @@ pub fn includes(data: bytes, parts: [bytes]) -> void {
 
 // The writer stays open across round trips. Wait for the reply before
 // supplying more input, so a child that buffers until EOF fails the test.
-pub fn interactive(p: bytes, argv: [bytes]) -> process.Child {
-    run(["mkfifo", p + "/request"]);
+pub fn interactive(p: bytes, argv: array.InternalArray<bytes>) -> process.Child {
+    run(array.of("mkfifo", p + "/request"));
     return spawn(
         append(
-            argv: ["env", "-C", p, "sh", "-c", "exec \"$@\" <request >reply 2>log", "child"],
+            argv: array.of("env", "-C", p, "sh", "-c", "exec \"$@\" <request >reply 2>log", "child"),
             extra: argv
         )
     );
 }
 
-pub fn invoke(p: bytes, argv: [bytes]) -> process.Output {
-    return execute(argv: at(.p, vars: [], .argv), input: "");
+pub fn invoke(p: bytes, argv: array.InternalArray<bytes>) -> process.Output {
+    return execute(argv: at(.p, vars: array.of(), .argv), input: "");
 }
 
-pub fn ok(p: bytes, argv: [bytes]) -> bytes {
+pub fn ok(p: bytes, argv: array.InternalArray<bytes>) -> bytes {
     let out = invoke(.p, .argv);
     expect(.out, code: 0);
     if out.stderr != "" {
@@ -223,23 +237,23 @@ pub fn remove(file: bytes) -> void {
 }
 
 pub fn root() -> bytes {
-    return first(call(["pwd"]).stdout);
+    return first(call(array.of("pwd")).stdout);
 }
 
-pub fn run(argv: [bytes]) -> void {
+pub fn run(argv: array.InternalArray<bytes>) -> void {
     let out = call(argv);
     if out.stderr != "" {
         panic(out.stderr);
     }
 }
 
-pub fn source(rows: [bytes]) -> bytes {
+pub fn source(rows: array.InternalArray<bytes>) -> bytes {
     return byteops.join(parts: rows, separator: "\n") + "\n";
 }
 
-pub fn spawn(argv: [bytes]) -> process.Child {
+pub fn spawn(argv: array.InternalArray<bytes>) -> process.Child {
     assert(len(argv) > 0);
-    return try process.spawn(program: argv[0], arguments: argv[1..]) match {
+    return try process.spawn(program: array.at(argv, 0), arguments: array.section(argv, start: 1)) match {
         (e: process.ProcessError) => {
             panic(e.message);
         },

@@ -4,6 +4,7 @@ import compiler;
 import diagnostic;
 import embedded;
 import engine;
+import internal.array;
 import llvm;
 import loader;
 import packet;
@@ -21,10 +22,10 @@ pub struct Entry {
     file: bytes,
     tracked: engine.Inputs,
     saved: storage.Snapshot,
-    products: [engine.Product],
-    errors: [diagnostic.Error],
+    products: array.InternalArray<engine.Product>,
+    errors: array.InternalArray<diagnostic.Error>,
     shown: bytes,
-    units: [packet.Translation],
+    units: array.InternalArray<packet.Translation>,
     impl Copy {
     }
 }
@@ -35,7 +36,7 @@ pub struct Project {
     emit: bool,
     memory: bool,
     dir: bytes,
-    entries: [Entry],
+    entries: array.InternalArray<Entry>,
     next: uint64,
     counts: storage.Counts,
     analyses: uint64,
@@ -64,10 +65,15 @@ fn answer(entry: borrow Entry, req: Request, shown: bytes) -> Result<packet.Repl
         return packet.plain("[]");
     }
     if req.operation == "inspect" {
-        return packet.plain(compiler.interface(borrow entry.products[0].session));
+        return packet.plain(compiler.interface(borrow array.at(entry.products, 0).session));
     }
     if req.operation == "type" {
-        let data = try compiler.query_type(s: borrow entry.products[0].session, symbol: req.symbol, locals: req.locals, machine: req.machine) match {
+        let data = try compiler.query_type(
+            s: borrow array.at(entry.products, 0).session,
+            symbol: req.symbol,
+            locals: req.locals,
+            machine: req.machine
+        ) match {
             (issue: query.Problem) => {
                 return err(engine.failed(issue.message));
             },
@@ -103,11 +109,11 @@ pub fn failure(e: engine.Failure, machine: bool) -> packet.Reply {
         true => diagnostic.encode(e.errors),
         false => diagnostic.display(e.errors),
     };
-    return new packet.Reply { .data, units: [], failed: true };
+    return new packet.Reply { .data, units: array.of(), failed: true };
 }
 
-fn located(errors: [diagnostic.Error], base: bytes, shown: bytes) -> engine.Failure {
-    var out: [diagnostic.Error] = [];
+fn located(errors: array.InternalArray<diagnostic.Error>, base: bytes, shown: bytes) -> engine.Failure {
+    var out: array.InternalArray<diagnostic.Error> = array.of();
     for item in errors {
         var e = item;
         if let site: diagnostic.Site = e.site {
@@ -115,24 +121,24 @@ fn located(errors: [diagnostic.Error], base: bytes, shown: bytes) -> engine.Fail
             point.file = engine.string(rebase(file: bytes(site.file), .base, .shown));
             e.site = diagnostic.Location(point);
         }
-        var notes: [diagnostic.Related] = [];
+        var notes: array.InternalArray<diagnostic.Related> = array.of();
         for note in item.related {
             var value = note;
             value.site.file = engine.string(rebase(file: bytes(note.site.file), .base, .shown));
             if value.label == "contract" {
                 e.message = e.message + " (" + value.site.file + ":" + text(value.site.line) + ":" + text(value.site.column) + ")";
             } else {
-                push(notes, value);
+                array.extend(borrow notes, value);
             }
         }
         e.related = notes;
         if e.code == "E0000" || e.code == "E0601" {
             let msg = bytes(e.message);
-            if base != "" && len(msg) > len(base) && msg[..len(base)] == base && msg[len(base)] == '/' {
+            if base != "" && len(msg) > len(base) && array.section(msg, end: len(base)) == base && array.at(msg, len(base)) == '/' {
                 e.message = engine.string(rebase(file: msg, .base, .shown));
             }
         }
-        push(out, e);
+        array.extend(borrow out, e);
     }
     return new engine.Failure { errors: out };
 }
@@ -144,7 +150,7 @@ pub fn new_project(root: bytes, file: bytes, emit: bool, memory: bool, dir: byte
         .emit,
         .memory,
         .dir,
-        entries: [],
+        entries: array.of(),
         next: 0,
         counts: storage.zero(),
         analyses: 0,
@@ -155,7 +161,7 @@ pub fn new_project(root: bytes, file: bytes, emit: bool, memory: bool, dir: byte
 fn process_entry(
     p: borrow Project,
     entry: borrow Entry,
-    peers: [storage.Snapshot],
+    peers: array.InternalArray<storage.Snapshot>,
     req: Request,
     shown: bytes,
     retry: bool
@@ -171,13 +177,20 @@ fn process_entry(
 
 pub fn query_request(command: bytes, machine: bool) -> Result<Request, engine.Failure> {
     let parts = words(command);
-    if len(parts) == 1 && (parts[0] == "check" || parts[0] == "inspect" || !machine && (parts[0] == "build" || parts[0] == "test")) {
-        return new Request { operation: parts[0], symbol: "", locals: false, .machine };
+    if len(parts) == 1 && (
+        array.at(parts, 0) == "check" || array.at(parts, 0) == "inspect" || !machine && (array.at(parts, 0) == "build" || array.at(parts, 0) == "test")
+    ) {
+        return new Request {
+            operation: array.at(parts, 0),
+            symbol: "",
+            locals: false,
+            .machine,
+        };
     }
-    if len(parts) >= 2 && (len(parts) == 2 || len(parts) == 3 && parts[2] == "--locals") && parts[0] == "type" {
+    if len(parts) >= 2 && (len(parts) == 2 || len(parts) == 3 && array.at(parts, 2) == "--locals") && array.at(parts, 0) == "type" {
         return new Request {
             operation: "type",
-            symbol: parts[1],
+            symbol: array.at(parts, 1),
             locals: len(parts) == 3,
             .machine,
         };
@@ -192,7 +205,7 @@ fn rebase(file: bytes, base: bytes, shown: bytes) -> bytes {
             start += 1;
         }
         assert(start <= len(file));
-        return path.join(base: shown, name: file[start..]);
+        return path.join(base: shown, name: array.section(file, .start));
     }
     return file;
 }
@@ -200,15 +213,15 @@ fn rebase(file: bytes, base: bytes, shown: bytes) -> bytes {
 fn refresh(
     p: borrow Project,
     entry: borrow Entry,
-    peers: [storage.Snapshot],
+    peers: array.InternalArray<storage.Snapshot>,
     keep: bool,
     retry: bool
 ) -> Result<void, cache.Invalid> {
     p.analyses += 1;
     entry.tracked = engine.tracking(p.root);
-    entry.errors = [];
-    entry.products = [];
-    entry.units = [];
+    entry.errors = array.of();
+    entry.products = array.of();
+    entry.units = array.of();
     var dir = p.dir;
     if retry {
         dir = "";
@@ -233,7 +246,7 @@ fn refresh(
     p.counts = s.counts;
     p.next = s.next;
     entry.saved = storage.finish(borrow .s, success: true);
-    entry.products = [result];
+    entry.products = array.of(result);
 }
 
 pub fn request(p: borrow Project, input: bytes, shown: bytes, req: Request) -> Result<packet.Reply, engine.Failure> {
@@ -246,50 +259,50 @@ pub fn request(p: borrow Project, input: bytes, shown: bytes, req: Request) -> R
         .file,
         tracked: engine.tracking(p.root),
         saved: storage.empty(),
-        products: [],
-        errors: [],
+        products: array.of(),
+        errors: array.of(),
         shown: "",
-        units: [],
+        units: array.of(),
     };
-    var others: [Entry] = [];
-    var peers: [storage.Snapshot] = [];
+    var others: array.InternalArray<Entry> = array.of();
+    var peers: array.InternalArray<storage.Snapshot> = array.of();
     var previous = false;
     for item in p.entries {
         if item.file == file {
             entry = item;
             previous = true;
         } else {
-            push(others, item);
-            push(peers, item.saved);
+            array.extend(borrow others, item);
+            array.extend(borrow peers, item.saved);
         }
     }
-    p.entries = [];
+    p.entries = array.of();
     let response = try process_entry(borrow .p, borrow .entry, .peers, .req, .shown, retry: false) match {
         (err_value: engine.Failure) => failure(e: err_value, machine: req.machine),
         (_: cache.Invalid) => {
-            let fresh = try process_entry(borrow .p, borrow .entry, peers: [], .req, .shown, retry: true) match {
+            let fresh = try process_entry(borrow .p, borrow .entry, peers: array.of(), .req, .shown, retry: true) match {
                 (second: engine.Failure) => failure(e: second, machine: req.machine),
                 (_: cache.Invalid) => {
                     return err(engine.failed("invalid cached tree"));
                 },
             };
             if p.memory {
-                push(p.entries, entry);
+                array.extend(borrow p.entries, entry);
             }
             for old in others {
                 if len(p.entries) < 16 {
-                    push(p.entries, old);
+                    array.extend(borrow p.entries, old);
                 }
             }
             return fresh;
         },
     };
     if p.memory && (entry.tracked.loaded || previous) {
-        push(p.entries, entry);
+        array.extend(borrow p.entries, entry);
     }
     for other in others {
         if len(p.entries) < 16 {
-            push(p.entries, other);
+            array.extend(borrow p.entries, other);
         }
     }
     return response;
@@ -322,7 +335,7 @@ pub fn session(file: bytes, verbose: bool) -> Result<void, io.WriteError | engin
         var start: uint64 = 0;
         while start < len(data) {
             let row = lines.next(.data, .start);
-            if !part.eof && row.next == len(data) && data[len(data) - 1] != '\n' {
+            if !part.eof && row.next == len(data) && array.at(data, len(data) - 1) != '\n' {
                 break;
             }
             try io.println(respond(borrow .p, command: row.data).data);
@@ -332,7 +345,7 @@ pub fn session(file: bytes, verbose: bool) -> Result<void, io.WriteError | engin
             break;
         }
         assert(start <= len(data));
-        pending = data[start..];
+        pending = array.section(data, .start);
     }
     if verbose {
         try io.eprintln(stats(p) + "\n" + storage.report(p.counts));
@@ -352,10 +365,10 @@ fn translate(entry: borrow Entry, shown: bytes, tests: bool) -> Result<packet.Re
         return new packet.Reply { data: "", units: entry.units, failed: false };
     }
     assert(len(entry.products) > 0);
-    let unit = entry.products[0].unit;
-    var paths: [bytes] = [];
+    let unit = array.at(entry.products, 0).unit;
+    var paths: array.InternalArray<bytes> = array.of();
     for file in unit.paths {
-        push(paths, rebase(.file, base: path.parent(entry.file), .shown));
+        array.extend(borrow paths, rebase(.file, base: path.parent(entry.file), .shown));
     }
     let generated = try pipeline.generate(
         .unit,
@@ -371,35 +384,35 @@ fn translate(entry: borrow Entry, shown: bytes, tests: bool) -> Result<packet.Re
     var graph = b"";
     if tests {
         assert(len(entry.products) > 0);
-        graph = compiler.test_inputs(borrow entry.products[0].session);
+        graph = compiler.test_inputs(borrow array.at(entry.products, 0).session);
     }
     assert(len(entry.products) > 0);
-    entry.units = [
+    entry.units = array.of(
         new packet.Translation {
             code: generated.code,
             entries: generated.entries,
             .graph,
-            adapters: entry.products[0].adapters,
+            adapters: array.at(entry.products, 0).adapters,
         }
-    ];
+    );
     entry.shown = shown;
     return new packet.Reply { data: "", units: entry.units, failed: false };
 }
 
-pub fn words(line: bytes) -> [bytes] {
-    var result: [bytes] = [];
+pub fn words(line: bytes) -> array.InternalArray<bytes> {
+    var result: array.InternalArray<bytes> = array.of();
     var i: uint64 = 0;
     while i < len(line) {
-        if ascii.is_space(line[i]) {
+        if ascii.is_space(array.at(line, i)) {
             i += 1;
             continue;
         }
         let start = i;
-        while i < len(line) && !ascii.is_space(line[i]) {
+        while i < len(line) && !ascii.is_space(array.at(line, i)) {
             i += 1;
         }
         assert(start <= i && i <= len(line));
-        push(result, line[start..i]);
+        array.extend(borrow result, array.section(line, .start, end: i));
     }
     return result;
 }

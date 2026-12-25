@@ -2,6 +2,7 @@ module bare;
 import checkout;
 import git;
 import gitwork;
+import internal.array;
 import objects;
 import portable;
 import snapshots;
@@ -38,10 +39,10 @@ pub fn adopt(db: borrow sqlite.Database, root: bytes, branch: bytes, tip: bytes)
     try fs.mkdir(stage);
     let existing = try store.exists(original);
     if existing {
-        if !try fs.info(original).dir || try git.command(repo: root, argv: ["branch", "--show-current"]) != branch {
+        if !try fs.info(original).dir || try git.command(repo: root, argv: array.of("branch", "--show-current")) != branch {
             return err(store.error("adopt requires a matching checked-out Git branch and standalone .git"));
         }
-        let unsafe = [
+        let unsafe = array.of(
             b"worktrees",
             "modules",
             "objects/info/alternates",
@@ -51,47 +52,47 @@ pub fn adopt(db: borrow sqlite.Database, root: bytes, branch: bytes, tip: bytes)
             "rebase-apply",
             "rebase-merge",
             "BISECT_START"
-        ];
+        );
         for unsafe_name in unsafe {
             if try store.exists(path.join(base: original, name: unsafe_name)) {
                 return err(store.error(b"cannot adopt Git repository with " + unsafe_name));
             }
         }
         if len(
-            try git.command(repo: root, argv: ["diff", "--cached", "--name-only", "-z"])
+            try git.command(repo: root, argv: array.of("diff", "--cached", "--name-only", "-z"))
         ) > 0 {
             return err(store.error("commit or unstage the Git index before adoption"));
         }
         try copy_git(source: original, destination: repo, top: true);
         try quiet(
             repo: root,
-            argv: ["config", "--file", repo + "/config", "core.bare", "true"]
+            argv: array.of("config", "--file", repo + "/config", "core.bare", "true")
         );
         try check(repo);
-        let refs = try git.command(repo: root, argv: ["show-ref", "--head"]);
-        if refs != try git.command(.repo, argv: ["show-ref", "--head"]) {
+        let refs = try git.command(repo: root, argv: array.of("show-ref", "--head"));
+        if refs != try git.command(.repo, argv: array.of("show-ref", "--head")) {
             return err(store.error("Git refs changed during adoption"));
         }
-        let sha = try git.command(.repo, argv: ["rev-parse", "HEAD"]);
+        let sha = try git.command(.repo, argv: array.of("rev-parse", "HEAD"));
         if try objects.lookup(borrow .db, key: b"g" + sha) != tip {
             var blobs = wire.empty();
             let actual = try git.read_files(.repo, key: sha, borrow .blobs);
             var all = sources;
             for f in expected {
-                push(all, f);
+                array.extend(borrow all, f);
             }
             if portable.digest(files: actual) != portable.digest(files: all) {
                 return err(store.error("Git HEAD and Astik tip differ, refusing adoption"));
             }
         }
-        try quiet(.repo, argv: ["fsck", "--full", "--no-dangling"]);
+        try quiet(.repo, argv: array.of("fsck", "--full", "--no-dangling"));
     } else {
-        try quiet(repo: root, argv: ["init", "--bare", "-q", "-b", branch, repo]);
+        try quiet(repo: root, argv: array.of("init", "--bare", "-q", "-b", branch, repo));
     }
     let names = try sqlite.query(
         borrow .db,
         sql: "SELECT substr(k,2) FROM kv WHERE k>=x'72' AND k<x'73' ORDER BY k",
-        params: []
+        params: array.of()
     );
     for name in names {
         let rev = try objects.lookup(borrow .db, key: b"r" + name);
@@ -123,7 +124,7 @@ pub fn adopt(db: borrow sqlite.Database, root: bytes, branch: bytes, tip: bytes)
         };
     }
     try gitwork.finish_adopt(.dir);
-    try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+    try sqlite.execute(borrow .db, sql: "COMMIT", params: array.of());
 }
 
 fn bind(db: borrow sqlite.Database, branch: bytes, rev: bytes, sha: bytes) -> Result<void, sqlite.Error> {
@@ -132,7 +133,7 @@ fn bind(db: borrow sqlite.Database, branch: bytes, rev: bytes, sha: bytes) -> Re
 }
 
 fn check(repo: bytes) -> Result<void, store.Failure> {
-    if !try fs.info(repo).dir || try git.command(.repo, argv: ["rev-parse", "--is-bare-repository"]) != "true" {
+    if !try fs.info(repo).dir || try git.command(.repo, argv: array.of("rev-parse", "--is-bare-repository")) != "true" {
         return err(store.error("expected bare repository in .astik/local/git"));
     }
 }
@@ -145,7 +146,7 @@ fn copy_git(source: bytes, destination: bytes, top: bool) -> Result<void, store.
         if top && (name == "index" || name == "COMMIT_EDITMSG") {
             continue;
         }
-        if len(name) >= 5 && name[len(name) - 5..] == ".lock" {
+        if len(name) >= 5 && array.section(name, start: len(name) - 5) == ".lock" {
             return err(store.error("Git repository is locked"));
         }
         let from = path.join(base: source, .name);
@@ -199,7 +200,7 @@ pub fn plan(
     op: bytes,
     target: bytes,
     rev: bytes,
-    sources: [checkout.File]
+    sources: array.InternalArray<checkout.File>
 ) -> Result<Change, objects.Failure> {
     let repo = root + "/.astik/local/git";
     let ref = b"refs/heads/" + branch;
@@ -213,7 +214,7 @@ pub fn plan(
     }
     if op == "branch" || op == "switch" {
         let next = b"refs/heads/" + target;
-        try quiet(.repo, argv: ["check-ref-format", next]);
+        try quiet(.repo, argv: array.of("check-ref-format", next));
         let existing = try gitwork.pointer(.repo, ref: next);
         let sha = try objects.lookup(borrow .db, key: b"B" + rev);
         if len(sha) == 0 {
@@ -236,24 +237,24 @@ pub fn plan(
     }
     let known = try objects.lookup(borrow .db, key: b"B" + rev);
     if len(known) > 0 {
-        try quiet(.repo, argv: ["merge-base", "--is-ancestor", old, known]);
+        try quiet(.repo, argv: array.of("merge-base", "--is-ancestor", old, known));
         try bind(borrow .db, .branch, .rev, sha: known);
         return new Change { .ref, .old, fresh: known };
     }
     let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
-    var parent_ids: [bytes] = [];
-    var parents: [bytes] = [];
+    var parent_ids: array.InternalArray<bytes> = array.of();
+    var parents: array.InternalArray<bytes> = array.of();
     for i, parent in snapshots.parents(c) {
         let parent_sha = try objects.lookup(borrow .db, key: b"B" + parent);
         if len(parent_sha) == 0 || i == 0 && parent_sha != old {
             return err(store.error("missing or mismatched Git parent"));
         }
-        push(parents, parent_sha);
+        array.extend(borrow parents, parent_sha);
         let original = try objects.lookup(borrow .db, key: b"u" + parent_sha);
         if len(original) > 0 {
-            push(parent_ids, original);
+            array.extend(borrow parent_ids, original);
         } else {
-            push(parent_ids, parent);
+            array.extend(borrow parent_ids, parent);
         }
     }
     // A converted Git prefix can give the same parent different local IDs.
@@ -271,19 +272,24 @@ pub fn plan(
     }
     var entries = sources;
     for f in metadata {
-        push(entries, f);
+        array.extend(borrow entries, f);
     }
     let tree = try write_tree(.repo, previous: old, files: entries);
-    var argv = [b"commit-tree", tree];
+    var argv = array.of(b"commit-tree", tree);
     for ancestor in parents {
-        push(argv, "-p");
-        push(argv, ancestor);
+        array.extend(borrow argv, "-p");
+        array.extend(borrow argv, ancestor);
     }
-    let fresh = try gitwork.run(.repo, .argv, input: wire.get(t: c, k: "message") + "\n", env: []);
+    let fresh = try gitwork.run(
+        .repo,
+        .argv,
+        input: wire.get(t: c, k: "message") + "\n",
+        env: array.of()
+    );
     try bind(borrow .db, .branch, .rev, sha: fresh);
     try objects.update(borrow .db, key: b"g" + fresh, value: rev);
     try objects.update(borrow .db, key: b"u" + fresh, value: published);
-    let raw = try git.command(.repo, argv: ["cat-file", "commit", fresh]);
+    let raw = try git.command(.repo, argv: array.of("cat-file", "commit", fresh));
     try objects.update(borrow .db, key: b"G" + fresh, value: raw + "\n");
     return new Change { .ref, .old, .fresh };
 }
@@ -297,13 +303,16 @@ pub fn publish(dir: bytes, generation: bytes, change: Change) -> Result<void, va
     try vault.write(path: dir + "/pending/git", data: wire.encode(journal));
     let repo = dir + "/git";
     if change.ref == "HEAD" {
-        try quiet(.repo, argv: ["symbolic-ref", "HEAD", change.fresh]);
+        try quiet(.repo, argv: array.of("symbolic-ref", "HEAD", change.fresh));
     } else {
-        try quiet(.repo, argv: ["update-ref", change.ref, change.fresh, change.old]);
+        try quiet(
+            .repo,
+            argv: array.of("update-ref", change.ref, change.fresh, change.old)
+        );
     }
 }
 
-fn quiet(repo: bytes, argv: [bytes]) -> Result<void, vault.Error> {
+fn quiet(repo: bytes, argv: array.InternalArray<bytes>) -> Result<void, vault.Error> {
     let output = try git.command(.repo, .argv);
     if len(output) > 0 {
         return err(store.error(output));
@@ -323,16 +332,16 @@ pub fn rebuild(db: borrow sqlite.Database, root: bytes, branch: bytes) -> Result
     try copy_git(source: original, destination: repo, top: true);
     try quiet(
         repo: root,
-        argv: ["config", "--file", repo + "/config", "core.bare", "true"]
+        argv: array.of("config", "--file", repo + "/config", "core.bare", "true")
     );
     try check(repo);
-    let previous = try git.command(.repo, argv: ["rev-parse", "HEAD"]);
+    let previous = try git.command(.repo, argv: array.of("rev-parse", "HEAD"));
     var written = wire.empty();
     try seed(.repo, .previous, borrow .written);
     let revisions = try sqlite.query(
         borrow .db,
         sql: "SELECT substr(k,2) FROM kv WHERE k>=x'42' AND k<x'43' ORDER BY k",
-        params: []
+        params: array.of()
     );
     for rev in revisions {
         let sha = try objects.lookup(borrow .db, key: b"B" + rev);
@@ -347,18 +356,18 @@ pub fn rebuild(db: borrow sqlite.Database, root: bytes, branch: bytes) -> Result
             published_id = rev;
         }
         for f in try portable.render(borrow .db, rev: published_id, .sources) {
-            push(entries, f);
+            array.extend(borrow entries, f);
         }
         let tree = try git.tree(.repo, .entries, borrow .written);
         let header = b"tree " + tree + "\n";
-        if len(raw) < len(header) || raw[..len(header)] != header {
+        if len(raw) < len(header) || array.section(raw, end: len(header)) != header {
             return err(store.error("reconstructed Git tree differs"));
         }
         let actual = try gitwork.run(
             .repo,
-            argv: ["hash-object", "-w", "-t", "commit", "--stdin"],
+            argv: array.of("hash-object", "-w", "-t", "commit", "--stdin"),
             input: raw,
-            env: []
+            env: array.of()
         );
         if actual != sha {
             return err(store.error("reconstructed Git commit differs"));
@@ -367,26 +376,26 @@ pub fn rebuild(db: borrow sqlite.Database, root: bytes, branch: bytes) -> Result
     let branches = try sqlite.query(
         borrow .db,
         sql: "SELECT substr(k,2) FROM kv WHERE k>=x'52' AND k<x'53' ORDER BY k",
-        params: []
+        params: array.of()
     );
     for name in branches {
         let branch_sha = try objects.lookup(borrow .db, key: b"R" + name);
-        try quiet(.repo, argv: ["update-ref", b"refs/heads/" + name, branch_sha]);
+        try quiet(.repo, argv: array.of("update-ref", b"refs/heads/" + name, branch_sha));
     }
     let tracking = try sqlite.query(
         borrow .db,
         sql: "SELECT substr(k,2) FROM kv WHERE k>=x'54' AND k<x'55' ORDER BY k",
-        params: []
+        params: array.of()
     );
     for tracking_name in tracking {
         let tracking_sha = try objects.lookup(borrow .db, key: b"T" + tracking_name);
         try quiet(
             .repo,
-            argv: ["update-ref", "--no-deref", b"refs/remotes/" + tracking_name, tracking_sha]
+            argv: array.of("update-ref", "--no-deref", b"refs/remotes/" + tracking_name, tracking_sha)
         );
     }
-    try quiet(.repo, argv: ["symbolic-ref", "HEAD", b"refs/heads/" + branch]);
-    try quiet(.repo, argv: ["fsck", "--full", "--no-dangling"]);
+    try quiet(.repo, argv: array.of("symbolic-ref", "HEAD", b"refs/heads/" + branch));
+    try quiet(.repo, argv: array.of("fsck", "--full", "--no-dangling"));
     try fs.rename_new(source: repo, target: dir + "/git");
 }
 
@@ -398,7 +407,11 @@ fn seed(repo: bytes, previous: bytes, written: borrow wire.Table) -> Result<void
             for key in wire.keys(blobs) {
                 let data = wire.get(t: blobs, k: key);
                 if len(data) > 0 {
-                    wire.set(t: borrow written, k: vault.digest(data[1..]), v: key);
+                    wire.set(
+                        t: borrow written,
+                        k: vault.digest(array.section(data, start: 1)),
+                        v: key
+                    );
                 }
             }
         }
@@ -420,13 +433,13 @@ pub fn verify(db: borrow sqlite.Database, root: bytes, branch: bytes, rev: bytes
             let sources = try snapshots.materialize(borrow .db, .rev);
             var expected = sources;
             for item in try portable.render(borrow .db, .rev, .sources) {
-                push(expected, item);
+                array.extend(borrow expected, item);
             }
             if portable.digest(files: expected) != portable.digest(files) {
-                var published: [checkout.File] = [];
+                var published: array.InternalArray<checkout.File> = array.of();
                 for disk_item in files {
                     if portable.managed(name: disk_item.name) {
-                        push(published, disk_item);
+                        array.extend(borrow published, disk_item);
                     }
                 }
                 if portable.digest(files: published) != try objects.lookup(borrow .db, key: b"v" + rev) {
@@ -440,7 +453,7 @@ pub fn verify(db: borrow sqlite.Database, root: bytes, branch: bytes, rev: bytes
 
 // Hash only new blobs. The previous tree supplies the content-to-Git-ID map
 // without consulting a worktree, filters, the user's index or Git ignore rules.
-fn write_tree(repo: bytes, previous: bytes, files: [checkout.File]) -> Result<bytes, vault.Error> {
+fn write_tree(repo: bytes, previous: bytes, files: array.InternalArray<checkout.File>) -> Result<bytes, vault.Error> {
     var written = wire.empty();
     try seed(.repo, .previous, borrow .written);
     return try git.tree(.repo, entries: files, borrow .written);

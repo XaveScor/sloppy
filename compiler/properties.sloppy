@@ -1,15 +1,16 @@
 module properties;
 import ast;
 import generics;
+import internal.array;
 import std.byteops;
 import std.map;
 import std.optional;
 import std.set;
 
 struct Graph {
-    parents: map.Map<[bytes]>,
+    parents: map.Map<array.InternalArray<bytes>>,
     parameters: set.Set,
-    names: [bytes],
+    names: array.InternalArray<bytes>,
     impl Copy {
     }
 }
@@ -20,7 +21,7 @@ pub struct Info {
     implementations: set.Set,
     blocked: set.Set,
     drops: set.Set,
-    parameters: map.Map<[bytes]>,
+    parameters: map.Map<array.InternalArray<bytes>>,
     impl Copy {
     }
 }
@@ -30,7 +31,7 @@ pub fn accessible(owner: bytes, caller: bytes) -> bool {
     var name = owner;
     if end >= 0 {
         assert(uint64(end) < len(owner));
-        name = owner[..uint64(end)];
+        name = array.section(owner, end: uint64(end));
     }
     return byteops.find(data: caller, pattern: name + "$", start: 0) == 0;
 }
@@ -38,12 +39,12 @@ pub fn accessible(owner: bytes, caller: bytes) -> bool {
 pub fn analyze(program: generics.Output) -> Info {
     var info = empty();
     var g = new Graph {
-        parents: map.empty<[bytes]>(),
+        parents: map.empty<array.InternalArray<bytes>>(),
         parameters: set.empty(),
-        names: [],
+        names: array.of(),
     };
-    var blocked: [bytes] = ["Buffer"];
-    var drops: [bytes] = ["Buffer"];
+    var blocked: array.InternalArray<bytes> = array.of("Buffer");
+    var drops: array.InternalArray<bytes> = array.of("Buffer");
     for r in program.records {
         let name = r.item.name;
         var copy = false;
@@ -56,10 +57,10 @@ pub fn analyze(program: generics.Output) -> Info {
             }
         }
         if !copy {
-            push(blocked, name);
+            array.extend(borrow blocked, name);
         }
         if r.item.drop_fn != "" {
-            push(drops, name);
+            array.extend(borrow drops, name);
         }
         for field in r.item.fields {
             connect(borrow .g, owner: name, item: field.ty);
@@ -73,7 +74,7 @@ pub fn analyze(program: generics.Output) -> Info {
     info.blocked = propagate(.g, seeds: blocked);
     info.drops = propagate(.g, seeds: drops);
     for param in g.names {
-        let affected = propagate(.g, seeds: [param]);
+        let affected = propagate(.g, seeds: array.of(param));
         for node in set.values(affected) {
             append(m: borrow info.parameters, key: node, value: param);
         }
@@ -81,41 +82,47 @@ pub fn analyze(program: generics.Output) -> Info {
     return info;
 }
 
-fn append(m: borrow map.Map<[bytes]>, key: bytes, value: bytes) -> void {
-    if let old: optional.Some<[bytes]> = map.get<[bytes]>(.m, .key) {
+fn append(
+    m: borrow map.Map<array.InternalArray<bytes>>,
+    key: bytes,
+    value: bytes
+) -> void {
+    if let old: optional.Some<array.InternalArray<bytes>> = map.get<array.InternalArray<bytes>>(.m, .key) {
         var list = old.value;
-        push(list, value);
-        assert(!map.put<[bytes]>(borrow .m, .key, value: list));
+        array.extend(borrow list, value);
+        assert(!map.put<array.InternalArray<bytes>>(borrow .m, .key, value: list));
     } else {
-        assert(map.put<[bytes]>(borrow .m, .key, value: [value]));
+        assert(
+            map.put<array.InternalArray<bytes>>(borrow .m, .key, value: array.of(value))
+        );
     }
 }
 
 fn connect(g: borrow Graph, owner: bytes, item: ast.Type) -> void {
-    var deps: [bytes] = [];
+    var deps: array.InternalArray<bytes> = array.of();
     dependencies(.item, out: borrow deps);
     for name in deps {
         append(m: borrow g.parents, key: name, value: owner);
-        if len(name) > 3 && name[..3] == "@{}" && set.insert(s: borrow g.parameters, key: name) {
-            push(g.names, name);
+        if len(name) > 3 && array.section(name, end: 3) == "@{}" && set.insert(s: borrow g.parameters, key: name) {
+            array.extend(borrow g.names, name);
         }
     }
 }
 
-fn dependencies(item: ast.Type, out: borrow [bytes]) -> void {
+fn dependencies(item: ast.Type, out: borrow array.InternalArray<bytes>) -> void {
     if let n: ast.Named = item {
         if n.name == "$tuple" {
             for arg in n.arguments_list {
                 dependencies(item: arg, borrow .out);
             }
         } else {
-            push(out, generics.spelling(.item, key: true));
+            array.extend(borrow out, generics.spelling(.item, key: true));
         }
     } else if let l: ast.List = item {
         dependencies(item: l.item, borrow .out);
     } else if let p: ast.Primitive = item {
         if p.name == "Buffer" {
-            push(out, p.name);
+            array.extend(borrow out, p.name);
         }
     }
 }
@@ -125,12 +132,12 @@ pub fn empty() -> Info {
         implementations: set.empty(),
         blocked: set.empty(),
         drops: set.empty(),
-        parameters: map.empty<[bytes]>(),
+        parameters: map.empty<array.InternalArray<bytes>>(),
     };
 }
 
 pub fn has(items: set.Set, item: ast.Type) -> bool {
-    var deps: [bytes] = [];
+    var deps: array.InternalArray<bytes> = array.of();
     dependencies(.item, out: borrow deps);
     for name in deps {
         if set.contains(s: items, key: name) {
@@ -140,14 +147,18 @@ pub fn has(items: set.Set, item: ast.Type) -> bool {
     return false;
 }
 
-pub fn possible(info: Info, item: ast.Type, proofs: [ast.Requirement]) -> bool {
-    var deps: [bytes] = [];
+pub fn possible(
+    info: Info,
+    item: ast.Type,
+    proofs: array.InternalArray<ast.Requirement>
+) -> bool {
+    var deps: array.InternalArray<bytes> = array.of();
     dependencies(.item, out: borrow deps);
     for name in deps {
         if set.contains(s: info.drops, key: name) || !proven(.info, .name, .proofs) {
             return true;
         }
-        if generics.symbolic(name) && !map.contains<[bytes]>(m: info.parameters, key: name) {
+        if generics.symbolic(name) && !map.contains<array.InternalArray<bytes>>(m: info.parameters, key: name) {
             var known = false;
             for proof in proofs {
                 if proof.bound == "#Copy" && generics.spelling(item: proof.ty, key: true) == name {
@@ -163,17 +174,17 @@ pub fn possible(info: Info, item: ast.Type, proofs: [ast.Requirement]) -> bool {
     return false;
 }
 
-fn propagate(g: Graph, seeds: [bytes]) -> set.Set {
+fn propagate(g: Graph, seeds: array.InternalArray<bytes>) -> set.Set {
     var seen = set.empty();
     var pending = seeds;
     var i: uint64 = 0;
     while i < len(pending) {
-        let name = pending[i];
+        let name = array.at(pending, i);
         i += 1;
         if set.insert(s: borrow seen, key: name) {
-            if let parents: optional.Some<[bytes]> = map.get<[bytes]>(m: g.parents, key: name) {
+            if let parents: optional.Some<array.InternalArray<bytes>> = map.get<array.InternalArray<bytes>>(m: g.parents, key: name) {
                 for owner in parents.value {
-                    push(pending, owner);
+                    array.extend(borrow pending, owner);
                 }
             }
         }
@@ -181,8 +192,8 @@ fn propagate(g: Graph, seeds: [bytes]) -> set.Set {
     return seen;
 }
 
-fn proven(info: Info, name: bytes, proofs: [ast.Requirement]) -> bool {
-    if let deps: optional.Some<[bytes]> = map.get<[bytes]>(m: info.parameters, key: name) {
+fn proven(info: Info, name: bytes, proofs: array.InternalArray<ast.Requirement>) -> bool {
+    if let deps: optional.Some<array.InternalArray<bytes>> = map.get<array.InternalArray<bytes>>(m: info.parameters, key: name) {
         for dep in deps.value {
             var known = false;
             for proof in proofs {
@@ -199,6 +210,6 @@ fn proven(info: Info, name: bytes, proofs: [ast.Requirement]) -> bool {
     return true;
 }
 
-pub fn supports(info: Info, name: bytes, proofs: [ast.Requirement]) -> bool {
+pub fn supports(info: Info, name: bytes, proofs: array.InternalArray<ast.Requirement>) -> bool {
     return !set.contains(s: info.blocked, key: name) && proven(.info, .name, .proofs);
 }

@@ -7,6 +7,7 @@ import effects;
 import facts;
 import flow;
 import integer;
+import internal.array;
 import ir;
 import keys;
 import lexer;
@@ -27,13 +28,13 @@ type OptionalBound = ast.Absent | facts.Bound;
 pub struct Scope {
     table: symbols.Table,
     ctx: contracts.Context,
-    locals: [symbols.Local],
+    locals: array.InternalArray<symbols.Local>,
     caller: bytes,
-    declared: [bytes],
+    declared: array.InternalArray<bytes>,
     file: bytes,
     pure_fn: bool,
     asynchronous: bool,
-    proofs: [ast.Requirement],
+    proofs: array.InternalArray<ast.Requirement>,
     strict: bool,
     in_attempt: bool,
     in_group: bool,
@@ -46,9 +47,9 @@ pub struct Scope {
 pub struct State {
     proof: facts.State,
     flow: effects.Flow,
-    exits: [flow.Exit],
-    unpacked: [flow.Unpack],
-    inferred: [query.Inferred],
+    exits: array.InternalArray<flow.Exit>,
+    unpacked: array.InternalArray<flow.Unpack>,
+    inferred: array.InternalArray<query.Inferred>,
     output: ir.Type,
     depth: uint64,
     impl Copy {
@@ -56,7 +57,7 @@ pub struct State {
 }
 
 struct Subject {
-    inputs: [ir.Node],
+    inputs: array.InternalArray<ir.Node>,
     domain: ir.Type,
     output: ir.Type,
     handled: bool,
@@ -73,7 +74,7 @@ fn action_body(action: ast.Consequence) -> ast.Consequence {
                     at: e.at,
                     kind: ast.Statement(new ast.Invoke { value: e }),
                 };
-                return ast.Consequence([stmt]);
+                return ast.Consequence(array.of(stmt));
             }
         }
     }
@@ -95,47 +96,18 @@ fn aggregate(ty: ir.Type) -> bool {
     return ir.string(ty);
 }
 
-fn annotation(scope: Scope, item: ast.Type, conditions: [ast.Expr], binder: bytes) -> ir.Type {
+fn annotation(
+    scope: Scope,
+    item: ast.Type,
+    conditions: array.InternalArray<ast.Expr>,
+    binder: bytes
+) -> ir.Type {
     let base = symbols.resolve(table: scope.table, .item, file: scope.file);
     if len(conditions) == 0 {
         return base;
     }
     let layer = new contracts.Layer { file: scope.file, name: "<local>", .binder, .conditions };
     return ir.Type(new ir.Refined { .base, .layer, local: true });
-}
-
-fn array(
-    scope: Scope,
-    s: borrow State,
-    at: lexer.Cursor,
-    items: [ast.Expr],
-    hint: ir.Type
-) -> Result<ir.Node, predicate.Problem> {
-    var inputs: [ir.Node] = [];
-    var element = ir.absent();
-    if let l: ir.List = hint {
-        element = l.item;
-    }
-    for e in items {
-        if let _: ast.Absent = element {
-            let head = try inferred(.scope, borrow .s, item: e);
-            element = head.ty;
-            push(inputs, head);
-        } else {
-            push(inputs, try typed(.scope, borrow .s, item: e, ty: element));
-        }
-    }
-    if let _: ast.Absent = element {
-        return err(
-            symbols.error(
-                .at,
-                message: "cannot infer the element type of an empty list, add a type annotation"
-            )
-        );
-    }
-    let ty = ir.sequence(element);
-    try symbols.validate(table: scope.table, .at, .ty);
-    return ir.node(.at, .ty, op: ir.Operation(new ir.Array {}), .inputs);
 }
 
 fn array_bound(
@@ -158,21 +130,21 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     let op = ir.Operation(new ir.Builtin { .name });
     var declared = ir.absent();
     if len(call.types) == 1 {
-        declared = symbols.resolve(table: scope.table, item: call.types[0], file: scope.file);
+        declared = symbols.resolve(table: scope.table, item: array.at(call.types, 0), file: scope.file);
         try symbols.validate(table: scope.table, .at, ty: declared);
     }
     let size = ir.primitive("uint64");
     if name == "internal.array.allocate" {
         let count = try one(.at, .call, label: "capacity");
         let n = try typed(.scope, borrow .s, item: count, ty: size);
-        return ir.node(.at, ty: ir.fixed_array(declared), .op, inputs: [n]);
+        return ir.node(.at, ty: ir.fixed_array(declared), .op, inputs: array.of(n));
     }
     let labels = match name {
-        "internal.array.get" => [b"xs", "index"],
-        "internal.array.set", "internal.array.replace" => [b"xs", "index", "value"],
-        "internal.array.initialize_next" => [b"xs", "value"],
-        "internal.array.transfer" => [b"source", "destination"],
-        else => [b"xs"],
+        "internal.array.get" => array.of(b"xs", "index"),
+        "internal.array.set", "internal.array.replace" => array.of(b"xs", "index", "value"),
+        "internal.array.initialize_next" => array.of(b"xs", "value"),
+        "internal.array.transfer" => array.of(b"source", "destination"),
+        else => array.of(b"xs"),
     };
     if len(args_list) != len(labels) {
         return err(
@@ -181,14 +153,18 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     }
     for i, arg in args_list {
         assert(i < len(labels));
-        if arg.label != "" && arg.label != labels[i] {
+        if arg.label != "" && arg.label != array.at(labels, i) {
             return err(
-                symbols.issue(.at, code: "E0102", message: b"expected argument '" + labels[i] + "'")
+                symbols.issue(
+                    .at,
+                    code: "E0102",
+                    message: b"expected argument '" + array.at(labels, i) + "'"
+                )
             );
         }
     }
     assert(len(args_list) > 0);
-    let first = args_list[0].value;
+    let first = array.at(args_list, 0).value;
     let reading = name == "internal.array.length" || name == "internal.array.capacity" || name == "internal.array.get";
     var target = first;
     if !reading {
@@ -209,29 +185,29 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     if reading {
         if name == "internal.array.get" {
             assert(len(args_list) == 2);
-            let idx = new ast.Subscript { base: target, index: args_list[1].value };
+            let idx = new ast.Subscript { base: target, index: array.at(args_list, 1).value };
             let pos = try subscript(.scope, borrow .s, .at, .idx);
             return ir.node(
                 .at,
                 ty: list.item,
                 op: ir.Operation(new ir.Index {}),
-                inputs: [base, pos]
+                inputs: array.of(base, pos)
             );
         }
-        return ir.node(.at, ty: size, .op, inputs: [base]);
+        return ir.node(.at, ty: size, .op, inputs: array.of(base));
     }
     let ref = ir.Type(new ir.Loan { target: base.ty });
     let location = try parameter(.scope, borrow .s, item: first, target: ref);
     let count_key = keys.length(target);
     let zero = keys.Key(integer.natural(0));
-    var inputs = [location];
+    var inputs = array.of(location);
     var result = ir.primitive("void");
     if name == "internal.array.initialize_next" {
         assert(len(args_list) == 2);
         try array_bound(s: s.proof, .at, a: count_key, op: "<", b: keys.capacity(target));
-        push(
-            inputs,
-            try typed(.scope, borrow .s, item: args_list[1].value, ty: list.item)
+        array.extend(
+            borrow inputs,
+            try typed(.scope, borrow .s, item: array.at(args_list, 1).value, ty: list.item)
         );
         facts.append(s: borrow s.proof, .target);
     } else if name == "internal.array.take_last" {
@@ -240,8 +216,8 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         facts.shrink(s: borrow s.proof, .target);
     } else if name == "internal.array.transfer" {
         assert(len(args_list) == 2);
-        let dest = args_list[1].value;
-        push(inputs, try parameter(.scope, borrow .s, item: dest, target: ref));
+        let dest = array.at(args_list, 1).value;
+        array.extend(borrow inputs, try parameter(.scope, borrow .s, item: dest, target: ref));
         let other: ast.Borrow = dest.kind else {
             panic("expected borrow");
         }
@@ -256,11 +232,11 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         facts.transferred(s: borrow s.proof, source: target, destination: other.value);
     } else {
         assert(len(args_list) == 3);
-        let key = new ast.Subscript { base: target, index: args_list[1].value };
-        push(inputs, try subscript(.scope, borrow .s, .at, idx: key));
-        push(
-            inputs,
-            try typed(.scope, borrow .s, item: args_list[2].value, ty: list.item)
+        let key = new ast.Subscript { base: target, index: array.at(args_list, 1).value };
+        array.extend(borrow inputs, try subscript(.scope, borrow .s, .at, idx: key));
+        array.extend(
+            borrow inputs,
+            try typed(.scope, borrow .s, item: array.at(args_list, 2).value, ty: list.item)
         );
         facts.write(
             s: borrow s.proof,
@@ -271,6 +247,40 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         }
     }
     return ir.node(.at, ty: result, .op, .inputs);
+}
+
+fn array_literal(
+    scope: Scope,
+    s: borrow State,
+    at: lexer.Cursor,
+    items: array.InternalArray<ast.Expr>,
+    hint: ir.Type
+) -> Result<ir.Node, predicate.Problem> {
+    var inputs: array.InternalArray<ir.Node> = array.of();
+    var element = ir.absent();
+    if let l: ir.List = hint {
+        element = l.item;
+    }
+    for e in items {
+        if let _: ast.Absent = element {
+            let head = try inferred(.scope, borrow .s, item: e);
+            element = head.ty;
+            array.extend(borrow inputs, head);
+        } else {
+            array.extend(borrow inputs, try typed(.scope, borrow .s, item: e, ty: element));
+        }
+    }
+    if let _: ast.Absent = element {
+        return err(
+            symbols.error(
+                .at,
+                message: "cannot infer the element type of an empty list, add a type annotation"
+            )
+        );
+    }
+    let ty = ir.sequence(element);
+    try symbols.validate(table: scope.table, .at, .ty);
+    return ir.node(.at, .ty, op: ir.Operation(new ir.Array {}), .inputs);
 }
 
 fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr) -> Result<ir.Statement, predicate.Problem> {
@@ -304,6 +314,7 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
         (_: ir.Append) => try typed(.scope, borrow .s, item: rhs, .ty),
     };
     if op == "push" {
+        facts.forget(s: borrow s.proof, name: keys.path(lhs) + ".#capacity");
         facts.append(s: borrow s.proof, target: lhs);
     } else {
         facts.write(s: borrow s.proof, target: lhs);
@@ -341,11 +352,16 @@ pub fn assume_binding(
     }
 }
 
-fn attempt(scope: Scope, s: borrow State, at: lexer.Cursor, items: [ast.Arg]) -> Result<Subject, predicate.Problem> {
+fn attempt(
+    scope: Scope,
+    s: borrow State,
+    at: lexer.Cursor,
+    items: array.InternalArray<ast.Arg>
+) -> Result<Subject, predicate.Problem> {
     let group = len(items) > 1;
-    var inputs: [ir.Node] = [];
-    var statuses: [ir.Type] = [];
-    var outputs: [ir.Type] = [];
+    var inputs: array.InternalArray<ir.Node> = array.of();
+    var statuses: array.InternalArray<ir.Type> = array.of();
+    var outputs: array.InternalArray<ir.Type> = array.of();
     var all_void = true;
     var inner = scope;
     inner.in_group = group;
@@ -382,10 +398,13 @@ fn attempt(scope: Scope, s: borrow State, at: lexer.Cursor, items: [ast.Arg]) ->
             hint: ir.absent(),
             handled: true
         );
-        push(inputs, value);
-        push(outputs, value.ty);
+        array.extend(borrow inputs, value);
+        array.extend(borrow outputs, value.ty);
         all_void = all_void && ir.is(ty: value.ty, name: "void");
-        push(statuses, ir.named(symbols.status(failures: sig.failures, .group)));
+        array.extend(
+            borrow statuses,
+            ir.named(symbols.status(failures: sig.failures, .group))
+        );
     }
     if len(outputs) == 0 {
         return err(symbols.issue(.at, code: "E0202", message: "try requires a Result call"));
@@ -394,8 +413,8 @@ fn attempt(scope: Scope, s: borrow State, at: lexer.Cursor, items: [ast.Arg]) ->
     if !group {
         return new Subject {
             .inputs,
-            domain: statuses[0],
-            output: outputs[0],
+            domain: array.at(statuses, 0),
+            output: array.at(outputs, 0),
             handled: true,
         };
     }
@@ -471,7 +490,7 @@ fn bind(
     if let _: ast.Absent = ty {
         let v = try inferred(.scope, borrow .s, .item);
         try symbols.validate(table: scope.table, .at, ty: v.ty);
-        remember(borrow .s, table: scope.table, .at, items: [v.ty]);
+        remember(borrow .s, table: scope.table, .at, items: array.of(v.ty));
         return try initialize(
             borrow .scope,
             borrow .s,
@@ -509,7 +528,7 @@ fn bind_arm(scope: borrow Scope, s: borrow State, header: ir.Arm) -> Result<void
             let alt = try capture(borrow .scope, borrow .s, .at, name: a.name, ty: a.ty);
             assert(!alt.mutable);
         },
-        (parts: [ir.Pattern]) => {
+        (parts: array.InternalArray<ir.Pattern>) => {
             for part in parts {
                 try bind_arm(borrow .scope, borrow .s, header: new ir.Arm { .at, pattern: part });
             }
@@ -520,12 +539,12 @@ fn bind_arm(scope: borrow Scope, s: borrow State, header: ir.Arm) -> Result<void
 }
 
 fn brackets(scope: Scope, s: borrow State, at: lexer.Cursor, part: ast.Slice) -> Result<ir.Node, predicate.Problem> {
-    var items = [new ast.Arg { label: "data", value: part.base }];
+    var items = array.of(new ast.Arg { label: "data", value: part.base });
     if let start: ast.Expr = part.start {
-        push(items, new ast.Arg { label: "start", value: start });
+        array.extend(borrow items, new ast.Arg { label: "start", value: start });
     }
     if let end: ast.Expr = part.end {
-        push(items, new ast.Arg { label: "end", value: end });
+        array.extend(borrow items, new ast.Arg { label: "end", value: end });
     }
     return try data_operation(.scope, borrow .s, .at, name: "slice", .items, inclusive: part.inclusive);
 }
@@ -554,7 +573,7 @@ fn branch(
     );
     if len(coverage.missing) > 0 {
         assert(len(inputs) == 1);
-        let call: ir.Invoke = inputs[0].op else {
+        let call: ir.Invoke = array.at(inputs, 0).op else {
             panic("expected call");
         }
         for tag in coverage.missing {
@@ -563,14 +582,20 @@ fn branch(
                 flow: borrow s.flow,
                 callee: call.name,
                 explicit: true,
-                errors: [call.failures[tag]]
+                errors: array.of(array.at(call.failures, tag))
             ) match {
                 (problem: effects.Problem) => {
-                    return err(symbols.issue(at: inputs[0].at, code: problem.code, message: problem.message));
+                    return err(
+                        symbols.issue(
+                            at: array.at(inputs, 0).at,
+                            code: problem.code,
+                            message: problem.message
+                        )
+                    );
                 },
             };
         }
-        escape(borrow .s, at: inputs[0].at);
+        escape(borrow .s, at: array.at(inputs, 0).at);
     }
     let entry = s.proof;
     var after = entry;
@@ -579,9 +604,13 @@ fn branch(
         assert(index_in_cases < len(coverage.arms));
         var inner = scope;
         s.proof = entry;
-        try bind_arm(scope: borrow inner, borrow .s, header: coverage.arms[index_in_cases]);
+        try bind_arm(
+            scope: borrow inner,
+            borrow .s,
+            header: array.at(coverage.arms, index_in_cases)
+        );
         let action = action_body(arm.action);
-        if let body: [ast.Stmt] = action {
+        if let body: array.InternalArray<ast.Stmt> = action {
             let block = try statements(scope: inner, borrow .s, .body);
             if block.falls && !subject.handled {
                 return err(symbols.error(at: arm.at, message: "match expression block must exit"));
@@ -589,8 +618,8 @@ fn branch(
             if block.falls && !ir.is(ty: output, name: "void") {
                 return err(symbols.error(at: arm.at, message: "handler must yield a value or exit"));
             }
-            push(
-                inputs,
+            array.extend(
+                borrow inputs,
                 ir.leaf(at: arm.at, ty: ir.primitive("void"), op: ir.Operation(block))
             );
             if !block.falls {
@@ -617,7 +646,7 @@ fn branch(
                 .expected,
                 destination: subject.handled || destination
             );
-            push(inputs, value);
+            array.extend(borrow inputs, value);
             if !subject.handled {
                 if let _: ast.Absent = output {
                     output = ir.base(value.ty);
@@ -687,7 +716,7 @@ fn builtin(
                 symbols.issue(.at, code: "E0102", message: b"'" + name + "' takes one value")
             );
         }
-        return try inject(.scope, borrow .s, .at, sum: sum.value, arg: items[0]);
+        return try inject(.scope, borrow .s, .at, sum: sum.value, arg: array.at(items, 0));
     }
     if name == "bytes" || name == "str" || name == "bool" || actions.maximum(name) != "" {
         let target = ir.primitive(name);
@@ -700,12 +729,12 @@ fn builtin(
         return try operators.convert(table: scope.table, .at, .target, value: child);
     }
     if name == "slice" || name == "find_byte" || name == "contains_byte" {
-        var labels: [bytes] = ["data", "needle"];
+        var labels: array.InternalArray<bytes> = array.of("data", "needle");
         if name == "slice" {
-            labels = ["data", "start", "end"];
+            labels = array.of("data", "start", "end");
         }
         if name == "find_byte" {
-            push(labels, "start");
+            array.extend(borrow labels, "start");
         }
         let order = try predicate.order(.at, .name, .items, .labels);
         assert(len(order) == len(items));
@@ -715,7 +744,7 @@ fn builtin(
     if name == "text" {
         let input = try one(.at, .call, label: "value");
         let n = try number(.scope, borrow .s, item: input);
-        return ir.node(.at, ty: ir.primitive("str"), .op, inputs: [n]);
+        return ir.node(.at, ty: ir.primitive("str"), .op, inputs: array.of(n));
     }
     if name == "len" || name == "lower" || name == "panic" {
         let label = match name {
@@ -737,7 +766,7 @@ fn builtin(
             "panic" => ir.primitive("void"),
             else => data.ty,
         };
-        return ir.node(.at, .ty, .op, inputs: [data]);
+        return ir.node(.at, .ty, .op, inputs: array.of(data));
     }
     return err(symbols.error(.at, message: b"unknown function '" + name + "'"));
 }
@@ -812,7 +841,7 @@ fn compound(
     target: ir.Type
 ) -> Result<ir.Node, predicate.Problem> {
     assert(len(assignment) == 2 && (assignment == "+=" || assignment == "-="));
-    let op = assignment[..1];
+    let op = array.section(assignment, end: 1);
     let at = lhs.at;
     let ty = ir.base(target);
     var saved = ir.leaf(.at, .ty, op: ir.Operation(new ir.Saved {}));
@@ -888,22 +917,22 @@ fn data_operation(
     s: borrow State,
     at: lexer.Cursor,
     name: bytes,
-    items: [ast.Arg],
+    items: array.InternalArray<ast.Arg>,
     inclusive: bool
 ) -> Result<ir.Node, predicate.Problem> {
     var stable = true;
     for a in items {
         stable = stable && !places.has_borrow(a.value);
     }
-    var inputs: [ir.Node] = [];
-    var labels: [bytes] = [];
+    var inputs: array.InternalArray<ir.Node> = array.of();
+    var labels: array.InternalArray<bytes> = array.of();
     var ty = ir.primitive("bytes");
     var length = OptionalBound(new ast.Absent {});
     var start = OptionalBound(new ast.Absent {});
     var end = OptionalBound(new ast.Absent {});
     for arg in items {
         let item = arg.value;
-        push(labels, arg.label);
+        array.extend(borrow labels, arg.label);
         if arg.label == "data" {
             let data = try expr(.scope, borrow .s, .item, hint: ir.absent());
             if !ir.string(data.ty) {
@@ -916,10 +945,10 @@ fn data_operation(
                 ty = data.ty;
             }
             length = OptionalBound(contracts.collection(ctx: scope.ctx, s: s.proof, .item, .stable));
-            push(inputs, data);
+            array.extend(borrow inputs, data);
         } else if arg.label == "needle" {
-            push(
-                inputs,
+            array.extend(
+                borrow inputs,
                 try typed(.scope, borrow .s, .item, ty: ir.primitive("uint8"))
             );
         } else {
@@ -933,7 +962,7 @@ fn data_operation(
             } else {
                 end = OptionalBound(bound);
             }
-            push(inputs, n);
+            array.extend(borrow inputs, n);
         }
     }
     let limit: facts.Bound = length else {
@@ -985,7 +1014,7 @@ pub fn define(
             return err(symbols.error(.at, message: b"duplicate binding '" + name + "'"));
         }
     }
-    push(scope.locals, new symbols.Local { .name, .ty, .mutable });
+    array.extend(borrow scope.locals, new symbols.Local { .name, .ty, .mutable });
     return new ir.Binding {
         .name,
         .ty,
@@ -1001,7 +1030,7 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
                 symbols.issue(.at, code: "E0703", message: "record destructuring requires move")
             );
         }
-        let target = symbols.resolve(table: scope.table, item: u.record[0], file: scope.file);
+        let target = symbols.resolve(table: scope.table, item: array.at(u.record, 0), file: scope.file);
         let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: scope.table.records, key: ir.display(target)) else {
             return err(symbols.error(.at, message: "expected a struct pattern"));
         }
@@ -1012,20 +1041,20 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
         }
         let source = try typed(.scope, borrow .s, item: u.value, ty: target);
         var named = set.empty();
-        var field_types: [ir.Type] = [];
+        var field_types: array.InternalArray<ir.Type> = array.of();
         for label in u.names {
             if label == "_" || !set.insert(s: borrow named, key: label) {
                 return err(symbols.error(.at, message: "expected each field exactly once"));
             }
-            push(
-                field_types,
+            array.extend(
+                borrow field_types,
                 try symbols.field(table: scope.table, caller: scope.caller, .at, ty: target, name: label)
             );
         }
-        var results: [ir.Binding] = [];
+        var results: array.InternalArray<ir.Binding> = array.of();
         for field in rec.value.fields {
-            push(
-                results,
+            array.extend(
+                borrow results,
                 try capture(borrow .scope, borrow .s, .at, name: field.name, ty: field.ty)
             );
         }
@@ -1037,27 +1066,27 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
             borrow .scope,
             borrow .s,
             .at,
-            name: u.names[0],
+            name: array.at(u.names, 0),
             ty: ir.absent(),
             mutable: false,
             item: u.value
         );
     }
     let value = try expr(.scope, borrow .s, item: u.value, hint: ir.absent());
-    let parts: [ir.Type] = value.ty else {
+    let parts: array.InternalArray<ir.Type> = value.ty else {
         return err(symbols.error(.at, message: "destructuring requires a tuple"));
     }
     if len(parts) != len(u.names) {
         return err(symbols.error(.at, message: "tuple binding arity mismatch"));
     }
-    var bindings: [ir.Binding] = [];
+    var bindings: array.InternalArray<ir.Binding> = array.of();
     for i, name in u.names {
         assert(i < len(parts));
-        let ty = parts[i];
+        let ty = array.at(parts, i);
         if name != "_" && ir.is(.ty, name: "void") {
             return err(symbols.error(.at, message: "cannot bind void"));
         }
-        push(bindings, try capture(borrow .scope, borrow .s, .at, .name, .ty));
+        array.extend(borrow bindings, try capture(borrow .scope, borrow .s, .at, .name, .ty));
     }
     try contracts.after(ctx: scope.ctx, s: borrow s.proof, item: u.value, outputs: u.names);
     remember(borrow .s, table: scope.table, .at, items: parts);
@@ -1077,11 +1106,11 @@ fn discarded(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, p
         try contracts.assume(
             ctx: scope.ctx,
             s: borrow s.proof,
-            item: call.arguments_list[0].value,
+            item: array.at(call.arguments_list, 0).value,
             value: true
         );
     }
-    try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: []);
+    try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: array.of());
     return result;
 }
 
@@ -1120,8 +1149,8 @@ fn dispatch(
                 )
             );
         },
-        (items: [ast.Expr]) => {
-            return try array(.scope, borrow .s, .at, .items, .hint);
+        (items: array.InternalArray<ast.Expr>) => {
+            return try array_literal(.scope, borrow .s, .at, .items, .hint);
         },
         (rec: ast.Construct) => {
             return try record(.scope, borrow .s, .at, .rec);
@@ -1177,11 +1206,11 @@ fn endpoints(scope: Scope, s: borrow State, first: ast.Expr, last: ast.Expr) -> 
 }
 
 fn error_route(table: symbols.Table, name: bytes, indirect: bool) -> ir.ErrorRoute {
-    var children: [ir.ErrorRoute] = [];
+    var children: array.InternalArray<ir.ErrorRoute> = array.of();
     if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: name) {
         for alt in sum.value.variants {
-            push(
-                children,
+            array.extend(
+                borrow children,
                 error_route(.table, name: ir.display(alt.ty), indirect: alt.indirect)
             );
         }
@@ -1190,7 +1219,7 @@ fn error_route(table: symbols.Table, name: bytes, indirect: bool) -> ir.ErrorRou
 }
 
 fn escape(s: borrow State, at: lexer.Cursor) -> void {
-    push(s.exits, new flow.Exit { line: at.line, column: at.column });
+    array.extend(borrow s.exits, new flow.Exit { line: at.line, column: at.column });
 }
 
 fn evaluate(
@@ -1251,7 +1280,12 @@ fn expr(scope: Scope, s: borrow State, item: ast.Expr, hint: ir.Type) -> Result<
     return try evaluate(.scope, borrow .s, .item, .hint, destination: false, wrapping: false);
 }
 
-fn failure_block(scope: Scope, s: borrow State, at: lexer.Cursor, body: [ast.Stmt]) -> Result<ir.Block, predicate.Problem> {
+fn failure_block(
+    scope: Scope,
+    s: borrow State,
+    at: lexer.Cursor,
+    body: array.InternalArray<ast.Stmt>
+) -> Result<ir.Block, predicate.Problem> {
     let success = s.proof;
     let failure = try statements(.scope, borrow .s, .body);
     if failure.falls {
@@ -1330,7 +1364,11 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
     };
 }
 
-fn forget(s: borrow State, locals: [symbols.Local], start: uint64) -> void {
+fn forget(
+    s: borrow State,
+    locals: array.InternalArray<symbols.Local>,
+    start: uint64
+) -> void {
     for i, local in locals {
         if i >= start {
             facts.forget(s: borrow s.proof, name: local.name);
@@ -1350,20 +1388,20 @@ fn function_call(
     let items = call.arguments_list;
     let order = try predicate.order(.at, .name, .items, labels: sig.labels);
     var formals = order;
-    var ranges: [contracts.Range] = [];
+    var ranges: array.InternalArray<contracts.Range> = array.of();
     for i, j in order {
         assert(j < len(formals));
-        formals[j] = i;
-        push(ranges, ir.range(ir.absent()));
+        array.at(formals, j) = i;
+        array.extend(borrow ranges, ir.range(ir.absent()));
     }
-    var inputs: [ir.Node] = [];
+    var inputs: array.InternalArray<ir.Node> = array.of();
     for source_index, arg in items {
         assert(source_index < len(formals));
-        let k = formals[source_index];
+        let k = array.at(formals, source_index);
         assert(k < len(sig.params) && k < len(ranges));
-        let child = try parameter(.scope, borrow .s, item: arg.value, target: sig.params[k]);
-        ranges[k] = child.range;
-        push(inputs, child);
+        let child = try parameter(.scope, borrow .s, item: arg.value, target: array.at(sig.params, k));
+        array.at(ranges, k) = child.range;
+        array.extend(borrow inputs, child);
     }
     try contracts.before(
         ctx: scope.ctx,
@@ -1459,7 +1497,12 @@ fn index(scope: Scope, s: borrow State, at: lexer.Cursor, idx: ast.Subscript) ->
         return err(symbols.error(.at, message: "only lists and strings can be indexed"));
     }
     let i = try subscript(.scope, borrow .s, .at, .idx);
-    return ir.node(.at, .ty, op: ir.Operation(new ir.Index {}), inputs: [list, i]);
+    return ir.node(
+        .at,
+        .ty,
+        op: ir.Operation(new ir.Index {}),
+        inputs: array.of(list, i)
+    );
 }
 
 fn inferred(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
@@ -1490,7 +1533,7 @@ fn initialize(
     declare(borrow .s, .name, .ty);
     facts.bind(s: borrow s.proof, .name, value: item, aggregate: aggregate(ty));
     try assume_binding(ctx: scope.ctx, borrow .s, .at, .name, .ty);
-    try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: [name]);
+    try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: array.of(name));
     if value.range.known {
         facts.restrict(s: borrow s.proof, .name, range: value.range.bounds);
     }
@@ -1506,34 +1549,34 @@ fn inject(
 ) -> Result<ir.Node, predicate.Problem> {
     var tag = try alternatives.select(.sum, .arg, caller: scope.caller);
     let item = arg.value;
-    var inputs: [ir.Node] = [];
+    var inputs: array.InternalArray<ir.Node> = array.of();
     if tag < len(sum.variants) {
-        push(
-            inputs,
-            try typed(.scope, borrow .s, .item, ty: sum.variants[tag].ty)
+        array.extend(
+            borrow inputs,
+            try typed(.scope, borrow .s, .item, ty: array.at(sum.variants, tag).ty)
         );
     } else {
         let v = try expr(.scope, borrow .s, .item, hint: ir.absent());
         tag = try alternatives.compatible(.sum, ty: v.ty, at: item.at);
         assert(tag < len(sum.variants));
-        push(
-            inputs,
+        array.extend(
+            borrow inputs,
             try operators.fit(
                 table: scope.table,
                 ctx: scope.ctx,
                 s: s.proof,
                 .item,
                 value: v,
-                target: sum.variants[tag].ty
+                target: array.at(sum.variants, tag).ty
             )
         );
     }
     assert(tag < len(sum.variants));
-    let op = ir.Operation(new ir.Inject { .tag, indirect: sum.variants[tag].indirect });
+    let op = ir.Operation(new ir.Inject { .tag, indirect: array.at(sum.variants, tag).indirect });
     var out = ir.node(.at, ty: ir.named(sum.name), .op, .inputs);
     if len(sum.variants) == 1 {
         assert(len(inputs) == 1);
-        out.range = inputs[0].range;
+        out.range = array.at(inputs, 0).range;
     }
     return out;
 }
@@ -1592,7 +1635,7 @@ fn invoke(
                 (e: effects.Problem) => {
                     var problem = symbols.issue(.at, code: e.code, message: e.message);
                     if e.code == "E0201" {
-                        problem.via = [scope.caller, name];
+                        problem.via = array.of(scope.caller, name);
                     }
                     return err(problem);
                 },
@@ -1634,7 +1677,12 @@ fn is_exit(kind: ast.Statement) -> bool {
     return false;
 }
 
-fn iteration(scope: Scope, s: borrow State, after: facts.State, body: [ast.Stmt]) -> Result<ir.Block, predicate.Problem> {
+fn iteration(
+    scope: Scope,
+    s: borrow State,
+    after: facts.State,
+    body: array.InternalArray<ast.Stmt>
+) -> Result<ir.Block, predicate.Problem> {
     let breaks = facts.forget_writes(s: borrow s.proof, .body);
     let out = try loop_body(.scope, borrow .s, .body);
     s.proof = after;
@@ -1660,7 +1708,7 @@ fn literal_number(item: ast.Expr) -> bool {
     return false;
 }
 
-fn loop_body(scope: Scope, s: borrow State, body: [ast.Stmt]) -> Result<ir.Block, predicate.Problem> {
+fn loop_body(scope: Scope, s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<ir.Block, predicate.Problem> {
     s.depth += 1;
     let block = try statements(.scope, borrow .s, .body);
     s.depth -= 1;
@@ -1699,15 +1747,15 @@ fn member(scope: Scope, s: borrow State, at: lexer.Cursor, field: ast.Field) -> 
         .at,
         .ty,
         op: ir.Operation(new ir.Field { root: "", name: field.name }),
-        inputs: [value]
+        inputs: array.of(value)
     );
 }
 
 fn method_call(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Call, predicate.Problem> {
     let name = call.name;
-    if len(name) > 2 && name[0] == '$' && contains_byte(data: name[1..], needle: '$') {
+    if len(name) > 2 && array.at(name, 0) == '$' && contains_byte(data: array.section(name, start: 1), needle: '$') {
         assert(len(call.arguments_list) > 0);
-        var base = call.arguments_list[0].value;
+        var base = array.at(call.arguments_list, 0).value;
         if let moved: ast.Move = base.kind {
             base = moved.value;
         } else if let loan: ast.Borrow = base.kind {
@@ -1720,7 +1768,7 @@ fn method_call(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call) 
         resolved.name = owner + name;
         if start >= 0 {
             assert(uint64(start) < len(owner));
-            resolved.name = owner[..uint64(start)] + name + owner[uint64(start)..];
+            resolved.name = array.section(owner, end: uint64(start)) + name + array.section(owner, start: uint64(start));
         }
         if !map.contains<symbols.Signature>(m: scope.table.functions, key: resolved.name) {
             return err(
@@ -1756,9 +1804,14 @@ fn offset(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, pred
 }
 
 fn one(at: lexer.Cursor, call: ast.Call, label: bytes) -> Result<ast.Expr, predicate.Problem> {
-    let order = try predicate.order(.at, name: call.name, items: call.arguments_list, labels: [label]);
+    let order = try predicate.order(
+        .at,
+        name: call.name,
+        items: call.arguments_list,
+        labels: array.of(label)
+    );
     assert(len(order) == 1 && len(call.arguments_list) == 1);
-    return call.arguments_list[0].value;
+    return array.at(call.arguments_list, 0).value;
 }
 
 fn overflow(
@@ -1808,14 +1861,14 @@ fn parameter(scope: Scope, s: borrow State, item: ast.Expr, target: ir.Type) -> 
 // must be evaluated once, before the right hand side of an assignment.
 fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir.Node, predicate.Problem> {
     let at = item.at;
-    var path: [ast.Expr] = [];
+    var path: array.InternalArray<ast.Expr> = array.of();
     var base = item;
     while true {
         if let field: ast.Field = base.kind {
-            push(path, base);
+            array.extend(borrow path, base);
             base = field.base;
         } else if let idx: ast.Subscript = base.kind {
-            push(path, base);
+            array.extend(borrow path, base);
             base = idx.base;
         } else {
             break;
@@ -1848,13 +1901,13 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
         }
         return err(symbols.error(.at, message: b"cannot modify immutable '" + root.name + "'"));
     }
-    var steps: [ir.Projection] = [];
-    var inputs: [ir.Node] = [];
+    var steps: array.InternalArray<ir.Projection> = array.of();
+    var inputs: array.InternalArray<ir.Node> = array.of();
     var i = len(path);
     while i > 0 {
         i -= 1;
         assert(i < len(path));
-        let e = path[i];
+        let e = array.at(path, i);
         if let _: ir.Refined = ty {
             try contracts.mutation(.at, loan: false, projected: true);
         }
@@ -1866,10 +1919,10 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
             let l: ir.List = ty else {
                 return err(symbols.error(at: e.at, message: "index assignment requires a list"));
             }
-            push(inputs, try subscript(.scope, borrow .s, at: e.at, idx: sub));
+            array.extend(borrow inputs, try subscript(.scope, borrow .s, at: e.at, idx: sub));
             ty = l.item;
         }
-        push(steps, new ir.Projection { at: e.at, field: name, .ty });
+        array.extend(borrow steps, new ir.Projection { at: e.at, field: name, .ty });
     }
     if let _: ir.Refined = ty {
         try contracts.mutation(.at, .loan, projected: false);
@@ -1910,12 +1963,15 @@ fn probe(scope: Scope, s: borrow State, at: lexer.Cursor, b: ast.Binary) -> Resu
     let binder = b"__checked_value";
     let actual = predicate.variable(at: b.left.at, name: binder);
     var inner = scope;
-    push(inner.locals, new symbols.Local { name: binder, ty: base, mutable: false });
+    array.extend(
+        borrow inner.locals,
+        new symbols.Local { name: binder, ty: base, mutable: false }
+    );
     var evidence = s;
-    var inputs = [subject];
+    var inputs = array.of(subject);
     for guard in try contracts.guards(.ctx, .layers, .actual) {
-        push(
-            inputs,
+        array.extend(
+            borrow inputs,
             try typed(scope: inner, s: borrow evidence, item: guard.original, .ty)
         );
         try contracts.accept(s: borrow evidence.proof, check: guard);
@@ -2002,8 +2058,8 @@ fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -
         }
     }
     var seen = set.empty();
-    var fields: [bytes] = [];
-    var inputs: [ir.Node] = [];
+    var fields: array.InternalArray<bytes> = array.of();
+    var inputs: array.InternalArray<ir.Node> = array.of();
     for arg in rec.fields {
         let name = arg.label;
         if !set.insert(s: borrow seen, key: name) {
@@ -2012,8 +2068,8 @@ fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -
             );
         }
         let target = try symbols.field(.table, caller: scope.caller, at: arg.value.at, .ty, .name);
-        push(fields, name);
-        push(inputs, try typed(.scope, borrow .s, item: arg.value, ty: target));
+        array.extend(borrow fields, name);
+        array.extend(borrow inputs, try typed(.scope, borrow .s, item: arg.value, ty: target));
     }
     for required in def.value.fields {
         if !set.contains(s: seen, key: required.name) {
@@ -2024,8 +2080,8 @@ fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -
 }
 
 fn record_local(s: borrow State, binding: ir.Binding) -> void {
-    push(
-        s.inferred,
+    array.extend(
+        borrow s.inferred,
         new query.Inferred {
             name: binding.name,
             ty: ir.display(visible(binding.ty)),
@@ -2047,10 +2103,10 @@ fn refine(
     var inner = scope;
     let actual = predicate.variable(.at, .name);
     let raw = try define(scope: borrow inner, .at, .name, ty: ir.base(ty), mutable: false);
-    var checks: [ir.Node] = [];
+    var checks: array.InternalArray<ir.Node> = array.of();
     for guard in try contracts.guards(ctx: scope.ctx, layers: ir.layers(ty), .actual) {
-        push(
-            checks,
+        array.extend(
+            borrow checks,
             try typed(scope: inner, borrow .s, item: guard.original, ty: ir.primitive("bool"))
         );
         try contracts.accept(s: borrow s.proof, check: guard);
@@ -2063,19 +2119,19 @@ fn remember(
     s: borrow State,
     table: symbols.Table,
     at: lexer.Cursor,
-    items: [ir.Type]
+    items: array.InternalArray<ir.Type>
 ) -> void {
-    var kinds: [flow.Kind] = [];
+    var kinds: array.InternalArray<flow.Kind> = array.of();
     for ty in items {
         let owned = symbols.drops(.table, .ty);
         var tracked = owned || symbols.aggregate(.table, .ty);
         if let _: ir.Loan = ty {
             tracked = true;
         }
-        push(kinds, new flow.Kind { .owned, .tracked });
+        array.extend(borrow kinds, new flow.Kind { .owned, .tracked });
     }
-    push(
-        s.unpacked,
+    array.extend(
+        borrow s.unpacked,
         new flow.Unpack { line: at.line, column: at.column, items: kinds }
     );
 }
@@ -2145,27 +2201,27 @@ fn select(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -
         group: false,
         partial: false
     );
-    var arms: [ir.Case] = [];
+    var arms: array.InternalArray<ir.Case> = array.of();
     let entry = s.proof;
     var after = facts.empty();
     var falls = false;
     for i, arm in choice.cases {
         assert(i < len(coverage.arms));
-        let header = coverage.arms[i];
+        let header = array.at(coverage.arms, i);
         var inner = scope;
         s.proof = entry;
         try bind_arm(scope: borrow inner, borrow .s, .header);
         let items = match arm.action {
-            (body: [ast.Stmt]) => body,
-            (e: ast.Expr) => [
+            (body: array.InternalArray<ast.Stmt>) => body,
+            (e: ast.Expr) => array.of(
                 new ast.Stmt {
                     at: e.at,
                     kind: ast.Statement(new ast.Invoke { value: e }),
                 }
-            ],
+            ),
         };
         let block = try statements(scope: inner, borrow .s, body: items);
-        push(arms, new ir.Case { .header, body: block });
+        array.extend(borrow arms, new ir.Case { .header, body: block });
         if block.falls {
             forget(borrow .s, locals: inner.locals, start: len(scope.locals));
             if falls {
@@ -2177,16 +2233,16 @@ fn select(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -
         }
     }
     s.proof = after;
-    return (new ir.Select { subject: subject.inputs[0], .arms }, falls);
+    return (new ir.Select { subject: array.at(subject.inputs, 0), .arms }, falls);
 }
 
 pub fn state(routes: effects.Flow, output: ir.Type) -> State {
     return new State {
         proof: facts.empty(),
         flow: routes,
-        exits: [],
-        unpacked: [],
-        inferred: [],
+        exits: array.of(),
+        unpacked: array.of(),
+        inferred: array.of(),
         .output,
         depth: 0,
     };
@@ -2289,9 +2345,9 @@ fn statement(scope: borrow Scope, s: borrow State, stmt: ast.Stmt) -> Result<(ir
     }
 }
 
-pub fn statements(scope: Scope, s: borrow State, body: [ast.Stmt]) -> Result<ir.Block, predicate.Problem> {
+pub fn statements(scope: Scope, s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<ir.Block, predicate.Problem> {
     var inner = scope;
-    var out = new ir.Block { statements: [], falls: true };
+    var out = new ir.Block { statements: array.of(), falls: true };
     for stmt in body {
         let at = stmt.at;
         if scope.in_group && is_exit(stmt.kind) {
@@ -2307,7 +2363,7 @@ pub fn statements(scope: Scope, s: borrow State, body: [ast.Stmt]) -> Result<ir.
             return err(symbols.issue(.at, code: "E0402", message: "unreachable statement"));
         }
         let (kind, falls) = try statement(scope: borrow inner, borrow .s, .stmt);
-        push(out.statements, new ir.Stmt { .at, .kind });
+        array.extend(borrow out.statements, new ir.Stmt { .at, .kind });
         out.falls = falls;
     }
     forget(borrow .s, locals: inner.locals, start: len(scope.locals));
@@ -2325,7 +2381,7 @@ fn subject_value(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Ch
     }
     let subject = try expr(.scope, borrow .s, item: choice.value, hint: ir.absent());
     return new Subject {
-        inputs: [subject],
+        inputs: array.of(subject),
         domain: subject.ty,
         output: ir.absent(),
         handled: false,
@@ -2373,29 +2429,32 @@ fn tuple(
     scope: Scope,
     s: borrow State,
     at: lexer.Cursor,
-    items: [ast.Arg],
+    items: array.InternalArray<ast.Arg>,
     hint: ir.Type
 ) -> Result<ir.Node, predicate.Problem> {
-    var parts: [ir.Type] = [];
-    var inputs: [ir.Node] = [];
-    if let context: [ir.Type] = hint {
+    var parts: array.InternalArray<ir.Type> = array.of();
+    var inputs: array.InternalArray<ir.Node> = array.of();
+    if let context: array.InternalArray<ir.Type> = hint {
         if len(context) != len(items) {
             return err(symbols.error(.at, message: "tuple arity mismatch"));
         }
     }
     for i, arg in items {
         let e = arg.value;
-        if let target: [ir.Type] = hint {
+        if let target: array.InternalArray<ir.Type> = hint {
             assert(i < len(target));
-            push(inputs, try typed(.scope, borrow .s, item: e, ty: target[i]));
-            push(parts, target[i]);
+            array.extend(
+                borrow inputs,
+                try typed(.scope, borrow .s, item: e, ty: array.at(target, i))
+            );
+            array.extend(borrow parts, array.at(target, i));
         } else {
             let child = try expr(.scope, borrow .s, item: e, hint: ir.absent());
-            push(inputs, child);
-            push(parts, ir.base(child.ty));
+            array.extend(borrow inputs, child);
+            array.extend(borrow parts, ir.base(child.ty));
         }
         assert(i < len(inputs));
-        let t = inputs[i].ty;
+        let t = array.at(inputs, i).ty;
         if ir.is(ty: t, name: "void") {
             return err(symbols.issue(at: e.at, code: "E0705", message: "invalid tuple element"));
         }
@@ -2420,7 +2479,7 @@ pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predi
         try validate(.scope, ty: list.item, .initial);
     } else if let loan: ir.Loan = ty {
         try validate(.scope, ty: loan.target, .initial);
-    } else if let parts: [ir.Type] = ty {
+    } else if let parts: array.InternalArray<ir.Type> = ty {
         for part in parts {
             try validate(.scope, ty: part, .initial);
         }
@@ -2434,12 +2493,12 @@ pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predi
         let checks = try contracts.refinement(ctx: scope.ctx, layers: ir.layers(ty), .copyable);
         var inner = scope;
         if !r.local {
-            inner.locals = [];
+            inner.locals = array.of();
         }
         assert(len(r.layer.conditions) > 0);
         let binding = try define(
             scope: borrow inner,
-            at: r.layer.conditions[0].at,
+            at: array.at(r.layer.conditions, 0).at,
             name: r.layer.binder,
             ty: r.base,
             mutable: false
@@ -2488,10 +2547,10 @@ fn visible(ty: ir.Type) -> ir.Type {
         }
         return ir.sequence(visible(l.item));
     }
-    if let parts: [ir.Type] = ty {
-        var out: [ir.Type] = [];
+    if let parts: array.InternalArray<ir.Type> = ty {
+        var out: array.InternalArray<ir.Type> = array.of();
         for part in parts {
-            push(out, visible(part));
+            array.extend(borrow out, visible(part));
         }
         return ir.Type(out);
     }

@@ -3,6 +3,7 @@ import bare;
 import bundle;
 import checkout;
 import git;
+import internal.array;
 import objects;
 import portable;
 import reconcile;
@@ -24,7 +25,7 @@ struct Options {
     root: bytes,
     branch: bytes,
     op: bytes,
-    positional: [bytes],
+    positional: array.InternalArray<bytes>,
     message: bytes,
     rev: bytes,
     archive: bool,
@@ -35,11 +36,11 @@ struct Options {
     }
 }
 
-fn command(argv: [bytes]) -> Result<void, Failure> {
+fn command(argv: array.InternalArray<bytes>) -> Result<void, Failure> {
     if len(argv) == 0 {
         return err(usage());
     }
-    let op = argv[0];
+    let op = array.at(argv, 0);
     if op == "bundle" || op == "clone" {
         try bundle.run(argv);
         return;
@@ -49,10 +50,10 @@ fn command(argv: [bytes]) -> Result<void, Failure> {
         try workspace.run(argv);
         return;
     }
-    var tail: [bytes] = [];
+    var tail: array.InternalArray<bytes> = array.of();
     for i, arg in argv {
         if i > 0 || !plumbing {
-            push(tail, arg);
+            array.extend(borrow tail, arg);
         }
     }
     var a = try options(tail);
@@ -69,13 +70,13 @@ fn command(argv: [bytes]) -> Result<void, Failure> {
         try objects.finish(borrow db);
     }
     if a.op == "pack" {
-        try sqlite.execute(borrow .db, sql: "VACUUM", params: []);
+        try sqlite.execute(borrow .db, sql: "VACUUM", params: array.of());
     }
     sqlite.close(move db);
 }
 
-pub fn dispatch(argv: [bytes]) -> uint8 {
-    if len(argv) == 0 || len(argv) == 1 && (argv[0] == "--help" || argv[0] == "-h") || len(argv) == 2 && argv[0] == "project" && argv[1] == "--help" {
+pub fn dispatch(argv: array.InternalArray<bytes>) -> uint8 {
+    if len(argv) == 0 || len(argv) == 1 && (array.at(argv, 0) == "--help" || array.at(argv, 0) == "-h") || len(argv) == 2 && array.at(argv, 0) == "project" && array.at(argv, 1) == "--help" {
         try io.println(usage().message) match {
             (_: io.WriteError) => {
                 return 1;
@@ -83,7 +84,7 @@ pub fn dispatch(argv: [bytes]) -> uint8 {
         };
         return 0;
     }
-    if argv[0] == "test" {
+    if array.at(argv, 0) == "test" {
         return try run_tests(argv) match {
             (e: fs.FileError) => {
                 return report(bytes(e.message));
@@ -113,12 +114,12 @@ pub fn dispatch(argv: [bytes]) -> uint8 {
     return 0;
 }
 
-fn options(argv: [bytes]) -> Result<Options, vault.Error> {
+fn options(argv: array.InternalArray<bytes>) -> Result<Options, vault.Error> {
     var a = new Options {
         root: ".",
         branch: "main",
         op: "",
-        positional: [],
+        positional: array.of(),
         message: "",
         rev: "",
         archive: false,
@@ -129,13 +130,13 @@ fn options(argv: [bytes]) -> Result<Options, vault.Error> {
     var i: uint64 = 0;
     var literal = false;
     while i < len(argv) {
-        let arg = argv[i];
+        let arg = array.at(argv, i);
         i += 1;
-        if literal || len(arg) == 0 || arg[0] != '-' {
+        if literal || len(arg) == 0 || array.at(arg, 0) != '-' {
             if a.op == "" {
                 a.op = arg;
             } else {
-                push(a.positional, arg);
+                array.extend(borrow a.positional, arg);
             }
             continue;
         }
@@ -158,7 +159,7 @@ fn options(argv: [bytes]) -> Result<Options, vault.Error> {
         if i >= len(argv) {
             return err(usage());
         }
-        let value = argv[i];
+        let value = array.at(argv, i);
         i += 1;
         if arg == "-C" || arg == "--root" {
             a.root = value;
@@ -235,17 +236,17 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
             let c = try snapshots.load(borrow .db, kind: "commit", id: key);
             let lines = store.split(data: wire.get(t: c, k: "message"), sep: '\n');
             assert(len(lines) > 0);
-            try io.println(key + " " + lines[0]);
+            try io.println(key + " " + array.at(lines, 0));
         }
         return;
     }
     if len(a.positional) == 0 {
         return err(usage());
     }
-    let name = a.positional[0];
+    let name = array.at(a.positional, 0);
     var rev = tip;
     if a.op == "import" || a.op == "status" {
-        var files: [checkout.File] = [];
+        var files: array.InternalArray<checkout.File> = array.of();
         try checkout.scan(root: name, prefix: "", excluded: a.excluded, borrow .files);
         var meta = wire.empty();
         wire.set(t: borrow meta, k: "parents", v: tip);
@@ -277,7 +278,7 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
     } else if a.op == "git-import" {
         var target = b"HEAD";
         if len(a.positional) == 2 {
-            target = a.positional[1];
+            target = array.at(a.positional, 1);
         }
         rev = try git.read(borrow .db, repo: name, ref: target, archive: a.archive, previous: tip);
     } else if a.op == "git-export" {
@@ -286,7 +287,7 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
             borrow .db,
             repo: name,
             rev: tip,
-            branch: a.positional[1],
+            branch: array.at(a.positional, 1),
             native: a.native
         );
         try io.println(published);
@@ -322,7 +323,7 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
 
 // Sloppy owns dependency analysis and the local cache. Forward the original
 // arguments and exit code without holding a repository lock while tests run.
-fn run_tests(argv: [bytes]) -> Result<uint8, store.Failure> {
+fn run_tests(argv: array.InternalArray<bytes>) -> Result<uint8, store.Failure> {
     if !try store.exists(".astik/local") {
         return err(store.error("expected Astik working tree"));
     }

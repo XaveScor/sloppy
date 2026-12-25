@@ -5,6 +5,7 @@ import effects;
 import generics;
 import incremental;
 import inspect;
+import internal.array;
 import query;
 import trees;
 import types;
@@ -12,11 +13,11 @@ import types;
 // One successful check. Function indices refer to the expanded program, so a
 // symbolic template and each of its specializations have distinct bindings.
 pub struct Session {
-    files: [ast.File],
+    files: array.InternalArray<ast.File>,
     program: generics.Output,
     registry: types.Registry,
-    inferred: [[query.Inferred]],
-    bodies: [trees.Body],
+    inferred: array.InternalArray<array.InternalArray<query.Inferred>>,
+    bodies: array.InternalArray<trees.Body>,
     root: uint64,
     description: bytes,
     tests: bytes,
@@ -25,7 +26,7 @@ pub struct Session {
 }
 
 pub struct Summary {
-    inferred: [query.Inferred],
+    inferred: array.InternalArray<query.Inferred>,
     // Only in-memory daemon sessions associate a handle with checked IR.
     // A disk proof always has handle zero.
     handle: uint64,
@@ -33,7 +34,14 @@ pub struct Summary {
     }
 }
 
-pub fn checked(files: [ast.File], program: generics.Output, registry: types.Registry, inferred: [[query.Inferred]], bodies: [trees.Body], root: uint64) -> Session {
+pub fn checked(
+    files: array.InternalArray<ast.File>,
+    program: generics.Output,
+    registry: types.Registry,
+    inferred: array.InternalArray<array.InternalArray<query.Inferred>>,
+    bodies: array.InternalArray<trees.Body>,
+    root: uint64
+) -> Session {
     assert(len(inferred) == len(program.functions));
     assert(len(bodies) == 0 || len(bodies) == len(program.functions));
     return new Session {
@@ -57,17 +65,17 @@ pub fn interface(s: borrow Session) -> bytes {
 
 pub fn query_type(s: borrow Session, symbol: bytes, locals: bool, machine: bool) -> Result<bytes, query.Problem | cache.Invalid> {
     let target = query.target(files: s.files, .symbol);
-    var inferred: [query.Inferred] = [];
+    var inferred: array.InternalArray<query.Inferred> = array.of();
     for i, f in s.program.functions {
         if f.item.name == target {
             assert(i < len(s.inferred));
-            inferred = s.inferred[i];
+            inferred = array.at(s.inferred, i);
             // An incremental hit may have only a header. Restore the exact
             // current tree once, without checking the function again.
-            if i < len(s.bodies) && len(f.item.body) == 0 && len(s.bodies[i].statements) > 0 {
-                let body = try trees.restore(s.bodies[i]);
-                s.program.functions[i].item.body = body;
-                s.bodies[i].statements = "";
+            if i < len(s.bodies) && len(f.item.body) == 0 && len(array.at(s.bodies, i).statements) > 0 {
+                let body = try trees.restore(array.at(s.bodies, i));
+                array.at(s.program.functions, i).item.body = body;
+                array.at(s.bodies, i).statements = "";
             }
             break;
         }
@@ -108,7 +116,11 @@ pub fn restore_summary(flow: borrow effects.Flow, data: bytes) -> Result<Summary
     return new Summary { .inferred, .handle };
 }
 
-pub fn save_summary(summary: effects.Summary, inferred: [query.Inferred], handle: uint64) -> bytes {
+pub fn save_summary(
+    summary: effects.Summary,
+    inferred: array.InternalArray<query.Inferred>,
+    handle: uint64
+) -> bytes {
     var w = cache.writer(false);
     cache.write_bytes(borrow .w, v: effects.save_sources(summary));
     cache.write_list<query.Inferred, write_binding>(borrow .w, items: inferred);

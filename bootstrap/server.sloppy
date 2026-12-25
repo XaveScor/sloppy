@@ -1,6 +1,7 @@
 module server;
 import daemon;
 import engine;
+import internal.array;
 import service;
 import std.compiler_host;
 import std.fs;
@@ -31,7 +32,7 @@ async fn run(
 ) -> Result<void, net.Error> {
     let root_id = compiler_host.identity(p.root);
     let empty = new Client { open: false, pending: "", since: 0 };
-    var clients: [Client] = [];
+    var clients: array.InternalArray<Client> = array.of();
     var last = time.monotonic_ms();
     var wait: int32 = 100;
     while !compiler_host.stopped() {
@@ -42,14 +43,14 @@ async fn run(
         let flags = try net.unix_poll(borrow .pool, timeout_ms: wait);
         wait = 100;
         while len(clients) < len(flags) {
-            push(clients, empty);
+            array.extend(borrow clients, empty);
         }
         for slot, ready in flags {
             if slot == 0 {
                 continue;
             }
             assert(slot < len(clients));
-            var c = clients[slot];
+            var c = array.at(clients, slot);
             if !c.open {
                 continue;
             }
@@ -60,7 +61,7 @@ async fn run(
                     (e: net.Error) => {
                         if !e.timed_out {
                             try net.unix_remove(borrow .pool, .slot);
-                            clients[slot] = empty;
+                            array.at(clients, slot) = empty;
                         }
                         continue;
                     },
@@ -95,7 +96,7 @@ async fn run(
                     last = time.monotonic_ms();
                     if c.open {
                         c.since = last;
-                        c.pending = c.pending[line.next..];
+                        c.pending = array.section(c.pending, start: line.next);
                         if contains_byte(data: c.pending, needle: '\n') {
                             wait = 0;
                         }
@@ -106,9 +107,9 @@ async fn run(
                 try net.unix_remove(borrow .pool, .slot);
                 c = empty;
             }
-            clients[slot] = c;
+            array.at(clients, slot) = c;
         }
-        if len(flags) > 0 && flags[0] != 0 {
+        if len(flags) > 0 && array.at(flags, 0) != 0 {
             let index = try net.unix_add(borrow .pool) match {
                 (why: net.Error) => {
                     if why.timed_out {
@@ -118,7 +119,7 @@ async fn run(
                 },
             };
             assert(index < len(clients));
-            clients[index] = new Client { open: true, pending: "", since: time.monotonic_ms() };
+            array.at(clients, index) = new Client { open: true, pending: "", since: time.monotonic_ms() };
         }
     }
 }

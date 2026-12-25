@@ -1,5 +1,6 @@
 module textmerge;
 import checkout;
+import internal.array;
 import reconcile;
 import std.byteops;
 import store;
@@ -9,34 +10,34 @@ import wire;
 struct Edit {
     start: uint64,
     end: uint64,
-    lines: [bytes],
+    lines: array.InternalArray<bytes>,
     impl Copy {
     }
 }
 
-fn combine(lines: [bytes], first: Edit, second: Edit) -> Result<bytes, vault.Error> {
+fn combine(lines: array.InternalArray<bytes>, first: Edit, second: Edit) -> Result<bytes, vault.Error> {
     if first.end > second.start || first.start == second.start {
         return err(store.error("incompatible AST schema: overlapping text edits"));
     }
-    var out: [bytes] = [];
+    var out: array.InternalArray<bytes> = array.of();
     for i, line in lines {
         if i == first.start {
             for x in first.lines {
-                push(out, x);
+                array.extend(borrow out, x);
             }
         }
         if i == second.start {
             for other_line in second.lines {
-                push(out, other_line);
+                array.extend(borrow out, other_line);
             }
         }
         if i < first.start || i >= first.end && i < second.start || i >= second.end {
-            push(out, line);
+            array.extend(borrow out, line);
         }
     }
     if second.start == len(lines) {
         for added_line in second.lines {
-            push(out, added_line);
+            array.extend(borrow out, added_line);
         }
     }
     return byteops.join(parts: out, separator: "\n");
@@ -44,31 +45,31 @@ fn combine(lines: [bytes], first: Edit, second: Edit) -> Result<bytes, vault.Err
 
 // Conservative diff3: one contiguous changed range per side. Never try
 // to order concurrent insertions or silently pick a side on overlap.
-fn edit(base: [bytes], fresh: [bytes]) -> Edit {
+fn edit(base: array.InternalArray<bytes>, fresh: array.InternalArray<bytes>) -> Edit {
     var start: uint64 = 0;
-    while start < len(base) && start < len(fresh) && base[start] == fresh[start] {
+    while start < len(base) && start < len(fresh) && array.at(base, start) == array.at(fresh, start) {
         start += 1;
     }
     var end = len(base);
     var stop = len(fresh);
     while end > start && stop > start {
         assert(end <= len(base) && stop <= len(fresh));
-        if base[end - 1] != fresh[stop - 1] {
+        if array.at(base, end - 1) != array.at(fresh, stop - 1) {
             break;
         }
         end -= 1;
         stop -= 1;
     }
-    var lines: [bytes] = [];
+    var lines: array.InternalArray<bytes> = array.of();
     for i, line in fresh {
         if i >= start && i < stop {
-            push(lines, line);
+            array.extend(borrow lines, line);
         }
     }
     return new Edit { .start, .end, .lines };
 }
 
-fn index(files: [checkout.File]) -> wire.Table {
+fn index(files: array.InternalArray<checkout.File>) -> wire.Table {
     var out = wire.empty();
     for f in files {
         wire.set(t: borrow out, k: f.name, v: f.mode + f.data);
@@ -76,11 +77,15 @@ fn index(files: [checkout.File]) -> wire.Table {
     return out;
 }
 
-pub fn merge(base: [checkout.File], left: [checkout.File], right: [checkout.File]) -> Result<[checkout.File], vault.Error> {
+pub fn merge(
+    base: array.InternalArray<checkout.File>,
+    left: array.InternalArray<checkout.File>,
+    right: array.InternalArray<checkout.File>
+) -> Result<array.InternalArray<checkout.File>, vault.Error> {
     let old = index(base);
     let one = index(left);
     let two = index(right);
-    var files: [checkout.File] = [];
+    var files: array.InternalArray<checkout.File> = array.of();
     for name in reconcile.union_keys(a: one, b: two) {
         let value = try merge_file(
             a: wire.get(t: old, k: name),
@@ -88,9 +93,13 @@ pub fn merge(base: [checkout.File], left: [checkout.File], right: [checkout.File
             c: wire.get(t: two, k: name)
         );
         if len(value) >= 6 {
-            push(
-                files,
-                new checkout.File { .name, mode: value[..6], data: value[6..] }
+            array.extend(
+                borrow files,
+                new checkout.File {
+                    .name,
+                    mode: array.section(value, end: 6),
+                    data: array.section(value, start: 6),
+                }
             );
         }
     }
@@ -101,16 +110,30 @@ fn merge_file(a: bytes, b: bytes, c: bytes) -> Result<bytes, vault.Error> {
     if len(a) < 6 || len(b) < 6 || len(c) < 6 || a == b || a == c || b == c {
         return try reconcile.choose(base: a, left: b, right: c);
     }
-    let mode = try reconcile.choose(base: a[..6], left: b[..6], right: c[..6]);
-    if a[6..] == b[6..] || a[6..] == c[6..] || b[6..] == c[6..] {
-        return mode + try reconcile.choose(base: a[6..], left: b[6..], right: c[6..]);
+    let mode = try reconcile.choose(
+        base: array.section(a, end: 6),
+        left: array.section(b, end: 6),
+        right: array.section(c, end: 6)
+    );
+    if array.section(a, start: 6) == array.section(b, start: 6) || array.section(a, start: 6) == array.section(c, start: 6) || array.section(b, start: 6) == array.section(c, start: 6) {
+        return mode + try reconcile.choose(
+            base: array.section(a, start: 6),
+            left: array.section(b, start: 6),
+            right: array.section(c, start: 6)
+        );
     }
     if contains_byte(data: a, needle: 0) || contains_byte(data: b, needle: 0) || contains_byte(data: c, needle: 0) {
         return err(store.error("binary merge conflict"));
     }
-    let lines = store.split(data: a[6..], sep: '\n');
-    let one = edit(base: lines, fresh: store.split(data: b[6..], sep: '\n'));
-    let two = edit(base: lines, fresh: store.split(data: c[6..], sep: '\n'));
+    let lines = store.split(data: array.section(a, start: 6), sep: '\n');
+    let one = edit(
+        base: lines,
+        fresh: store.split(data: array.section(b, start: 6), sep: '\n')
+    );
+    let two = edit(
+        base: lines,
+        fresh: store.split(data: array.section(c, start: 6), sep: '\n')
+    );
     if one.start <= two.start {
         return mode + try combine(.lines, first: one, second: two);
     }

@@ -1,6 +1,8 @@
+import ast;
+
 // Like Astik's tree visitor, derive both directions from compiler/ast.sloppy.
 // Cache files retain cursors and distinguish every alternative by its index.
-import ast;
+import internal.array;
 import parser;
 import std.ascii;
 import std.fs;
@@ -10,16 +12,17 @@ import std.set;
 fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError> {
     let source = try fs.read("compiler/ast.sloppy");
     let parsed = try parser.parse(.source, tests: false, has_module: false, formatting: false);
-    var code = b"module codec;\nimport ast;\nimport cache;\n";
+    let schema = ast.schema(parsed.file);
+    var code = b"module codec;\nimport internal.array;\nimport ast;\nimport cache;\n";
     var empty = set.empty();
-    for r in parsed.file.records {
+    for r in schema.records {
         if len(r.fields) == 0 {
             assert(set.insert(s: borrow empty, key: b"ast." + r.name));
             continue;
         }
         code += writer(r.name);
         if r.name == "Call" || r.name == "Named" {
-            code += "if w.semantic { push(w.references, v.name); }\n";
+            code += "if w.semantic { array.extend(borrow w.references, v.name); }\n";
         }
         if r.name == "Binary" {
             code += "if w.semantic && v.op == \"satisfies\" { cache.refinement(borrow .w, expr: v.right); }\n";
@@ -38,7 +41,7 @@ fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError> 
         }
         code += "};\n}\n";
     }
-    for t in parsed.file.nominal {
+    for t in schema.nominal {
         code += writer(t.name) + "match v {\n";
         var decode = reader(t.name) + "let tag = try cache.read_byte(borrow r);\n";
         for i, ty in t.variants {
@@ -52,7 +55,7 @@ fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError> 
                 put = write_value(.ty, expr: binding);
                 get = read_value(ty);
             }
-            code += b"(" + binding + ": " + spelling(ty) + ") => { push(w.data," + tag + "); " + put + " },\n";
+            code += b"(" + binding + ": " + spelling(ty) + ") => { array.extend(borrow w.data," + tag + "); " + put + " },\n";
             decode += b"if tag == " + tag + " { return ast." + t.name + "(" + get + "); }\n";
         }
         code += "}\n}\n" + decode + "return err(new cache.Invalid {});\n}\n";
@@ -99,9 +102,9 @@ fn snake(name: bytes) -> bytes {
     var out = b"";
     for i, b in name {
         if i > 0 && ascii.to_lower(b) != b {
-            push(out, '_');
+            array.extend(borrow out, '_');
         }
-        push(out, ascii.to_lower(b));
+        array.extend(borrow out, ascii.to_lower(b));
     }
     return out;
 }
@@ -111,7 +114,7 @@ fn spelling(ty: ast.Type) -> bytes {
         return p.name;
     }
     if let l: ast.List = ty {
-        return b"[" + spelling(l.item) + "]";
+        return b"array.InternalArray<" + spelling(l.item) + ">";
     }
     let n: ast.Named = ty else {
         panic("unsupported AST type");

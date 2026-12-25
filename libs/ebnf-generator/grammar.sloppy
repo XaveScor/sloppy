@@ -1,4 +1,5 @@
 module grammar;
+import internal.array;
 import std.ascii;
 import std.byteops;
 
@@ -6,8 +7,8 @@ pub struct Binary {
     name: bytes,
     output: bytes,
     operand: bytes,
-    operators: [[bytes]],
-    right: [bool],
+    operators: array.InternalArray<array.InternalArray<bytes>>,
+    right: array.InternalArray<bool>,
     action: bytes,
     impl Copy {
     }
@@ -28,30 +29,30 @@ pub struct Error {
 
 pub struct Grammar {
     options: Options,
-    names: [bytes],
-    rules: [Term],
-    results: [bytes],
+    names: array.InternalArray<bytes>,
+    rules: array.InternalArray<Term>,
+    results: array.InternalArray<bytes>,
     impl Copy {
     }
 }
 
 pub struct Options {
-    settings: [Binding],
-    roots: [bytes],
-    imports: [bytes],
-    runtime_imports: [bytes],
-    skip: [bytes],
-    reject: [bytes],
-    terminals: [Terminal],
-    binaries: [Binary],
-    categories: [bytes],
-    decoders: [Binding],
+    settings: array.InternalArray<Binding>,
+    roots: array.InternalArray<bytes>,
+    imports: array.InternalArray<bytes>,
+    runtime_imports: array.InternalArray<bytes>,
+    skip: array.InternalArray<bytes>,
+    reject: array.InternalArray<bytes>,
+    terminals: array.InternalArray<Terminal>,
+    binaries: array.InternalArray<Binary>,
+    categories: array.InternalArray<bytes>,
+    decoders: array.InternalArray<Binding>,
     impl Copy {
     }
 }
 
 struct Reader {
-    words: [bytes],
+    words: array.InternalArray<bytes>,
     pos: uint64,
     impl Copy {
     }
@@ -61,7 +62,7 @@ struct Reader {
 pub struct Term {
     op: byte,
     value: bytes,
-    children: [Term],
+    children: array.InternalArray<Term>,
     impl Copy {
     }
 }
@@ -82,55 +83,55 @@ fn action(r: borrow Reader) -> Result<bytes, Error> {
     return t.value;
 }
 
-pub fn add(items: borrow [bytes], value: bytes) -> Result<void, Error> {
+pub fn add(items: borrow array.InternalArray<bytes>, value: bytes) -> Result<void, Error> {
     if !valid_name(value) || slot(names: items, name: value) < len(items) {
         return err(new Error { message: b"bad or duplicate name " + value });
     }
-    push(items, value);
+    array.extend(borrow items, value);
 }
 
 fn atom(r: borrow Reader) -> Result<Term, Error> {
     let word = try take(borrow r);
     if word == "{{" {
-        var parts: [bytes] = [];
+        var parts: array.InternalArray<bytes> = array.of();
         while peek(r) != "}}" {
-            push(parts, try take(borrow r));
+            array.extend(borrow parts, try take(borrow r));
         }
         assert(try take(borrow r) == "}}");
         return new Term {
             op: '~',
             value: byteops.join(.parts, separator: " "),
-            children: [],
+            children: array.of(),
         };
     }
-    if len(word) > 1 && word[0] == '@' {
-        let label = word[1..];
+    if len(word) > 1 && array.at(word, 0) == '@' {
+        let label = array.section(word, start: 1);
         let item = try atom(borrow r);
         if !valid_name(label) || item.op != '@' {
             return err(new Error { message: b"bad capture " + word });
         }
-        return new Term { op: ':', value: label, children: [item] };
+        return new Term { op: ':', value: label, children: array.of(item) };
     }
     match word {
         "(" => {
             return try expression(borrow .r, end: ")");
         },
         "[" => {
-            return group(op: '[', children: [try expression(borrow .r, end: "]")]);
+            return group(op: '[', children: array.of(try expression(borrow .r, end: "]")));
         },
         "{" => {
-            return group(op: '{', children: [try expression(borrow .r, end: "}")]);
+            return group(op: '{', children: array.of(try expression(borrow .r, end: "}")));
         },
         "!" => {
-            return group(op: '!', children: [try atom(borrow r)]);
+            return group(op: '!', children: array.of(try atom(borrow r)));
         },
         else => {
         },
     }
     assert(len(word) > 0);
-    let first = word[0];
+    let first = array.at(word, 0);
     if first == '?' || first == '\'' || first == '"' {
-        if len(word) < 3 || word[len(word) - 1] != first {
+        if len(word) < 3 || array.at(word, len(word) - 1) != first {
             return err(new Error { message: b"bad terminal " + word });
         }
         assert(len(word) >= 3);
@@ -139,14 +140,14 @@ fn atom(r: borrow Reader) -> Result<Term, Error> {
                 '?' => '?',
                 else => '=',
             },
-            value: word[1..len(word) - 1],
-            children: [],
+            value: array.section(word, start: 1, end: len(word) - 1),
+            children: array.of(),
         };
     }
     if !valid_name(word) {
         return err(new Error { message: b"unexpected " + word });
     }
-    return new Term { op: '@', value: word, children: [] };
+    return new Term { op: '@', value: word, children: array.of() };
 }
 
 fn binary(r: borrow Reader, g: borrow Grammar) -> Result<void, Error> {
@@ -156,12 +157,12 @@ fn binary(r: borrow Reader, g: borrow Grammar) -> Result<void, Error> {
     let output = try take(borrow r);
     try expect(borrow .r, word: "operand");
     let operand = try take(borrow r);
-    var operators: [[bytes]] = [];
-    var right: [bool] = [];
-    var seen: [bytes] = [];
+    var operators: array.InternalArray<array.InternalArray<bytes>> = array.of();
+    var right: array.InternalArray<bool> = array.of();
+    var seen: array.InternalArray<bytes> = array.of();
     while peek(r) == "left" || peek(r) == "right" {
-        push(right, try take(borrow r) == "right");
-        var level: [bytes] = [];
+        array.extend(borrow right, try take(borrow r) == "right");
+        var level: array.InternalArray<bytes> = array.of();
         while peek(r) != "left" && peek(r) != "right" && peek(r) != "{{" {
             let t = try atom(borrow r);
             if t.op != '=' {
@@ -170,42 +171,45 @@ fn binary(r: borrow Reader, g: borrow Grammar) -> Result<void, Error> {
             if slot(names: seen, name: t.value) < len(seen) {
                 return err(new Error { message: b"duplicate binary operator " + t.value });
             }
-            push(seen, t.value);
-            push(level, quote(t.value));
+            array.extend(borrow seen, t.value);
+            array.extend(borrow level, quote(t.value));
         }
         if len(level) == 0 {
             return err(new Error { message: "empty precedence level" });
         }
-        push(operators, level);
+        array.extend(borrow operators, level);
     }
     let code = try action(borrow r);
-    if len(operators) == 0 || len(code) <= 2 || code[..2] != "= " {
+    if len(operators) == 0 || len(code) <= 2 || array.section(code, end: 2) != "= " {
         return err(new Error { message: "invalid binary action" });
     }
     assert(len(code) > 2);
-    push(
-        g.options.binaries,
+    array.extend(
+        borrow g.options.binaries,
         new Binary {
             .name,
             .output,
             .operand,
             .operators,
             .right,
-            action: code[2..],
+            action: array.section(code, start: 2),
         }
     );
     // For reachability, nullability and FIRST the chain starts with its operand.
-    push(g.results, output);
-    push(g.rules, new Term { op: '@', value: operand, children: [] });
+    array.extend(borrow g.results, output);
+    array.extend(
+        borrow g.rules,
+        new Term { op: '@', value: operand, children: array.of() }
+    );
 }
 
-pub fn bind(items: borrow [Binding], key: bytes, value: bytes) -> Result<void, Error> {
+pub fn bind(items: borrow array.InternalArray<Binding>, key: bytes, value: bytes) -> Result<void, Error> {
     for item in items {
         if item.key == key {
             return err(new Error { message: b"duplicate directive " + key });
         }
     }
-    push(items, new Binding { .key, .value });
+    array.extend(borrow items, new Binding { .key, .value });
 }
 
 fn directive(r: borrow Reader, o: borrow Options, key: bytes, lexical: bool) -> Result<void, Error> {
@@ -272,8 +276,8 @@ fn directive(r: borrow Reader, o: borrow Options, key: bytes, lexical: bool) -> 
                 try expect(borrow .r, word: "first");
                 try expect(borrow .r, word: "(");
                 let starts = try expression(borrow .r, end: ")");
-                push(
-                    o.terminals,
+                array.extend(
+                    borrow o.terminals,
                     new Terminal { name: terminal_name, .starts, action: try action(borrow r) }
                 );
             },
@@ -294,16 +298,16 @@ fn expect(r: borrow Reader, word: bytes) -> Result<void, Error> {
 }
 
 fn expression(r: borrow Reader, end: bytes) -> Result<Term, Error> {
-    var choices: [Term] = [];
+    var choices: array.InternalArray<Term> = array.of();
     while true {
-        var sequence: [Term] = [];
+        var sequence: array.InternalArray<Term> = array.of();
         while peek(r) != end && peek(r) != "|" {
-            push(sequence, try atom(borrow r));
+            array.extend(borrow sequence, try atom(borrow r));
         }
         if len(sequence) == 0 {
             return err(new Error { message: b"empty sequence before " + end });
         }
-        push(choices, group(op: '&', children: sequence));
+        array.extend(borrow choices, group(op: '&', children: sequence));
         if try take(borrow r) == end {
             break;
         }
@@ -311,9 +315,9 @@ fn expression(r: borrow Reader, end: bytes) -> Result<Term, Error> {
     return group(op: '|', children: choices);
 }
 
-fn group(op: byte, children: [Term]) -> Term {
+fn group(op: byte, children: array.InternalArray<Term>) -> Term {
     if len(children) == 1 && (op == '|' || op == '&') {
-        return children[0];
+        return array.at(children, 0);
     }
     return new Term { .op, value: "", .children };
 }
@@ -328,7 +332,7 @@ pub fn lookup(g: Grammar, name: bytes) -> Result<uint64, Error> {
 
 // Visit references before the first consumption separately to rule out
 // indirect left recursion, including through optional groups and predicates.
-pub fn nullable(g: Grammar, t: Term, stack: [bytes]) -> Result<bool, Error> {
+pub fn nullable(g: Grammar, t: Term, stack: array.InternalArray<bytes>) -> Result<bool, Error> {
     if t.op == '@' {
         if slot(names: stack, name: t.value) < len(stack) {
             return err(new Error { message: b"left recursion in " + t.value });
@@ -336,12 +340,12 @@ pub fn nullable(g: Grammar, t: Term, stack: [bytes]) -> Result<bool, Error> {
         let i = try lookup(.g, name: t.value);
         assert(i < len(g.rules));
         var path = stack;
-        push(path, t.value);
-        return try nullable(.g, t: g.rules[i], stack: path);
+        array.extend(borrow path, t.value);
+        return try nullable(.g, t: array.at(g.rules, i), stack: path);
     }
     if t.op == ':' {
         assert(len(t.children) == 1);
-        return try nullable(.g, t: t.children[0], .stack);
+        return try nullable(.g, t: array.at(t.children, 0), .stack);
     }
     if t.op == '=' || t.op == '?' {
         return false;
@@ -373,7 +377,7 @@ pub fn option(o: Options, key: bytes, default_value: bytes) -> bytes {
 
 fn peek(r: Reader) -> bytes {
     if r.pos < len(r.words) {
-        return r.words[r.pos];
+        return array.at(r.words, r.pos);
     }
     return "";
 }
@@ -383,12 +387,12 @@ pub fn quote(data: bytes) -> bytes {
     var computed = b"b\"";
     for b in data {
         if b >= 32 && b < 127 && b != '\\' && b != '"' {
-            push(computed, b);
+            array.extend(borrow computed, b);
         } else {
             let hi = uint64(b) / 16;
             let lo = uint64(b) % 16;
             assert(hi < len(digits) && lo < len(digits));
-            computed += b"\\x" + [digits[hi], digits[lo]];
+            computed += b"\\x" + array.of(array.at(digits, hi), array.at(digits, lo));
         }
     }
     return computed + "\"";
@@ -398,20 +402,20 @@ pub fn read(data: bytes, lexical: bool) -> Result<Grammar, Error> {
     var r = new Reader { words: try words(data), pos: 0 };
     var g = new Grammar {
         options: new Options {
-            settings: [],
-            roots: [],
-            imports: [],
-            runtime_imports: [],
-            skip: [],
-            reject: [],
-            terminals: [],
-            binaries: [],
-            categories: [],
-            decoders: [],
+            settings: array.of(),
+            roots: array.of(),
+            imports: array.of(),
+            runtime_imports: array.of(),
+            skip: array.of(),
+            reject: array.of(),
+            terminals: array.of(),
+            binaries: array.of(),
+            categories: array.of(),
+            decoders: array.of(),
         },
-        names: [],
-        rules: [],
-        results: [],
+        names: array.of(),
+        rules: array.of(),
+        results: array.of(),
     };
     while r.pos < len(r.words) {
         let name = try take(borrow r);
@@ -420,7 +424,7 @@ pub fn read(data: bytes, lexical: bool) -> Result<Grammar, Error> {
             try expect(borrow .r, word: ";");
             continue;
         }
-        if len(name) > 0 && name[0] == '%' {
+        if len(name) > 0 && array.at(name, 0) == '%' {
             try directive(borrow .r, o: borrow g.options, key: name, .lexical);
             continue;
         }
@@ -429,17 +433,17 @@ pub fn read(data: bytes, lexical: bool) -> Result<Grammar, Error> {
             assert(try take(borrow r) == ":");
             computed = try take(borrow r);
         }
-        push(g.results, computed);
+        array.extend(borrow g.results, computed);
         if !valid_name(name) || try take(borrow r) != "=" || slot(names: g.names, .name) != len(g.names) {
             return err(new Error { message: b"bad or duplicate rule " + name });
         }
-        push(g.names, name);
-        push(g.rules, try expression(borrow .r, end: ";"));
+        array.extend(borrow g.names, name);
+        array.extend(borrow g.rules, try expression(borrow .r, end: ";"));
     }
     return g;
 }
 
-pub fn slot(names: [bytes], name: bytes) -> uint64 {
+pub fn slot(names: array.InternalArray<bytes>, name: bytes) -> uint64 {
     for i, n in names {
         if n == name {
             return i;
@@ -460,7 +464,7 @@ fn take(r: borrow Reader) -> Result<bytes, Error> {
 pub fn uppercase(value: bytes) -> bytes {
     var spelling = b"";
     for b in value {
-        push(spelling, ascii.to_upper(b));
+        array.extend(borrow spelling, ascii.to_upper(b));
     }
     return spelling;
 }
@@ -474,37 +478,46 @@ fn valid_name(word: bytes) -> bool {
     return len(word) > 0;
 }
 
-pub fn validate(g: Grammar, roots: [bytes], lexical: bool) -> Result<void, Error> {
-    var seen: [bool] = [];
+pub fn validate(g: Grammar, roots: array.InternalArray<bytes>, lexical: bool) -> Result<void, Error> {
+    var seen: array.InternalArray<bool> = array.of();
     for name in g.names {
-        push(seen, false);
-        if try nullable(.g, t: new Term { op: '@', value: name, children: [] }, stack: []) && lexical {
+        array.extend(borrow seen, false);
+        if try nullable(
+            .g,
+            t: new Term { op: '@', value: name, children: array.of() },
+            stack: array.of()
+        ) && lexical {
             return err(new Error { message: b"nullable token " + name });
         }
     }
     for root_name in roots {
         try visit(
             .g,
-            t: new Term { op: '@', value: root_name, children: [] },
+            t: new Term { op: '@', value: root_name, children: array.of() },
             borrow .seen,
             .lexical
         );
     }
     for i, rule_name in g.names {
         assert(i < len(seen));
-        if !seen[i] {
+        if !array.at(seen, i) {
             return err(new Error { message: b"unreachable rule " + rule_name });
         }
     }
 }
 
-fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> Result<void, Error> {
+fn visit(
+    g: Grammar,
+    t: Term,
+    seen: borrow array.InternalArray<bool>,
+    lexical: bool
+) -> Result<void, Error> {
     if t.op == '@' {
         let i = try lookup(.g, name: t.value);
         assert(i < len(seen) && i < len(g.rules));
-        if !seen[i] {
-            seen[i] = true;
-            try visit(.g, t: g.rules[i], borrow .seen, .lexical);
+        if !array.at(seen, i) {
+            array.at(seen, i) = true;
+            try visit(.g, t: array.at(g.rules, i), borrow .seen, .lexical);
         }
     }
     if t.op == '?' {
@@ -519,9 +532,9 @@ fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> Result<void
             return err(new Error { message: b"unknown special " + t.value });
         }
     }
-    var prior: [bytes] = [];
+    var prior: array.InternalArray<bytes> = array.of();
     for child_index, child in t.children {
-        if t.op == '{' && try nullable(.g, t: child, stack: []) {
+        if t.op == '{' && try nullable(.g, t: child, stack: array.of()) {
             return err(new Error { message: "nullable repetition" });
         }
         if t.op == '|' {
@@ -530,17 +543,17 @@ fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> Result<void
             }
             var head = child;
             if child.op == '&' && len(child.children) > 0 {
-                head = child.children[0];
+                head = array.at(child.children, 0);
             }
             if head.op == '=' || head.op == '@' || head.op == '?' {
-                let key = [head.op] + head.value;
+                let key = array.of(head.op) + head.value;
                 for prev in prior {
                     if key == prev && (!lexical || child.op != '&') {
                         return err(new Error { message: b"shadowed alternative " + head.value });
                     }
                 }
                 if child.op != '&' {
-                    push(prior, key);
+                    array.extend(borrow prior, key);
                 }
             }
         }
@@ -548,27 +561,27 @@ fn visit(g: Grammar, t: Term, seen: borrow [bool], lexical: bool) -> Result<void
     }
 }
 
-fn words(data: bytes) -> Result<[bytes], Error> {
-    var computed: [bytes] = [];
+fn words(data: bytes) -> Result<array.InternalArray<bytes>, Error> {
+    var computed: array.InternalArray<bytes> = array.of();
     var comment = false;
     var i: uint64 satisfies i <= len(data) = 0;
     while i < len(data) {
-        if ascii.is_space(data[i]) {
+        if ascii.is_space(array.at(data, i)) {
             i += 1;
             continue;
         }
         let start = i;
-        while i < len(data) && !ascii.is_space(data[i]) {
+        while i < len(data) && !ascii.is_space(array.at(data, i)) {
             i += 1;
         }
         assert(start <= i && i <= len(data));
-        let part = data[start..i];
+        let part = array.section(data, .start, end: i);
         if comment {
             comment = part != "*)";
         } else if part == "(*" {
             comment = true;
         } else {
-            push(computed, part);
+            array.extend(borrow computed, part);
         }
     }
     if comment {

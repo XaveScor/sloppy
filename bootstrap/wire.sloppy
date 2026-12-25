@@ -1,5 +1,6 @@
 module wire;
 import engine;
+import internal.array;
 import packet;
 import service;
 import std.ascii;
@@ -13,12 +14,21 @@ pub fn answer(p: borrow service.Project, line: bytes) -> bytes {
     return response.data + "\n";
 }
 
-fn cli(p: borrow service.Project, parts: [bytes], machine: bool) -> Result<packet.Reply, engine.Failure> {
-    if len(parts) != 4 || !(parts[0] == "text" || machine) {
+fn cli(
+    p: borrow service.Project,
+    parts: array.InternalArray<bytes>,
+    machine: bool
+) -> Result<packet.Reply, engine.Failure> {
+    if len(parts) != 4 || !(array.at(parts, 0) == "text" || machine) {
         return err(engine.failed("invalid daemon request"));
     }
-    let req = try service.query_request(command: parts[2], .machine);
-    return try service.request(borrow .p, input: parts[1], shown: parts[3], .req);
+    let req = try service.query_request(command: array.at(parts, 2), .machine);
+    return try service.request(
+        borrow .p,
+        input: array.at(parts, 1),
+        shown: array.at(parts, 3),
+        .req
+    );
 }
 
 pub fn encode_request(file: bytes, req: service.Request) -> Result<bytes, engine.Failure> {
@@ -38,33 +48,36 @@ pub fn encode_request(file: bytes, req: service.Request) -> Result<bytes, engine
         true => b"json",
         false => b"text",
     };
-    return byteops.join(parts: [mode, storage.absolute(file), verb, file], separator: "\x00");
+    return byteops.join(
+        parts: array.of(mode, storage.absolute(file), verb, file),
+        separator: "\x00"
+    );
 }
 
 pub fn exchange(p: borrow service.Project, data: bytes) -> bytes {
     let parts = fields(data);
-    let machine = len(parts) > 0 && parts[0] == "json";
+    let machine = len(parts) > 0 && array.at(parts, 0) == "json";
     let reply = try cli(borrow .p, .parts, .machine) match {
         (e: engine.Failure) => service.failure(.e, .machine),
     };
     return packet.encode(.reply, stats: service.stats(p));
 }
 
-fn fields(data: bytes) -> [bytes] {
-    var result: [bytes] = [];
+fn fields(data: bytes) -> array.InternalArray<bytes> {
+    var result: array.InternalArray<bytes> = array.of();
     var start: uint64 = 0;
     for i, c in data {
         if c == 0 {
             assert(start <= i && i < len(data));
-            push(result, data[start..i]);
+            array.extend(borrow result, array.section(data, .start, end: i));
             start = i + 1;
             if len(result) > 4 {
-                return [];
+                return array.of();
             }
         }
     }
     assert(start <= len(data));
-    push(result, data[start..]);
+    array.extend(borrow result, array.section(data, .start));
     return result;
 }
 
@@ -82,15 +95,15 @@ fn raw(p: borrow service.Project, line: bytes) -> Result<packet.Reply, engine.Fa
     if len(parts) < 2 {
         return err(engine.failed("expected check FILE, type FILE SYMBOL [--locals] or inspect FILE"));
     }
-    let verb = parts[0];
+    let verb = array.at(parts, 0);
     let offset = len(verb);
     assert(offset <= len(data));
-    var file = trim(data[offset..]);
+    var file = trim(array.section(data, start: offset));
     var command = verb;
     if verb == "type" {
         var last = len(parts) - 1;
         assert(last < len(parts));
-        let locals = parts[last] == "--locals";
+        let locals = array.at(parts, last) == "--locals";
         if locals {
             last -= 1;
         }
@@ -101,14 +114,14 @@ fn raw(p: borrow service.Project, line: bytes) -> Result<packet.Reply, engine.Fa
         while i > last {
             i -= 1;
             assert(i < len(parts));
-            let n = len(parts[i]);
+            let n = len(array.at(parts, i));
             assert(n <= len(file));
             let end = len(file) - n;
             assert(end <= len(file));
-            file = trim(file[..end]);
+            file = trim(array.section(file, .end));
         }
         assert(last < len(parts));
-        command += b" " + parts[last];
+        command += b" " + array.at(parts, last);
         if locals {
             command += " --locals";
         }
@@ -122,18 +135,18 @@ fn trim(value: bytes) -> bytes {
     var end = len(value);
     while start < end {
         assert(start < len(value));
-        if !ascii.is_space(value[start]) {
+        if !ascii.is_space(array.at(value, start)) {
             break;
         }
         start += 1;
     }
     while end > start {
         assert(end <= len(value));
-        if !ascii.is_space(value[end - 1]) {
+        if !ascii.is_space(array.at(value, end - 1)) {
             break;
         }
         end -= 1;
     }
     assert(start <= end && end <= len(value));
-    return value[start..end];
+    return array.section(value, .start, .end);
 }

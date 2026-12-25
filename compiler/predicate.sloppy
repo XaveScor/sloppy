@@ -3,6 +3,7 @@ import actions;
 import ast;
 import facts;
 import integer;
+import internal.array;
 import keys;
 import lexer;
 import std.map;
@@ -22,8 +23,8 @@ pub struct Problem {
     at: lexer.Cursor,
     code: str,
     message: bytes,
-    related: [lexer.Cursor],
-    via: [bytes],
+    related: array.InternalArray<lexer.Cursor>,
+    via: array.InternalArray<bytes>,
     impl Copy {
     }
 }
@@ -39,14 +40,20 @@ struct Scope {
 
 pub struct Template {
     file: bytes,
-    labels: [bytes],
-    body: [ast.Stmt],
+    labels: array.InternalArray<bytes>,
+    body: array.InternalArray<ast.Stmt>,
     impl Copy {
     }
 }
 
 fn argument_error(at: lexer.Cursor, message: bytes) -> Problem {
-    return new Problem { .at, code: "E0102", .message, via: [], related: [] };
+    return new Problem {
+        .at,
+        code: "E0102",
+        .message,
+        via: array.of(),
+        related: array.of(),
+    };
 }
 
 pub fn binary(at: lexer.Cursor, left: ast.Expr, op: bytes, right: ast.Expr) -> ast.Expr {
@@ -86,7 +93,7 @@ fn branch(
     scope: Scope,
     at: lexer.Cursor,
     item: ast.If,
-    rest: [ast.Stmt],
+    rest: array.InternalArray<ast.Stmt>,
     fuel: borrow Budget,
     site: lexer.Cursor
 ) -> Result<ast.Expr, Problem> {
@@ -139,7 +146,7 @@ fn endpoint(item: ast.Expr, site: lexer.Cursor) -> Result<integer.Int, Problem> 
 
 fn execute(
     initial: Scope,
-    body: [ast.Stmt],
+    body: array.InternalArray<ast.Stmt>,
     fuel: borrow Budget,
     site: lexer.Cursor
 ) -> Result<ast.Expr, Problem> {
@@ -169,7 +176,7 @@ fn execute(
             try bind(
                 borrow .scope,
                 .at,
-                name: unpack.names[0],
+                name: array.at(unpack.names, 0),
                 item: unpack.value,
                 borrow .fuel,
                 op: ""
@@ -202,7 +209,14 @@ fn execute(
             continue;
         }
         if let cond: ast.If = stmt.kind {
-            return try branch(.scope, .at, item: cond, rest: body[i + 1..], borrow .fuel, .site);
+            return try branch(
+                .scope,
+                .at,
+                item: cond,
+                rest: array.section(body, start: i + 1),
+                borrow .fuel,
+                .site
+            );
         }
         if let loop_item: ast.For = stmt.kind {
             try iteration(borrow .scope, .loop_item, .at, borrow .fuel, .site);
@@ -299,7 +313,7 @@ fn invoke(scope: Scope, at: lexer.Cursor, call: ast.Call, fuel: borrow Budget) -
     if (call.name == "len" || call.name == "internal.array.capacity" || call.name == "internal.array.length") && len(items) == 1 {
         var result = call;
         assert(len(result.arguments_list) == 1);
-        result.arguments_list[0].value = try expr(.scope, item: items[0].value, borrow .fuel);
+        array.at(result.arguments_list, 0).value = try expr(.scope, item: array.at(items, 0).value, borrow .fuel);
         return new ast.Expr { .at, kind: ast.Expression(result) };
     }
     let hit: optional.Some<Template> = map.get<Template>(m: scope.templates, key: call.name) else {
@@ -310,9 +324,9 @@ fn invoke(scope: Scope, at: lexer.Cursor, call: ast.Call, fuel: borrow Budget) -
     var values = map.empty<ast.Expr>();
     for i, label in def.labels {
         assert(i < len(indices));
-        let j = indices[i];
+        let j = array.at(indices, i);
         assert(j < len(items));
-        let actual = try expr(.scope, item: items[j].value, borrow .fuel);
+        let actual = try expr(.scope, item: array.at(items, j).value, borrow .fuel);
         assert(map.put<ast.Expr>(m: borrow values, key: label, value: actual));
     }
     let nested = new Scope {
@@ -325,7 +339,13 @@ fn invoke(scope: Scope, at: lexer.Cursor, call: ast.Call, fuel: borrow Budget) -
 }
 
 pub fn issue(at: lexer.Cursor, message: bytes) -> Problem {
-    return new Problem { .at, code: "E0501", .message, via: [], related: [] };
+    return new Problem {
+        .at,
+        code: "E0501",
+        .message,
+        via: array.of(),
+        related: array.of(),
+    };
 }
 
 fn iteration(
@@ -391,7 +411,12 @@ pub fn located(at: lexer.Cursor, file: bytes) -> lexer.Cursor {
 
 // The result maps formal indices to source indices. The body checker
 // evaluates arguments in source order even when labels are permuted.
-pub fn order(at: lexer.Cursor, name: bytes, items: [ast.Arg], labels: [bytes]) -> Result<[uint64], Problem> {
+pub fn order(
+    at: lexer.Cursor,
+    name: bytes,
+    items: array.InternalArray<ast.Arg>,
+    labels: array.InternalArray<bytes>
+) -> Result<array.InternalArray<uint64>, Problem> {
     if len(items) != len(labels) {
         return err(
             argument_error(
@@ -400,12 +425,12 @@ pub fn order(at: lexer.Cursor, name: bytes, items: [ast.Arg], labels: [bytes]) -
             )
         );
     }
-    if len(items) == 1 && items[0].label == "" {
-        return [0];
+    if len(items) == 1 && array.at(items, 0).label == "" {
+        return array.of(0);
     }
-    var indices: [uint64] = [];
+    var indices: array.InternalArray<uint64> = array.of();
     while len(indices) < len(labels) {
-        push(indices, len(items));
+        array.extend(borrow indices, len(items));
     }
     for j, arg in items {
         let label = arg.label;
@@ -417,10 +442,10 @@ pub fn order(at: lexer.Cursor, name: bytes, items: [ast.Arg], labels: [bytes]) -
         for i, formal in labels {
             if formal == label {
                 assert(i < len(indices));
-                if indices[i] != len(items) {
+                if array.at(indices, i) != len(items) {
                     return err(argument_error(at: site, message: b"duplicate argument '" + label + "'"));
                 }
-                indices[i] = j;
+                array.at(indices, i) = j;
                 found = true;
                 break;
             }
@@ -496,7 +521,7 @@ pub fn replace(item: ast.Expr, bindings: map.Map<ast.Expr>) -> Result<ast.Expr, 
             var call = c;
             for i, arg in c.arguments_list {
                 assert(i < len(call.arguments_list));
-                call.arguments_list[i].value = try replace(item: arg.value, .bindings);
+                array.at(call.arguments_list, i).value = try replace(item: arg.value, .bindings);
             }
             return new ast.Expr { .at, kind: ast.Expression(call) };
         }
@@ -516,7 +541,7 @@ fn size(item: ast.Expr) -> uint64 {
     }
     if let call: ast.Call = item.kind {
         assert((call.name == "len" || call.name == "internal.array.capacity" || call.name == "internal.array.length") && len(call.arguments_list) == 1);
-        return 1 + size(call.arguments_list[0].value);
+        return 1 + size(array.at(call.arguments_list, 0).value);
     }
     return 1;
 }

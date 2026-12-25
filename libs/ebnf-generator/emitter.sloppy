@@ -1,5 +1,6 @@
 module emitter;
 import grammar;
+import internal.array;
 import std.ascii;
 import std.byteops;
 
@@ -14,8 +15,8 @@ struct Emitter {
 // FIRST is a conservative set of possible first terminals. A predicate
 // examines input without consuming it, so its successor stays eligible.
 struct First {
-    literals: [bytes],
-    classes: [bytes],
+    literals: array.InternalArray<bytes>,
+    classes: array.InternalArray<bytes>,
     empty: bool,
     impl Copy {
     }
@@ -27,13 +28,13 @@ pub fn binary_code(b: grammar.Binary, public: bool, cursor: bytes) -> bytes {
     let ty = b.output;
     let result_type = b"$peg.Parsed<" + ty + ">";
     var code = b"fn " + power + "(word:bytes)->uint64 {return match word {\n";
-    var assoc: [bytes] = [];
+    var assoc: array.InternalArray<bytes> = array.of();
     for i, operators in b.operators {
         let keys = byteops.join(parts: operators, separator: ", ");
         code += keys + " => " + grammar.number(i + 1) + ",\n";
         assert(i < len(b.right));
-        if b.right[i] {
-            push(assoc, keys);
+        if array.at(b.right, i) {
+            array.extend(borrow assoc, keys);
         }
     }
     code += "else => 0,};}\n";
@@ -69,7 +70,7 @@ fn check_action(t: grammar.Term, required: bool, name: bytes) -> Result<void, gr
         }
         return;
     }
-    let yields = t.op == '~' && len(t.value) > 2 && t.value[..2] == "= ";
+    let yields = t.op == '~' && len(t.value) > 2 && array.section(t.value, end: 2) == "= ";
     if required && !yields {
         return err(new grammar.Error { message: b"missing result in " + name });
     }
@@ -83,8 +84,8 @@ fn check_action(t: grammar.Term, required: bool, name: bytes) -> Result<void, gr
 
 fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) -> Result<bytes, grammar.Error> {
     if t.op == '~' {
-        if len(t.value) > 2 && t.value[..2] == "= " {
-            return b"return $peg.Parsed<" + e.output + ">(" + t.value[2..] + ");\n";
+        if len(t.value) > 2 && array.section(t.value, end: 2) == "= " {
+            return b"return $peg.Parsed<" + e.output + ">(" + array.section(t.value, start: 2) + ");\n";
         }
         return t.value + "\n";
     }
@@ -97,7 +98,7 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
     }
     if t.op == ':' {
         assert(len(t.children) == 1);
-        return try capture(.g, name: t.children[0].value, label: t.value, .abort);
+        return try capture(.g, name: array.at(t.children, 0).value, label: t.value, .abort);
     }
     if t.op == '@' {
         return try capture(.g, name: t.value, label: "_", .abort);
@@ -119,10 +120,10 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
         return b"if !" + call + " {" + abort + "}\n";
     }
     if t.op == '|' {
-        var values: [bytes] = [];
+        var values: array.InternalArray<bytes> = array.of();
         if try vocabulary(.g, .t, borrow .values) {
             assert(len(values) > 0);
-            return b"match $peg.word(borrow s) {" + byteops.join(parts: values, separator: ", ") + "=>{$peg.consume(borrow s);},else=>{$peg.failure(borrow .s,key:" + values[0] + ",context:" + grammar.quote(e.context) + ");" + abort + "},}\n";
+            return b"match $peg.word(borrow s) {" + byteops.join(parts: values, separator: ", ") + "=>{$peg.consume(borrow s);},else=>{$peg.failure(borrow .s,key:" + array.at(values, 0) + ",context:" + grammar.quote(e.context) + ");" + abort + "},}\n";
         }
         let choice_id = unique(borrow e);
         var choices = b"var hit_" + choice_id + "=false;\n";
@@ -140,10 +141,10 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
         return choices + "if !hit_" + choice_id + " {" + abort + "}\n";
     }
     assert(len(t.children) == 1);
-    let c = t.children[0];
+    let c = array.at(t.children, 0);
     let id = unique(borrow e);
     if t.op == '!' {
-        var excluded: [bytes] = [];
+        var excluded: array.InternalArray<bytes> = array.of();
         if try vocabulary(.g, t: c, values: borrow excluded) {
             return b"match $peg.word(borrow s){" + byteops.join(parts: excluded, separator: ", ") + "=>{" + abort + "},else=>{},}\n";
         }
@@ -163,15 +164,19 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
 fn first(g: grammar.Grammar, t: grammar.Term) -> Result<First, grammar.Error> {
     if t.op == ':' {
         assert(len(t.children) == 1);
-        return try first(.g, t: t.children[0]);
+        return try first(.g, t: array.at(t.children, 0));
     }
     if t.op == '@' {
         let id = try grammar.lookup(.g, name: t.value);
         assert(id < len(g.rules));
-        return try first(.g, t: g.rules[id]);
+        return try first(.g, t: array.at(g.rules, id));
     }
     if t.op == '=' {
-        return new First { literals: [t.value], classes: [], empty: false };
+        return new First {
+            literals: array.of(t.value),
+            classes: array.of(),
+            empty: false,
+        };
     }
     if t.op == '?' {
         for terminal in g.options.terminals {
@@ -179,9 +184,17 @@ fn first(g: grammar.Grammar, t: grammar.Term) -> Result<First, grammar.Error> {
                 return try first(.g, t: terminal.starts);
             }
         }
-        return new First { literals: [], classes: [t.value], empty: false };
+        return new First {
+            literals: array.of(),
+            classes: array.of(t.value),
+            empty: false,
+        };
     }
-    var computed = new First { literals: [], classes: [], empty: t.op != '|' };
+    var computed = new First {
+        literals: array.of(),
+        classes: array.of(),
+        empty: t.op != '|',
+    };
     if t.op == '!' {
         return computed;
     }
@@ -215,9 +228,9 @@ fn key(v: bytes, category: bool) -> bytes {
     return grammar.quote(v);
 }
 
-pub fn member(value: bytes, values: [bytes], category: bool) -> bytes {
+pub fn member(value: bytes, values: array.InternalArray<bytes>, category: bool) -> bytes {
     if len(values) == 1 {
-        return value + " == " + key(v: values[0], .category);
+        return value + " == " + key(v: array.at(values, 0), .category);
     }
     return b"match " + value + " {\n        " + render_keys(.values, .category) + " => true,\n        else => false,\n    }";
 }
@@ -225,22 +238,22 @@ pub fn member(value: bytes, values: [bytes], category: bool) -> bytes {
 pub fn output_type(g: grammar.Grammar, name: bytes) -> Result<bytes, grammar.Error> {
     let i = try grammar.lookup(.g, .name);
     assert(i < len(g.results));
-    if g.results[i] == "" {
+    if array.at(g.results, i) == "" {
         return "bytes";
     }
-    return g.results[i];
+    return array.at(g.results, i);
 }
 
 fn predict(f: First, word: bytes, kind: bytes) -> bytes {
     if f.empty {
         return "true";
     }
-    var parts = [b"s.diagnose"];
+    var parts = array.of(b"s.diagnose");
     if len(f.literals) > 0 {
-        push(parts, member(value: word, values: f.literals, category: false));
+        array.extend(borrow parts, member(value: word, values: f.literals, category: false));
     }
     if len(f.classes) > 0 {
-        push(parts, member(value: kind, values: f.classes, category: true));
+        array.extend(borrow parts, member(value: kind, values: f.classes, category: true));
     }
     return byteops.join(.parts, separator: " || ");
 }
@@ -253,14 +266,14 @@ pub fn production(g: grammar.Grammar, name: bytes, t: grammar.Term, public: bool
         code = "pub ";
     }
     code += "fn recognize_" + name + "(s:borrow $peg.State)->$peg.Parsed<" + ty + ">{\n";
-    var options = [t];
-    var values: [bytes] = [];
+    var options = array.of(t);
+    var values: array.InternalArray<bytes> = array.of();
     if t.op == '|' && !try vocabulary(.g, .t, borrow .values) {
         options = t.children;
     }
     let id = try grammar.lookup(.g, .name);
     assert(id < len(g.results));
-    let implicit = g.results[id] == "";
+    let implicit = array.at(g.results, id) == "";
     if implicit {
         code += "let spelling=$peg.word(borrow s);\n";
     }
@@ -308,11 +321,11 @@ fn references(code: bytes, name: bytes) -> bool {
     var i: uint64 satisfies i <= len(code) = 0;
     while i < len(code) {
         let start = i;
-        let c = code[i];
+        let c = array.at(code, i);
         i += 1;
         if c == '"' || c == '\'' {
             while i < len(code) {
-                let b = code[i];
+                let b = array.at(code, i);
                 i += 1;
                 if b == c {
                     break;
@@ -322,11 +335,13 @@ fn references(code: bytes, name: bytes) -> bool {
                 }
             }
         } else if ascii.is_alpha(c) || c == '_' {
-            while i < len(code) && (ascii.is_alpha(code[i]) || ascii.is_digit(code[i]) || code[i] == '_') {
+            while i < len(code) && (
+                ascii.is_alpha(array.at(code, i)) || ascii.is_digit(array.at(code, i)) || array.at(code, i) == '_'
+            ) {
                 i += 1;
             }
             assert(start <= i && i <= len(code));
-            if code[start..i] == name {
+            if array.section(code, .start, end: i) == name {
                 return true;
             }
         }
@@ -334,18 +349,18 @@ fn references(code: bytes, name: bytes) -> bool {
     return false;
 }
 
-fn render_keys(values: [bytes], category: bool) -> bytes {
-    var computed: [bytes] = [];
+fn render_keys(values: array.InternalArray<bytes>, category: bool) -> bytes {
+    var computed: array.InternalArray<bytes> = array.of();
     for v in values {
-        push(computed, key(.v, .category));
+        array.extend(borrow computed, key(.v, .category));
     }
     return byteops.join(parts: computed, separator: ", ");
 }
 
-fn union_into(dst: borrow [bytes], src: [bytes]) -> void {
+fn union_into(dst: borrow array.InternalArray<bytes>, src: array.InternalArray<bytes>) -> void {
     for value in src {
         if grammar.slot(names: dst, name: value) == len(dst) {
-            push(dst, value);
+            array.extend(borrow dst, value);
         }
     }
 }
@@ -355,9 +370,13 @@ fn unique(e: borrow Emitter) -> bytes {
     return b"checkpoint_" + grammar.number(e.serial);
 }
 
-fn vocabulary(g: grammar.Grammar, t: grammar.Term, values: borrow [bytes]) -> Result<bool, grammar.Error> {
+fn vocabulary(
+    g: grammar.Grammar,
+    t: grammar.Term,
+    values: borrow array.InternalArray<bytes>
+) -> Result<bool, grammar.Error> {
     if t.op == '=' {
-        push(values, grammar.quote(t.value));
+        array.extend(borrow values, grammar.quote(t.value));
         return true;
     }
     if t.op == '@' {
@@ -369,7 +388,7 @@ fn vocabulary(g: grammar.Grammar, t: grammar.Term, values: borrow [bytes]) -> Re
         }
         let id = try grammar.lookup(.g, name: t.value);
         assert(id < len(g.rules));
-        return try vocabulary(.g, t: g.rules[id], borrow .values);
+        return try vocabulary(.g, t: array.at(g.rules, id), borrow .values);
     }
     if t.op != '|' {
         return false;

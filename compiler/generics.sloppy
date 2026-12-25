@@ -2,6 +2,7 @@ module generics;
 import ast;
 import cache;
 import codec;
+import internal.array;
 import lexer;
 import parser;
 import protocols;
@@ -23,7 +24,7 @@ struct Batch {
 
 struct Bindings {
     receivers: map.Map<ast.Type>,
-    requirements: [ast.Requirement],
+    requirements: array.InternalArray<ast.Requirement>,
     types: map.Map<ast.Type>,
     functions: map.Map<bytes>,
     impl Copy {
@@ -63,11 +64,11 @@ pub struct Located<T> {
 }
 
 pub struct Output {
-    records: [Located<ast.Record>],
-    nominal: [Located<ast.Nominal>],
-    functions: [Located<ast.Function>],
-    callbacks: [Callback],
-    checks: [Check],
+    records: array.InternalArray<Located<ast.Record>>,
+    nominal: array.InternalArray<Located<ast.Nominal>>,
+    functions: array.InternalArray<Located<ast.Function>>,
+    callbacks: array.InternalArray<Callback>,
+    checks: array.InternalArray<Check>,
     impl Copy {
     }
 }
@@ -76,7 +77,7 @@ pub struct Output {
 // boundary. No recursion or bindings are active at that point.
 pub struct Replay {
     program: Output,
-    bodies: [trees.Body],
+    bodies: array.InternalArray<trees.Body>,
     data: bytes,
     expanded: uint64,
     impl Copy {
@@ -125,19 +126,19 @@ fn append(s: borrow State, all: borrow Output, part: Output, restored: bool) -> 
         if restored {
             assert(set.insert(s: borrow s.seen, key: n.item.name));
         }
-        push(all.nominal, n);
+        array.extend(borrow all.nominal, n);
     }
     for r in part.records {
         if restored {
             assert(set.insert(s: borrow s.seen, key: r.item.name));
         }
-        push(all.records, r);
+        array.extend(borrow all.records, r);
     }
     for f in part.functions {
         if restored {
             assert(set.insert(s: borrow s.seen, key: f.item.name));
         }
-        push(all.functions, f);
+        array.extend(borrow all.functions, f);
     }
     for cb in part.callbacks {
         if restored {
@@ -145,10 +146,10 @@ fn append(s: borrow State, all: borrow Output, part: Output, restored: bool) -> 
                 map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: cb.name, value: cb.proto)
             );
         }
-        push(all.callbacks, cb);
+        array.extend(borrow all.callbacks, cb);
     }
     for deferred in part.checks {
-        push(all.checks, deferred);
+        array.extend(borrow all.checks, deferred);
     }
 }
 
@@ -167,14 +168,14 @@ fn arity(at: lexer.Cursor, name: bytes, expected: uint64, got: uint64) -> Result
     }
 }
 
-fn batches(data: bytes) -> Result<[Batch], cache.Invalid> {
+fn batches(data: bytes) -> Result<array.InternalArray<Batch>, cache.Invalid> {
     var r = cache.reader(data);
-    var out: [Batch] = [];
+    var out: array.InternalArray<Batch> = array.of();
     while r.pos < len(data) {
         let input = try cache.read_bytes(borrow r);
         let names = try cache.read_bytes(borrow r);
         let output = try cache.read_bytes(borrow r);
-        push(out, new Batch { .input, .names, .output });
+        array.extend(borrow out, new Batch { .input, .names, .output });
     }
     return out;
 }
@@ -183,8 +184,8 @@ fn bind(
     s: borrow State,
     at: lexer.Cursor,
     name: bytes,
-    params: [ast.Generic],
-    items: [ast.Type],
+    params: array.InternalArray<ast.Generic>,
+    items: array.InternalArray<ast.Type>,
     file: uint64
 ) -> Result<Bindings, parser.ParseError> {
     try arity(.at, .name, expected: len(params), got: len(items));
@@ -192,12 +193,12 @@ fn bind(
     for i, p in params {
         assert(i < len(items));
         if let _: ast.Prototype = p.callback {
-            let target_name = try target(env: s.env, .at, name: p.name, item: items[i]);
+            let target_name = try target(env: s.env, .at, name: p.name, item: array.at(items, i));
             assert(
                 map.put<bytes>(m: borrow env.functions, key: p.name, value: target_name)
             );
         } else {
-            let value = try ty(borrow .s, .at, item: items[i]);
+            let value = try ty(borrow .s, .at, item: array.at(items, i));
             try value_type(.s, .at, item: value);
             if let abstract: ast.Named = value {
                 if abstract.parameter {
@@ -250,9 +251,9 @@ fn binding(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void,
     }
 }
 
-fn bindings(s: borrow State, items: [ast.Binding], callback: bool) -> Result<[ast.Binding], parser.ParseError> {
+fn bindings(s: borrow State, items: array.InternalArray<ast.Binding>, callback: bool) -> Result<array.InternalArray<ast.Binding>, parser.ParseError> {
     var labels = set.empty();
-    var out: [ast.Binding] = [];
+    var out: array.InternalArray<ast.Binding> = array.of();
     for original in items {
         var v = original;
         if callback && !set.insert(s: borrow labels, key: v.name) {
@@ -266,22 +267,27 @@ fn bindings(s: borrow State, items: [ast.Binding], callback: bool) -> Result<[as
                 try value_type(.s, at: v.at, item: v.ty);
             }
         }
-        push(out, v);
+        array.extend(borrow out, v);
     }
     return out;
 }
 
 fn blank() -> Output {
     return new Output {
-        nominal: [],
-        records: [],
-        functions: [],
-        callbacks: [],
-        checks: [],
+        nominal: array.of(),
+        records: array.of(),
+        functions: array.of(),
+        callbacks: array.of(),
+        checks: array.of(),
     };
 }
 
-fn called(s: borrow State, at: lexer.Cursor, name: bytes, items: [ast.Type]) -> Result<bytes, parser.ParseError> {
+fn called(
+    s: borrow State,
+    at: lexer.Cursor,
+    name: bytes,
+    items: array.InternalArray<ast.Type>
+) -> Result<bytes, parser.ParseError> {
     if let hit: optional.Some<bytes> = map.get<bytes>(m: s.env.functions, key: name) {
         try arity(.at, .name, expected: 0, got: len(items));
         return hit.value;
@@ -330,16 +336,16 @@ fn canonical(name: bytes) -> bytes {
 fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Call, parser.ParseError> {
     var v = call;
     assert(len(v.name) > 1);
-    let static_call = v.name[0] == '!';
+    let static_call = array.at(v.name, 0) == '!';
     var receiver = ast.Type(new ast.Primitive { name: "void" });
     if static_call {
         assert(len(v.types) > 0);
-        receiver = try ty(borrow .s, .at, item: v.types[len(v.types) - 1]);
-        v.types = v.types[..len(v.types) - 1];
-        v.name = v.name[1..];
+        receiver = try ty(borrow .s, .at, item: array.at(v.types, len(v.types) - 1));
+        v.types = array.section(v.types, end: len(v.types) - 1);
+        v.name = array.section(v.name, start: 1);
     } else {
         assert(len(v.arguments_list) > 0);
-        var base = v.arguments_list[0].value;
+        var base = array.at(v.arguments_list, 0).value;
         if let moved: ast.Move = base.kind {
             base = moved.value;
         } else if let loan: ast.Borrow = base.kind {
@@ -358,8 +364,8 @@ fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Cal
     assert(len(parts) > 1);
     let split = uint64(find_byte(data: parts, needle: '$', start: 1));
     assert(split > 0 && split < len(parts));
-    let id = parts[1..split];
-    let method = parts[split + 1..];
+    let id = array.section(parts, start: 1, end: split);
+    let method = array.section(parts, start: split + 1);
     let protocol: optional.Some<ast.Protocol> = map.get<ast.Protocol>(m: s.protocols, key: id) else {
         return err(issue(.at, message: b"unknown interface '" + id + "'"));
     }
@@ -367,12 +373,12 @@ fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Cal
         if op.name != method {
             continue;
         }
-        let instance_call = len(op.params) > 0 && op.params[0].name == "self";
+        let instance_call = len(op.params) > 0 && array.at(op.params, 0).name == "self";
         if static_call == instance_call {
             return err(issue(.at, message: b"invalid receiver for '" + method + "'"));
         }
-        if instance_call && len(v.arguments_list) == 2 && len(op.params) == 2 && len(v.arguments_list[1].label) == 0 {
-            v.arguments_list[1].label = op.params[1].name;
+        if instance_call && len(v.arguments_list) == 2 && len(op.params) == 2 && len(array.at(v.arguments_list, 1).label) == 0 {
+            array.at(v.arguments_list, 1).label = array.at(op.params, 1).name;
         }
         try arity(.at, name: method, expected: len(op.generics), got: len(v.types));
         if let owner: ast.Named = receiver {
@@ -409,15 +415,15 @@ fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Cal
                     assert(
                         map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: abstract_name, value: proto)
                     );
-                    push(s.out.callbacks, new Callback { name: abstract_name, .proto });
+                    array.extend(borrow s.out.callbacks, new Callback { name: abstract_name, .proto });
                 }
                 v.name = abstract_name;
-                v.types = [];
+                v.types = array.of();
                 return v;
             }
             if !contains_byte(data: owner.name, needle: '<') {
                 v.name = try called(borrow .s, .at, name: owner.name + parts, items: v.types);
-                v.types = [];
+                v.types = array.of();
                 return v;
             }
         }
@@ -458,7 +464,7 @@ fn emitted(part: Output) -> bytes {
 fn empty() -> Bindings {
     return new Bindings {
         receivers: map.empty<ast.Type>(),
-        requirements: [],
+        requirements: array.of(),
         types: map.empty<ast.Type>(),
         functions: map.empty<bytes>(),
     };
@@ -488,7 +494,7 @@ fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> Result<
 // Cross-file expansion can inspect any template and any callback signature,
 // but never the body of an ordinary function. Retain sites for templates
 // instantiated by another file. Ordinary calls keep the caller's sites.
-fn environment(files: [ast.File]) -> bytes {
+fn environment(files: array.InternalArray<ast.File>) -> bytes {
     var w = cache.writer(false);
     for unit in files {
         cache.write_list<ast.Protocol, codec.write_protocol>(borrow .w, items: unit.protocols);
@@ -498,7 +504,7 @@ fn environment(files: [ast.File]) -> bytes {
         for item in unit.functions {
             var f = item;
             if len(item.generics) == 0 {
-                f.body = [];
+                f.body = array.of();
                 w.semantic = true;
             }
             cache.write_bool(borrow .w, v: len(item.generics) == 0);
@@ -509,7 +515,7 @@ fn environment(files: [ast.File]) -> bytes {
     return w.data;
 }
 
-pub fn expand(files: [ast.File]) -> Result<Output, Failure> {
+pub fn expand(files: array.InternalArray<ast.File>) -> Result<Output, Failure> {
     var s = index(files);
     try type_templates(borrow .s, .files) match {
         (error: parser.ParseError) => {
@@ -526,15 +532,19 @@ pub fn expand(files: [ast.File]) -> Result<Output, Failure> {
     return s.out;
 }
 
-pub fn expand_cached(files: [ast.File], images: [trees.Tree], data: bytes) -> Result<Replay, Failure | cache.Invalid> {
+pub fn expand_cached(
+    files: array.InternalArray<ast.File>,
+    images: array.InternalArray<trees.Tree>,
+    data: bytes
+) -> Result<Replay, Failure | cache.Invalid> {
     var s = index(files);
     let prior = try batches(data) match {
-        (_: cache.Invalid) => [],
+        (_: cache.Invalid) => array.of(),
     };
     let key = environment(files);
-    var reuse = len(prior) == len(images) + 1 && len(prior) > 0 && prior[0].input == key;
+    var reuse = len(prior) == len(images) + 1 && len(prior) > 0 && array.at(prior, 0).input == key;
     var w = cache.writer(false);
-    var bodies: [trees.Body] = [];
+    var bodies: array.InternalArray<trees.Body> = array.of();
     var expanded: uint64 = 0;
     var all = blank();
     // The initial batch checks all type templates. Subsequent batches are
@@ -543,18 +553,18 @@ pub fn expand_cached(files: [ast.File], images: [trees.Tree], data: bytes) -> Re
         var input = key;
         if i > 0 {
             assert(i - 1 < len(images));
-            input = images[i - 1].data;
+            input = array.at(images, i - 1).data;
         }
         cache.write_bytes(borrow .w, v: input);
-        if reuse && i < len(prior) && prior[i].input == input {
-            let cached_part = try unpack(data: prior[i].output, borrow .bodies) match {
+        if reuse && i < len(prior) && array.at(prior, i).input == input {
+            let cached_part = try unpack(data: array.at(prior, i).output, borrow .bodies) match {
                 (_: cache.Invalid) => {
                     return try expand_cached(.files, .images, data: "");
                 },
             };
             append(borrow .s, borrow .all, part: cached_part, restored: true);
-            cache.write_bytes(borrow .w, v: prior[i].names);
-            cache.write_bytes(borrow .w, v: prior[i].output);
+            cache.write_bytes(borrow .w, v: array.at(prior, i).names);
+            cache.write_bytes(borrow .w, v: array.at(prior, i).output);
             continue;
         }
         s.out = blank();
@@ -567,7 +577,7 @@ pub fn expand_cached(files: [ast.File], images: [trees.Tree], data: bytes) -> Re
         } else {
             let file = i - 1;
             assert(file < len(images));
-            let unit = try trees.complete(images[file]);
+            let unit = try trees.complete(array.at(images, file));
             try functions(borrow .s, .file, .unit) match {
                 (function_error: parser.ParseError) => {
                     return err(new Failure { file: s.file, error: function_error });
@@ -577,7 +587,7 @@ pub fn expand_cached(files: [ast.File], images: [trees.Tree], data: bytes) -> Re
         }
         let part = s.out;
         let names = emitted(part);
-        if i >= len(prior) || prior[i].names != names {
+        if i >= len(prior) || array.at(prior, i).names != names {
             reuse = false;
         }
         append(borrow .s, borrow .all, .part, restored: false);
@@ -588,12 +598,12 @@ pub fn expand_cached(files: [ast.File], images: [trees.Tree], data: bytes) -> Re
     return new Replay { program: all, .bodies, data: w.data, .expanded };
 }
 
-fn failures(s: borrow State, items: [ast.ErrorType]) -> Result<[ast.ErrorType], parser.ParseError> {
-    var out: [ast.ErrorType] = [];
+fn failures(s: borrow State, items: array.InternalArray<ast.ErrorType>) -> Result<array.InternalArray<ast.ErrorType>, parser.ParseError> {
+    var out: array.InternalArray<ast.ErrorType> = array.of();
     for original in items {
         var v = original;
         v.ty = try ty(borrow .s, at: v.at, item: v.ty);
-        push(out, v);
+        array.extend(borrow out, v);
     }
     return out;
 }
@@ -622,11 +632,14 @@ fn function(
                 return err(issue(at: param.at, message: b"unknown interface '" + bound + "'"));
             }
             let actual = lookup<ast.Type>(m: env.types, key: param.name);
-            push(v.requirements, new ast.Requirement { at: param.at, ty: actual, .bound });
+            array.extend(
+                borrow v.requirements,
+                new ast.Requirement { at: param.at, ty: actual, .bound }
+            );
         }
     }
     s.env.requirements = v.requirements;
-    v.generics = [];
+    v.generics = array.of();
     v.params = try bindings(borrow .s, items: v.params, callback: false);
     for arg in v.params {
         assert(
@@ -641,7 +654,10 @@ fn function(
     s.caller = name;
     v.body = try walk.block<State, ty, head, binding>(borrow .s, items: v.body);
     s.caller = saved_name;
-    push(s.out.functions, new Located<ast.Function> { file: def.file, item: v });
+    array.extend(
+        borrow s.out.functions,
+        new Located<ast.Function> { file: def.file, item: v }
+    );
     s.env = outer;
     s.file = caller;
     assert(map.remove<bytes>(m: borrow s.active, key: def.item.name));
@@ -659,7 +675,7 @@ fn functions(s: borrow State, file: uint64, unit: ast.File) -> Result<void, pars
                 assert(
                     map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: callback_name, value: proto)
                 );
-                push(s.out.callbacks, new Callback { name: callback_name, .proto });
+                array.extend(borrow s.out.callbacks, new Callback { name: callback_name, .proto });
             }
         }
         let def = new Located<ast.Function> { .file, .item };
@@ -684,7 +700,9 @@ fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
         return kind;
     }
     var v = original;
-    if len(v.name) > 1 && (v.name[0] == '!' || v.name[0] == '$' && contains_byte(data: v.name[1..], needle: '$')) {
+    if len(v.name) > 1 && (
+        array.at(v.name, 0) == '!' || array.at(v.name, 0) == '$' && contains_byte(data: array.section(v.name, start: 1), needle: '$')
+    ) {
         return ast.Expression(try dispatch(borrow .s, .at, call: v));
     }
     if resolve.array_op(v.name) {
@@ -692,18 +710,18 @@ fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
             return err(issue(.at, message: "expected one array element type"));
         }
         if len(v.types) == 1 {
-            let element = try ty(borrow .s, .at, item: v.types[0]);
+            let element = try ty(borrow .s, .at, item: array.at(v.types, 0));
             try value_type(.s, .at, item: element);
-            v.types = [element];
+            v.types = array.of(element);
         }
         return ast.Expression(v);
     }
     v.name = try called(borrow .s, .at, name: v.name, items: v.types);
-    v.types = [];
+    v.types = array.of();
     return ast.Expression(v);
 }
 
-fn index(files: [ast.File]) -> State {
+fn index(files: array.InternalArray<ast.File>) -> State {
     var s = new State {
         protocols: map.empty<ast.Protocol>(),
         caller: "",
@@ -745,17 +763,17 @@ fn index(files: [ast.File]) -> State {
     return s;
 }
 
-fn instance(env: Bindings, name: bytes, params: [ast.Generic]) -> bytes {
+fn instance(env: Bindings, name: bytes, params: array.InternalArray<ast.Generic>) -> bytes {
     if len(params) == 0 {
         return name;
     }
-    var parts: [bytes] = [];
+    var parts: array.InternalArray<bytes> = array.of();
     for p in params {
         if let _: ast.Prototype = p.callback {
-            push(parts, lookup<bytes>(m: env.functions, key: p.name));
+            array.extend(borrow parts, lookup<bytes>(m: env.functions, key: p.name));
         } else {
-            push(
-                parts,
+            array.extend(
+                borrow parts,
                 spelling(item: lookup<ast.Type>(m: env.types, key: p.name), key: true)
             );
         }
@@ -780,7 +798,7 @@ fn matches(actual: ast.Prototype, expected: ast.Prototype) -> bool {
     }
     for i, a in actual.params {
         assert(i < len(expected.params));
-        let b = expected.params[i];
+        let b = array.at(expected.params, i);
         if spelling(item: a.ty, key: true) != spelling(item: b.ty, key: true) || len(b.name) > 0 && a.name != b.name {
             return false;
         }
@@ -804,22 +822,25 @@ fn nominal(
     s.file = def.file;
     var v = def.item;
     v.name = name;
-    v.generics = [];
-    var variants: [ast.Type] = [];
+    v.generics = array.of();
+    var variants: array.InternalArray<ast.Type> = array.of();
     for item in v.variants {
         let value = try ty(borrow .s, at: v.at, .item);
-        push(variants, value);
+        array.extend(borrow variants, value);
     }
     v.variants = variants;
     v.conditions = try walk.expressions<State, ty, head, binding>(borrow .s, items: v.conditions);
-    push(s.out.nominal, new Located<ast.Nominal> { file: def.file, item: v });
+    array.extend(
+        borrow s.out.nominal,
+        new Located<ast.Nominal> { file: def.file, item: v }
+    );
     s.env = outer;
     s.file = caller;
     assert(map.remove<bytes>(m: borrow s.active, key: def.item.name));
     return name;
 }
 
-fn opaque(name: bytes, params: [ast.Generic]) -> Bindings {
+fn opaque(name: bytes, params: array.InternalArray<ast.Generic>) -> Bindings {
     var env = empty();
     for p in params {
         if let _: ast.Prototype = p.callback {
@@ -827,14 +848,16 @@ fn opaque(name: bytes, params: [ast.Generic]) -> Bindings {
                 map.put<bytes>(m: borrow env.functions, key: p.name, value: b"@{" + name + "}" + p.name)
             );
         } else {
-            let value = ast.Type(new ast.Named { name: p.name, parameter: true, arguments_list: [] });
+            let value = ast.Type(
+                new ast.Named { name: p.name, parameter: true, arguments_list: array.of() }
+            );
             assert(map.put<ast.Type>(m: borrow env.types, key: p.name, .value));
         }
     }
     return env;
 }
 
-fn pack(part: Output, bodies: borrow [trees.Body]) -> bytes {
+fn pack(part: Output, bodies: borrow array.InternalArray<trees.Body>) -> bytes {
     var w = cache.writer(false);
     cache.write_number(borrow .w, v: len(part.nominal));
     for n in part.nominal {
@@ -850,7 +873,7 @@ fn pack(part: Output, bodies: borrow [trees.Body]) -> bytes {
     for f in part.functions {
         cache.write_number(borrow .w, v: f.file);
         let body = trees.write_expanded(borrow .w, f: f.item);
-        push(bodies, body);
+        array.extend(borrow bodies, body);
     }
     cache.write_number(borrow .w, v: len(part.callbacks));
     for cb in part.callbacks {
@@ -909,25 +932,25 @@ fn receiver_type(s: borrow State, item: ast.Expr) -> Result<ast.Type, parser.Par
     }
     if let call: ast.Call = item.kind {
         let name = call.name;
-        if len(name) > 2 && (name[0] == '!' || name[0] == '$') {
+        if len(name) > 2 && (array.at(name, 0) == '!' || array.at(name, 0) == '$') {
             var parts = name;
-            if name[0] == '!' {
-                parts = name[1..];
+            if array.at(name, 0) == '!' {
+                parts = array.section(name, start: 1);
             }
             assert(len(parts) > 1);
             let split = find_byte(data: parts, needle: '$', start: 1);
             if split > 0 && uint64(split) < len(parts) {
                 let pos = uint64(split);
                 assert(pos > 0 && pos < len(parts));
-                let id = parts[1..pos];
+                let id = array.section(parts, start: 1, end: pos);
                 if let proto: optional.Some<ast.Protocol> = map.get<ast.Protocol>(m: s.protocols, key: id) {
                     for op in proto.value.methods {
-                        if op.name == parts[pos + 1..] && spelling(item: op.output, key: true) == "@{}Self" {
-                            if name[0] == '!' && len(call.types) > 0 {
-                                return try ty(borrow .s, .at, item: call.types[len(call.types) - 1]);
+                        if op.name == array.section(parts, start: pos + 1) && spelling(item: op.output, key: true) == "@{}Self" {
+                            if array.at(name, 0) == '!' && len(call.types) > 0 {
+                                return try ty(borrow .s, .at, item: array.at(call.types, len(call.types) - 1));
                             }
                             if len(call.arguments_list) > 0 {
-                                return try receiver_type(borrow .s, item: call.arguments_list[0].value);
+                                return try receiver_type(borrow .s, item: array.at(call.arguments_list, 0).value);
                             }
                         }
                     }
@@ -959,7 +982,7 @@ fn record(
     s.file = def.file;
     var v = def.item;
     v.name = name;
-    v.generics = [];
+    v.generics = array.of();
     v.fields = try bindings(borrow .s, items: v.fields, callback: false);
     if len(def.item.generics) > 0 {
         for implementation in v.implementations {
@@ -977,7 +1000,10 @@ fn record(
             }
         }
     }
-    push(s.out.records, new Located<ast.Record> { file: def.file, item: v });
+    array.extend(
+        borrow s.out.records,
+        new Located<ast.Record> { file: def.file, item: v }
+    );
     s.env = outer;
     s.file = caller;
     assert(map.remove<bytes>(m: borrow s.active, key: def.item.name));
@@ -985,7 +1011,7 @@ fn record(
 }
 
 fn reference(name: bytes) -> ast.Type {
-    return ast.Type(new ast.Named { .name, parameter: false, arguments_list: [] });
+    return ast.Type(new ast.Named { .name, parameter: false, arguments_list: array.of() });
 }
 
 fn resolve_callback(
@@ -1007,30 +1033,30 @@ fn resolve_callback(
     // Compare the flattened effects after type collection.
     if len(actual.item.failures) > 0 || len(expected.item.failures) > 0 {
         let check = new Check { file: s.file, .at, .name, .expected, .actual };
-        push(s.out.checks, check);
+        array.extend(borrow s.out.checks, check);
     }
 }
 
-pub fn result_type(item: ast.Type, errors: [ast.ErrorType]) -> bytes {
+pub fn result_type(item: ast.Type, errors: array.InternalArray<ast.ErrorType>) -> bytes {
     let output = spelling(.item, key: false);
     if len(errors) == 0 {
         return output;
     }
-    var names: [bytes] = [];
+    var names: array.InternalArray<bytes> = array.of();
     for e in errors {
-        push(names, spelling(item: e.ty, key: false));
+        array.extend(borrow names, spelling(item: e.ty, key: false));
     }
     return b"Result<" + output + ", " + byteops.join(parts: names, separator: " | ") + ">";
 }
 
 pub fn signature(p: ast.Prototype) -> bytes {
-    var parts: [bytes] = [];
+    var parts: array.InternalArray<bytes> = array.of();
     for param in p.params {
         var part = spelling(item: param.ty, key: false);
         if len(param.name) > 0 {
             part = param.name + ": " + part;
         }
-        push(parts, part);
+        array.extend(borrow parts, part);
     }
     return b"fn(" + byteops.join(.parts, separator: ", ") + ") -> " + result_type(item: p.output, errors: p.failures);
 }
@@ -1046,11 +1072,11 @@ pub fn source_names(data: bytes) -> bytes {
             break;
         }
         assert(start <= open);
-        out += data[start..open];
+        out += array.section(data, .start, end: open);
         start = close + 1;
     }
     assert(start <= len(data));
-    return out + data[start..];
+    return out + array.section(data, .start);
 }
 
 // Called after substitution. Applied names already contain their arguments.
@@ -1067,9 +1093,9 @@ pub fn spelling(item: ast.Type, key: bool) -> bytes {
         },
         (n: ast.Named) => {
             if n.name == "$tuple" {
-                var parts: [bytes] = [];
+                var parts: array.InternalArray<bytes> = array.of();
                 for arg in n.arguments_list {
-                    push(parts, spelling(item: arg, .key));
+                    array.extend(borrow parts, spelling(item: arg, .key));
                 }
                 return b"(" + byteops.join(.parts, separator: ", ") + ")";
             }
@@ -1100,7 +1126,7 @@ fn target(env: Bindings, at: lexer.Cursor, name: bytes, item: ast.Type) -> Resul
     return err(issue(.at, message: b"expected a function for '" + name + "'"));
 }
 
-pub fn template(name: bytes, params: [ast.Generic]) -> bytes {
+pub fn template(name: bytes, params: array.InternalArray<ast.Generic>) -> bytes {
     return instance(env: opaque(.name, .params), .name, .params);
 }
 
@@ -1118,10 +1144,10 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, par
         return item;
     }
     if n.name == "$tuple" {
-        var arguments_list: [ast.Type] = [];
+        var arguments_list: array.InternalArray<ast.Type> = array.of();
         for arg in n.arguments_list {
             let resolved = try ty(borrow .s, .at, item: arg);
-            push(arguments_list, resolved);
+            array.extend(borrow arguments_list, resolved);
         }
         return ast.Type(new ast.Named { name: n.name, parameter: false, .arguments_list });
     }
@@ -1179,7 +1205,7 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, par
 }
 
 // Check every template with opaque arguments, including unused templates.
-fn type_templates(s: borrow State, files: [ast.File]) -> Result<void, parser.ParseError> {
+fn type_templates(s: borrow State, files: array.InternalArray<ast.File>) -> Result<void, parser.ParseError> {
     for file, unit in files {
         s.file = file;
         for item in unit.nominal {
@@ -1194,7 +1220,9 @@ fn type_templates(s: borrow State, files: [ast.File]) -> Result<void, parser.Par
         for proto in unit_file.protocols {
             for method in proto.methods {
                 var signature_env = opaque(name: proto.name, params: method.generics);
-                let own = ast.Type(new ast.Named { name: "Self", parameter: true, arguments_list: [] });
+                let own = ast.Type(
+                    new ast.Named { name: "Self", parameter: true, arguments_list: array.of() }
+                );
                 if !map.put<ast.Type>(m: borrow signature_env.types, key: "Self", value: own) {
                     return err(issue(at: method.at, message: "reserved Self parameter"));
                 }
@@ -1243,29 +1271,32 @@ fn type_templates(s: borrow State, files: [ast.File]) -> Result<void, parser.Par
     }
 }
 
-fn unpack(data: bytes, bodies: borrow [trees.Body]) -> Result<Output, cache.Invalid> {
+fn unpack(data: bytes, bodies: borrow array.InternalArray<trees.Body>) -> Result<Output, cache.Invalid> {
     var r = cache.reader(data);
     var part = blank();
     let ns = try cache.read_number(borrow r);
     while len(part.nominal) < ns {
         let file = try cache.read_number(borrow r);
         let item = try codec.read_nominal(borrow r);
-        push(part.nominal, new Located<ast.Nominal> { .file, .item });
+        array.extend(borrow part.nominal, new Located<ast.Nominal> { .file, .item });
     }
     let rs = try cache.read_number(borrow r);
     while len(part.records) < rs {
         let record_file = try cache.read_number(borrow r);
         let rec = try codec.read_record(borrow r);
-        push(part.records, new Located<ast.Record> { file: record_file, item: rec });
+        array.extend(
+            borrow part.records,
+            new Located<ast.Record> { file: record_file, item: rec }
+        );
     }
     let fs = try cache.read_number(borrow r);
     while len(part.functions) < fs {
         let function_file = try cache.read_number(borrow r);
         let func = try codec.read_function(borrow r);
         let body = try trees.read_body(borrow .r, f: func);
-        push(bodies, body);
-        push(
-            part.functions,
+        array.extend(borrow bodies, body);
+        array.extend(
+            borrow part.functions,
             new Located<ast.Function> { file: function_file, item: func }
         );
     }
@@ -1275,7 +1306,7 @@ fn unpack(data: bytes, bodies: borrow [trees.Body]) -> Result<Output, cache.Inva
         let callback_file = try cache.read_number(borrow r);
         let prototype_item = try codec.read_prototype(borrow r);
         let proto = new Located<ast.Prototype> { file: callback_file, item: prototype_item };
-        push(part.callbacks, new Callback { .name, .proto });
+        array.extend(borrow part.callbacks, new Callback { .name, .proto });
     }
     if r.pos != len(data) {
         return err(new cache.Invalid {});

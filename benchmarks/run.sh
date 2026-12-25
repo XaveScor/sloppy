@@ -31,7 +31,7 @@ cd "$out"
 } >environment.txt
 chunk=0123456789abcdef
 awk -v s="$chunk" 'BEGIN {for (i=0; i<30000; i++) printf "%s",s}' >expected
-printf 'panic: program.sloppy:6:5: assertion failed\n' >panic.expected
+printf 'panic: program.sloppy:7:5: assertion failed\n' >panic.expected
 
 check_program() {
     "$1" "$chunk" >actual 2>errors

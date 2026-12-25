@@ -1,4 +1,5 @@
 module process;
+import internal.array;
 import std.byteops;
 import std.errno;
 import std.map;
@@ -155,7 +156,12 @@ pub fn env(name: bytes) -> Result<bytes, ProcessError> {
 }
 
 // Capture both streams with finite binary stdin and child-only NAME=value overrides.
-pub fn execute(program: bytes, arguments: [bytes], input: bytes, environment: [bytes]) -> Result<Output, ProcessError> {
+pub fn execute(
+    program: bytes,
+    arguments: array.InternalArray<bytes>,
+    input: bytes,
+    environment: array.InternalArray<bytes>
+) -> Result<Output, ProcessError> {
     var child = try start_child(.program, .arguments, capture: 1, .input, .environment);
     var stdout = buffer(0);
     var stderr = buffer(0);
@@ -219,7 +225,7 @@ fn launch(program: bytes, argv: bytes, capture: Flag, input: int32, vars: Enviro
     for i, c in search {
         if c == ':' {
             assert(start <= i);
-            let file = path.join(base: search[start..i], name: program);
+            let file = path.join(base: array.section(search, .start, end: i), name: program);
             start = i + 1;
             last = sl_process_spawn(.file, .argv, .capture, .input, vars: vars.vars);
             if last >= 0 {
@@ -241,12 +247,12 @@ fn launch(program: bytes, argv: bytes, capture: Flag, input: int32, vars: Enviro
 }
 
 // Give stdin EOF and collect the complete, separate byte streams in memory.
-pub fn output(program: bytes, arguments: [bytes]) -> Result<Output, ProcessError> {
-    return try execute(.program, .arguments, input: "", environment: []);
+pub fn output(program: bytes, arguments: array.InternalArray<bytes>) -> Result<Output, ProcessError> {
+    return try execute(.program, .arguments, input: "", environment: array.of());
 }
 
-pub async fn output_async(program: bytes, arguments: [bytes]) -> Result<Output, ProcessError> {
-    var child = try start_child(.program, .arguments, capture: 1, input: "", environment: []);
+pub async fn output_async(program: bytes, arguments: array.InternalArray<bytes>) -> Result<Output, ProcessError> {
+    var child = try start_child(.program, .arguments, capture: 1, input: "", environment: array.of());
     var stdout = buffer(0);
     var stderr = buffer(0);
     var buf = buffer(BLOCK);
@@ -269,12 +275,12 @@ pub fn pid(child: borrow Child) -> int32 {
     return sl_process_pid((borrow child).Handle.raw());
 }
 
-pub fn run(program: bytes, arguments: [bytes]) -> Result<Status, ProcessError> {
+pub fn run(program: bytes, arguments: array.InternalArray<bytes>) -> Result<Status, ProcessError> {
     let child = try spawn(.program, .arguments);
     return try wait(move child);
 }
 
-pub async fn run_async(program: bytes, arguments: [bytes]) -> Result<Status, ProcessError> {
+pub async fn run_async(program: bytes, arguments: array.InternalArray<bytes>) -> Result<Status, ProcessError> {
     let child = try spawn(.program, .arguments);
     return try await wait_async(move child);
 }
@@ -337,8 +343,8 @@ extern "C" async fn sl_process_wait_async(handle: int64) -> int32;
 extern "C" fn sl_process_write(fd: int32, data: bytes) -> int32;
 
 // Search PATH for a bare program name. Inherit cwd, environment and stdio.
-pub fn spawn(program: bytes, arguments: [bytes]) -> Result<Child, ProcessError> {
-    return try start_child(.program, .arguments, capture: 0, input: "", environment: []);
+pub fn spawn(program: bytes, arguments: array.InternalArray<bytes>) -> Result<Child, ProcessError> {
+    return try start_child(.program, .arguments, capture: 0, input: "", environment: array.of());
 }
 
 // Only stage once, even when PATH requires several launch attempts.
@@ -356,10 +362,10 @@ fn stage(data: bytes) -> Result<Input, ProcessError> {
 
 fn start_child(
     program: bytes,
-    arguments: [bytes],
+    arguments: array.InternalArray<bytes>,
     capture: Flag,
     input: bytes,
-    environment: [bytes]
+    environment: array.InternalArray<bytes>
 ) -> Result<Child, ProcessError> {
     if len(program) == 0 {
         return err(new ProcessError { message: "empty program" });
@@ -407,7 +413,7 @@ pub fn terminate(child: borrow Child) -> Result<void, ProcessError> {
     try stop(borrow .child, force: 0);
 }
 
-fn variables(environment: [bytes]) -> Result<Environment, ProcessError> {
+fn variables(environment: array.InternalArray<bytes>) -> Result<Environment, ProcessError> {
     var search = search_path();
     if len(environment) == 0 {
         return new Environment { vars: "", .search };
@@ -420,35 +426,35 @@ fn variables(environment: [bytes]) -> Result<Environment, ProcessError> {
         if sep == 0 || contains_byte(data: pair, needle: 0) {
             return err(new ProcessError { message: "invalid environment assignment" });
         }
-        let key = pair[..sep];
+        let key = array.section(pair, end: sep);
         if key == "PATH" {
             assert(sep + 1 <= len(pair));
-            search = pair[sep + 1..];
+            search = array.section(pair, start: sep + 1);
         }
         if !map.put<bytes>(m: borrow values, .key, value: pair) {
             continue;
         }
     }
     let raw = try inherited();
-    var parts: [bytes] = [];
+    var parts: array.InternalArray<bytes> = array.of();
     var start: uint64 = 0;
     for i, c in raw {
         if c == 0 {
             assert(start <= i);
-            let raw_pair = raw[start..i];
+            let raw_pair = array.section(raw, .start, end: i);
             start = i + 1;
             let raw_sep: uint64 satisfies raw_sep < len(raw_pair) = find_byte(data: raw_pair, needle: '=', start: 0) else {
-                push(parts, raw_pair);
+                array.extend(borrow parts, raw_pair);
                 continue;
             }
-            if !map.contains<bytes>(m: values, key: raw_pair[..raw_sep]) {
-                push(parts, raw_pair);
+            if !map.contains<bytes>(m: values, key: array.section(raw_pair, end: raw_sep)) {
+                array.extend(borrow parts, raw_pair);
             }
         }
     }
     for variable_name in map.keys<bytes>(values) {
         if let stored: optional.Some<bytes> = map.get<bytes>(m: values, key: variable_name) {
-            push(parts, stored.value);
+            array.extend(borrow parts, stored.value);
         }
     }
     return new Environment { vars: byteops.join(.parts, separator: b"\x00"), .search };

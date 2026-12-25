@@ -1,5 +1,6 @@
 module bundle;
 import checkout;
+import internal.array;
 import objects;
 import portable;
 import snapshots;
@@ -19,14 +20,14 @@ fn create(name: bytes, base: bytes) -> Result<void, objects.Failure> {
         prior = try unpack(name: base);
         wire.set(t: borrow records, k: "base", v: vault.digest(wire.encode(prior)));
     }
-    for key in try sqlite.query(borrow .db, sql: "SELECT k FROM kv ORDER BY k", params: []) {
-        if key == "HEAD" || len(key) > 1 && key[0] == 'r' {
+    for key in try sqlite.query(borrow .db, sql: "SELECT k FROM kv ORDER BY k", params: array.of()) {
+        if key == "HEAD" || len(key) > 1 && array.at(key, 0) == 'r' {
             wire.set(t: borrow records, k: key, v: try objects.lookup(borrow .db, .key));
-        } else if len(key) == 65 && key[0] == 'o' {
+        } else if len(key) == 65 && array.at(key, 0) == 'o' {
             if len(wire.get(t: prior, k: key)) > 0 {
                 wire.set(t: borrow records, k: key, v: "=");
             } else {
-                let data = try objects.raw(borrow .db, id: key[1..], child: false);
+                let data = try objects.raw(borrow .db, id: array.section(key, start: 1), child: false);
                 let compressed = try zlib.compress(.data, dictionary: "");
                 wire.set(t: borrow records, k: key, v: bytes(text(len(data))) + ":" + compressed);
             }
@@ -40,7 +41,7 @@ fn create(name: bytes, base: bytes) -> Result<void, objects.Failure> {
     fs.close(move file);
 }
 
-fn extract(root: bytes, names: [bytes]) -> Result<void, objects.Failure> {
+fn extract(root: bytes, names: array.InternalArray<bytes>) -> Result<void, objects.Failure> {
     var db = try objects.open(.root, create: true);
     var previous = b"";
     var records = wire.empty();
@@ -55,13 +56,13 @@ fn extract(root: bytes, names: [bytes]) -> Result<void, objects.Failure> {
         return err(store.error("missing bundle HEAD"));
     }
     for key in wire.keys(records) {
-        if len(key) > 1 && key[0] == 'r' {
+        if len(key) > 1 && array.at(key, 0) == 'r' {
             let history = try snapshots.history(borrow .db, rev: wire.get(t: records, k: key));
             for rev in history {
                 let entries = try snapshots.snapshot(borrow .db, .rev);
                 for id in wire.keys(entries) {
                     let e = try wire.decode(wire.get(t: entries, k: id));
-                    let fields = [b"content", "source", "tree", "comments"];
+                    let fields = array.of(b"content", "source", "tree", "comments");
                     for field in fields {
                         let object = wire.get(t: e, k: field);
                         if len(object) > 0 && len(try objects.lookup(borrow .db, key: b"o" + object)) == 0 {
@@ -86,7 +87,7 @@ fn load(db: borrow sqlite.Database, records: wire.Table, previous: bytes) -> Res
     }
     for key in wire.keys(records) {
         let value = wire.get(t: records, k: key);
-        if len(key) == 65 && key[0] == 'o' {
+        if len(key) == 65 && array.at(key, 0) == 'o' {
             if value == "=" {
                 if len(try objects.lookup(borrow .db, .key)) == 0 {
                     return err(store.error("missing base object"));
@@ -96,18 +97,23 @@ fn load(db: borrow sqlite.Database, records: wire.Table, previous: bytes) -> Res
             let end: uint64 satisfies end < len(value) = find_byte(data: value, needle: ':', start: 0) else {
                 return err(store.error("invalid bundle record"));
             }
-            let limit = try wire.number(value[..end]);
+            let limit = try wire.number(array.section(value, .end));
             assert(end + 1 <= len(value));
-            let data = try zlib.decompress(data: value[end + 1..], dictionary: "", .limit);
+            let data = try zlib.decompress(data: array.section(value, start: end + 1), dictionary: "", .limit);
             let at: uint64 satisfies at < len(data) = find_byte(.data, needle: 0, start: 0) else {
                 return err(store.error("missing object kind"));
             }
             assert(at + 1 <= len(data));
-            let id = try objects.put(borrow .db, kind: data[..at], data: data[at + 1..], base: "");
-            if len(data) != limit || id != key[1..] {
+            let id = try objects.put(
+                borrow .db,
+                kind: array.section(data, end: at),
+                data: array.section(data, start: at + 1),
+                base: ""
+            );
+            if len(data) != limit || id != array.section(key, start: 1) {
                 return err(store.error("corrupt bundle object"));
             }
-        } else if key == "HEAD" || len(key) > 1 && key[0] == 'r' {
+        } else if key == "HEAD" || len(key) > 1 && array.at(key, 0) == 'r' {
             try objects.update(borrow .db, .key, .value);
         } else if key != "base" {
             return err(store.error("unknown bundle record"));
@@ -115,28 +121,28 @@ fn load(db: borrow sqlite.Database, records: wire.Table, previous: bytes) -> Res
     }
 }
 
-pub fn run(argv: [bytes]) -> Result<void, objects.Failure> {
-    if len(argv) >= 3 && argv[0] == "bundle" && argv[1] == "create" {
+pub fn run(argv: array.InternalArray<bytes>) -> Result<void, objects.Failure> {
+    if len(argv) >= 3 && array.at(argv, 0) == "bundle" && array.at(argv, 1) == "create" {
         if len(argv) == 3 {
-            try create(name: argv[2], base: "");
+            try create(name: array.at(argv, 2), base: "");
             return;
         }
-        if len(argv) == 5 && argv[3] == "--since" {
-            try create(name: argv[2], base: argv[4]);
+        if len(argv) == 5 && array.at(argv, 3) == "--since" {
+            try create(name: array.at(argv, 2), base: array.at(argv, 4));
             return;
         }
     }
-    if len(argv) < 3 || argv[0] != "clone" && argv[1] != "verify" {
+    if len(argv) < 3 || array.at(argv, 0) != "clone" && array.at(argv, 1) != "verify" {
         return err(store.error("expected bundle create FILE [--since BASE], bundle verify FILE... or clone FILE... DIR"));
     }
-    let clone = argv[0] == "clone";
+    let clone = array.at(argv, 0) == "clone";
     var destination = b".";
-    var names: [bytes] = [];
+    var names: array.InternalArray<bytes> = array.of();
     for i, arg in argv {
         if clone && i + 1 == len(argv) {
             destination = arg;
         } else if i >= 2 || clone && i == 1 {
-            push(names, arg);
+            array.extend(borrow names, arg);
         }
     }
     if clone && try store.exists(destination) {
@@ -174,8 +180,8 @@ pub fn run(argv: [bytes]) -> Result<void, objects.Failure> {
 // of its predecessor and carries only objects absent from that inventory.
 fn unpack(name: bytes) -> Result<wire.Table, store.Failure> {
     let data = try store.read(name);
-    if len(data) < 72 || data[..8] != "ASTIK1\n\n" || data[8..72] != vault.digest(data[72..]) {
+    if len(data) < 72 || array.section(data, end: 8) != "ASTIK1\n\n" || array.section(data, start: 8, end: 72) != vault.digest(array.section(data, start: 72)) {
         return err(store.error("bad bundle checksum"));
     }
-    return try wire.decode(data[72..]);
+    return try wire.decode(array.section(data, start: 72));
 }

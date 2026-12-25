@@ -1,6 +1,7 @@
 module loader;
 import ast;
 import cache;
+import internal.array;
 import lexer;
 import parser;
 import resolve;
@@ -19,9 +20,9 @@ pub struct Frame {
     request: Need,
     canonical: bytes,
     trusted: bool,
-    paths: [bytes],
-    images: [trees.Tree],
-    imports: [ast.Header],
+    paths: array.InternalArray<bytes>,
+    images: array.InternalArray<trees.Tree>,
+    imports: array.InternalArray<ast.Header>,
     aliases: resolve.Imports,
     cursor: uint64,
     impl Copy {
@@ -41,10 +42,10 @@ pub struct Need {
 
 pub struct Ready {
     prefix: bytes,
-    paths: [bytes],
-    images: [trees.Tree],
+    paths: array.InternalArray<bytes>,
+    images: array.InternalArray<trees.Tree>,
     key: bytes,
-    imports: [ast.Header],
+    imports: array.InternalArray<ast.Header>,
     scope: resolve.Scope,
     impl Copy {
     }
@@ -56,7 +57,7 @@ pub struct State {
     cached: bool,
     active: set.Set,
     loaded: set.Set,
-    stack: [Frame],
+    stack: array.InternalArray<Frame>,
     registry: resolve.Registry,
     surfaces: map.Map<bytes>,
     impl Copy {
@@ -73,7 +74,7 @@ fn alias(name: bytes) -> bytes {
         }
     }
     assert(start <= len(name));
-    return name[start..];
+    return array.section(name, .start);
 }
 
 pub fn begin(source: bytes, standard: bytes, cached: bool) -> State {
@@ -83,7 +84,7 @@ pub fn begin(source: bytes, standard: bytes, cached: bool) -> State {
         .cached,
         active: set.empty(),
         loaded: set.empty(),
-        stack: [],
+        stack: array.of(),
         registry: resolve.empty(),
         surfaces: map.empty<bytes>(),
     };
@@ -100,7 +101,7 @@ pub fn check_target(state: State, request: Need, canonical: bytes) -> Result<voi
 
 fn dependency(state: State, header: ast.Header, trusted: bool) -> Result<Need, parser.ParseError> {
     let name = header.name;
-    let standard = len(name) >= 4 && name[..4] == "std.";
+    let standard = len(name) >= 4 && array.section(name, end: 4) == "std.";
     if trusted && !standard {
         return err(issue(at: header.at, message: "standard modules may only import std modules"));
     }
@@ -112,14 +113,14 @@ fn dependency(state: State, header: ast.Header, trusted: bool) -> Result<Need, p
         }
         base = state.standard;
         assert(len(name) >= 4);
-        relative = name[4..];
+        relative = array.section(name, start: 4);
     }
     var filename = b"";
     for c in relative {
         if c == '.' {
-            push(filename, '/');
+            array.extend(borrow filename, '/');
         } else {
-            push(filename, c);
+            array.extend(borrow filename, c);
         }
     }
     return new Need {
@@ -135,14 +136,14 @@ pub fn enter(
     state: borrow State,
     request: Need,
     canonical: bytes,
-    paths: [bytes],
-    images: [trees.Tree]
+    paths: array.InternalArray<bytes>,
+    images: array.InternalArray<trees.Tree>
 ) -> Result<lexer.Cursor, parser.ParseError> {
     assert(len(images) > 0 && len(paths) == len(images));
     let trusted = inside(base: state.standard, file: canonical);
     let source = request.source;
-    if let h: ast.Header = images[0].file.header {
-        let at = located(at: h.at, file: paths[0]);
+    if let h: ast.Header = array.at(images, 0).file.header {
+        let at = located(at: h.at, file: array.at(paths, 0));
         if path.filename(source) != h.name + ".sloppy" {
             return err(issue(.at, message: b"module name '" + h.name + "' must match its file"));
         }
@@ -153,22 +154,22 @@ pub fn enter(
         return err(
             issue(
                 at: request.at,
-                message: b"expected module " + request.name + " in " + paths[0]
+                message: b"expected module " + request.name + " in " + array.at(paths, 0)
             )
         );
     }
     var external = lexer.start();
-    var imports: [ast.Header] = [];
+    var imports: array.InternalArray<ast.Header> = array.of();
     for i, image in images {
         assert(i < len(paths));
         for dep in image.file.imports {
             var item = dep;
-            item.at = located(at: dep.at, file: paths[i]);
-            push(imports, item);
+            item.at = located(at: dep.at, file: array.at(paths, i));
+            array.extend(borrow imports, item);
         }
         for f in image.file.functions {
             if f.external && external.file == "" {
-                external = located(at: f.at, file: paths[i]);
+                external = located(at: f.at, file: array.at(paths, i));
                 if !trusted {
                     return err(
                         new parser.ParseError {
@@ -182,8 +183,8 @@ pub fn enter(
         }
     }
     assert(set.insert(s: borrow state.active, key: canonical));
-    push(
-        state.stack,
+    array.extend(
+        borrow state.stack,
         new Frame {
             .request,
             .canonical,
@@ -205,10 +206,10 @@ fn error_at(problem: parser.ParseError, file: bytes) -> parser.ParseError {
 }
 
 pub fn inside(base: bytes, file: bytes) -> bool {
-    if len(base) == 0 || len(file) < len(base) || file[..len(base)] != base {
+    if len(base) == 0 || len(file) < len(base) || array.section(file, end: len(base)) != base {
         return false;
     }
-    return len(file) == len(base) || base == "/" || file[len(base)] == '/';
+    return len(file) == len(base) || base == "/" || array.at(file, len(base)) == '/';
 }
 
 fn issue(at: lexer.Cursor, message: bytes) -> parser.ParseError {
@@ -231,10 +232,10 @@ pub fn next(state: borrow State) -> Result<Step, parser.ParseError> {
     }
     let top = len(state.stack) - 1;
     assert(top < len(state.stack));
-    var frame = state.stack[top];
-    state.stack = state.stack[..top];
+    var frame = array.at(state.stack, top);
+    state.stack = array.section(state.stack, end: top);
     while frame.cursor < len(frame.imports) {
-        let dep = frame.imports[frame.cursor];
+        let dep = array.at(frame.imports, frame.cursor);
         frame.cursor += 1;
         let short = alias(dep.name);
         if !resolve.add_import(table: borrow frame.aliases, alias: short, path: dep.name) {
@@ -243,12 +244,12 @@ pub fn next(state: borrow State) -> Result<Step, parser.ParseError> {
         if dep.name == "internal.array" {
             continue;
         }
-        if len(dep.name) >= 9 && dep.name[..9] == "internal." {
+        if len(dep.name) >= 9 && array.section(dep.name, end: 9) == "internal." {
             return err(issue(at: dep.at, message: b"unknown internal module '" + dep.name + "'"));
         }
         let request = try dependency(.state, header: dep, trusted: frame.trusted);
         if !set.contains(s: state.loaded, key: dep.name) {
-            push(state.stack, frame);
+            array.extend(borrow state.stack, frame);
             return Step(request);
         }
     }
@@ -270,7 +271,7 @@ fn prepare(state: borrow State, frame: Frame) -> Result<Ready, parser.ParseError
         assert(i < len(frame.paths));
         try resolve.collect(s: borrow scope, file: tree.file) match {
             (problem: parser.ParseError) => {
-                return err(error_at(.problem, file: frame.paths[i]));
+                return err(error_at(.problem, file: array.at(frame.paths, i)));
             },
         };
         if state.cached {
@@ -293,7 +294,7 @@ fn prepare(state: borrow State, frame: Frame) -> Result<Ready, parser.ParseError
                 map.put<bytes>(
                     m: borrow state.surfaces,
                     key: name,
-                    value: resolve.surface(frame.images[0].file)
+                    value: resolve.surface(array.at(frame.images, 0).file)
                 )
             );
         }
@@ -311,17 +312,17 @@ fn prepare(state: borrow State, frame: Frame) -> Result<Ready, parser.ParseError
     };
 }
 
-pub fn rewrite(ready: Ready, files: [ast.File]) -> Result<[ast.File], parser.ParseError> {
+pub fn rewrite(ready: Ready, files: array.InternalArray<ast.File>) -> Result<array.InternalArray<ast.File>, parser.ParseError> {
     var scope = ready.scope;
-    var out: [ast.File] = [];
+    var out: array.InternalArray<ast.File> = array.of();
     for i, file in files {
         assert(i < len(ready.paths));
         let resolved = try resolve.rewrite(s: borrow scope, .file) match {
             (problem: parser.ParseError) => {
-                return err(error_at(.problem, file: ready.paths[i]));
+                return err(error_at(.problem, file: array.at(ready.paths, i)));
             },
         };
-        push(out, resolved);
+        array.extend(borrow out, resolved);
     }
     let unused = resolve.unused(scope);
     if unused != "" {

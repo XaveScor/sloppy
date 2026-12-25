@@ -1,4 +1,5 @@
 module sha256;
+import internal.array;
 import std.byteops;
 
 // FIPS 180-4, sections 4.2.2, 5.3.3 and 6.2. Keep only a partial block
@@ -10,7 +11,7 @@ interface Digest {
 }
 
 pub struct State {
-    private words: [uint32],
+    private words: array.InternalArray<uint32>,
     private tail: bytes,
     private size: uint64,
     impl Copy {
@@ -19,32 +20,32 @@ pub struct State {
         fn finish(state: State) -> bytes {
             var words = state.words;
             var pad = state.tail;
-            push(pad, 128);
+            array.extend(borrow pad, 128);
             while len(pad) % 64 != 56 {
-                push(pad, 0);
+                array.extend(borrow pad, 0);
             }
             let bits = state.size * 8;
             for i in uint64(0)..8 {
-                push(pad, byte(bits >> (7 - i) * 8 & 255));
+                array.extend(borrow pad, byte(bits >> (7 - i) * 8 & 255));
             }
             assert(len(pad) == 64 || len(pad) == 128);
             assert(len(pad) >= 64);
-            block(borrow .words, data: pad[..64]);
+            block(borrow .words, data: array.section(pad, end: 64));
             if len(pad) == 128 {
-                block(borrow .words, data: pad[64..]);
+                block(borrow .words, data: array.section(pad, start: 64));
             }
             var out = b"";
             for word in words {
-                push(out, byte(word >> 24));
-                push(out, byte(word >> 16 & 255));
-                push(out, byte(word >> 8 & 255));
-                push(out, byte(word & 255));
+                array.extend(borrow out, byte(word >> 24));
+                array.extend(borrow out, byte(word >> 16 & 255));
+                array.extend(borrow out, byte(word >> 8 & 255));
+                array.extend(borrow out, byte(word & 255));
             }
             return out;
         }
         fn init() -> State {
             return new State {
-                words: [
+                words: array.of(
                     1779033703,
                     3144134277,
                     1013904242,
@@ -53,7 +54,7 @@ pub struct State {
                     2600822924,
                     528734635,
                     1541459225
-                ],
+                ),
                 tail: "",
                 size: 0,
             };
@@ -69,18 +70,21 @@ pub struct State {
                     state.tail += data;
                     return;
                 }
-                let full = state.tail + data[..need];
+                let full = state.tail + array.section(data, end: need);
                 block(words: borrow state.words, data: full);
                 state.tail = "";
                 i = need;
             }
             while i < len(data) && len(data) - i >= 64 {
                 assert(i <= i + 64 && i + 64 <= len(data));
-                block(words: borrow state.words, data: data[i..i + 64]);
+                block(
+                    words: borrow state.words,
+                    data: array.section(data, start: i, end: i + 64)
+                );
                 i += 64;
             }
             if i < len(data) {
-                state.tail = byteops.copy(data[i..]);
+                state.tail = byteops.copy(array.section(data, start: i));
             }
         }
     }
@@ -90,9 +94,9 @@ fn add(a: uint32, b: uint32) -> uint32 {
     return number_overflow(a + b);
 }
 
-fn block(words: borrow [uint32], data: bytes) -> void {
+fn block(words: borrow array.InternalArray<uint32>, data: bytes) -> void {
     assert(len(data) == 64 && len(words) == 8);
-    let k: [uint32] = [
+    let k: array.InternalArray<uint32> = array.of(
         1116352408,
         1899447441,
         3049323471,
@@ -157,40 +161,43 @@ fn block(words: borrow [uint32], data: bytes) -> void {
         2756734187,
         3204031479,
         3329325298
-    ];
-    var w: [uint32] = [];
+    );
+    var w: array.InternalArray<uint32> = array.of();
     for i in uint64(0)..16 {
         let j = i * 4;
         assert(j < len(data) && j + 1 < len(data) && j + 2 < len(data) && j + 3 < len(data));
-        push(
-            w,
-            uint32(data[j]) << 24 | uint32(data[j + 1]) << 16 | uint32(data[j + 2]) << 8 | uint32(data[j + 3])
+        array.extend(
+            borrow w,
+            uint32(array.at(data, j)) << 24 | uint32(array.at(data, j + 1)) << 16 | uint32(array.at(data, j + 2)) << 8 | uint32(array.at(data, j + 3))
         );
     }
     for word_index in uint64(16)..64 {
         assert(word_index == len(w) && word_index >= 16);
-        let x = w[word_index - 15];
-        let y = w[word_index - 2];
+        let x = array.at(w, word_index - 15);
+        let y = array.at(w, word_index - 2);
         let s0 = (x >> 7 | x << 25) ^ (x >> 18 | x << 14) ^ x >> 3;
         let s1 = (y >> 17 | y << 15) ^ (y >> 19 | y << 13) ^ y >> 10;
-        let value = add(a: add(a: w[word_index - 16], b: s0), b: add(a: w[word_index - 7], b: s1));
-        push(w, value);
+        let value = add(
+            a: add(a: array.at(w, word_index - 16), b: s0),
+            b: add(a: array.at(w, word_index - 7), b: s1)
+        );
+        array.extend(borrow w, value);
     }
-    var a = words[0];
-    var b = words[1];
-    var c = words[2];
-    var d = words[3];
-    var e = words[4];
-    var f = words[5];
-    var g = words[6];
-    var h = words[7];
+    var a = array.at(words, 0);
+    var b = array.at(words, 1);
+    var c = array.at(words, 2);
+    var d = array.at(words, 3);
+    var e = array.at(words, 4);
+    var f = array.at(words, 5);
+    var g = array.at(words, 6);
+    var h = array.at(words, 7);
     for round_index, constant in k {
         assert(round_index < len(w));
         let big1 = (e >> 6 | e << 26) ^ (e >> 11 | e << 21) ^ (e >> 25 | e << 7);
         let choice = e & f ^ ~e & g;
         let t1 = add(
             a: add(a: h, b: big1),
-            b: add(a: choice, b: add(a: constant, b: w[round_index]))
+            b: add(a: choice, b: add(a: constant, b: array.at(w, round_index)))
         );
         let big0 = (a >> 2 | a << 30) ^ (a >> 13 | a << 19) ^ (a >> 22 | a << 10);
         let majority = a & b ^ a & c ^ b & c;
@@ -204,10 +211,10 @@ fn block(words: borrow [uint32], data: bytes) -> void {
         b = a;
         a = add(a: t1, b: t2);
     }
-    let round = [a, b, c, d, e, f, g, h];
+    let round = array.of(a, b, c, d, e, f, g, h);
     for state_index, state_word in round {
         assert(state_index < len(words));
-        words[state_index] = add(a: words[state_index], b: state_word);
+        array.at(words, state_index) = add(a: array.at(words, state_index), b: state_word);
     }
 }
 
@@ -228,8 +235,8 @@ pub fn hex(data: bytes) -> bytes {
         let hi = uint64(c >> 4);
         let lo = uint64(c & 15);
         assert(hi < len(digits) && lo < len(digits));
-        push(out, digits[hi]);
-        push(out, digits[lo]);
+        array.extend(borrow out, array.at(digits, hi));
+        array.extend(borrow out, array.at(digits, lo));
     }
     return out;
 }

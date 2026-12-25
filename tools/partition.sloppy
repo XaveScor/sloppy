@@ -1,17 +1,24 @@
 // Split only the LLVM dialect emitted by Sloppy. The runtime owns the
 // mutable globals and helpers. Other modules call them through declarations.
+import internal.array;
 import std.byteops;
 import std.fs;
 import std.lines;
 
-fn distribute(parts: borrow [bytes], shared: bytes, owner: uint64, definition: bytes, declaration: bytes) -> void {
+fn distribute(
+    parts: borrow array.InternalArray<bytes>,
+    shared: bytes,
+    owner: uint64,
+    definition: bytes,
+    declaration: bytes
+) -> void {
     for i in uint64(0)..len(parts) {
         assert(i < len(parts));
-        parts[i] += shared;
+        array.at(parts, i) += shared;
         if i == owner {
-            parts[i] += definition;
+            array.at(parts, i) += definition;
         } else {
-            parts[i] += declaration;
+            array.at(parts, i) += declaration;
         }
     }
 }
@@ -26,13 +33,16 @@ fn function(line: bytes, body: bytes) -> (bytes, bytes) {
     var close = len(line);
     while close > 0 {
         assert(close <= len(line));
-        if line[close - 1] == ')' {
+        if array.at(line, close - 1) == ')' {
             break;
         }
         close -= 1;
     }
     assert(len(prefix) <= len(body) && len(prefix) <= close && close <= len(line));
-    return (b"define hidden " + body[len(prefix)..], b"declare hidden " + line[len(prefix)..close] + "\n");
+    return (
+        b"define hidden " + array.section(body, start: len(prefix)),
+        b"declare hidden " + array.section(line, start: len(prefix), end: close) + "\n"
+    );
 }
 
 fn global(line: bytes) -> (bytes, bytes) {
@@ -42,37 +52,37 @@ fn global(line: bytes) -> (bytes, bytes) {
     }
     let from = pos + len(marker);
     assert(from <= len(line));
-    let name = line[..pos];
-    let value = line[from..];
+    let name = array.section(line, end: pos);
+    let value = array.section(line, start: from);
     let end: uint64 satisfies end < len(value) = find_byte(data: value, needle: ' ', start: 0) else {
         panic("missing global initializer");
     }
     return (
         name + " = hidden global " + value + "\n",
-        name + " = external hidden global " + value[..end] + "\n"
+        name + " = external hidden global " + array.section(value, .end) + "\n"
     );
 }
 
 fn main() -> uint8 {
     let argv = args();
     assert(len(argv) >= 3);
-    let data = try fs.read(argv[0]) match {
+    let data = try fs.read(array.at(argv, 0)) match {
         (e: fs.FileError) => panic(e.message),
     };
     for i, part in partition(.data, count: len(argv) - 1) {
         assert(i + 1 < len(argv));
-        try fs.write(path: argv[i + 1], data: part) match {
+        try fs.write(path: array.at(argv, i + 1), data: part) match {
             (failure: fs.FileError) => panic(failure.message),
         };
     }
     return 0;
 }
 
-fn partition(data: bytes, count: uint64) -> [bytes] {
+fn partition(data: bytes, count: uint64) -> array.InternalArray<bytes> {
     assert(count >= 2);
-    var parts: [bytes] = [];
+    var parts: array.InternalArray<bytes> = array.of();
     while len(parts) < count {
-        push(parts, b"");
+        array.extend(borrow parts, b"");
     }
     var pos: uint64 = 0;
     var shared: uint64 = 0;
@@ -83,7 +93,7 @@ fn partition(data: bytes, count: uint64) -> [bytes] {
         pos = row.next;
         let line = row.data;
         assert(shared <= start && start <= len(data));
-        let common = data[shared..start];
+        let common = array.section(data, start: shared, end: start);
         var owner: uint64 = 0;
         if starts(.line, prefix: "define ") {
             assert(pos <= len(data));
@@ -92,12 +102,12 @@ fn partition(data: bytes, count: uint64) -> [bytes] {
             }
             pos = end + 3;
             assert(start <= pos && pos <= len(data));
-            let (definition, declaration) = function(.line, body: data[start..pos]);
+            let (definition, declaration) = function(.line, body: array.section(data, .start, end: pos));
             if byteops.contains(data: line, pattern: "@\"sl.fn.") {
                 owner = 1;
                 for candidate in uint64(2)..len(parts) {
                     assert(candidate < len(parts) && owner < len(parts));
-                    if len(parts[candidate]) < len(parts[owner]) {
+                    if len(array.at(parts, candidate)) < len(array.at(parts, owner)) {
                         owner = candidate;
                     }
                 }
@@ -121,11 +131,11 @@ fn partition(data: bytes, count: uint64) -> [bytes] {
     assert(shared <= len(data));
     for tail in uint64(0)..len(parts) {
         assert(tail < len(parts));
-        parts[tail] += data[shared..];
+        array.at(parts, tail) += array.section(data, start: shared);
     }
     return parts;
 }
 
 fn starts(line: bytes, prefix: bytes) -> bool {
-    return len(line) >= len(prefix) && line[..len(prefix)] == prefix;
+    return len(line) >= len(prefix) && array.section(line, end: len(prefix)) == prefix;
 }

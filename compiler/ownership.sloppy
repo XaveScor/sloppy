@@ -1,13 +1,14 @@
 module ownership;
 import ast;
 import flow;
+import internal.array;
 import lexer;
 import std.optional;
 import std.set;
 
 struct Edges {
-    next: [Slot],
-    done: [Slot],
+    next: array.InternalArray<Slot>,
+    done: array.InternalArray<Slot>,
     impl Copy {
     }
 }
@@ -16,7 +17,7 @@ pub struct Problem {
     at: lexer.Cursor,
     code: str,
     message: bytes,
-    related: [Related],
+    related: array.InternalArray<Related>,
     impl Copy {
     }
 }
@@ -40,9 +41,9 @@ struct Slot {
 
 struct State {
     input: flow.Input,
-    post: [ast.Expr],
-    slots: [Slot],
-    loops: [Edges],
+    post: array.InternalArray<ast.Expr>,
+    slots: array.InternalArray<Slot>,
+    loops: array.InternalArray<Edges>,
     loans: set.Set,
     writes: Writes,
     impl Copy {
@@ -67,9 +68,9 @@ fn access(s: borrow State, place: ast.Expr, at: lexer.Cursor, moving: bool) -> R
         if slot.name == name {
             try available(.slot, .at);
             if moving {
-                s.slots[i].moved = optional.some<lexer.Cursor>(at);
+                array.at(s.slots, i).moved = optional.some<lexer.Cursor>(at);
             } else {
-                s.slots[i].loan = optional.some<lexer.Cursor>(at);
+                array.at(s.slots, i).loan = optional.some<lexer.Cursor>(at);
             }
             return;
         }
@@ -108,8 +109,8 @@ fn bind(s: borrow State, at: lexer.Cursor, name: bytes, kind: flow.Kind) -> void
     if kind.owned {
         flow.add(s: borrow s.writes.drops, key: name);
     }
-    push(
-        s.slots,
+    array.extend(
+        borrow s.slots,
         new Slot {
             .name,
             origin: at,
@@ -121,7 +122,7 @@ fn bind(s: borrow State, at: lexer.Cursor, name: bytes, kind: flow.Kind) -> void
 }
 
 // False means control cannot reach the following statement.
-fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
+fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, Problem> {
     let outer = len(s.slots);
     for stmt in body {
         let at = stmt.at;
@@ -132,7 +133,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
                 for i, name in v.names {
                     if name != "_" {
                         assert(i < len(kinds));
-                        bind(borrow .s, .at, .name, kind: kinds[i]);
+                        bind(borrow .s, .at, .name, kind: array.at(kinds, i));
                     }
                 }
             },
@@ -140,7 +141,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
                 try expr(borrow .s, item: variable.value);
                 let inferred = flow.inferred(input: s.input, .at);
                 assert(len(inferred) == 1);
-                bind(borrow .s, .at, name: variable.name, kind: inferred[0]);
+                bind(borrow .s, .at, name: variable.name, kind: array.at(inferred, 0));
             },
             (bound: ast.Bind) => {
                 try expr(borrow .s, item: bound.value);
@@ -158,7 +159,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
                                     try available(slot: owner, .at);
                                 }
                                 try consumed(slot: owner, .at);
-                                s.slots[index].moved = optional.none<lexer.Cursor>();
+                                array.at(s.slots, index).moved = optional.none<lexer.Cursor>();
                                 break;
                             }
                         }
@@ -204,7 +205,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
             (narrowed: ast.IfLet) => {
                 if !try branches(
                     borrow .s,
-                    captures: [narrowed.yes],
+                    captures: array.of(narrowed.yes),
                     condition: narrowed.value,
                     yes: narrowed.yes.body,
                     no: narrowed.no,
@@ -216,7 +217,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
             (conditional: ast.If) => {
                 if !try branches(
                     borrow .s,
-                    captures: [],
+                    captures: array.of(),
                     condition: conditional.condition,
                     yes: conditional.yes,
                     no: conditional.no,
@@ -244,31 +245,42 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
             },
             (_: ast.Break) => {
                 assert(len(s.loops) > 0);
-                try edge(slots: s.slots, expected: s.loops[len(s.loops) - 1].done, .at);
+                try edge(
+                    slots: s.slots,
+                    expected: array.at(s.loops, len(s.loops) - 1).done,
+                    .at
+                );
                 return false;
             },
             (_: ast.Continue) => {
                 assert(len(s.loops) > 0);
-                try edge(slots: s.slots, expected: s.loops[len(s.loops) - 1].next, .at);
+                try edge(
+                    slots: s.slots,
+                    expected: array.at(s.loops, len(s.loops) - 1).next,
+                    .at
+                );
                 return false;
             },
         }
     }
     for slot_index in outer..len(s.slots) {
-        try consumed(slot: s.slots[slot_index], at: s.slots[slot_index].origin);
+        try consumed(
+            slot: array.at(s.slots, slot_index),
+            at: array.at(s.slots, slot_index).origin
+        );
     }
     if outer < len(s.slots) {
-        s.slots = s.slots[..outer];
+        s.slots = array.section(s.slots, end: outer);
     }
     return true;
 }
 
 fn branches(
     s: borrow State,
-    captures: [ast.Arm],
+    captures: array.InternalArray<ast.Arm>,
     condition: ast.Expr,
-    yes: [ast.Stmt],
-    no: [ast.Stmt],
+    yes: array.InternalArray<ast.Stmt>,
+    no: array.InternalArray<ast.Stmt>,
     at: lexer.Cursor
 ) -> Result<bool, Problem> {
     try expr(borrow .s, item: condition);
@@ -299,8 +311,8 @@ pub fn check(input: flow.Input, f: ast.Function) -> Result<Writes, Problem> {
     var s = new State {
         .input,
         post: f.post,
-        slots: [],
-        loops: [],
+        slots: array.of(),
+        loops: array.of(),
         loans: set.empty(),
         writes: new Writes { visible: set.empty(), drops: set.empty() },
     };
@@ -336,11 +348,11 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
             // This handler leaves the enclosing expression, so none of
             // the loans reserved for the cancelled call survive.
             for index in 0..len(s.slots) {
-                s.slots[index].loan = optional.none<lexer.Cursor>();
+                array.at(s.slots, index).loan = optional.none<lexer.Cursor>();
             }
         }
         pattern(borrow .s, at: arm.at, item: arm.selector);
-        if let body: [ast.Stmt] = arm.action {
+        if let body: array.InternalArray<ast.Stmt> = arm.action {
             if !try block(borrow .s, .body) {
                 continue;
             }
@@ -396,9 +408,13 @@ fn difference(left: Slot, right: Slot) -> optional.Optional<lexer.Cursor> {
     return optional.none<lexer.Cursor>();
 }
 
-fn edge(slots: [Slot], expected: [Slot], at: lexer.Cursor) -> Result<void, Problem> {
+fn edge(
+    slots: array.InternalArray<Slot>,
+    expected: array.InternalArray<Slot>,
+    at: lexer.Cursor
+) -> Result<void, Problem> {
     for i in len(expected)..len(slots) {
-        try consumed(slot: slots[i], .at);
+        try consumed(slot: array.at(slots, i), .at);
     }
     try merge(before: expected, after: slots, .at, looping: true);
 }
@@ -434,7 +450,7 @@ fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
                     let name = flow.root(argument_loan.value);
                     for i, active_slot in s.slots {
                         if active_slot.name == name {
-                            s.slots[i].loan = optional.none<lexer.Cursor>();
+                            array.at(s.slots, i).loan = optional.none<lexer.Cursor>();
                             break;
                         }
                     }
@@ -472,7 +488,7 @@ fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
                 try expr(borrow .s, item: field.value);
             }
         },
-        (items: [ast.Expr]) => {
+        (items: array.InternalArray<ast.Expr>) => {
             for e in items {
                 try expr(borrow .s, item: e);
             }
@@ -489,10 +505,15 @@ fn finish(s: borrow State, at: lexer.Cursor) -> Result<void, Problem> {
     }
 }
 
-fn loop_body(s: borrow State, body: [ast.Stmt], at: lexer.Cursor, next: [Slot]) -> Result<void, Problem> {
+fn loop_body(
+    s: borrow State,
+    body: array.InternalArray<ast.Stmt>,
+    at: lexer.Cursor,
+    next: array.InternalArray<Slot>
+) -> Result<void, Problem> {
     let done = s.slots;
     let outer = s.loops;
-    push(s.loops, new Edges { .next, .done });
+    array.extend(borrow s.loops, new Edges { .next, .done });
     if try block(borrow .s, .body) {
         try edge(slots: s.slots, expected: next, .at);
     }
@@ -506,10 +527,15 @@ fn maybe(s: borrow State, item: ast.OptionalExpr) -> Result<void, Problem> {
     }
 }
 
-fn merge(before: [Slot], after: [Slot], at: lexer.Cursor, looping: bool) -> Result<void, Problem> {
+fn merge(
+    before: array.InternalArray<Slot>,
+    after: array.InternalArray<Slot>,
+    at: lexer.Cursor,
+    looping: bool
+) -> Result<void, Problem> {
     for i, slot in before {
         assert(i < len(after));
-        let change: optional.Some<lexer.Cursor> = difference(left: slot, right: after[i]) else {
+        let change: optional.Some<lexer.Cursor> = difference(left: slot, right: array.at(after, i)) else {
             continue;
         }
         let site = change.value;
@@ -548,9 +574,9 @@ fn pattern(s: borrow State, at: lexer.Cursor, item: ast.Selector) -> void {
         for p in parts.items {
             pattern(borrow .s, .at, item: p);
         }
-    } else if let values: [ast.Pattern] = item {
+    } else if let values: array.InternalArray<ast.Pattern> = item {
         if len(values) == 1 {
-            if let v: ast.Variable = values[0].start.kind {
+            if let v: ast.Variable = array.at(values, 0).start.kind {
                 if v.name != "_" {
                     bind(
                         borrow .s,
@@ -572,9 +598,9 @@ fn problem(
     label: str,
     site: lexer.Cursor
 ) -> Problem {
-    var related = [new Related { label: "binding", at: slot.origin }];
+    var related = array.of(new Related { label: "binding", at: slot.origin });
     if label != "" {
-        push(related, new Related { .label, at: site });
+        array.extend(borrow related, new Related { .label, at: site });
     }
     return new Problem { .at, .code, .message, .related };
 }
@@ -582,9 +608,9 @@ fn problem(
 fn truncate(s: borrow State, offset: uint64, at: lexer.Cursor) -> Result<void, Problem> {
     if offset < len(s.slots) {
         for i in offset..len(s.slots) {
-            try consumed(slot: s.slots[i], .at);
+            try consumed(slot: array.at(s.slots, i), .at);
         }
-        s.slots = s.slots[..offset];
+        s.slots = array.section(s.slots, end: offset);
     }
 }
 

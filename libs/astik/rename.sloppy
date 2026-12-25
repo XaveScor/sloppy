@@ -1,5 +1,6 @@
 module rename;
 import checkout;
+import internal.array;
 import pack;
 import parser;
 import std.byteops;
@@ -10,12 +11,18 @@ import tree;
 import vault;
 import wire;
 
-pub fn apply(files: [checkout.File], entries: wire.Table, key: bytes, to: bytes, meta: borrow wire.Table) -> Result<[checkout.File], vault.Error> {
+pub fn apply(
+    files: array.InternalArray<checkout.File>,
+    entries: wire.Table,
+    key: bytes,
+    to: bytes,
+    meta: borrow wire.Table
+) -> Result<array.InternalArray<checkout.File>, vault.Error> {
     let pieces = store.split(data: key, sep: '.');
-    if len(pieces) != 2 || !store.valid(to) || !store.valid(pieces[1]) || pieces[1] == to {
+    if len(pieces) != 2 || !store.valid(to) || !store.valid(array.at(pieces, 1)) || array.at(pieces, 1) == to {
         return err(store.error("expected MODULE.FUNCTION NEW_NAME"));
     }
-    let scope = pieces[0];
+    let scope = array.at(pieces, 0);
     var modules = wire.empty();
     var target = b"";
     for id in wire.keys(entries) {
@@ -37,13 +44,13 @@ pub fn apply(files: [checkout.File], entries: wire.Table, key: bytes, to: bytes,
         return err(store.error("module not found"));
     }
     wire.set(t: borrow meta, k: "rename_path", v: target);
-    wire.set(t: borrow meta, k: "from", v: pieces[1]);
+    wire.set(t: borrow meta, k: "from", v: array.at(pieces, 1));
     wire.set(t: borrow meta, k: "to", v: to);
-    var out: [checkout.File] = [];
+    var out: array.InternalArray<checkout.File> = array.of();
     for f in files {
         let module_kind = wire.get(t: modules, k: f.name);
         if len(module_kind) == 0 {
-            push(out, f);
+            array.extend(borrow out, f);
             continue;
         }
         let local = f.name == target || f.name == path.join(base: path.parent(target), name: scope + ".test.sloppy");
@@ -58,10 +65,10 @@ pub fn apply(files: [checkout.File], entries: wire.Table, key: bytes, to: bytes,
             declaration: f.name == target,
             .key,
             scope: owner,
-            from: pieces[1],
+            from: array.at(pieces, 1),
             .to
         );
-        push(out, changed);
+        array.extend(borrow out, changed);
     }
     return out;
 }
@@ -85,7 +92,7 @@ fn rewrite(
     let syntax = tree.node_file(borrow .s, item: parsed.file);
     assert(len(syntax) == 0);
     var out = file;
-    var parts: [bytes] = [];
+    var parts: array.InternalArray<bytes> = array.of();
     var previous = b"";
     var start: uint64 = 0;
     var pending = false;
@@ -93,8 +100,8 @@ fn rewrite(
     for span in parsed.spelling {
         let at = span.start.offset;
         assert(at <= span.end && span.end <= len(file.data));
-        let word = file.data[at..span.end];
-        if len(word) >= 2 && word[..2] == "//" {
+        let word = array.section(file.data, start: at, end: span.end);
+        if len(word) >= 2 && array.section(word, end: 2) == "//" {
             continue;
         }
         let call = store.lookup(table: s.sites, key: bytes(text(at)));
@@ -106,8 +113,8 @@ fn rewrite(
                 found = true;
             }
             assert(start <= at);
-            push(parts, file.data[start..at]);
-            push(parts, to);
+            array.extend(borrow parts, array.section(file.data, .start, end: at));
+            array.extend(borrow parts, to);
             start = span.end;
             pending = false;
         }
@@ -117,7 +124,7 @@ fn rewrite(
         return err(store.error("function not found"));
     }
     assert(start <= len(file.data));
-    push(parts, file.data[start..]);
+    array.extend(borrow parts, array.section(file.data, .start));
     out.data = byteops.join(.parts, separator: "");
     return out;
 }

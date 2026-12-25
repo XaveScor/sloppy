@@ -1,6 +1,7 @@
 module projection;
 import ast;
 import fmt;
+import internal.array;
 import pack;
 import parser;
 import reader;
@@ -42,10 +43,10 @@ pub fn annotations(source: bytes, tests: bool) -> Result<bytes, vault.Error> {
             return err(store.error(e.message));
         },
     };
-    var parts: [bytes] = [];
+    var parts: array.InternalArray<bytes> = array.of();
     for note in notes {
-        push(
-            parts,
+        array.extend(
+            borrow parts,
             bytes(text(note.gap)) + ":" + pack.boolean(note.detached) + note.raw
         );
     }
@@ -71,7 +72,7 @@ pub fn combine(items: borrow wire.Table, fragment: wire.Table) -> Result<void, v
             } else if len(wire.get(t: right, k: "docs")) > 0 && old != fresh {
                 return err(store.error("conflicting module comments"));
             }
-        } else if len(key) == 0 || key[0] != '1' || old != fresh {
+        } else if len(key) == 0 || array.at(key, 0) != '1' || old != fresh {
             return err(store.error(b"duplicate declaration or conflicting import " + key));
         }
     }
@@ -120,16 +121,16 @@ pub fn render(items: wire.Table, tests: bool) -> Result<Rendered, vault.Error> {
         }
         wire.set(t: borrow ordered, k: item_key, v: value);
     }
-    var parts: [bytes] = [];
+    var parts: array.InternalArray<bytes> = array.of();
     for key in wire.keys(ordered) {
         let ordered_value = wire.get(t: ordered, k: key);
         if key == "4" {
-            push(parts, ordered_value);
+            array.extend(borrow parts, ordered_value);
             continue;
         }
         let ordered_fields = try wire.decode(ordered_value);
-        push(
-            parts,
+        array.extend(
+            borrow parts,
             wire.get(t: ordered_fields, k: "docs") + wire.get(t: ordered_fields, k: "head") + " " + wire.get(t: ordered_fields, k: "body")
         );
     }
@@ -162,7 +163,7 @@ pub fn render(items: wire.Table, tests: bool) -> Result<Rendered, vault.Error> {
 pub fn restore(raw: bytes, comments: bytes, tests: bool) -> Result<bytes, vault.Error> {
     let n = try reader.node(raw);
     let file = try tree.read_file(n);
-    var notes: [fmt.Comment] = [];
+    var notes: array.InternalArray<fmt.Comment> = array.of();
     for line in store.split(data: comments, sep: '\n') {
         if len(line) == 0 {
             continue;
@@ -173,11 +174,15 @@ pub fn restore(raw: bytes, comments: bytes, tests: bool) -> Result<bytes, vault.
         if at + 1 >= len(line) {
             return err(store.error("missing comment"));
         }
-        let gap = try wire.number(line[..at]);
+        let gap = try wire.number(array.section(line, end: at));
         assert(at + 2 <= len(line));
-        push(
-            notes,
-            new fmt.Comment { .gap, detached: line[at + 1] == '1', raw: line[at + 2..] }
+        array.extend(
+            borrow notes,
+            new fmt.Comment {
+                .gap,
+                detached: array.at(line, at + 1) == '1',
+                raw: array.section(line, start: at + 2),
+            }
         );
     }
     let source = try fmt.print_tree(.file, .notes, .tests) match {
@@ -213,13 +218,13 @@ fn split(parsed: parser.Parsed, source: bytes) -> Result<Unit, vault.Error> {
     for i, item in ordered {
         var stop = len(source);
         if i + 1 < len(ordered) {
-            stop = ordered[i + 1].at;
+            stop = array.at(ordered, i + 1).at;
         }
         var end = item.at;
         var body = item.at;
         var depth: uint64 = 0;
         while cursor < len(parsed.spelling) {
-            let span = parsed.spelling[cursor];
+            let span = array.at(parsed.spelling, cursor);
             let at = span.start.offset;
             if at >= stop {
                 break;
@@ -229,8 +234,8 @@ fn split(parsed: parser.Parsed, source: bytes) -> Result<Unit, vault.Error> {
                 continue;
             }
             assert(at <= span.end && span.end <= len(source));
-            let token = source[at..span.end];
-            if len(token) >= 2 && token[..2] == "//" {
+            let token = array.section(source, start: at, end: span.end);
+            if len(token) >= 2 && array.section(token, end: 2) == "//" {
                 continue;
             }
             end = span.end;
@@ -255,16 +260,28 @@ fn split(parsed: parser.Parsed, source: bytes) -> Result<Unit, vault.Error> {
         var start = previous;
         while start < item.at {
             assert(start < len(source));
-            if !ascii.is_space(source[start]) {
+            if !ascii.is_space(array.at(source, start)) {
                 break;
             }
             start += 1;
         }
         assert(start <= item.at && item.at <= len(source));
-        wire.set(t: borrow fields, k: "docs", v: source[start..item.at]);
+        wire.set(
+            t: borrow fields,
+            k: "docs",
+            v: array.section(source, .start, end: item.at)
+        );
         assert(item.at <= body && body <= end && end <= len(source));
-        wire.set(t: borrow fields, k: "head", v: trim(source[item.at..body]));
-        wire.set(t: borrow fields, k: "body", v: source[body..end]);
+        wire.set(
+            t: borrow fields,
+            k: "head",
+            v: trim(array.section(source, start: item.at, end: body))
+        );
+        wire.set(
+            t: borrow fields,
+            k: "body",
+            v: array.section(source, start: body, .end)
+        );
         if len(wire.get(t: items, k: item.key)) > 0 {
             return err(store.error(b"duplicate declaration " + item.key));
         }
@@ -272,8 +289,12 @@ fn split(parsed: parser.Parsed, source: bytes) -> Result<Unit, vault.Error> {
         previous = end;
     }
     while previous < len(source) {
-        if !ascii.is_space(source[previous]) {
-            wire.set(t: borrow items, k: "4", v: trim(source[previous..]));
+        if !ascii.is_space(array.at(source, previous)) {
+            wire.set(
+                t: borrow items,
+                k: "4",
+                v: trim(array.section(source, start: previous))
+            );
             break;
         }
         previous += 1;
@@ -281,36 +302,48 @@ fn split(parsed: parser.Parsed, source: bytes) -> Result<Unit, vault.Error> {
     return new Unit { .name, .items, syntax: tree_bytes(parsed.file) };
 }
 
-fn starts(file: ast.File) -> [Start] {
-    var items: [Start] = [];
+fn starts(file: ast.File) -> array.InternalArray<Start> {
+    var items: array.InternalArray<Start> = array.of();
     if let h: ast.Header = file.header {
-        push(items, new Start { at: h.at.offset, key: "0", block: false });
+        array.extend(borrow items, new Start { at: h.at.offset, key: "0", block: false });
     }
     for i in file.imports {
-        push(items, new Start { at: i.at.offset, key: b"1" + i.name, block: false });
+        array.extend(
+            borrow items,
+            new Start { at: i.at.offset, key: b"1" + i.name, block: false }
+        );
     }
     for c in file.constants {
-        push(items, new Start { at: c.at.offset, key: b"2" + c.name, block: false });
+        array.extend(
+            borrow items,
+            new Start { at: c.at.offset, key: b"2" + c.name, block: false }
+        );
     }
     for n in file.nominal {
-        push(items, new Start { at: n.at.offset, key: b"2" + n.name, block: false });
+        array.extend(
+            borrow items,
+            new Start { at: n.at.offset, key: b"2" + n.name, block: false }
+        );
     }
     for proto in file.protocols {
-        push(
-            items,
+        array.extend(
+            borrow items,
             new Start { at: proto.at.offset, key: b"2" + proto.name, block: false }
         );
     }
     for r in file.records {
-        push(items, new Start { at: r.at.offset, key: b"2" + r.name, block: false });
+        array.extend(
+            borrow items,
+            new Start { at: r.at.offset, key: b"2" + r.name, block: false }
+        );
     }
     for f in file.functions {
         var prefix = b"2";
         if f.testing {
             prefix = "3";
         }
-        push(
-            items,
+        array.extend(
+            borrow items,
             new Start {
                 at: f.at.offset,
                 key: prefix + f.name,
@@ -331,11 +364,11 @@ fn trim(data: bytes) -> bytes {
     var end = len(data);
     while end > 0 {
         assert(end <= len(data));
-        if !ascii.is_space(data[end - 1]) {
+        if !ascii.is_space(array.at(data, end - 1)) {
             break;
         }
         end -= 1;
     }
     assert(end <= len(data));
-    return data[..end];
+    return array.section(data, .end);
 }

@@ -2,6 +2,7 @@ module resolve;
 import ast;
 import cache;
 import codec;
+import internal.array;
 import lexer;
 import parser;
 import std.map;
@@ -31,7 +32,7 @@ pub struct Scope {
     used: set.Set,
     locals: set.Set,
     in_function: bool,
-    receiver: [ast.Type],
+    receiver: array.InternalArray<ast.Type>,
     function_names: set.Set,
     params: set.Set,
     outputs: set.Set,
@@ -63,7 +64,7 @@ pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
         used: set.empty(),
         locals: set.empty(),
         in_function: false,
-        receiver: [],
+        receiver: array.of(),
         function_names: set.empty(),
         params: set.empty(),
         outputs: set.empty(),
@@ -100,8 +101,13 @@ fn binding_name(s: borrow Scope, at: lexer.Cursor, name: bytes) -> Result<void, 
     try identifier(.at, .name, style: "snake_case");
 }
 
-fn bindings(s: borrow Scope, items: [ast.Binding], public: bool, parameters: bool) -> Result<[ast.Binding], parser.ParseError> {
-    var out: [ast.Binding] = [];
+fn bindings(
+    s: borrow Scope,
+    items: array.InternalArray<ast.Binding>,
+    public: bool,
+    parameters: bool
+) -> Result<array.InternalArray<ast.Binding>, parser.ParseError> {
+    var out: array.InternalArray<ast.Binding> = array.of();
     for original in items {
         var v = original;
         if len(v.name) > 0 {
@@ -112,7 +118,7 @@ fn bindings(s: borrow Scope, items: [ast.Binding], public: bool, parameters: boo
             }
         }
         v.ty = try ty(borrow .s, at: v.at, item: v.ty, public: public && !v.hidden);
-        push(out, v);
+        array.extend(borrow out, v);
     }
     return out;
 }
@@ -201,12 +207,12 @@ pub fn empty() -> Registry {
     };
 }
 
-fn failures(s: borrow Scope, items: [ast.ErrorType], public: bool) -> Result<[ast.ErrorType], parser.ParseError> {
-    var out: [ast.ErrorType] = [];
+fn failures(s: borrow Scope, items: array.InternalArray<ast.ErrorType>, public: bool) -> Result<array.InternalArray<ast.ErrorType>, parser.ParseError> {
+    var out: array.InternalArray<ast.ErrorType> = array.of();
     for original in items {
         var v = original;
         v.ty = try ty(borrow .s, at: v.at, item: v.ty, .public);
-        push(out, v);
+        array.extend(borrow out, v);
     }
     return out;
 }
@@ -219,7 +225,7 @@ fn generic_error(at: lexer.Cursor, message: bytes) -> parser.ParseError {
     return new parser.ParseError { .at, code: "E0901", .message };
 }
 
-fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> Result<[ast.Generic], parser.ParseError> {
+fn generics(s: borrow Scope, items: array.InternalArray<ast.Generic>, public: bool) -> Result<array.InternalArray<ast.Generic>, parser.ParseError> {
     s.params = set.empty();
     for g in items {
         if let _: ast.Prototype = g.callback {
@@ -233,7 +239,7 @@ fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> Result<[ast.
             );
         }
     }
-    var out: [ast.Generic] = [];
+    var out: array.InternalArray<ast.Generic> = array.of();
     for original in items {
         var resolved_param = original;
         var required = set.empty();
@@ -245,7 +251,7 @@ fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> Result<[ast.
                 );
             }
             assert(i < len(resolved_param.bounds));
-            resolved_param.bounds[i] = id;
+            array.at(resolved_param.bounds, i) = id;
         }
         if let proto: ast.Prototype = resolved_param.callback {
             var p = proto;
@@ -254,7 +260,7 @@ fn generics(s: borrow Scope, items: [ast.Generic], public: bool) -> Result<[ast.
             p.failures = try failures(borrow .s, items: p.failures, .public);
             resolved_param.callback = ast.Callback(p);
         }
-        push(out, resolved_param);
+        array.extend(borrow out, resolved_param);
     }
     return out;
 }
@@ -312,26 +318,35 @@ fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
         let op_name = call.name;
         assert(len(op_name) > 0);
         let separator = find_byte(data: op_name, needle: '$', start: 1);
-        if len(op_name) > 1 && op_name[0] == '$' && separator > 0 {
+        if len(op_name) > 1 && array.at(op_name, 0) == '$' && separator > 0 {
             let pos = uint64(separator);
             assert(pos > 0 && pos < len(op_name));
-            let contract = try bound(borrow .s, .at, name: op_name[1..pos], public: false);
+            let contract = try bound(
+                borrow .s,
+                .at,
+                name: array.section(op_name, start: 1, end: pos),
+                public: false
+            );
             if contract == "#Drop" {
                 return err(generic_error(.at, message: "Drop.drop is invoked only by the compiler"));
             }
-            call.name = b"$" + contract + op_name[pos..];
+            call.name = b"$" + contract + array.section(op_name, start: pos);
             if len(call.arguments_list) > 0 {
-                if let target: ast.Variable = call.arguments_list[0].value.kind {
-                    if len(target.name) > 0 && target.name[0] >= 'A' && target.name[0] <= 'Z' {
+                if let target: ast.Variable = array.at(call.arguments_list, 0).value.kind {
+                    if len(target.name) > 0 && array.at(target.name, 0) >= 'A' && array.at(target.name, 0) <= 'Z' {
                         let static_owner = try named(
                             borrow .s,
                             .at,
-                            item: new ast.Named { name: target.name, parameter: false, arguments_list: [] },
+                            item: new ast.Named {
+                                name: target.name,
+                                parameter: false,
+                                arguments_list: array.of(),
+                            },
                             public: false
                         );
                         call.types = try types(borrow .s, .at, items: call.types, public: false);
-                        push(call.types, ast.Type(static_owner));
-                        call.arguments_list = call.arguments_list[1..];
+                        array.extend(borrow call.types, ast.Type(static_owner));
+                        call.arguments_list = array.section(call.arguments_list, start: 1);
                         call.name = b"!" + call.name;
                         return ast.Expression(call);
                     }
@@ -365,7 +380,7 @@ pub fn headers(file: ast.File) -> Result<void, parser.ParseError> {
                 first = false;
                 part = "";
             } else {
-                push(part, b);
+                array.extend(borrow part, b);
             }
         }
         try identifier(at: imported.at, name: part, style: "snake_case");
@@ -409,13 +424,17 @@ fn local_type(s: borrow Scope, at: lexer.Cursor, item: ast.Type) -> Result<ast.T
 // constant node, including its declaration site, into the importing tree.
 fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> Result<ast.Named, parser.ParseError> {
     if item.name == "Self" && len(item.arguments_list) == 0 && len(s.receiver) == 1 {
-        let this: ast.Named = s.receiver[0] else {
+        let this: ast.Named = array.at(s.receiver, 0) else {
             panic("receiver type");
         }
         return this;
     }
     if len(item.arguments_list) == 0 && set.contains(s: s.params, key: item.name) {
-        return new ast.Named { parameter: true, name: item.name, arguments_list: [] };
+        return new ast.Named {
+            parameter: true,
+            name: item.name,
+            arguments_list: array.of(),
+        };
     }
     let name = try qualify(borrow .s, .at, name: item.name, .public);
     let args_list = try types(borrow .s, .at, items: item.arguments_list, .public);
@@ -431,32 +450,37 @@ fn projection(at: lexer.Cursor, call: ast.Call) -> Result<ast.Expression, parser
         return err(issue(.at, message: "unexpected modifiers on array projection"));
     }
     if name == "internal.array.of" {
-        var elements: [ast.Expr] = [];
+        var elements: array.InternalArray<ast.Expr> = array.of();
         for arg in items {
             if arg.label != "" {
                 return err(issue(.at, message: "unexpected element label"));
             }
-            push(elements, arg.value);
+            array.extend(borrow elements, arg.value);
         }
         return ast.Expression(elements);
     }
     if name == "internal.array.at" {
-        if len(items) != 2 || items[0].label != "" || items[1].label != "" {
+        if len(items) != 2 || array.at(items, 0).label != "" || array.at(items, 1).label != "" {
             return err(issue(.at, message: "at expects an array and an index"));
         }
-        return ast.Expression(new ast.Subscript { base: items[0].value, index: items[1].value });
+        return ast.Expression(
+            new ast.Subscript {
+                base: array.at(items, 0).value,
+                index: array.at(items, 1).value,
+            }
+        );
     }
-    if len(items) < 1 || len(items) > 3 || items[0].label != "" {
+    if len(items) < 1 || len(items) > 3 || array.at(items, 0).label != "" {
         return err(issue(.at, message: "invalid array section"));
     }
     var section = new ast.Slice {
-        base: items[0].value,
+        base: array.at(items, 0).value,
         start: ast.OptionalExpr(new ast.Absent {}),
         end: ast.OptionalExpr(new ast.Absent {}),
         inclusive: false,
     };
     for i in 1..len(items) {
-        let boundary = items[i];
+        let boundary = array.at(items, i);
         if i == 1 && boundary.label == "start" {
             section.start = ast.OptionalExpr(boundary.value);
         } else if i + 1 == len(items) && (boundary.label == "end" || boundary.label == "through") {
@@ -474,11 +498,11 @@ fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Resu
     if split >= 0 {
         let dot = uint64(split);
         assert(dot < len(name));
-        let alias = name[..dot];
+        let alias = array.section(name, end: dot);
         let path: optional.Some<bytes> = map.get<bytes>(m: s.imports, key: alias) else {
             return err(issue(.at, message: b"unknown module '" + alias + "'"));
         }
-        let qualified = path.value + name[dot..];
+        let qualified = path.value + array.section(name, start: dot);
         if qualified != "internal.array.of" && qualified != "internal.array.at" && qualified != "internal.array.section" && qualified != "internal.array.extend" && !array_op(qualified) && qualified != "internal.array.InternalArray" && !set.contains(s: s.registry.exports, key: qualified) {
             return err(issue(.at, message: b"private or unknown declaration '" + name + "'"));
         }
@@ -512,16 +536,16 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
     var out = new ast.File {
         header: file.header,
         imports: file.imports,
-        constants: [],
-        nominal: [],
-        protocols: [],
-        records: [],
-        functions: [],
+        constants: array.of(),
+        nominal: array.of(),
+        protocols: array.of(),
+        records: array.of(),
+        functions: array.of(),
     };
     for constant_decl in file.constants {
         var c = constant_decl;
         c.name = s.prefix + c.name;
-        push(out.constants, c);
+        array.extend(borrow out.constants, c);
     }
     for nominal_decl in file.nominal {
         var n = nominal_decl;
@@ -532,13 +556,13 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
         }
         n.conditions = try walk.expressions<Scope, local_type, head, binding>(borrow .s, items: n.conditions);
         n.name = s.prefix + n.name;
-        push(out.nominal, n);
+        array.extend(borrow out.nominal, n);
     }
     for declaration in file.protocols {
         var protocol = declaration;
         protocol.name = s.prefix + declaration.name;
-        protocol.methods = [];
-        s.receiver = [self_type(name: "Self", params: [])];
+        protocol.methods = array.of();
+        s.receiver = array.of(self_type(name: "Self", params: array.of()));
         var names = set.empty();
         for op in declaration.methods {
             try identifier(at: op.at, name: op.name, style: "snake_case");
@@ -547,19 +571,19 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
             }
             var method = try routine(borrow .s, original: op);
             method.name = op.name;
-            push(protocol.methods, method);
+            array.extend(borrow protocol.methods, method);
         }
-        s.receiver = [];
-        push(out.protocols, protocol);
+        s.receiver = array.of();
+        array.extend(borrow out.protocols, protocol);
     }
     for record_decl in file.records {
         var r = record_decl;
         r.generics = try generics(borrow .s, items: r.generics, public: r.public);
         r.fields = try bindings(borrow .s, items: r.fields, public: r.public, parameters: false);
         r.name = s.prefix + r.name;
-        r.implementations = [];
+        r.implementations = array.of();
         var implemented = set.empty();
-        s.receiver = [self_type(name: r.name, params: r.generics)];
+        s.receiver = array.of(self_type(name: r.name, params: r.generics));
         for source in record_decl.implementations {
             var impl_item = source;
             let id = try bound(borrow .s, at: source.at, name: source.name, public: false);
@@ -572,7 +596,7 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
                 );
             }
             impl_item.name = id;
-            impl_item.methods = [];
+            impl_item.methods = array.of();
             var seen = set.empty();
             for original_op in source.methods {
                 try identifier(at: original_op.at, name: original_op.name, style: "snake_case");
@@ -584,25 +608,25 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
                 var method_source = original_op;
                 method_source.generics = record_decl.generics;
                 for parameter in original_op.generics {
-                    push(method_source.generics, parameter);
+                    array.extend(borrow method_source.generics, parameter);
                 }
                 var operation = try routine(borrow .s, original: method_source);
                 operation.name = r.name + "$" + id + "$" + original_op.name;
                 if id == "#Drop" {
                     r.drop_fn = operation.name;
                 }
-                push(out.functions, operation);
-                operation.body = [];
+                array.extend(borrow out.functions, operation);
+                operation.body = array.of();
                 operation.name = original_op.name;
-                push(impl_item.methods, operation);
+                array.extend(borrow impl_item.methods, operation);
             }
-            push(r.implementations, impl_item);
+            array.extend(borrow r.implementations, impl_item);
         }
-        s.receiver = [];
-        push(out.records, r);
+        s.receiver = array.of();
+        array.extend(borrow out.records, r);
     }
     for original in file.functions {
-        push(out.functions, try routine(borrow .s, .original));
+        array.extend(borrow out.functions, try routine(borrow .s, .original));
     }
     return out;
 }
@@ -647,14 +671,14 @@ fn routine(s: borrow Scope, original: ast.Function) -> Result<ast.Function, pars
             assert(set.insert(s: borrow s.loans, key: param.name));
         }
     }
-    f.pre = [];
+    f.pre = array.of();
     for item in original.pre {
         s.postcondition = false;
         let e = try walk.expr<Scope, local_type, head, binding>(borrow .s, .item);
         if s.postcondition {
-            push(f.post, e);
+            array.extend(borrow f.post, e);
         } else {
-            push(f.pre, e);
+            array.extend(borrow f.pre, e);
         }
     }
     s.outputs = set.empty();
@@ -665,12 +689,18 @@ fn routine(s: borrow Scope, original: ast.Function) -> Result<ast.Function, pars
     return f;
 }
 
-fn self_type(name: bytes, params: [ast.Generic]) -> ast.Type {
-    var arguments_list: [ast.Type] = [];
+fn self_type(name: bytes, params: array.InternalArray<ast.Generic>) -> ast.Type {
+    var arguments_list: array.InternalArray<ast.Type> = array.of();
     for param in params {
-        push(
-            arguments_list,
-            ast.Type(new ast.Named { parameter: true, name: param.name, arguments_list: [] })
+        array.extend(
+            borrow arguments_list,
+            ast.Type(
+                new ast.Named {
+                    parameter: true,
+                    name: param.name,
+                    arguments_list: array.of(),
+                }
+            )
         );
     }
     return ast.Type(new ast.Named { parameter: name == "Self", .name, .arguments_list });
@@ -705,31 +735,31 @@ pub fn surface(file: ast.File) -> bytes {
     var w = cache.writer(false);
     for c in file.constants {
         if c.public {
-            push(w.data, 0);
+            array.extend(borrow w.data, 0);
             codec.write_constant(borrow .w, v: c);
         }
     }
     for r in file.records {
         if r.public {
-            push(w.data, 1);
+            array.extend(borrow w.data, 1);
             cache.write_bytes(borrow .w, v: r.name);
         }
     }
     for n in file.nominal {
         if n.public {
-            push(w.data, 2);
+            array.extend(borrow w.data, 2);
             cache.write_bytes(borrow .w, v: n.name);
         }
     }
     for proto in file.protocols {
         if proto.public {
-            push(w.data, 4);
+            array.extend(borrow w.data, 4);
             cache.write_bytes(borrow .w, v: proto.name);
         }
     }
     for f in file.functions {
         if f.public {
-            push(w.data, 3);
+            array.extend(borrow w.data, 3);
             cache.write_bytes(borrow .w, v: f.name);
         }
     }
@@ -747,8 +777,8 @@ fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> Result
                 new ast.List {
                     fixed: true,
                     binder: "",
-                    conditions: [],
-                    item: resolved.arguments_list[0],
+                    conditions: array.of(),
+                    item: array.at(resolved.arguments_list, 0),
                 }
             );
         }
@@ -776,11 +806,16 @@ fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> Result
     return item;
 }
 
-fn types(s: borrow Scope, at: lexer.Cursor, items: [ast.Type], public: bool) -> Result<[ast.Type], parser.ParseError> {
-    var out: [ast.Type] = [];
+fn types(
+    s: borrow Scope,
+    at: lexer.Cursor,
+    items: array.InternalArray<ast.Type>,
+    public: bool
+) -> Result<array.InternalArray<ast.Type>, parser.ParseError> {
+    var out: array.InternalArray<ast.Type> = array.of();
     for item in items {
         let resolved = try ty(borrow .s, .at, .item, .public);
-        push(out, resolved);
+        array.extend(borrow out, resolved);
     }
     return out;
 }

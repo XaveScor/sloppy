@@ -1,6 +1,7 @@
 module liveness;
 import ast;
 import flow;
+import internal.array;
 import lexer;
 import ownership;
 import std.set;
@@ -9,8 +10,8 @@ struct Analysis {
     input: flow.Input,
     outputs: Live,
     drops: set.Set,
-    loops: [Edges],
-    errors: [Problem],
+    loops: array.InternalArray<Edges>,
+    errors: array.InternalArray<Problem>,
     impl Copy {
     }
 }
@@ -38,7 +39,7 @@ pub struct Problem {
 
 fn arm_live(a: borrow Analysis, arm: ast.Case, after: Live, statement: bool) -> Live {
     var state = empty();
-    if let body: [ast.Stmt] = arm.action {
+    if let body: array.InternalArray<ast.Stmt> = arm.action {
         state = block(borrow .a, .body, .after);
     } else {
         let value: ast.Expr = arm.action else {
@@ -68,7 +69,10 @@ fn assign(
         key = path;
     }
     if !used(.live, name: key) && !set.contains(s: a.drops, key: name) {
-        push(a.errors, new Problem { .at, message: b"unread assignment to '" + key + "'" });
+        array.extend(
+            borrow a.errors,
+            new Problem { .at, message: b"unread assignment to '" + key + "'" }
+        );
     }
     flow.add(s: borrow live.mutations, key: name);
     if replace && path != "" {
@@ -94,16 +98,19 @@ fn binding(
     if !owned {
         if !used(.live, .name) && !(loan && changed) {
             if changed {
-                push(
-                    a.errors,
+                array.extend(
+                    borrow a.errors,
                     new Problem { .at, message: b"unread initial value of '" + name + "'" }
                 );
             } else {
-                push(a.errors, new Problem { .at, message: b"unused " + kind + " '" + name + "'" });
+                array.extend(
+                    borrow a.errors,
+                    new Problem { .at, message: b"unused " + kind + " '" + name + "'" }
+                );
             }
         } else if mutable && !changed {
-            push(
-                a.errors,
+            array.extend(
+                borrow a.errors,
                 new Problem { .at, message: b"variable '" + name + "' never modified, use let" }
             );
         }
@@ -114,13 +121,13 @@ fn binding(
     kill(borrow .live, .name);
 }
 
-fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
+fn block(a: borrow Analysis, body: array.InternalArray<ast.Stmt>, after: Live) -> Live {
     var live = after;
     var i = len(body);
     while i > 0 {
         i -= 1;
         assert(i < len(body));
-        let stmt = body[i];
+        let stmt = array.at(body, i);
         let at = stmt.at;
         match stmt.kind {
             (v: ast.Unpack) => {
@@ -135,7 +142,7 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
                             .name,
                             kind: "binding",
                             mutable: false,
-                            owned: kinds[j].owned,
+                            owned: array.at(kinds, j).owned,
                             loan: false
                         );
                     }
@@ -152,7 +159,7 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
                     name: variable.name,
                     kind: "binding",
                     mutable: true,
-                    owned: inferred[0].owned,
+                    owned: array.at(inferred, 0).owned,
                     loan: false
                 );
                 expr(borrow .a, borrow .live, item: variable.value);
@@ -273,11 +280,11 @@ fn block(a: borrow Analysis, body: [ast.Stmt], after: Live) -> Live {
             },
             (_: ast.Break) => {
                 assert(len(a.loops) > 0);
-                live = a.loops[len(a.loops) - 1].done;
+                live = array.at(a.loops, len(a.loops) - 1).done;
             },
             (_: ast.Continue) => {
                 assert(len(a.loops) > 0);
-                live = a.loops[len(a.loops) - 1].next;
+                live = array.at(a.loops, len(a.loops) - 1).next;
             },
         }
     }
@@ -293,14 +300,14 @@ fn branch(live: borrow Live, other: Live) -> void {
     }
 }
 
-pub fn check(input: flow.Input, f: ast.Function, writes: ownership.Writes) -> [Problem] {
+pub fn check(input: flow.Input, f: ast.Function, writes: ownership.Writes) -> array.InternalArray<Problem> {
     let outputs = new Live { reads: writes.visible, mutations: set.empty() };
     var a = new Analysis {
         .input,
         .outputs,
         drops: writes.drops,
-        loops: [],
-        errors: [],
+        loops: array.of(),
+        errors: array.of(),
     };
     var live = block(borrow .a, body: f.body, after: outputs);
     for pre in f.pre {
@@ -325,12 +332,12 @@ pub fn check(input: flow.Input, f: ast.Function, writes: ownership.Writes) -> [P
             ty: p.ty
         );
     }
-    var errors: [Problem] = [];
+    var errors: array.InternalArray<Problem> = array.of();
     var i = len(a.errors);
     while i > 0 {
         i -= 1;
         assert(i < len(a.errors));
-        push(errors, a.errors[i]);
+        array.extend(borrow errors, array.at(a.errors, i));
     }
     return errors;
 }
@@ -365,7 +372,7 @@ fn expr(a: borrow Analysis, live: borrow Live, item: ast.Expr) -> void {
             }
             expr(borrow .a, borrow .live, item: selection.value);
         },
-        (items: [ast.Expr]) => {
+        (items: array.InternalArray<ast.Expr>) => {
             for element in items {
                 expr(borrow .a, borrow .live, item: element);
             }
@@ -422,7 +429,7 @@ fn maybe(a: borrow Analysis, live: borrow Live, item: ast.OptionalExpr) -> void 
 }
 
 fn part(path: bytes, base: bytes) -> bool {
-    return path == base || len(path) > len(base) && path[len(base)] == '.' && path[..len(base)] == base;
+    return path == base || len(path) > len(base) && array.at(path, len(base)) == '.' && array.section(path, end: len(base)) == base;
 }
 
 fn pattern(
@@ -442,10 +449,10 @@ fn pattern(
                 simple(borrow .a, borrow .live, .at, name: v.name, kind: "match binding");
             }
         },
-        (items: [ast.Pattern]) => {
+        (items: array.InternalArray<ast.Pattern>) => {
             if len(items) == 1 {
-                if let _: ast.Absent = items[0].end {
-                    if let capture: ast.Variable = items[0].start.kind {
+                if let _: ast.Absent = array.at(items, 0).end {
+                    if let capture: ast.Variable = array.at(items, 0).start.kind {
                         if capture.name != "_" {
                             simple(borrow .a, borrow .live, .at, name: capture.name, kind: "match binding");
                         }
@@ -456,12 +463,17 @@ fn pattern(
     }
 }
 
-fn repeat(a: borrow Analysis, after: Live, stmt: ast.Stmt, body: [ast.Stmt]) -> Live {
+fn repeat(
+    a: borrow Analysis,
+    after: Live,
+    stmt: ast.Stmt,
+    body: array.InternalArray<ast.Stmt>
+) -> Live {
     var live = after;
     let outer = a.loops;
     let saved = a.errors;
     while true {
-        push(a.loops, new Edges { done: after, next: live });
+        array.extend(borrow a.loops, new Edges { done: after, next: live });
         var before = block(borrow .a, .body, after: live);
         a.loops = outer;
         if let v: ast.For = stmt.kind {

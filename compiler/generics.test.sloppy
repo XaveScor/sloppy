@@ -7,11 +7,15 @@ fn resolve_source(source: bytes) -> Result<ast.File, parser.ParseError> {
 
 test callbacks_and_deferred_effects -> Result<void, parser.ParseError | Failure> {
     let file = try resolve_source(b"struct Error {} fn apply<T,op:fn(T)->Result<T,Error>>(x:T)->Result<T,Error>{return try op(x);}" + "fn read(x:byte)->Result<byte,Error>{return err(new Error{});}" + "fn run(x:uint8)->Result<uint8,Error>{return try apply<uint8,read>(x);}");
-    let out = try expand([file]);
-    assert(len(out.callbacks) == 1 && out.callbacks[0].name == "@{apply}op");
-    assert(len(out.checks) == 1 && out.checks[0].name == "read");
-    assert(signature(out.checks[0].expected.item) == "fn(uint8) -> Result<uint8, Error>");
-    assert(signature(out.checks[0].actual.item) == "fn(x: uint8) -> Result<uint8, Error>");
+    let out = try expand(array.of(file));
+    assert(len(out.callbacks) == 1 && array.at(out.callbacks, 0).name == "@{apply}op");
+    assert(len(out.checks) == 1 && array.at(out.checks, 0).name == "read");
+    assert(
+        signature(array.at(out.checks, 0).expected.item) == "fn(uint8) -> Result<uint8, Error>"
+    );
+    assert(
+        signature(array.at(out.checks, 0).actual.item) == "fn(x: uint8) -> Result<uint8, Error>"
+    );
     assert(symbolic("apply<@{}T, @{apply}op>"));
     assert(source_names("apply<@{}T, @{apply}op>") == "apply<T, op>");
 }
@@ -19,7 +23,7 @@ test callbacks_and_deferred_effects -> Result<void, parser.ParseError | Failure>
 test failure_tracks_the_file_of_the_bad_call -> Result<void, parser.ParseError> {
     let def = try resolve_source("fn id<T>(x:T)->T{return x;}");
     let caller = try resolve_source("\nfn use_id()->int64{return id(0);}");
-    let out = try expand([def, caller]) match {
+    let out = try expand(array.of(def, caller)) match {
         (e: Failure) => {
             assert(e.file == 1 && e.error.at.line == 2 && e.error.code == "E0901");
             assert(e.error.message == "'id' takes 1 generic argument, got 0");
@@ -33,30 +37,30 @@ test replay_preserves_instances_and_defers_ordinary_bodies -> Result<void, parse
     let source = b"struct Box<T>{x:T} fn wrap<T>(x:T)->Box<T>{return new Box<T>{x:x};}\nfn make()->Box<uint8>{return wrap<uint8>(1);}";
     let file = try resolve_source(source);
     let image = trees.store(file);
-    let cold = try expand_cached(files: [file], images: [image], data: "");
+    let cold = try expand_cached(files: array.of(file), images: array.of(image), data: "");
     let deferred = try trees.load(image.data);
-    assert(len(deferred.file.functions) == 2 && len(deferred.file.functions[0].body) == 1 && len(deferred.file.functions[1].body) == 0);
-    let warm = try expand_cached(files: [deferred.file], images: [deferred], data: cold.data);
+    assert(len(deferred.file.functions) == 2 && len(array.at(deferred.file.functions, 0).body) == 1 && len(array.at(deferred.file.functions, 1).body) == 0);
+    let warm = try expand_cached(files: array.of(deferred.file), images: array.of(deferred), data: cold.data);
     assert(cold.expanded == 1 && warm.expanded == 0 && cold.data == warm.data);
     assert(len(warm.program.records) == 2 && len(warm.program.functions) == 3 && len(warm.bodies) == 3);
     for i, entry in warm.program.functions {
         assert(i < len(warm.bodies) && i < len(cold.program.functions));
         var f = entry.item;
         assert(len(f.body) == 0);
-        f.body = try trees.restore(warm.bodies[i]);
+        f.body = try trees.restore(array.at(warm.bodies, i));
         var w = cache.writer(false);
         var expected = cache.writer(false);
         codec.write_function(borrow .w, v: f);
-        codec.write_function(w: borrow expected, v: cold.program.functions[i].item);
+        codec.write_function(w: borrow expected, v: array.at(cold.program.functions, i).item);
         assert(w.data == expected.data);
     }
-    let recovered = try expand_cached(files: [deferred.file], images: [deferred], data: b"\xff");
+    let recovered = try expand_cached(files: array.of(deferred.file), images: array.of(deferred), data: b"\xff");
     assert(recovered.expanded == 1 && recovered.data == cold.data);
 }
 
 test templates_and_canonical_instances -> Result<void, parser.ParseError | Failure> {
     let file = try resolve_source(b"struct Box<T>{x:T} fn wrap<T>(x:T)->Box<T>{return new Box<T>{x:x};}" + "fn a(x:bytes)->Box<bytes>{return wrap<bytes>(x);}" + "fn b(x:[byte])->Box<[uint8]>{return wrap<[uint8]>(x);}" + "fn c(x:str)->Box<str>{return wrap<str>(x);}");
-    let out = try expand([file]);
+    let out = try expand(array.of(file));
     assert(len(out.records) == 3 && len(out.functions) == 6);
     var names = set.empty();
     for f in out.functions {
@@ -65,5 +69,5 @@ test templates_and_canonical_instances -> Result<void, parser.ParseError | Failu
     assert(set.contains(s: names, key: "wrap<@{}T>"));
     assert(set.contains(s: names, key: "wrap<[uint8]>"));
     assert(set.contains(s: names, key: "wrap<str>"));
-    assert(len(file.functions) == 4 && len(file.functions[0].generics) == 1);
+    assert(len(file.functions) == 4 && len(array.at(file.functions, 0).generics) == 1);
 }

@@ -1,6 +1,7 @@
 module objects;
 import delta;
 import gitwork;
+import internal.array;
 import std.fs;
 import std.path;
 import std.sqlite;
@@ -33,13 +34,13 @@ pub fn compact(db: borrow sqlite.Database) -> Result<uint64, Failure> {
     let changed = try sqlite.query(
         borrow .db,
         sql: "SELECT k FROM changes WHERE k>=x'6f' AND k<x'70' ORDER BY k",
-        params: []
+        params: array.of()
     );
     for key in changed {
         if len(key) != 65 {
             return err(store.error("invalid object key"));
         }
-        let id = key[1..];
+        let id = array.section(key, start: 1);
         let entry_bytes = try lookup(borrow .db, .key);
         let entry = try wire.decode(entry_bytes);
         var data = wire.get(t: entry, k: "data");
@@ -88,7 +89,7 @@ pub fn compact(db: borrow sqlite.Database) -> Result<uint64, Failure> {
 
 fn dictionary(data: bytes) -> bytes {
     if len(data) > 32768 {
-        return data[len(data) - 32768..];
+        return array.section(data, start: len(data) - 32768);
     }
     return data;
 }
@@ -97,30 +98,30 @@ fn dictionary(data: bytes) -> bytes {
 // a crash after publication is resolved from state on the next open.
 pub fn finish(db: borrow sqlite.Database) -> Result<void, Failure> {
     try publish(borrow db);
-    try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
+    try sqlite.execute(borrow .db, sql: "COMMIT", params: array.of());
 }
 
 pub fn get(db: borrow sqlite.Database, kind: bytes, id: bytes) -> Result<bytes, Failure> {
     let data = try raw(borrow .db, .id, child: false);
     try validate_type(.data, .kind);
     assert(len(kind) + 1 <= len(data));
-    return data[len(kind) + 1..];
+    return array.section(data, start: len(kind) + 1);
 }
 
-fn ids(db: borrow sqlite.Database) -> Result<[bytes], sqlite.Error> {
+fn ids(db: borrow sqlite.Database) -> Result<array.InternalArray<bytes>, sqlite.Error> {
     return try sqlite.query(
         borrow .db,
         sql: "SELECT substr(k,2) FROM kv WHERE k>=x'6f' AND k<x'70' ORDER BY k",
-        params: []
+        params: array.of()
     );
 }
 
 pub fn lookup(db: borrow sqlite.Database, key: bytes) -> Result<bytes, sqlite.Error> {
-    let rows = try sqlite.query(borrow .db, sql: "SELECT v FROM kv WHERE k=?", params: [key]);
+    let rows = try sqlite.query(borrow .db, sql: "SELECT v FROM kv WHERE k=?", params: array.of(key));
     if len(rows) == 0 {
         return "";
     }
-    return rows[0];
+    return array.at(rows, 0);
 }
 
 pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error | store.Failure> {
@@ -152,11 +153,11 @@ pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error |
         try fs.write_atomic(path: dir + "/.gitignore", data: "*\n");
     }
     var db = try sqlite.open(file);
-    try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: []);
+    try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: array.of());
     let old = try sqlite.query(
         borrow .db,
         sql: "SELECT name FROM sqlite_master WHERE type='table' AND name!='kv'",
-        params: []
+        params: array.of()
     );
     if len(old) > 0 {
         return err(store.error("unsupported project database, export with the previous Astik first"));
@@ -164,7 +165,7 @@ pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error |
     try sqlite.execute(
         borrow .db,
         sql: "CREATE TABLE IF NOT EXISTS kv(k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID",
-        params: []
+        params: array.of()
     );
     let state = dir + "/state";
     if try store.exists(dir + "/adopting") && !try store.exists(root + "/.git") {
@@ -177,11 +178,15 @@ pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error |
     if try store.exists(state) {
         let head = try store.read(state);
         if indexed != head {
-            try sqlite.execute(borrow .db, sql: "DELETE FROM kv", params: []);
+            try sqlite.execute(borrow .db, sql: "DELETE FROM kv", params: array.of());
             try replay(borrow .db, .dir, .head, rebuild: true);
-            try sqlite.execute(borrow .db, sql: "INSERT INTO kv VALUES (?,?)", params: ["generation", head]);
-            try sqlite.execute(borrow .db, sql: "COMMIT", params: []);
-            try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: []);
+            try sqlite.execute(
+                borrow .db,
+                sql: "INSERT INTO kv VALUES (?,?)",
+                params: array.of("generation", head)
+            );
+            try sqlite.execute(borrow .db, sql: "COMMIT", params: array.of());
+            try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: array.of());
         }
     } else if len(indexed) > 0 {
         return err(store.error("missing pack state"));
@@ -189,10 +194,10 @@ pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error |
     try sqlite.execute(
         borrow .db,
         sql: "CREATE TEMP TABLE changes(k BLOB PRIMARY KEY) WITHOUT ROWID",
-        params: []
+        params: array.of()
     );
     if !try store.exists(state) {
-        try sqlite.execute(borrow .db, sql: "INSERT INTO changes SELECT k FROM kv", params: []);
+        try sqlite.execute(borrow .db, sql: "INSERT INTO changes SELECT k FROM kv", params: array.of());
     }
     return move db;
 }
@@ -201,17 +206,17 @@ fn pack_path(db: borrow sqlite.Database) -> Result<bytes, sqlite.Error | vault.E
     let rows = try sqlite.query(
         borrow .db,
         sql: "SELECT file FROM pragma_database_list WHERE name='main'",
-        params: []
+        params: array.of()
     );
     if len(rows) != 1 {
         return err(store.error("missing database"));
     }
-    return path.join(base: path.parent(rows[0]), name: "objects.pack");
+    return path.join(base: path.parent(array.at(rows, 0)), name: "objects.pack");
 }
 
 pub fn prepare(db: borrow sqlite.Database) -> Result<bytes, Failure> {
     if len(
-        try sqlite.query(borrow .db, sql: "SELECT k FROM changes LIMIT 1", params: [])
+        try sqlite.query(borrow .db, sql: "SELECT k FROM changes LIMIT 1", params: array.of())
     ) > 0 {
         let count = try compact(borrow db);
         let name = try pack_path(borrow db);
@@ -223,7 +228,7 @@ pub fn prepare(db: borrow sqlite.Database) -> Result<bytes, Failure> {
             k: "previous",
             v: try lookup(borrow .db, key: "generation")
         );
-        for key in try sqlite.query(borrow .db, sql: "SELECT k FROM changes ORDER BY k", params: []) {
+        for key in try sqlite.query(borrow .db, sql: "SELECT k FROM changes ORDER BY k", params: array.of()) {
             wire.set(t: borrow segment, k: key, v: try lookup(borrow .db, .key));
         }
         let data = wire.encode(segment);
@@ -318,7 +323,7 @@ fn replay(db: borrow sqlite.Database, dir: bytes, head: bytes, rebuild: bool) ->
                     try sqlite.execute(
                         borrow .db,
                         sql: "INSERT OR IGNORE INTO kv VALUES (?,?)",
-                        params: [key, wire.get(t: segment, k: key)]
+                        params: array.of(key, wire.get(t: segment, k: key))
                     );
                 }
             }
@@ -339,17 +344,21 @@ fn unpack(record: wire.Table, data: bytes, original: bytes, limit: uint64) -> Re
 }
 
 pub fn update(db: borrow sqlite.Database, key: bytes, value: bytes) -> Result<void, sqlite.Error> {
-    try sqlite.execute(borrow .db, sql: "INSERT OR IGNORE INTO changes VALUES (?)", params: [key]);
+    try sqlite.execute(
+        borrow .db,
+        sql: "INSERT OR IGNORE INTO changes VALUES (?)",
+        params: array.of(key)
+    );
     try sqlite.execute(
         borrow .db,
         sql: "INSERT OR REPLACE INTO kv VALUES (?,?)",
-        params: [key, value]
+        params: array.of(key, value)
     );
 }
 
 fn validate_type(data: bytes, kind: bytes) -> Result<void, vault.Error> {
     let prefix = kind + b"\x00";
-    if len(data) < len(prefix) || data[..len(prefix)] != prefix {
+    if len(data) < len(prefix) || array.section(data, end: len(prefix)) != prefix {
         return err(store.error("wrong object type"));
     }
 }

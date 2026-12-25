@@ -1,4 +1,5 @@
 module benchmark;
+import internal.array;
 import std.ascii;
 import std.list;
 import std.process;
@@ -42,7 +43,7 @@ pub struct Plan {
 }
 
 pub struct Report {
-    pairs: [Pair],
+    pairs: array.InternalArray<Pair>,
     baseline_median_ms: uint64,
     candidate_median_ms: uint64,
     over: uint64,
@@ -64,12 +65,12 @@ pub type Verdict = Pass | Fail | Noisy;
 pub fn compare(
     baseline: bytes,
     candidate: bytes,
-    arguments: [bytes],
+    arguments: array.InternalArray<bytes>,
     checksum: uint64,
     plan: Plan
 ) -> Result<Report, Error> {
     try validate(plan);
-    var pairs: [Pair] = [];
+    var pairs: array.InternalArray<Pair> = array.of();
     let warmup = uint64(plan.warmup_pairs);
     for i in uint64(0)..warmup + uint64(plan.pairs) {
         let reverse = i % 2 != 0;
@@ -93,9 +94,9 @@ pub fn compare(
             continue;
         }
         if reverse {
-            push(pairs, new Pair { baseline_ms: second, candidate_ms: first });
+            array.extend(borrow pairs, new Pair { baseline_ms: second, candidate_ms: first });
         } else {
-            push(pairs, new Pair { baseline_ms: first, candidate_ms: second });
+            array.extend(borrow pairs, new Pair { baseline_ms: first, candidate_ms: second });
         }
     }
     return try summarize(.pairs, .plan);
@@ -122,12 +123,12 @@ pub fn decode(data: bytes) -> Result<Sample, Error> {
     let space: uint64 satisfies space < len(data) = find_byte(.data, needle: ' ', start: 0) else {
         return err(new Error { message: "expected elapsed_ms and checksum" });
     }
-    if space + 1 >= len(data) || data[len(data) - 1] != '\n' {
+    if space + 1 >= len(data) || array.at(data, len(data) - 1) != '\n' {
         return err(new Error { message: "incomplete sample" });
     }
     return new Sample {
-        elapsed_ms: try decimal(data[..space]),
-        checksum: try decimal(data[space + 1..len(data) - 1]),
+        elapsed_ms: try decimal(array.section(data, end: space)),
+        checksum: try decimal(array.section(data, start: space + 1, end: len(data) - 1)),
     };
 }
 
@@ -169,8 +170,8 @@ pub fn measure<T: Copy, run: fn(input: T, index: uint64) -> uint64>(input: T, it
     return new Sample { elapsed_ms: time.monotonic_ms() - start, .checksum };
 }
 
-fn read_worker(program: bytes, arguments: [bytes], checksum: uint64) -> Result<uint64, Error> {
-    let out = try process.execute(.program, .arguments, input: "", environment: []) match {
+fn read_worker(program: bytes, arguments: array.InternalArray<bytes>, checksum: uint64) -> Result<uint64, Error> {
+    let out = try process.execute(.program, .arguments, input: "", environment: array.of()) match {
         (e: process.ProcessError) => {
             return err(new Error { message: program + " " + bytes(e.message) });
         },
@@ -203,20 +204,20 @@ fn slower(pair: Pair, plan: Plan) -> bool {
 }
 
 // Pair before counting. Separate medians are for display only.
-pub fn summarize(pairs: [Pair], plan: Plan) -> Result<Report, Error> {
+pub fn summarize(pairs: array.InternalArray<Pair>, plan: Plan) -> Result<Report, Error> {
     try validate(plan);
     if len(pairs) != uint64(plan.pairs) {
         return err(new Error { message: "incomplete set of measured pairs" });
     }
-    var baseline: [uint64] = [];
-    var candidate: [uint64] = [];
+    var baseline: array.InternalArray<uint64> = array.of();
+    var candidate: array.InternalArray<uint64> = array.of();
     var over: uint64 = 0;
     for pair in pairs {
         if pair.baseline_ms == 0 || pair.candidate_ms == 0 {
             return err(new Error { message: "zero duration" });
         }
-        push(baseline, pair.baseline_ms);
-        push(candidate, pair.candidate_ms);
+        array.extend(borrow baseline, pair.baseline_ms);
+        array.extend(borrow candidate, pair.candidate_ms);
         if slower(.pair, .plan) {
             over += 1;
         }
@@ -227,8 +228,8 @@ pub fn summarize(pairs: [Pair], plan: Plan) -> Result<Report, Error> {
     assert(middle < len(baseline) && middle < len(candidate));
     return new Report {
         .pairs,
-        baseline_median_ms: baseline[middle],
-        candidate_median_ms: candidate[middle],
+        baseline_median_ms: array.at(baseline, middle),
+        candidate_median_ms: array.at(candidate, middle),
         .over,
         verdict: verdict(.over, count: len(pairs)),
     };

@@ -6,6 +6,7 @@ import embedded;
 import engine;
 import fmt;
 import incremental;
+import internal.array;
 import packet;
 import parser;
 import service;
@@ -22,9 +23,9 @@ fn build(
     generated: packet.Translation,
     tests: bool
 ) -> Result<uint8, engine.Failure | fs.FileError | process.ProcessError | io.WriteError> {
-    var plans: [incremental.Tests] = [];
-    var cached: [bool] = [];
-    var passed_tests: [bool] = [];
+    var plans: array.InternalArray<incremental.Tests> = array.of();
+    var cached: array.InternalArray<bool> = array.of();
+    var passed_tests: array.InternalArray<bool> = array.of();
     var hits: uint64 = 0;
     var dir_name = b"";
     var key = b"";
@@ -43,16 +44,16 @@ fn build(
             cached = plan.cached;
             var cursor: uint64 = 0;
             for i, name in plan.names {
-                push(passed_tests, false);
+                array.extend(borrow passed_tests, false);
                 if name == "" {
                     continue;
                 }
-                if cursor >= len(generated.entries) || generated.entries[cursor].index != i || generated.entries[cursor].name != name {
+                if cursor >= len(generated.entries) || array.at(generated.entries, cursor).index != i || array.at(generated.entries, cursor).name != name {
                     return err(engine.failed("invalid test index"));
                 }
                 cursor += 1;
                 assert(i < len(cached));
-                if cached[i] {
+                if array.at(cached, i) {
                     hits += 1;
                     try io.println(b"test " + name + " ... cached");
                 }
@@ -60,7 +61,7 @@ fn build(
             if cursor != len(generated.entries) {
                 return err(engine.failed("incomplete test suite"));
             }
-            push(plans, plan);
+            array.extend(borrow plans, plan);
         }
     }
     let total = len(generated.entries);
@@ -119,24 +120,24 @@ fn build(
         try fs.mkdir(fixtures);
         var passed: uint64 = 0;
         for entry in generated.entries {
-            if entry.index < len(cached) && cached[entry.index] {
+            if entry.index < len(cached) && array.at(cached, entry.index) {
                 continue;
             }
             let child = try process.run(
                 program: "env",
-                arguments: [
+                arguments: array.of(
                     b"SLOPPY_EXE=" + executable,
                     b"SLOPPY_TEST_DIR=" + fixtures,
                     output,
                     "--test-threads=1",
                     entry.name
-                ]
+                )
             );
             var result_text = b"FAILED";
             if child.code == 0 {
                 passed += 1;
                 if entry.index < len(passed_tests) {
-                    passed_tests[entry.index] = true;
+                    array.at(passed_tests, entry.index) = true;
                 }
                 result_text = "ok";
             } else {
@@ -149,7 +150,7 @@ fn build(
                 dir: dir_name,
                 .key,
                 input: "",
-                value: incremental.test_results(tests: plans[0], passed: passed_tests)
+                value: incremental.test_results(tests: array.at(plans, 0), passed: passed_tests)
             );
         }
         try io.println(b"test result: " + bytes(text(passed)) + " passed; " + bytes(text(pending - passed)) + " failed");
@@ -260,7 +261,7 @@ async fn invoke(command: cli.Command, file: bytes, tests: bool) -> Result<uint8,
     }
     if operation == "build" || tests {
         assert(len(response.units) == 1);
-        return try build(.command, .file, generated: response.units[0], .tests);
+        return try build(.command, .file, generated: array.at(response.units, 0), .tests);
     }
     if operation != "check" || command.machine {
         try io.println(response.data);
@@ -325,14 +326,14 @@ fn report(failure: engine.Failure, machine: bool) -> uint8 {
 }
 
 async fn run_tests(command: cli.Command) -> Result<uint8, engine.Failure | fs.FileError | process.ProcessError | io.WriteError> {
-    var files: [bytes] = [];
+    var files: array.InternalArray<bytes> = array.of();
     if try fs.info(command.input).dir {
         for entry in try suites(command.input) {
-            push(files, entry);
+            array.extend(borrow files, entry);
         }
     } else {
         let names = try engine.pair(command.input);
-        push(files, names.suite);
+        array.extend(borrow files, names.suite);
     }
     if len(files) == 0 {
         return err(engine.failed("no .test.sloppy files found"));
@@ -351,18 +352,18 @@ async fn run_tests(command: cli.Command) -> Result<uint8, engine.Failure | fs.Fi
     return status;
 }
 
-fn suites(directory: bytes) -> Result<[bytes], fs.FileError> {
-    var result: [bytes] = [];
+fn suites(directory: bytes) -> Result<array.InternalArray<bytes>, fs.FileError> {
+    var result: array.InternalArray<bytes> = array.of();
     for name in try fs.list_dir(directory) {
         let file = path.join(base: directory, .name);
         let info = try fs.info(file);
         if (info.dir || info.file) && !info.link && cli.discover(.name, directory: info.dir) {
             if info.dir {
                 for entry in try suites(file) {
-                    push(result, entry);
+                    array.extend(borrow result, entry);
                 }
             } else {
-                push(result, file);
+                array.extend(borrow result, file);
             }
         }
     }

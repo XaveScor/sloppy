@@ -1,6 +1,7 @@
 module git;
 import checkout;
 import gitwork;
+import internal.array;
 import objects;
 import portable;
 import snapshots;
@@ -12,29 +13,34 @@ import store;
 import vault;
 import wire;
 
-pub fn command(repo: bytes, argv: [bytes]) -> Result<bytes, vault.Error> {
+pub fn command(repo: bytes, argv: array.InternalArray<bytes>) -> Result<bytes, vault.Error> {
     return try gitwork.command(.repo, .argv);
 }
 
 // Assemble exactly the portable snapshot, including ignored-but-tracked files
 // and removals. Git filters must not silently change the bytes covered by meta.
-pub fn commit(repo: bytes, files: [checkout.File], message: bytes, generation: bytes) -> Result<void, store.Failure> {
-    let top = try command(.repo, argv: ["rev-parse", "--show-toplevel"]);
+pub fn commit(
+    repo: bytes,
+    files: array.InternalArray<checkout.File>,
+    message: bytes,
+    generation: bytes
+) -> Result<void, store.Failure> {
+    let top = try command(.repo, argv: array.of("rev-parse", "--show-toplevel"));
     let dir = top + "/.astik/local/pending";
-    let env = [b"GIT_INDEX_FILE=" + dir + "/index"];
-    let head = try command(.repo, argv: ["rev-parse", "--revs-only", "HEAD"]);
-    let index = try command(.repo, argv: ["write-tree"]);
-    let merge = try command(.repo, argv: ["rev-parse", "--git-path", "MERGE_HEAD"]);
+    let env = array.of(b"GIT_INDEX_FILE=" + dir + "/index");
+    let head = try command(.repo, argv: array.of("rev-parse", "--revs-only", "HEAD"));
+    let index = try command(.repo, argv: array.of("write-tree"));
+    let merge = try command(.repo, argv: array.of("rev-parse", "--git-path", "MERGE_HEAD"));
     if try store.exists(merge) {
         return err(store.error("finish the Git merge before committing with Astik"));
     }
-    var paths: [bytes] = [];
-    var sources: [bytes] = [];
+    var paths: array.InternalArray<bytes> = array.of();
+    var sources: array.InternalArray<bytes> = array.of();
     var included = set.empty();
     for f in files {
-        push(paths, f.name);
+        array.extend(borrow paths, f.name);
         if !portable.managed(name: f.name) {
-            push(sources, b"./" + f.name);
+            array.extend(borrow sources, b"./" + f.name);
         }
         if !set.insert(s: borrow included, key: f.name) {
             return err(store.error("duplicate snapshot path"));
@@ -44,14 +50,19 @@ pub fn commit(repo: bytes, files: [checkout.File], message: bytes, generation: b
     // configuration. Only portable metadata may override these rules.
     if len(sources) > 0 {
         let names = byteops.join(parts: sources, separator: b"\x00") + b"\x00";
-        let ignored = try gitwork.run(.repo, argv: ["check-ignore", "--stdin", "-z"], input: names, env: []);
+        let ignored = try gitwork.run(
+            .repo,
+            argv: array.of("check-ignore", "--stdin", "-z"),
+            input: names,
+            env: array.of()
+        );
         if len(ignored) > 0 {
             let blocked = store.split(data: ignored, sep: 0);
             assert(len(blocked) > 0);
-            return err(store.error(b"source ignored by Git: " + blocked[0]));
+            return err(store.error(b"source ignored by Git: " + array.at(blocked, 0)));
         }
     }
-    let tracked = try command(.repo, argv: ["ls-files", "-z"]);
+    let tracked = try command(.repo, argv: array.of("ls-files", "-z"));
     for name in store.split(data: tracked, sep: 0) {
         if len(name) > 0 && !set.contains(s: included, key: name) && try store.exists(path.join(base: repo, .name)) {
             return err(store.error(b"tracked Git path missing from snapshot: " + name));
@@ -61,27 +72,30 @@ pub fn commit(repo: bytes, files: [checkout.File], message: bytes, generation: b
     if len(
         try gitwork.run(
             .repo,
-            argv: [
+            argv: array.of(
                 "--literal-pathspecs",
                 "add",
                 "-f",
                 "--pathspec-from-file=-",
                 "--pathspec-file-nul"
-            ],
+            ),
             .input,
             .env
         )
     ) > 0 {
         return err(store.error("unexpected git add output"));
     }
-    let tree_id = try gitwork.run(.repo, argv: ["write-tree"], input: "", .env);
+    let tree_id = try gitwork.run(.repo, argv: array.of("write-tree"), input: "", .env);
     var blobs = wire.empty();
     let staged = try read_files(.repo, key: tree_id, borrow .blobs);
     if portable.digest(files: staged) != portable.digest(files) {
         return err(store.error("Git filters or concurrent edits changed the snapshot"));
     }
     var changes = set.empty();
-    let pending = try command(.repo, argv: ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
+    let pending = try command(
+        .repo,
+        argv: array.of("diff", "--cached", "--no-renames", "--name-only", "-z")
+    );
     for pending_name in store.split(data: pending, sep: 0) {
         if len(pending_name) > 0 && !set.insert(s: borrow changes, key: pending_name) {
             return err(store.error("duplicate staged path"));
@@ -89,7 +103,7 @@ pub fn commit(repo: bytes, files: [checkout.File], message: bytes, generation: b
     }
     let overwritten = try command(
         .repo,
-        argv: ["diff", "--cached", "--no-renames", "--name-only", "-z", tree_id]
+        argv: array.of("diff", "--cached", "--no-renames", "--name-only", "-z", tree_id)
     );
     for overwritten_name in store.split(data: overwritten, sep: 0) {
         if set.contains(s: changes, key: overwritten_name) {
@@ -102,12 +116,12 @@ pub fn commit(repo: bytes, files: [checkout.File], message: bytes, generation: b
     wire.set(t: borrow journal, k: "index", v: index);
     wire.set(t: borrow journal, k: "tree", v: tree_id);
     try vault.write(path: dir + "/git", data: wire.encode(journal));
-    if head != try command(.repo, argv: ["rev-parse", "--revs-only", "HEAD"]) || index != try command(.repo, argv: ["write-tree"]) {
+    if head != try command(.repo, argv: array.of("rev-parse", "--revs-only", "HEAD")) || index != try command(.repo, argv: array.of("write-tree")) {
         return err(store.error("Git HEAD or index changed during commit"));
     }
     let output = try gitwork.run(
         .repo,
-        argv: ["commit", "--quiet", "--cleanup=verbatim", "-m", message],
+        argv: array.of("commit", "--quiet", "--cleanup=verbatim", "-m", message),
         input: "",
         .env
     );
@@ -125,29 +139,34 @@ pub fn publish(
     native: bool
 ) -> Result<bytes, objects.Failure> {
     let ref = b"refs/heads/" + branch;
-    if len(try command(.repo, argv: ["check-ref-format", ref])) > 0 {
+    if len(try command(.repo, argv: array.of("check-ref-format", ref))) > 0 {
         return err(store.error("bad ref"));
     }
-    let worktrees = try command(.repo, argv: ["worktree", "list", "--porcelain"]);
+    let worktrees = try command(.repo, argv: array.of("worktree", "list", "--porcelain"));
     for line in store.split(data: worktrees, sep: '\n') {
         if line == b"branch " + ref {
             return err(store.error("branch checked out"));
         }
     }
     var previous = b"";
-    let refs = try command(.repo, argv: ["for-each-ref", "--format=%(refname) %(objectname)", ref]);
+    let refs = try command(
+        .repo,
+        argv: array.of("for-each-ref", "--format=%(refname) %(objectname)", ref)
+    );
     for ref_line in store.split(data: refs, sep: '\n') {
         let parts = store.split(data: ref_line, sep: ' ');
-        if len(parts) == 2 && parts[0] == ref {
-            previous = parts[1];
+        if len(parts) == 2 && array.at(parts, 0) == ref {
+            previous = array.at(parts, 1);
         }
     }
     var written = wire.empty();
     let key = try write(borrow .db, .repo, .rev, .native, borrow .written);
-    if len(previous) > 0 && len(try command(.repo, argv: ["merge-base", "--is-ancestor", previous, key])) > 0 {
+    if len(previous) > 0 && len(
+        try command(.repo, argv: array.of("merge-base", "--is-ancestor", previous, key))
+    ) > 0 {
         return err(store.error("not a fast-forward"));
     }
-    if len(try command(.repo, argv: ["update-ref", ref, key, previous])) > 0 {
+    if len(try command(.repo, argv: array.of("update-ref", ref, key, previous))) > 0 {
         return err(store.error("cannot update ref"));
     }
     return key;
@@ -165,9 +184,9 @@ pub fn read(
 
 // ls-tree -z preserves tabs and newlines in paths. Batch output is length
 // delimited, so neither empty blobs nor embedded NULs require escaping.
-pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<[checkout.File], vault.Error> {
-    let listing = try command(.repo, argv: ["ls-tree", "-rz", key]);
-    var entries: [checkout.File] = [];
+pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<array.InternalArray<checkout.File>, vault.Error> {
+    let listing = try command(.repo, argv: array.of("ls-tree", "-rz", key));
+    var entries: array.InternalArray<checkout.File> = array.of();
     var missing = set.empty();
     for row in store.split(data: listing, sep: 0) {
         if len(row) == 0 {
@@ -176,23 +195,32 @@ pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<[
         let tab: uint64 satisfies tab < len(row) = find_byte(data: row, needle: '\t', start: 0) else {
             return err(store.error("invalid ls-tree row"));
         }
-        let meta = store.split(data: row[..tab], sep: ' ');
-        if len(meta) != 3 || meta[1] != "blob" || meta[0] != "100644" && meta[0] != "100755" {
+        let meta = store.split(data: array.section(row, end: tab), sep: ' ');
+        if len(meta) != 3 || array.at(meta, 1) != "blob" || array.at(meta, 0) != "100644" && array.at(meta, 0) != "100755" {
             return err(store.error("unsupported git entry"));
         }
         assert(tab + 1 <= len(row));
-        push(
-            entries,
-            new checkout.File { name: row[tab + 1..], mode: meta[0], data: meta[2] }
+        array.extend(
+            borrow entries,
+            new checkout.File {
+                name: array.section(row, start: tab + 1),
+                mode: array.at(meta, 0),
+                data: array.at(meta, 2),
+            }
         );
-        if len(wire.get(t: blobs, k: meta[2])) == 0 && !set.insert(s: borrow missing, key: meta[2]) {
+        if len(wire.get(t: blobs, k: array.at(meta, 2))) == 0 && !set.insert(s: borrow missing, key: array.at(meta, 2)) {
             continue;
         }
     }
     if set.count(missing) > 0 {
         let ids = set.values(missing);
         let input = byteops.join(parts: ids, separator: "\n") + "\n";
-        let raw = try gitwork.run(.repo, argv: ["cat-file", "--batch"], .input, env: []);
+        let raw = try gitwork.run(
+            .repo,
+            argv: array.of("cat-file", "--batch"),
+            .input,
+            env: array.of()
+        );
         var pos: uint64 = 0;
         for id in ids {
             if pos >= len(raw) {
@@ -202,28 +230,36 @@ pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<[
                 return err(store.error("invalid batch"));
             }
             assert(pos <= end);
-            let fields = store.split(data: raw[pos..end], sep: ' ');
-            if len(fields) != 3 || fields[0] != id || fields[1] != "blob" {
+            let fields = store.split(data: array.section(raw, start: pos, .end), sep: ' ');
+            if len(fields) != 3 || array.at(fields, 0) != id || array.at(fields, 1) != "blob" {
                 return err(store.error("unexpected batch object"));
             }
-            let n = try wire.number(fields[2]);
+            let n = try wire.number(array.at(fields, 2));
             pos = end + 1;
             if pos > len(raw) || n > len(raw) - pos {
                 return err(store.error("truncated blob"));
             }
             let stop = pos + n;
             assert(pos <= stop && stop <= len(raw));
-            wire.set(t: borrow blobs, k: id, v: b"+" + raw[pos..stop]);
+            wire.set(
+                t: borrow blobs,
+                k: id,
+                v: b"+" + array.section(raw, start: pos, end: stop)
+            );
             pos = stop + 1;
         }
     }
-    var out: [checkout.File] = [];
+    var out: array.InternalArray<checkout.File> = array.of();
     for e in entries {
         let blob = wire.get(t: blobs, k: e.data);
         assert(len(blob) > 0);
-        push(
-            out,
-            new checkout.File { name: e.name, mode: e.mode, data: blob[1..] }
+        array.extend(
+            borrow out,
+            new checkout.File {
+                name: e.name,
+                mode: e.mode,
+                data: array.section(blob, start: 1),
+            }
         );
     }
     return out;
@@ -237,10 +273,13 @@ pub fn receive(
     previous: bytes,
     exclude: bytes
 ) -> Result<bytes, objects.Failure> {
-    let tip = try command(.repo, argv: ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"]);
-    var history_args = [b"rev-list", "--reverse", "--topo-order", "--parents", tip];
+    let tip = try command(
+        .repo,
+        argv: array.of("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+    );
+    var history_args = array.of(b"rev-list", "--reverse", "--topo-order", "--parents", tip);
     if len(exclude) > 0 {
-        push(history_args, b"^" + exclude);
+        array.extend(borrow history_args, b"^" + exclude);
     }
     let history = try command(.repo, argv: history_args);
     var blobs = wire.empty();
@@ -250,30 +289,33 @@ pub fn receive(
         }
         let ids = store.split(data: line, sep: ' ');
         assert(len(ids) > 0);
-        let key = ids[0];
+        let key = array.at(ids, 0);
         if len(try objects.lookup(borrow .db, key: b"g" + key)) > 0 {
             continue;
         }
-        var parents: [bytes] = [];
+        var parents: array.InternalArray<bytes> = array.of();
         for i, id in ids {
             if i > 0 {
                 let parent = try objects.lookup(borrow .db, key: b"g" + id);
                 if len(parent) == 0 {
                     return err(store.error("missing parent"));
                 }
-                push(parents, parent);
+                array.extend(borrow parents, parent);
             }
         }
-        let raw = try command(.repo, argv: ["show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", key]);
+        let raw = try command(
+            .repo,
+            argv: array.of("show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", key)
+        );
         let fields = store.split(data: raw, sep: 0);
         if len(fields) != 4 {
             return err(store.error("invalid commit metadata"));
         }
         var meta = wire.empty();
-        wire.set(t: borrow meta, k: "author", v: fields[0]);
-        wire.set(t: borrow meta, k: "email", v: fields[1]);
-        wire.set(t: borrow meta, k: "date", v: fields[2]);
-        wire.set(t: borrow meta, k: "message", v: fields[3]);
+        wire.set(t: borrow meta, k: "author", v: array.at(fields, 0));
+        wire.set(t: borrow meta, k: "email", v: array.at(fields, 1));
+        wire.set(t: borrow meta, k: "date", v: array.at(fields, 2));
+        wire.set(t: borrow meta, k: "message", v: array.at(fields, 3));
         wire.set(
             t: borrow meta,
             k: "parents",
@@ -296,8 +338,8 @@ pub fn receive(
             if len(parents) == 0 && len(declared) == 1 {
                 var initial = wire.empty();
                 wire.set(t: borrow initial, k: "message", v: "init");
-                let empty = try snapshots.ingest(borrow .db, files: [], meta: initial, archive: false);
-                if declared[0] == empty {
+                let empty = try snapshots.ingest(borrow .db, files: array.of(), meta: initial, archive: false);
+                if array.at(declared, 0) == empty {
                     wire.set(t: borrow meta, k: "parents", v: empty);
                 }
             }
@@ -310,17 +352,17 @@ pub fn receive(
                 }
                 for parent_index, declared_parent in declared {
                     assert(parent_index + 1 < len(ids) && parent_index < len(parents));
-                    let expected = try objects.lookup(borrow .db, key: b"u" + ids[parent_index + 1]);
-                    if !store.hash(declared_parent) || len(expected) > 0 && declared_parent != expected && declared_parent != parents[parent_index] {
+                    let expected = try objects.lookup(borrow .db, key: b"u" + array.at(ids, parent_index + 1));
+                    if !store.hash(declared_parent) || len(expected) > 0 && declared_parent != expected && declared_parent != array.at(parents, parent_index) {
                         return err(store.error("snapshot parents do not match Git history"));
                     }
                 }
                 wire.set(t: borrow record, k: "parents", v: wire.get(t: meta, k: "parents"));
                 rev = try objects.put(borrow .db, kind: "commit", data: wire.encode(record), base: "");
-                var published: [checkout.File] = [];
+                var published: array.InternalArray<checkout.File> = array.of();
                 for source_file in items {
                     if portable.managed(name: source_file.name) {
-                        push(published, source_file);
+                        array.extend(borrow published, source_file);
                     }
                 }
                 try objects.update(borrow .db, key: b"v" + rev, value: portable.digest(files: published));
@@ -332,7 +374,7 @@ pub fn receive(
                 if len(known) > 0 && known != key {
                     return err(store.error("different Git commits for the same Astik revision"));
                 }
-                let payload = try command(.repo, argv: ["cat-file", "commit", key]);
+                let payload = try command(.repo, argv: array.of("cat-file", "commit", key));
                 try objects.update(borrow .db, key: b"G" + key, value: payload + "\n");
                 try objects.update(borrow .db, key: b"B" + rev, value: key);
             }
@@ -370,36 +412,45 @@ fn remember(db: borrow sqlite.Database, key: bytes, rev: bytes) -> Result<void, 
     try objects.update(borrow .db, key: b"h" + rev, value: key);
 }
 
-pub fn tree(repo: bytes, entries: [checkout.File], written: borrow wire.Table) -> Result<bytes, vault.Error> {
+pub fn tree(
+    repo: bytes,
+    entries: array.InternalArray<checkout.File>,
+    written: borrow wire.Table
+) -> Result<bytes, vault.Error> {
     var folders = set.empty();
-    var rows: [bytes] = [];
+    var rows: array.InternalArray<bytes> = array.of();
     for e in entries {
         let sep = find_byte(data: e.name, needle: '/', start: 0);
         if sep >= 0 {
             let n = uint64(sep);
             assert(n < len(e.name));
-            if !set.insert(s: borrow folders, key: e.name[..n]) {
+            if !set.insert(s: borrow folders, key: array.section(e.name, end: n)) {
                 continue;
             }
         } else {
             let id = vault.digest(e.data);
             var sha = wire.get(t: written, k: id);
             if len(sha) == 0 {
-                sha = try gitwork.run(.repo, argv: ["hash-object", "-w", "--stdin"], input: e.data, env: []);
+                sha = try gitwork.run(
+                    .repo,
+                    argv: array.of("hash-object", "-w", "--stdin"),
+                    input: e.data,
+                    env: array.of()
+                );
                 wire.set(t: borrow written, k: id, v: sha);
             }
-            push(rows, e.mode + " blob " + sha + "\t" + e.name + b"\x00");
+            array.extend(borrow rows, e.mode + " blob " + sha + "\t" + e.name + b"\x00");
         }
     }
     for folder in set.values(folders) {
         let prefix = folder + "/";
-        var children: [checkout.File] = [];
+        var children: array.InternalArray<checkout.File> = array.of();
         for child_entry in entries {
-            if len(child_entry.name) > len(prefix) && child_entry.name[..len(prefix)] == prefix {
-                push(
-                    children,
+            if len(child_entry.name) > len(prefix) && array.section(child_entry.name, end: len(prefix)) == prefix {
+                array.extend(
+                    borrow children,
                     new checkout.File {
-                        name: child_entry.name[len(prefix)..],
+                        name: array.section(child_entry.name, start: len(prefix)),
                         mode: child_entry.mode,
                         data: child_entry.data,
                     }
@@ -407,19 +458,19 @@ pub fn tree(repo: bytes, entries: [checkout.File], written: borrow wire.Table) -
             }
         }
         let subtree_id = try tree(.repo, entries: children, borrow .written);
-        push(rows, b"040000 tree " + subtree_id + "\t" + folder + b"\x00");
+        array.extend(borrow rows, b"040000 tree " + subtree_id + "\t" + folder + b"\x00");
     }
     return try gitwork.run(
         .repo,
-        argv: ["mktree", "-z"],
+        argv: array.of("mktree", "-z"),
         input: byteops.join(parts: rows, separator: ""),
-        env: []
+        env: array.of()
     );
 }
 
 pub fn verify_head(repo: bytes) -> Result<void, vault.Error> {
-    let head = try command(.repo, argv: ["rev-parse", "--revs-only", "HEAD"]);
-    if len(head) == 0 || len(try command(.repo, argv: ["ls-tree", head, "--", ".astik"])) == 0 {
+    let head = try command(.repo, argv: array.of("rev-parse", "--revs-only", "HEAD"));
+    if len(head) == 0 || len(try command(.repo, argv: array.of("ls-tree", head, "--", ".astik"))) == 0 {
         return;
     }
     var blobs = wire.empty();
@@ -442,12 +493,12 @@ fn write(
     if len(existing) > 0 {
         let info = try gitwork.run(
             .repo,
-            argv: ["cat-file", "--batch-check"],
+            argv: array.of("cat-file", "--batch-check"),
             input: existing + "\n",
-            env: []
+            env: array.of()
         );
         let parts = store.split(data: info, sep: ' ');
-        if len(parts) == 3 && parts[1] == "commit" {
+        if len(parts) == 3 && array.at(parts, 1) == "commit" {
             return existing;
         }
     }
@@ -455,21 +506,21 @@ fn write(
     var entries = try snapshots.materialize(borrow .db, .rev);
     if native {
         for f in try portable.render(borrow .db, .rev, sources: entries) {
-            push(entries, f);
+            array.extend(borrow entries, f);
         }
     }
     let root = try tree(.repo, .entries, borrow .written);
-    var argv = [b"commit-tree", root];
+    var argv = array.of(b"commit-tree", root);
     for parent in snapshots.parents(c) {
         let id = try write(borrow .db, .repo, rev: parent, .native, borrow .written);
-        push(argv, "-p");
-        push(argv, id);
+        array.extend(borrow argv, "-p");
+        array.extend(borrow argv, id);
     }
-    var env: [bytes] = [];
+    var env: array.InternalArray<bytes> = array.of();
     if len(wire.get(t: c, k: "date")) > 0 {
-        push(env, b"GIT_AUTHOR_NAME=" + wire.get(t: c, k: "author"));
-        push(env, b"GIT_AUTHOR_EMAIL=" + wire.get(t: c, k: "email"));
-        push(env, b"GIT_AUTHOR_DATE=" + wire.get(t: c, k: "date"));
+        array.extend(borrow env, b"GIT_AUTHOR_NAME=" + wire.get(t: c, k: "author"));
+        array.extend(borrow env, b"GIT_AUTHOR_EMAIL=" + wire.get(t: c, k: "email"));
+        array.extend(borrow env, b"GIT_AUTHOR_DATE=" + wire.get(t: c, k: "date"));
     }
     let key = try gitwork.run(.repo, .argv, input: wire.get(t: c, k: "message"), .env);
     if native {

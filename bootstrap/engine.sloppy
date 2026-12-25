@@ -6,6 +6,7 @@ import compiler;
 import diagnostic;
 import embedded;
 import generics;
+import internal.array;
 import lexer;
 import loader;
 import parser;
@@ -28,7 +29,7 @@ pub struct External {
 }
 
 pub struct Failure {
-    errors: [diagnostic.Error],
+    errors: array.InternalArray<diagnostic.Error>,
     impl Copy {
     }
 }
@@ -44,8 +45,8 @@ pub struct Input {
 pub struct Inputs {
     standard: bytes,
     project: bytes,
-    files: [Input],
-    adapters: [External],
+    files: array.InternalArray<Input>,
+    adapters: array.InternalArray<External>,
     loaded: bool,
     impl Copy {
     }
@@ -54,17 +55,17 @@ pub struct Inputs {
 pub struct Product {
     session: compiler.Session,
     unit: pipeline.Unit,
-    adapters: [bytes],
+    adapters: array.InternalArray<bytes>,
     impl Copy {
     }
 }
 
 struct Sources {
-    files: [ast.File],
-    images: [trees.Tree],
-    paths: [bytes],
+    files: array.InternalArray<ast.File>,
+    images: array.InternalArray<trees.Tree>,
+    paths: array.InternalArray<bytes>,
     root: uint64,
-    adapters: [bytes],
+    adapters: array.InternalArray<bytes>,
     impl Copy {
     }
 }
@@ -74,13 +75,13 @@ fn adapter(canonical: bytes, standard: bytes, at: lexer.Cursor) -> Result<bytes,
     while end > 0 {
         end -= 1;
         assert(end < len(canonical));
-        if canonical[end] == '.' {
+        if array.at(canonical, end) == '.' {
             break;
         }
     }
     assert(end <= len(canonical));
-    for suffix in [b"." + embedded.platform() + ".c", b".unix.c", b".c"] {
-        let file = canonical[..end] + suffix;
+    for suffix in array.of(b"." + embedded.platform() + ".c", b".unix.c", b".c") {
+        let file = array.section(canonical, .end) + suffix;
         let info = try fs.info(file) match {
             (e: fs.FileError) => {
                 if e.missing {
@@ -122,37 +123,37 @@ fn analyze(
             return err(expansion(failure: invalid, .paths));
         },
         (decl: predicate.Problem) => {
-            return err(new Failure { errors: [problem(e: decl, file: "", owner: "")] });
+            return err(new Failure { errors: array.of(problem(e: decl, file: "", owner: "")) });
         },
     };
-    var plans: [storage.Plan] = [];
-    var prior: [pipeline.Fact] = [];
+    var plans: array.InternalArray<storage.Plan> = array.of();
+    var prior: array.InternalArray<pipeline.Fact> = array.of();
     var previous = b"";
     if s.enabled {
         let plan = try storage.prepare(borrow .s, borrow .input, .tests);
         prior = plan.prior;
         previous = plan.graph;
-        push(plans, plan);
+        array.extend(borrow plans, plan);
     }
     let checked = try pipeline.analyze(.input, .prior, cached: s.enabled, .previous, .keep) match {
         (p: predicate.Problem) => {
-            return err(new Failure { errors: [problem(e: p, file: "", owner: "")] });
+            return err(new Failure { errors: array.of(problem(e: p, file: "", owner: "")) });
         },
     };
     if len(plans) > 0 {
-        storage.save(borrow .s, plan: plans[0], analysis: checked);
+        storage.save(borrow .s, plan: array.at(plans, 0), analysis: checked);
     }
     if len(checked.errors) > 0 {
-        var errors: [diagnostic.Error] = [];
+        var errors: array.InternalArray<diagnostic.Error> = array.of();
         for finding in checked.errors {
             assert(finding.index < len(input.program.functions));
-            let def = input.program.functions[finding.index];
+            let def = array.at(input.program.functions, finding.index);
             assert(def.file < len(paths));
-            let file = paths[def.file];
+            let file = array.at(paths, def.file);
             var error = problem(e: finding.problem, .file, owner: def.item.name);
             for note in finding.related {
-                push(
-                    error.related,
+                array.extend(
+                    borrow error.related,
                     new diagnostic.Related {
                         label: note.label,
                         site: new diagnostic.Site {
@@ -163,7 +164,7 @@ fn analyze(
                     }
                 );
             }
-            push(errors, error);
+            array.extend(borrow errors, error);
         }
         return err(new Failure { .errors });
     }
@@ -267,15 +268,15 @@ fn detail(code: str, message: bytes, file: bytes, at: lexer.Cursor, owner: bytes
         .site,
         message: string(generics.source_names(message)),
         function: string(generics.source_names(owner)),
-        chain: [],
-        related: [],
+        chain: array.of(),
+        related: array.of(),
     };
 }
 
 fn expand(s: borrow storage.State, sources: Sources, tests: bool) -> Result<pipeline.Input, generics.Failure | cache.Invalid | predicate.Problem> {
     if !s.enabled {
         let program = try generics.expand(sources.files);
-        return try pipeline.prepare(.program, bodies: [], paths: sources.paths);
+        return try pipeline.prepare(.program, bodies: array.of(), paths: sources.paths);
     }
     let key = b"expand/" + flag(tests);
     let data = storage.get(borrow .s, .key, input: "", shared: false);
@@ -289,16 +290,16 @@ fn expand(s: borrow storage.State, sources: Sources, tests: bool) -> Result<pipe
     return prepared;
 }
 
-fn expansion(failure: generics.Failure, paths: [bytes]) -> Failure {
+fn expansion(failure: generics.Failure, paths: array.InternalArray<bytes>) -> Failure {
     assert(failure.file < len(paths));
-    return syntax(e: failure.error, file: paths[failure.file]);
+    return syntax(e: failure.error, file: array.at(paths, failure.file));
 }
 
 pub fn failed(message: bytes) -> Failure {
     return new Failure {
-        errors: [
+        errors: array.of(
             detail(code: "E0000", .message, file: "", at: lexer.start(), owner: "")
-        ],
+        ),
     };
 }
 
@@ -321,7 +322,13 @@ pub fn installed_standard() -> bytes {
 fn load(s: borrow storage.State, tracked: borrow Inputs, source: bytes, suite: bytes) -> Result<Sources, Failure | fs.FileError | cache.Invalid> {
     let standard = tracked.standard;
     var state = loader.begin(.source, .standard, cached: s.enabled);
-    var out = new Sources { files: [], images: [], paths: [], root: 0, adapters: [] };
+    var out = new Sources {
+        files: array.of(),
+        images: array.of(),
+        paths: array.of(),
+        root: 0,
+        adapters: array.of(),
+    };
     var step = loader.Step(loader.root(source));
     while true {
         match step {
@@ -337,7 +344,7 @@ fn load(s: borrow storage.State, tracked: borrow Inputs, source: bytes, suite: b
                         }
                         return err(
                             new Failure {
-                                errors: [
+                                errors: array.of(
                                     detail(
                                         code: "E0601",
                                         message: b"cannot import '" + request.name + "': " + bytes(missing.message),
@@ -345,7 +352,7 @@ fn load(s: borrow storage.State, tracked: borrow Inputs, source: bytes, suite: b
                                         at: request.at,
                                         owner: ""
                                     )
-                                ],
+                                ),
                             }
                         );
                     },
@@ -364,8 +371,8 @@ fn load(s: borrow storage.State, tracked: borrow Inputs, source: bytes, suite: b
                     tests: false,
                     has_module: false
                 );
-                var paths = [file];
-                var images = [first];
+                var paths = array.of(file);
+                var images = array.of(first);
                 if request.name == "" && suite != "" {
                     let suite_target = try compiler_host.canonical(suite);
                     if loader.inside(base: standard, file: canonical) && !loader.inside(base: standard, file: suite_target) {
@@ -393,8 +400,8 @@ fn load(s: borrow storage.State, tracked: borrow Inputs, source: bytes, suite: b
                     if !has_tests {
                         return err(failed(suite + ": no test declarations"));
                     }
-                    push(paths, suite);
-                    push(images, extra);
+                    array.extend(borrow paths, suite);
+                    array.extend(borrow images, extra);
                 }
                 let external = try loader.enter(borrow .state, .request, .canonical, .paths, .images) match {
                     (bad: parser.ParseError) => {
@@ -403,9 +410,9 @@ fn load(s: borrow storage.State, tracked: borrow Inputs, source: bytes, suite: b
                 };
                 if external.file != "" {
                     let native = try adapter(.canonical, .standard, at: external);
-                    push(tracked.adapters, new External { .canonical, .native, at: external });
+                    array.extend(borrow tracked.adapters, new External { .canonical, .native, at: external });
                     if native != "" {
-                        push(out.adapters, native);
+                        array.extend(borrow out.adapters, native);
                     }
                 }
             },
@@ -414,11 +421,11 @@ fn load(s: borrow storage.State, tracked: borrow Inputs, source: bytes, suite: b
                     out.root = len(out.files);
                 }
                 for candidate in try resolve_scope(borrow .s, .ready) {
-                    push(out.files, candidate.file);
-                    push(out.images, candidate);
+                    array.extend(borrow out.files, candidate.file);
+                    array.extend(borrow out.images, candidate);
                 }
                 for name in ready.paths {
-                    push(out.paths, name);
+                    array.extend(borrow out.paths, name);
                 }
             },
         }
@@ -442,15 +449,15 @@ pub fn pair(file: bytes) -> Result<cli.Pair, Failure> {
 fn problem(e: predicate.Problem, file: bytes, owner: bytes) -> diagnostic.Error {
     var error = detail(code: e.code, message: e.message, .file, at: e.at, .owner);
     for name in e.via {
-        push(error.chain, string(generics.source_names(name)));
+        array.extend(borrow error.chain, string(generics.source_names(name)));
     }
     for pos in e.related {
         var source = pos.file;
         if source == "" {
             source = file;
         }
-        push(
-            error.related,
+        array.extend(
+            borrow error.related,
             new diagnostic.Related {
                 label: "contract",
                 site: new diagnostic.Site { file: string(source), line: pos.line, column: pos.column },
@@ -479,7 +486,7 @@ fn read(
     }
     let source = try read_source(.file, .target);
     if s.memory {
-        push(tracked.files, new Input { .file, canonical: target, .source });
+        array.extend(borrow tracked.files, new Input { .file, canonical: target, .source });
     }
     let key = b"ast/" + file + b"\x00" + flag(tests) + flag(has_module);
     if s.enabled {
@@ -522,9 +529,9 @@ pub fn read_source(file: bytes, target: bytes) -> Result<bytes, Failure> {
     return bytes(source);
 }
 
-fn resolve_scope(s: borrow storage.State, ready: loader.Ready) -> Result<[trees.Tree], Failure | cache.Invalid> {
+fn resolve_scope(s: borrow storage.State, ready: loader.Ready) -> Result<array.InternalArray<trees.Tree>, Failure | cache.Invalid> {
     assert(len(ready.paths) > 0);
-    let key = b"resolve/" + ready.paths[0] + b"\x00" + ready.prefix + bytes(text(len(ready.images)));
+    let key = b"resolve/" + array.at(ready.paths, 0) + b"\x00" + ready.prefix + bytes(text(len(ready.images)));
     if s.enabled {
         s.counts.scopes += 1;
         let data = storage.get(borrow .s, .key, input: ready.key, shared: true);
@@ -536,21 +543,21 @@ fn resolve_scope(s: borrow storage.State, ready: loader.Ready) -> Result<[trees.
         }
         s.counts.resolved += 1;
     }
-    var originals: [ast.File] = [];
+    var originals: array.InternalArray<ast.File> = array.of();
     for tree in ready.images {
-        push(originals, try trees.complete(tree));
+        array.extend(borrow originals, try trees.complete(tree));
     }
     let resolved = try loader.rewrite(.ready, files: originals) match {
         (invalid: parser.ParseError) => {
             return err(syntax(e: invalid, file: ""));
         },
     };
-    var out: [trees.Tree] = [];
+    var out: array.InternalArray<trees.Tree> = array.of();
     for item in resolved {
         if s.enabled {
-            push(out, trees.store(item));
+            array.extend(borrow out, trees.store(item));
         } else {
-            push(out, trees.plain(item));
+            array.extend(borrow out, trees.plain(item));
         }
     }
     if s.enabled {
@@ -583,9 +590,9 @@ pub fn string(data: bytes) -> str {
 
 pub fn syntax(e: parser.ParseError, file: bytes) -> Failure {
     return new Failure {
-        errors: [
+        errors: array.of(
             detail(code: e.code, message: e.message, .file, at: e.at, owner: "")
-        ],
+        ),
     };
 }
 
@@ -593,14 +600,14 @@ pub fn tracking(project: bytes) -> Inputs {
     return new Inputs {
         standard: standard_root(),
         .project,
-        files: [],
-        adapters: [],
+        files: array.of(),
+        adapters: array.of(),
         loaded: false,
     };
 }
 
 fn untrusted(at: lexer.Cursor, file: bytes, message: bytes) -> Failure {
     return new Failure {
-        errors: [detail(code: "E0801", .message, .file, .at, owner: "")],
+        errors: array.of(detail(code: "E0801", .message, .file, .at, owner: "")),
     };
 }

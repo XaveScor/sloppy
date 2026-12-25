@@ -1,4 +1,5 @@
 module reader;
+import internal.array;
 import objects;
 import std.byteops;
 import std.sqlite;
@@ -23,10 +24,10 @@ pub fn character(n: Node) -> Result<byte, vault.Error> {
     return byte(code);
 }
 
-pub fn children(n: Node) -> Result<[Node], vault.Error> {
-    var out: [Node] = [];
+pub fn children(n: Node) -> Result<array.InternalArray<Node>, vault.Error> {
+    var out: array.InternalArray<Node> = array.of();
     for raw in try frames(n.data) {
-        push(out, try node(raw));
+        array.extend(borrow out, try node(raw));
     }
     return out;
 }
@@ -37,21 +38,21 @@ pub fn expand(db: borrow sqlite.Database, id: bytes) -> Result<bytes, objects.Fa
     if scalar(n.tag) {
         return raw;
     }
-    var parts: [bytes] = [];
+    var parts: array.InternalArray<bytes> = array.of();
     for child in try frames(n.data) {
-        if len(child) >= 2 && child[..2] == "@:" {
-            let data = try expand(borrow .db, id: child[2..]);
-            push(parts, wire.frame(data));
+        if len(child) >= 2 && array.section(child, end: 2) == "@:" {
+            let data = try expand(borrow .db, id: array.section(child, start: 2));
+            array.extend(borrow parts, wire.frame(data));
         } else {
-            push(parts, wire.frame(child));
+            array.extend(borrow parts, wire.frame(child));
         }
     }
     return n.tag + ":" + byteops.join(.parts, separator: "");
 }
 
-fn frames(data: bytes) -> Result<[bytes], vault.Error> {
+fn frames(data: bytes) -> Result<array.InternalArray<bytes>, vault.Error> {
     var pos: uint64 = 0;
-    var out: [bytes] = [];
+    var out: array.InternalArray<bytes> = array.of();
     while pos < len(data) {
         let end: uint64 satisfies end < len(data) = find_byte(.data, needle: ':', start: pos) else {
             return err(store.error("invalid AST frame"));
@@ -59,14 +60,14 @@ fn frames(data: bytes) -> Result<[bytes], vault.Error> {
         if end < pos {
             return err(store.error("invalid offset"));
         }
-        let n = try wire.number(data[pos..end]);
+        let n = try wire.number(array.section(data, start: pos, .end));
         pos = end + 1;
         if pos > len(data) || n > len(data) - pos {
             return err(store.error("short AST frame"));
         }
         let stop = pos + n;
         assert(pos <= stop && stop <= len(data));
-        push(out, data[pos..stop]);
+        array.extend(borrow out, array.section(data, start: pos, end: stop));
         pos = stop;
     }
     return out;
@@ -84,14 +85,14 @@ fn intern(db: borrow sqlite.Database, raw: bytes, force: bool) -> Result<bytes, 
     }
     var record = raw;
     if !scalar(n.tag) {
-        var parts: [bytes] = [];
+        var parts: array.InternalArray<bytes> = array.of();
         for child in try frames(n.data) {
             let ref = try intern(
                 borrow .db,
                 raw: child,
                 force: n.tag == "File" || n.tag == "[Function]" || n.tag == "[Record]" || n.tag == "[Protocol]" || n.tag == "[Nominal]" || n.tag == "[Constant]" || n.tag == "[Header]"
             );
-            push(parts, wire.frame(ref));
+            array.extend(borrow parts, wire.frame(ref));
         }
         record = n.tag + ":" + byteops.join(.parts, separator: "");
     }
@@ -104,7 +105,10 @@ pub fn node(raw: bytes) -> Result<Node, vault.Error> {
     let at: uint64 satisfies at < len(raw) = find_byte(data: raw, needle: ':', start: 0) else {
         return err(store.error("invalid AST node"));
     }
-    return new Node { tag: raw[..at], data: raw[at + 1..] };
+    return new Node {
+        tag: array.section(raw, end: at),
+        data: array.section(raw, start: at + 1),
+    };
 }
 
 pub fn save(db: borrow sqlite.Database, syntax: bytes) -> Result<bytes, sqlite.Error | zlib.Error | vault.Error> {
@@ -112,9 +116,9 @@ pub fn save(db: borrow sqlite.Database, syntax: bytes) -> Result<bytes, sqlite.E
     if len(roots) != 1 {
         return err(store.error("expected file node"));
     }
-    let ref = try intern(borrow .db, raw: roots[0], force: true);
+    let ref = try intern(borrow .db, raw: array.at(roots, 0), force: true);
     assert(len(ref) >= 2);
-    return ref[2..];
+    return array.section(ref, start: 2);
 }
 
 // Keep small subtrees inline. Every declaration and large subtree has

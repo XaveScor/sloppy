@@ -1,5 +1,6 @@
 // srg PATTERN [PATH ...] — recursive, line-oriented byte search.
 module srg;
+import internal.array;
 import std.byteops;
 import std.fs;
 import std.glob;
@@ -19,7 +20,7 @@ type FilenameMode = n: int8 satisfies n >= -1 && n <= 1;
 
 struct Options {
     pattern: bytes,
-    paths: [bytes],
+    paths: array.InternalArray<bytes>,
     numbers: bool,
     insensitive: bool,
     fixed: bool,
@@ -78,39 +79,39 @@ struct Search {
     }
 }
 
-fn add_rules(parent: [Rule], data: bytes, offset: uint64) -> [Rule] {
+fn add_rules(parent: array.InternalArray<Rule>, data: bytes, offset: uint64) -> array.InternalArray<Rule> {
     var rules = parent;
     var start: uint64 = 0;
     while start < len(data) {
         let line = lines.next(.data, .start);
         start = line.next;
         let rule = line.data;
-        if len(rule) == 0 || rule[0] == '#' {
+        if len(rule) == 0 || array.at(rule, 0) == '#' {
             continue;
         }
         var i: uint64 = 0;
         var end: uint64 satisfies end <= len(rule) = len(rule);
-        let negate = rule[0] == '!';
+        let negate = array.at(rule, 0) == '!';
         if negate {
             i = 1;
         }
         if i >= end {
             continue;
         }
-        let anchored = rule[i] == '/';
+        let anchored = array.at(rule, i) == '/';
         if anchored {
             i = i + 1;
         }
-        let directories = rule[end - 1] == '/';
+        let directories = array.at(rule, end - 1) == '/';
         if directories {
             end = end - 1;
         }
         if i >= end {
             continue;
         }
-        let pattern = byteops.copy(rule[i..end]);
-        push(
-            rules,
+        let pattern = byteops.copy(array.section(rule, start: i, .end));
+        array.extend(
+            borrow rules,
             new Rule {
                 .pattern,
                 .offset,
@@ -127,7 +128,7 @@ fn combine(a: Outcome, b: Outcome) -> Outcome {
     return outcome(matched: a.matched || b.matched, failed: a.failed || b.failed);
 }
 
-fn config_rules(file: bytes, parent: [Rule], offset: uint64) -> Result<[Rule], fs.FileError> {
+fn config_rules(file: bytes, parent: array.InternalArray<Rule>, offset: uint64) -> Result<array.InternalArray<Rule>, fs.FileError> {
     let stat = try fs.info(file);
     if !stat.file {
         return parent;
@@ -169,7 +170,12 @@ fn finish(job: Search, progress: Progress) -> Result<Outcome, io.WriteError> {
     return outcome(matched: progress.count > 0, failed: false);
 }
 
-fn ignored(rules: [Rule], path: bytes, name: bytes, directory: bool) -> bool {
+fn ignored(
+    rules: array.InternalArray<Rule>,
+    path: bytes,
+    name: bytes,
+    directory: bool
+) -> bool {
     var skip = false;
     for rule in rules {
         if rule.directories && !directory {
@@ -178,7 +184,7 @@ fn ignored(rules: [Rule], path: bytes, name: bytes, directory: bool) -> bool {
         var target = name;
         if rule.relative {
             assert(rule.offset <= len(path));
-            target = path[rule.offset..];
+            target = array.section(path, start: rule.offset);
         }
         if glob.matches(pattern: rule.pattern, path: target) {
             skip = !rule.negate;
@@ -197,10 +203,10 @@ fn outcome(matched: bool, failed: bool) -> Outcome {
     return new Outcome { .matched, .failed };
 }
 
-fn parse_args(argv: [bytes]) -> Result<Options, ArgumentError> {
+fn parse_args(argv: array.InternalArray<bytes>) -> Result<Options, ArgumentError> {
     var opts = new Options {
         pattern: "",
-        paths: [],
+        paths: array.of(),
         numbers: false,
         insensitive: false,
         fixed: false,
@@ -216,7 +222,7 @@ fn parse_args(argv: [bytes]) -> Result<Options, ArgumentError> {
     var flags = true;
     var have_pattern = false;
     for arg in argv {
-        if flags && len(arg) > 1 && arg[0] == '-' {
+        if flags && len(arg) > 1 && array.at(arg, 0) == '-' {
             if arg == "--" {
                 flags = false;
                 continue;
@@ -246,7 +252,7 @@ fn parse_args(argv: [bytes]) -> Result<Options, ArgumentError> {
                 else => arg,
             };
             assert(len(short) > 1);
-            for c in short[1..] {
+            for c in array.section(short, start: 1) {
                 if c == 'n' {
                     opts.numbers = true;
                 } else if c == 'i' {
@@ -273,7 +279,7 @@ fn parse_args(argv: [bytes]) -> Result<Options, ArgumentError> {
             opts.pattern = arg;
             have_pattern = true;
         } else {
-            push(opts.paths, arg);
+            array.extend(borrow opts.paths, arg);
         }
     }
     if !have_pattern {
@@ -302,7 +308,7 @@ fn probe(file: borrow fs.File) -> Result<Probe, fs.FileError> {
     return new Probe { .first, .more, binary: false };
 }
 
-fn read_rules(file: borrow fs.File, parent: [Rule], offset: uint64) -> Result<[Rule], fs.FileError> {
+fn read_rules(file: borrow fs.File, parent: array.InternalArray<Rule>, offset: uint64) -> Result<array.InternalArray<Rule>, fs.FileError> {
     var rules = parent;
     var tail = b"";
     while true {
@@ -334,7 +340,14 @@ fn run(opts: Options) -> Result<uint8, io.WriteError | regex.RegexError> {
         if io.piped() {
             outcome_value = try scan_stdin(borrow .scratch, .opts, .re, multiple: false);
         } else {
-            outcome_value = try walk(borrow .scratch, .opts, .re, path: "", inherited: [], multiple: true);
+            outcome_value = try walk(
+                borrow .scratch,
+                .opts,
+                .re,
+                path: "",
+                inherited: array.of(),
+                multiple: true
+            );
         }
     }
     for path in opts.paths {
@@ -348,7 +361,7 @@ fn run(opts: Options) -> Result<uint8, io.WriteError | regex.RegexError> {
         } else {
             outcome_value = combine(
                 a: outcome_value,
-                b: try walk(borrow .scratch, .opts, .re, .path, inherited: [], .multiple)
+                b: try walk(borrow .scratch, .opts, .re, .path, inherited: array.of(), .multiple)
             );
         }
     }
@@ -501,7 +514,7 @@ fn walk(
     opts: Options,
     re: regex.Regex,
     path: bytes,
-    inherited: [Rule],
+    inherited: array.InternalArray<Rule>,
     multiple: bool
 ) -> Result<Outcome, io.WriteError> {
     var root = path;
@@ -525,13 +538,13 @@ fn walk(
         },
     };
     var prefix = path;
-    if len(path) > 0 && path[len(path) - 1] != '/' {
+    if len(path) > 0 && array.at(path, len(path) - 1) != '/' {
         prefix = path + "/";
     }
     var outcome_value = outcome(matched: false, failed: false);
     var rules = inherited;
     if !opts.no_ignore {
-        let ignore_files = [b".gitignore", ".ignore", ".rgignore"];
+        let ignore_files = array.of(b".gitignore", ".ignore", ".rgignore");
         for config in ignore_files {
             let file = prefix + config;
             rules = try config_rules(.file, parent: rules, offset: len(prefix)) match {
@@ -548,7 +561,7 @@ fn walk(
         }
     }
     for name in dir {
-        if !opts.hidden && len(name) > 0 && name[0] == '.' {
+        if !opts.hidden && len(name) > 0 && array.at(name, 0) == '.' {
             continue;
         }
         let child = prefix + name;

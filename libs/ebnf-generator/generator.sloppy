@@ -2,6 +2,7 @@ module generator;
 import automata;
 import emitter;
 import grammar;
+import internal.array;
 import std.ascii;
 import std.byteops;
 
@@ -28,7 +29,7 @@ fn api(g: grammar.Grammar, name: bytes) -> Result<bytes, grammar.Error> {
     return code + "pub fn validate" + suffix + "(source:bytes)->Result<void, ParseError> {let _:" + ty + "=try " + full + "(source) else {panic(\"missing result\");}}\n";
 }
 
-fn check_first(t: grammar.Term, categories: [bytes]) -> Result<void, grammar.Error> {
+fn check_first(t: grammar.Term, categories: array.InternalArray<bytes>) -> Result<void, grammar.Error> {
     if t.op == '|' {
         for child in t.children {
             try check_first(t: child, .categories);
@@ -41,16 +42,16 @@ fn check_first(t: grammar.Term, categories: [bytes]) -> Result<void, grammar.Err
 }
 
 // Expand only the template itself. Substituted actions are opaque Sloppy code.
-fn expand(source: bytes, bindings: [grammar.Binding]) -> bytes {
+fn expand(source: bytes, bindings: array.InternalArray<grammar.Binding>) -> bytes {
     var output = buffer(0);
     var start: uint64 = 0;
     var i: uint64 satisfies i <= len(source) = 0;
     while i < len(source) {
-        let c = source[i];
+        let c = array.at(source, i);
         i += 1;
         if c == '"' || c == '\'' {
             while i < len(source) {
-                let b = source[i];
+                let b = array.at(source, i);
                 i += 1;
                 if b == c {
                     break;
@@ -65,15 +66,15 @@ fn expand(source: bytes, bindings: [grammar.Binding]) -> bytes {
             continue;
         }
         let begin = i;
-        while i < len(source) && ascii.is_alpha(source[i]) {
+        while i < len(source) && ascii.is_alpha(array.at(source, i)) {
             i += 1;
         }
         assert(begin <= i && i <= len(source));
-        let key = source[begin..i];
+        let key = array.section(source, start: begin, end: i);
         for binding in bindings {
             if key == binding.key {
                 assert(begin > 0 && start <= begin - 1 && begin - 1 <= len(source));
-                buffer_append(borrow .output, data: source[start..begin - 1]);
+                buffer_append(borrow .output, data: array.section(source, .start, end: begin - 1));
                 buffer_append(borrow .output, data: binding.value);
                 start = i;
                 break;
@@ -81,14 +82,14 @@ fn expand(source: bytes, bindings: [grammar.Binding]) -> bytes {
         }
     }
     assert(start <= len(source));
-    buffer_append(borrow .output, data: source[start..]);
+    buffer_append(borrow .output, data: array.section(source, .start));
     return freeze(move output);
 }
 
-pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_template: bytes) -> Result<[Source], grammar.Error> {
+pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_template: bytes) -> Result<array.InternalArray<Source>, grammar.Error> {
     var lex = try grammar.read(data: lexical, lexical: true);
     if len(lex.options.roots) == 0 {
-        push(lex.options.roots, "token");
+        array.extend(borrow lex.options.roots, "token");
     }
     if len(lex.options.roots) != 1 {
         return err(new grammar.Error { message: "expected one lexical entry" });
@@ -119,7 +120,7 @@ pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_templa
     let cursor = grammar.option(.o, key: "%cursor", default_value: "Cursor");
     let payload = grammar.option(.o, key: "%payload", default_value: "bytes");
     let context = grammar.option(.o, key: "%context", default_value: "bytes");
-    var bindings: [grammar.Binding] = [];
+    var bindings: array.InternalArray<grammar.Binding> = array.of();
     try grammar.bind(items: borrow bindings, key: "peg", value: peg_name);
     try grammar.bind(items: borrow bindings, key: "dfa", value: dfa_name);
     try grammar.bind(items: borrow bindings, key: "module", value: peg_name);
@@ -163,7 +164,7 @@ pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_templa
     );
     let peg_code = expand(source: peg_template, .bindings);
     var header = b"module " + name + ";\nimport " + peg_name + ";\n";
-    var output: [bytes] = [];
+    var output: array.InternalArray<bytes> = array.of();
     if !external {
         var skipped = b"";
         if len(lex.options.skip) > 0 {
@@ -194,9 +195,9 @@ pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_templa
             key: "end",
             value: grammar.option(.o, key: "%end", default_value: "b\"\"")
         );
-        push(output, expand(source: lexer_template, .bindings));
+        array.extend(borrow output, expand(source: lexer_template, .bindings));
         for root in o.roots {
-            push(output, expand(source: try api(.g, name: root), .bindings));
+            array.extend(borrow output, expand(source: try api(.g, name: root), .bindings));
         }
     }
     for i, rule in g.names {
@@ -208,7 +209,7 @@ pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_templa
                     return err(new grammar.Error { message: b"mismatched operand " + b.operand });
                 }
                 assert(i < len(g.rules));
-                if try grammar.nullable(.g, t: g.rules[i], stack: []) {
+                if try grammar.nullable(.g, t: array.at(g.rules, i), stack: array.of()) {
                     return err(new grammar.Error { message: "nullable operand" });
                 }
                 body = emitter.binary_code(.b, .public, cursor: location);
@@ -216,24 +217,27 @@ pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_templa
         }
         if body == "" {
             assert(i < len(g.rules));
-            body = try emitter.production(.g, name: rule, t: g.rules[i], .public);
+            body = try emitter.production(.g, name: rule, t: array.at(g.rules, i), .public);
         }
-        push(output, expand(source: body, .bindings));
+        array.extend(borrow output, expand(source: body, .bindings));
     }
     let joined_body = byteops.join(parts: output, separator: "\n");
     if byteops.contains(data: joined_body, pattern: dfa_name + ".") {
         header += "import " + dfa_name + ";\n";
     }
+    if byteops.contains(data: joined_body, pattern: "array.") && grammar.slot(names: o.imports, name: "internal.array") == len(o.imports) {
+        header += "import internal.array;\n";
+    }
     header += imports(o.imports) + grammar.option(.o, key: "%code", default_value: "") + "\n";
     let machine = try automata.automaton(g: lex, module_name: dfa_name);
-    return [
+    return array.of(
         new Source { name: dfa_name, code: machine },
         new Source { name: peg_name, code: peg_code },
         new Source { .name, code: header + joined_body }
-    ];
+    );
 }
 
-fn imports(names: [bytes]) -> bytes {
+fn imports(names: array.InternalArray<bytes>) -> bytes {
     var code = b"";
     for name in names {
         code += b"import " + name + ";\n";
@@ -241,8 +245,8 @@ fn imports(names: [bytes]) -> bytes {
     return code;
 }
 
-fn token_categories(g: grammar.Grammar) -> Result<[bytes], grammar.Error> {
-    var names: [bytes] = [];
+fn token_categories(g: grammar.Grammar) -> Result<array.InternalArray<bytes>, grammar.Error> {
+    var names: array.InternalArray<bytes> = array.of();
     for item in try automata.alternatives(g) {
         if item.op != '@' {
             return err(new grammar.Error { message: "token alternatives must name lexical rules" });
@@ -259,7 +263,7 @@ fn token_categories(g: grammar.Grammar) -> Result<[bytes], grammar.Error> {
             return err(new grammar.Error { message: b"unknown token " + rejected });
         }
     }
-    var visible: [bytes] = [];
+    var visible: array.InternalArray<bytes> = array.of();
     for name in names {
         let skip = grammar.slot(names: g.options.skip, .name) < len(g.options.skip);
         let reject = grammar.slot(names: g.options.reject, .name) < len(g.options.reject);
@@ -267,7 +271,7 @@ fn token_categories(g: grammar.Grammar) -> Result<[bytes], grammar.Error> {
             return err(new grammar.Error { message: b"skipped reject token " + name });
         }
         if !skip && !reject {
-            push(visible, name);
+            array.extend(borrow visible, name);
         }
     }
     return visible;

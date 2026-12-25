@@ -1,5 +1,6 @@
 module fmt;
 import ast;
+import internal.array;
 import parser;
 import printer;
 import std.ascii;
@@ -65,21 +66,21 @@ fn add(p: borrow Printer, word: bytes, space: bool) -> void {
     if len(p.out) > 0 {
         if p.lines > 0 {
             if p.lines == 2 {
-                push(p.out, '\n');
+                array.extend(borrow p.out, '\n');
             }
-            push(p.out, '\n');
+            array.extend(borrow p.out, '\n');
             var indent = p.depth * 4;
             while indent > 0 {
-                push(p.out, ' ');
+                array.extend(borrow p.out, ' ');
                 indent -= 1;
             }
         } else if space {
-            push(p.out, ' ');
+            array.extend(borrow p.out, ' ');
         }
     }
     p.lines = 0;
     for b in word {
-        push(p.out, b);
+        array.extend(borrow p.out, b);
     }
 }
 
@@ -98,14 +99,14 @@ fn after_brace(kind: byte, parent: byte, next: bytes) -> bool {
 
 // Match trivia to syntax boundaries. Parentheses, optional separators and
 // shorthand arguments can disappear when printing a parsed expression.
-fn attach(original: [Part], printed: [Part]) -> [Part] {
-    var out: [Part] = [];
+fn attach(original: array.InternalArray<Part>, printed: array.InternalArray<Part>) -> array.InternalArray<Part> {
+    var out: array.InternalArray<Part> = array.of();
     var j: uint64 = 0;
     var i: uint64 = 0;
     while i < len(original) {
-        let part = original[i];
+        let part = array.at(original, i);
         if comment(part.raw) {
-            push(out, part);
+            array.extend(borrow out, part);
             i += 1;
             continue;
         }
@@ -113,7 +114,7 @@ fn attach(original: [Part], printed: [Part]) -> [Part] {
             i += 1;
             continue;
         }
-        if printed[j].raw != part.raw {
+        if array.at(printed, j).raw != part.raw {
             // Resynchronise at the closest shared token after a rewrite.
             var distance: uint64 = 1;
             var found = false;
@@ -121,17 +122,17 @@ fn attach(original: [Part], printed: [Part]) -> [Part] {
                 for skip in 0..=distance {
                     let a = i + skip;
                     let b = j + (distance - skip);
-                    if a < len(original) && b < len(printed) && original[a].raw == printed[b].raw {
+                    if a < len(original) && b < len(printed) && array.at(original, a).raw == array.at(printed, b).raw {
                         while i < a {
                             assert(i < len(original));
-                            if comment(original[i].raw) {
-                                push(out, original[i]);
+                            if comment(array.at(original, i).raw) {
+                                array.extend(borrow out, array.at(original, i));
                             }
                             i += 1;
                         }
                         while j < b {
                             assert(j < len(printed));
-                            push(out, printed[j]);
+                            array.extend(borrow out, array.at(printed, j));
                             j += 1;
                         }
                         found = true;
@@ -142,12 +143,12 @@ fn attach(original: [Part], printed: [Part]) -> [Part] {
             }
         }
         assert(j < len(printed));
-        push(out, printed[j]);
+        array.extend(borrow out, array.at(printed, j));
         j += 1;
         i += 1;
     }
     while j < len(printed) {
-        push(out, printed[j]);
+        array.extend(borrow out, array.at(printed, j));
         j += 1;
     }
     return out;
@@ -158,18 +159,18 @@ fn closes(word: bytes) -> bool {
 }
 
 fn comment(raw: bytes) -> bool {
-    return len(raw) >= 2 && raw[..2] == "//";
+    return len(raw) >= 2 && array.section(raw, end: 2) == "//";
 }
 
-pub fn comments(source: bytes, tests: bool) -> Result<[Comment], parser.ParseError> {
+pub fn comments(source: bytes, tests: bool) -> Result<array.InternalArray<Comment>, parser.ParseError> {
     let parsed = try parser.parse(.source, .tests, has_module: false, formatting: true);
     let printed = try tokens(source: printer.source(parsed.file), .tests);
     let parts = attach(original: spelling(.source, .parsed), .printed);
-    var out: [Comment] = [];
+    var out: array.InternalArray<Comment> = array.of();
     var gap: uint64 = 0;
     for part in parts {
         if comment(part.raw) {
-            push(out, new Comment { .gap, raw: part.raw, detached: part.detached });
+            array.extend(borrow out, new Comment { .gap, raw: part.raw, detached: part.detached });
         } else {
             gap += 1;
         }
@@ -184,15 +185,17 @@ fn ends_expression(word: bytes) -> bool {
     return match word {
         "let", "return", "try", "await", "match", "in" => false,
         "if", "while", "for", "else", "move", "borrow" => false,
-        else => len(word) > 0 && (ascii.is_alnum(word[0]) || contains_byte(data: "_\"'", needle: word[0])),
+        else => len(word) > 0 && (
+            ascii.is_alnum(array.at(word, 0)) || contains_byte(data: "_\"'", needle: array.at(word, 0))
+        ),
     };
 }
 
-fn following(parts: [Part], i: uint64) -> bytes
+fn following(parts: array.InternalArray<Part>, i: uint64) -> bytes
     satisfies i < len(parts)
 {
     if i + 1 < len(parts) {
-        return parts[i + 1].raw;
+        return array.at(parts, i + 1).raw;
     }
     return "";
 }
@@ -211,9 +214,9 @@ pub fn format(source: bytes, tests: bool) -> Result<bytes, parser.ParseError | C
     return formatted;
 }
 
-fn has_comma(parts: [Part], start: uint64) -> bool {
+fn has_comma(parts: array.InternalArray<Part>, start: uint64) -> bool {
     for i in start..len(parts) {
-        let word = parts[i].raw;
+        let word = array.at(parts, i).raw;
         if word == ")" || word == "]" || word == ";" {
             break;
         }
@@ -227,8 +230,8 @@ fn has_comma(parts: [Part], start: uint64) -> bool {
 
 // Store groups in opening order. Parent links double as the delimiter
 // stack, with group zero representing the file.
-fn layout(parts: [Part]) -> [Group] {
-    var groups = [
+fn layout(parts: array.InternalArray<Part>) -> array.InternalArray<Group> {
+    var groups = array.of(
         new Group {
             methods: false,
             parent: 0,
@@ -237,7 +240,7 @@ fn layout(parts: [Part]) -> [Group] {
             index: 0,
             action: false,
         }
-    ];
+    );
     var top: uint64 = 0;
     var total: uint64 = 0;
     var brace: GroupKind = BLOCK;
@@ -252,8 +255,8 @@ fn layout(parts: [Part]) -> [Group] {
                 kind = brace;
                 brace = BLOCK;
             }
-            push(
-                groups,
+            array.extend(
+                borrow groups,
                 new Group {
                     methods: false,
                     parent: top,
@@ -266,20 +269,20 @@ fn layout(parts: [Part]) -> [Group] {
             top = len(groups) - 1;
         } else if closes(word) || part.angle {
             assert(top < len(groups));
-            let group = groups[top];
+            let group = array.at(groups, top);
             let width = total - group.start;
             if word == "}" {
                 if group.kind == INLINE && width > 72 {
-                    groups[top].kind = FIELDS;
+                    array.at(groups, top).kind = FIELDS;
                 }
             } else if !part.angle && width > 88 && has_comma(.parts, start: group.index + 1) {
-                groups[top].kind = WRAPPED;
+                array.at(groups, top).kind = WRAPPED;
             }
             top = group.parent;
         } else if word == "impl" {
             assert(top < len(groups));
-            if groups[top].kind == FIELDS {
-                groups[top].methods = true;
+            if array.at(groups, top).kind == FIELDS {
+                array.at(groups, top).methods = true;
             }
         } else if word == "struct" {
             brace = FIELDS;
@@ -287,7 +290,7 @@ fn layout(parts: [Part]) -> [Group] {
             brace = INLINE;
         } else if word == "=>" {
             assert(top < len(groups));
-            groups[top].kind = CASES;
+            array.at(groups, top).kind = CASES;
         }
     }
     return groups;
@@ -297,9 +300,9 @@ fn opens(part: Part) -> bool {
     return part.raw == "(" || part.raw == "[" || part.raw == "{" || part.angle && part.raw == "<";
 }
 
-pub fn print_tree(file: ast.File, notes: [Comment], tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
+pub fn print_tree(file: ast.File, notes: array.InternalArray<Comment>, tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
     let printed = try tokens(source: printer.source(file), .tests);
-    var parts: [Part] = [];
+    var parts: array.InternalArray<Part> = array.of();
     var i: uint64 = 0;
     for note in notes {
         if note.gap < i || note.gap > len(printed) || !comment(note.raw) {
@@ -307,23 +310,26 @@ pub fn print_tree(file: ast.File, notes: [Comment], tests: bool) -> Result<bytes
         }
         while i < note.gap {
             assert(i < len(printed));
-            push(parts, printed[i]);
+            array.extend(borrow parts, array.at(printed, i));
             i += 1;
         }
-        push(parts, new Part { raw: note.raw, detached: note.detached, angle: false });
+        array.extend(
+            borrow parts,
+            new Part { raw: note.raw, detached: note.detached, angle: false }
+        );
     }
     while i < len(printed) {
-        push(parts, printed[i]);
+        array.extend(borrow parts, array.at(printed, i));
         i += 1;
     }
     return render(parts);
 }
 
-fn render(parts: [Part]) -> bytes {
+fn render(parts: array.InternalArray<Part>) -> bytes {
     var groups = layout(parts);
     var top: uint64 = 0;
     var opened: uint64 = 0;
-    var p = new Printer { out: [], depth: 0, lines: 0 };
+    var p = new Printer { out: array.of(), depth: 0, lines: 0 };
     var prev = new Part { raw: "", angle: false, detached: false };
     var prefix = false;
     var contract = false;
@@ -339,7 +345,7 @@ fn render(parts: [Part]) -> bytes {
             add(borrow .p, .word, space: false);
             p.lines = 1;
             // A trailing or separated comment must not become documentation.
-            if part.detached && (top == 0 || groups[top].kind == FIELDS) {
+            if part.detached && (top == 0 || array.at(groups, top).kind == FIELDS) {
                 p.lines = 2;
             }
             continue;
@@ -362,14 +368,14 @@ fn render(parts: [Part]) -> bytes {
             opened += 1;
             top = opened;
             assert(top < len(groups));
-            if groups[top].kind != INLINE {
+            if array.at(groups, top).kind != INLINE {
                 p.lines = 1;
                 p.depth += 1;
             }
         } else if closes(word) || part.angle {
-            let methods = groups[top].methods;
-            let kind: byte = groups[top].kind;
-            top = groups[top].parent;
+            let methods = array.at(groups, top).methods;
+            let kind: byte = array.at(groups, top).kind;
+            top = array.at(groups, top).parent;
             assert(top < len(groups));
             if kind != INLINE {
                 if (kind == FIELDS && !methods || kind == CASES) && prev.raw != "{" && prev.raw != "," {
@@ -382,21 +388,21 @@ fn render(parts: [Part]) -> bytes {
             if word == "}" {
                 if top == 0 {
                     p.lines = 2;
-                } else if after_brace(.kind, parent: groups[top].kind, .next) {
+                } else if after_brace(.kind, parent: array.at(groups, top).kind, .next) {
                     p.lines = 1;
                 }
             }
         } else if word == "=>" {
-            groups[top].action = true;
+            array.at(groups, top).action = true;
             add(borrow .p, .word, space: true);
         } else if word == "," {
-            let group = groups[top];
+            let group = array.at(groups, top);
             if !closes(next) || group.kind == FIELDS || group.kind == CASES {
                 add(borrow .p, .word, space: false);
             }
             // A comma separates alternatives until the arrow, then ends the arm.
             if group.action || group.kind == FIELDS || group.kind == WRAPPED {
-                groups[top].action = false;
+                array.at(groups, top).action = false;
                 p.lines = 1;
             }
         } else if word == ";" {
@@ -423,7 +429,7 @@ fn render(parts: [Part]) -> bytes {
         prev = part;
     }
     if len(p.out) > 0 {
-        push(p.out, '\n');
+        array.extend(borrow p.out, '\n');
     }
     return p.out;
 }
@@ -442,33 +448,37 @@ fn spaced(prev: Part, word: bytes, prefix: bool) -> bool {
     };
 }
 
-fn spelling(source: bytes, parsed: parser.Parsed) -> [Part] {
-    var parts: [Part] = [];
+fn spelling(source: bytes, parsed: parser.Parsed) -> array.InternalArray<Part> {
+    var parts: array.InternalArray<Part> = array.of();
     var angle: uint64 = 0;
     for i, span in parsed.spelling {
         assert(span.end <= len(source));
         var start = span.start.offset;
-        while start < span.end && angle < len(parsed.angles) && parsed.angles[angle].offset == start {
-            push(
-                parts,
-                new Part { raw: source[start..=start], angle: true, detached: false }
+        while start < span.end && angle < len(parsed.angles) && array.at(parsed.angles, angle).offset == start {
+            array.extend(
+                borrow parts,
+                new Part {
+                    raw: array.section(source, .start, through: start),
+                    angle: true,
+                    detached: false,
+                }
             );
             start += 1;
             angle += 1;
         }
         if start < span.end {
-            var raw = source[start..span.end];
+            var raw = array.section(source, .start, end: span.end);
             var detached = false;
             if comment(raw) {
                 raw = parser.trim_comment(raw);
                 if i > 0 && i <= len(parsed.spelling) {
-                    detached = parsed.spelling[i - 1].start.line == span.start.line;
+                    detached = array.at(parsed.spelling, i - 1).start.line == span.start.line;
                 }
-                if i + 1 < len(parsed.spelling) && parsed.spelling[i + 1].start.line > span.start.line + 1 {
+                if i + 1 < len(parsed.spelling) && array.at(parsed.spelling, i + 1).start.line > span.start.line + 1 {
                     detached = true;
                 }
             }
-            push(parts, new Part { .raw, angle: false, .detached });
+            array.extend(borrow parts, new Part { .raw, angle: false, .detached });
         }
     }
     return parts;
@@ -476,20 +486,20 @@ fn spelling(source: bytes, parsed: parser.Parsed) -> [Part] {
 
 // Merge the two ordered streams by byte offset. Only the parser knows
 // which characters of >> and >= close type arguments.
-fn tokens(source: bytes, tests: bool) -> Result<[Part], parser.ParseError> {
+fn tokens(source: bytes, tests: bool) -> Result<array.InternalArray<Part>, parser.ParseError> {
     let parsed = try parser.parse(.source, .tests, has_module: false, formatting: true);
     return spelling(.source, .parsed);
 }
 
-fn trailing(parts: [Part], i: uint64) -> bool
+fn trailing(parts: array.InternalArray<Part>, i: uint64) -> bool
     satisfies i < len(parts)
 {
-    return parts[i].raw == "," && closes(following(.parts, .i));
+    return array.at(parts, i).raw == "," && closes(following(.parts, .i));
 }
 
 // Only optional trailing commas may differ. Comments and literal
 // spellings must survive, including their order.
-fn verify(before: [Part], after: [Part]) -> Result<void, ChangedTokens> {
+fn verify(before: array.InternalArray<Part>, after: array.InternalArray<Part>) -> Result<void, ChangedTokens> {
     var j: uint64 = 0;
     for i, part in before {
         if trailing(parts: before, .i) {
@@ -498,7 +508,7 @@ fn verify(before: [Part], after: [Part]) -> Result<void, ChangedTokens> {
         if j < len(after) && trailing(parts: after, i: j) {
             j += 1;
         }
-        if j >= len(after) || part.raw != after[j].raw || part.angle != after[j].angle {
+        if j >= len(after) || part.raw != array.at(after, j).raw || part.angle != array.at(after, j).angle {
             return err(new ChangedTokens {});
         }
         j += 1;

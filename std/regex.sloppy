@@ -1,4 +1,5 @@
 module regex;
+import internal.array;
 import std.ascii;
 import std.byteops;
 
@@ -11,7 +12,7 @@ struct Atom {
 }
 
 struct ByteSet {
-    bits: [bool],
+    bits: array.InternalArray<bool>,
     end: uint64,
     impl Copy {
     }
@@ -47,8 +48,8 @@ interface Matcher {
 struct Program {
     insensitive: bool,
     literal: bytes,
-    code: [Inst],
-    sets: [[bool]],
+    code: array.InternalArray<Inst>,
+    sets: array.InternalArray<array.InternalArray<bool>>,
     impl Copy {
     }
 }
@@ -79,7 +80,9 @@ pub struct Scratch {
     }
     impl Matcher {
         fn create() -> Self {
-            return new Self { state: new Workspace { seen: [], queue: [], generation: 0 } };
+            return new Self {
+                state: new Workspace { seen: array.of(), queue: array.of(), generation: 0 },
+            };
         }
         fn run(self: borrow Self, re: Program, line: bytes) -> bool {
             return execute(.re, .line, scratch: borrow self.state);
@@ -89,14 +92,18 @@ pub struct Scratch {
 
 // One workspace per search worker. It can be reused with different patterns.
 struct Workspace {
-    seen: [uint64],
-    queue: [uint64],
+    seen: array.InternalArray<uint64>,
+    queue: array.InternalArray<uint64>,
     generation: uint64,
     impl Copy {
     }
 }
 
-fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
+fn accepts(
+    sets: array.InternalArray<array.InternalArray<bool>>,
+    ins: Inst,
+    b: byte
+) -> bool {
     if ins.op == '=' {
         return uint64(b) == ins.arg;
     }
@@ -107,8 +114,8 @@ fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
         if ins.arg >= len(sets) {
             return false;
         }
-        let bits = sets[ins.arg];
-        return uint64(b) < len(bits) && bits[b];
+        let bits = array.at(sets, ins.arg);
+        return uint64(b) < len(bits) && array.at(bits, b);
     }
     return category(op: ins.op, .b);
 }
@@ -151,15 +158,22 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, 
         if insensitive {
             value = lower(pattern);
         }
-        return Regex.Compiled.create(new Program { .insensitive, literal: value, code: [], sets: [] });
+        return Regex.Compiled.create(
+            new Program {
+                .insensitive,
+                literal: value,
+                code: array.of(),
+                sets: array.of(),
+            }
+        );
     }
     // A ':' falls through. A quantifier or alternative can replace it
     // with a fork once both targets are known. Slot zero belongs to the
     // outer group, so zero also terminates the list of unfinished jumps.
     let pass = inst(op: ':', arg: 0);
-    var code = [pass];
-    var sets: [[bool]] = [];
-    var groups = [new Group { start: 0, branch: 0, tail: 0 }];
+    var code = array.of(pass);
+    var sets: array.InternalArray<array.InternalArray<bool>> = array.of();
+    var groups = array.of(new Group { start: 0, branch: 0, tail: 0 });
     var depth: uint64 = 0;
     var atom: uint64 = 0;
     var i: uint64 = 0;
@@ -169,15 +183,15 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, 
         }
         let level: uint64 satisfies level < len(groups) = depth;
         // End of input closes the implicit outer group.
-        if i >= len(pattern) || pattern[i] == ')' {
-            let group = groups[level];
+        if i >= len(pattern) || array.at(pattern, i) == ')' {
+            let group = array.at(groups, level);
             var tail = group.tail;
             while tail != 0 {
                 if tail >= len(code) {
                     return err(new RegexError { message: "invalid alternation target" });
                 }
-                let next = code[tail].arg;
-                code[tail] = inst(op: '>', arg: len(code));
+                let next = array.at(code, tail).arg;
+                array.at(code, tail) = inst(op: '>', arg: len(code));
                 tail = next;
             }
             if i >= len(pattern) {
@@ -195,73 +209,73 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, 
             continue;
         }
         let pos: uint64 satisfies pos < len(pattern) = i;
-        var c = pattern[pos];
+        var c = array.at(pattern, pos);
         i = pos + 1;
         if c == '(' {
             let start = len(code);
-            push(code, pass);
+            array.extend(borrow code, pass);
             let branch = len(code);
-            push(code, pass);
+            array.extend(borrow code, pass);
             let next_group = new Group { .start, .branch, tail: 0 };
             depth = level + 1;
             if depth < len(groups) {
-                groups[depth] = next_group;
+                array.at(groups, depth) = next_group;
             } else {
-                push(groups, next_group);
+                array.extend(borrow groups, next_group);
             }
             atom = 0;
         } else if c == '|' {
-            let last_branch = groups[level].branch;
+            let last_branch = array.at(groups, level).branch;
             let next_tail = len(code);
-            push(code, inst(op: '>', arg: groups[level].tail));
+            array.extend(borrow code, inst(op: '>', arg: array.at(groups, level).tail));
             if last_branch >= len(code) {
                 return err(new RegexError { message: "invalid alternation target" });
             }
-            code[last_branch] = inst(op: '|', arg: len(code));
-            groups[level].tail = next_tail;
-            groups[level].branch = len(code);
-            push(code, pass);
+            array.at(code, last_branch) = inst(op: '|', arg: len(code));
+            array.at(groups, level).tail = next_tail;
+            array.at(groups, level).branch = len(code);
+            array.extend(borrow code, pass);
             atom = 0;
         } else if c == '*' || c == '+' || c == '?' {
             if atom == 0 || atom >= len(code) {
                 return err(new RegexError { message: "repetition needs a preceding atom" });
             }
             if c != '?' {
-                push(code, inst(op: '|', arg: atom + 1));
+                array.extend(borrow code, inst(op: '|', arg: atom + 1));
             }
             if c != '+' {
-                code[atom] = inst(op: '|', arg: len(code));
+                array.at(code, atom) = inst(op: '|', arg: len(code));
             }
             atom = 0;
         } else {
             atom = len(code);
-            push(code, pass);
+            array.extend(borrow code, pass);
             if c == '[' {
                 let set = try parse_set(p: pattern, start: pos, .insensitive);
-                push(code, inst(op: '[', arg: len(sets)));
-                push(sets, set.bits);
+                array.extend(borrow code, inst(op: '[', arg: len(sets)));
+                array.extend(borrow sets, set.bits);
                 i = set.end;
                 continue;
             } else if c == '\\' {
                 if i >= len(pattern) {
                     return err(new RegexError { message: "trailing backslash" });
                 }
-                let op = try after_backslash(b: pattern[i], next: i + 1);
-                push(code, inst(op: op.op, arg: uint64(op.arg)));
+                let op = try after_backslash(b: array.at(pattern, i), next: i + 1);
+                array.extend(borrow code, inst(op: op.op, arg: uint64(op.arg)));
                 i = op.next;
             } else if c == '.' || c == '^' || c == '$' {
-                push(code, inst(op: c, arg: 0));
+                array.extend(borrow code, inst(op: c, arg: 0));
             } else if c == '{' || c == '}' {
                 return err(new RegexError { message: "counted repetitions are unsupported" });
             } else {
                 if insensitive {
                     c = ascii.to_lower(c);
                 }
-                push(code, inst(op: '=', arg: uint64(c)));
+                array.extend(borrow code, inst(op: '=', arg: uint64(c)));
             }
         }
     }
-    push(code, inst(op: '#', arg: 0));
+    array.extend(borrow code, inst(op: '#', arg: 0));
     return Regex.Compiled.create(new Program { .insensitive, literal: "", .code, .sets });
 }
 
@@ -299,19 +313,19 @@ fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, Rege
 {
     var i = start + 1;
     var negated = false;
-    if i < len(p) && p[i] == '^' {
+    if i < len(p) && array.at(p, i) == '^' {
         negated = true;
         i = i + 1;
     }
-    if i >= len(p) || p[i] == ']' {
+    if i >= len(p) || array.at(p, i) == ']' {
         return err(new RegexError { message: "invalid character class" });
     }
-    var bits: [bool] = [];
+    var bits: array.InternalArray<bool> = array.of();
     while len(bits) < 256 {
-        push(bits, negated);
+        array.extend(borrow bits, negated);
     }
     while i < len(p) {
-        if p[i] == ']' {
+        if array.at(p, i) == ']' {
             return new ByteSet { .bits, end: i + 1 };
         }
         let a = try set_atom(.p, .i);
@@ -321,7 +335,7 @@ fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, Rege
         i = a.next;
         if a.op == '=' {
             var last = a.arg;
-            if i < len(p) && p[i] == '-' && i + 1 < len(p) && p[i + 1] != ']' {
+            if i < len(p) && array.at(p, i) == '-' && i + 1 < len(p) && array.at(p, i + 1) != ']' {
                 let b = try set_atom(.p, i: i + 1);
                 if b.op != '=' || b.arg < a.arg {
                     return err(new RegexError { message: "invalid character class" });
@@ -331,16 +345,16 @@ fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, Rege
             }
             var j = uint64(a.arg);
             while j <= uint64(last) {
-                bits[j] = !negated;
+                array.at(bits, j) = !negated;
                 if insensitive {
-                    bits[ascii.to_lower(byte(j))] = !negated;
+                    array.at(bits, ascii.to_lower(byte(j))) = !negated;
                 }
                 j = j + 1;
             }
         } else {
             for octet in 0..256 {
                 if category(op: a.op, b: byte(octet)) {
-                    bits[octet] = !negated;
+                    array.at(bits, octet) = !negated;
                 }
             }
         }
@@ -355,14 +369,14 @@ fn search(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
     }
     let sets = re.sets;
     while len(scratch.seen) < len(code) {
-        push(scratch.seen, 0);
+        array.extend(borrow scratch.seen, 0);
     }
     // Reserve distinct marks for every byte and EOF before any early return.
     // Zero means unseen. Only a counter rollover requires clearing old marks.
     let steps = len(line) + 1;
     if scratch.generation > MAX_GENERATION - steps {
         for k in 0..len(scratch.seen) {
-            scratch.seen[k] = 0;
+            array.at(scratch.seen, k) = 0;
         }
         scratch.generation = 0;
     }
@@ -375,22 +389,22 @@ fn search(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
     while i <= len(line) {
         let mark = first + i;
         if count < len(scratch.queue) {
-            scratch.queue[count] = 0;
+            array.at(scratch.queue, count) = 0;
             count = count + 1;
         } else {
-            push(scratch.queue, 0);
+            array.extend(borrow scratch.queue, 0);
             count = len(scratch.queue);
         }
         var next: uint64 = 0;
         var j: uint64 = 0;
         while j < count && j < len(scratch.queue) {
-            var pc = scratch.queue[j];
+            var pc = array.at(scratch.queue, j);
             j = j + 1;
             // Follow jumps and fall-through edges in place. Only forks
             // need a second queue entry. Mark before following any cycle.
-            while pc < len(code) && pc < len(scratch.seen) && scratch.seen[pc] != mark {
-                scratch.seen[pc] = mark;
-                let ins = code[pc];
+            while pc < len(code) && pc < len(scratch.seen) && array.at(scratch.seen, pc) != mark {
+                array.at(scratch.seen, pc) = mark;
+                let ins = array.at(code, pc);
                 let op = ins.op;
                 if op == '#' {
                     return true;
@@ -401,10 +415,10 @@ fn search(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
                 }
                 if op == '|' {
                     if count < len(scratch.queue) {
-                        scratch.queue[count] = ins.arg;
+                        array.at(scratch.queue, count) = ins.arg;
                         count = count + 1;
                     } else {
-                        push(scratch.queue, ins.arg);
+                        array.extend(borrow scratch.queue, ins.arg);
                         count = len(scratch.queue);
                     }
                 } else if op == '^' || op == '$' {
@@ -412,19 +426,19 @@ fn search(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
                         break;
                     }
                 } else if op == 'b' || op == 'B' {
-                    let left = i > 0 && word(line[i - 1]);
-                    let right = i < len(line) && word(line[i]);
+                    let left = i > 0 && word(array.at(line, i - 1));
+                    let right = i < len(line) && word(array.at(line, i));
                     if left != right != (op == 'b') {
                         break;
                     }
                 } else if op != ':' {
-                    if i < len(line) && accepts(.sets, .ins, b: line[i]) {
+                    if i < len(line) && accepts(.sets, .ins, b: array.at(line, i)) {
                         // One consuming edge at most per entry already read.
                         if next < len(scratch.queue) {
-                            scratch.queue[next] = pc + 1;
+                            array.at(scratch.queue, next) = pc + 1;
                             next = next + 1;
                         } else {
-                            push(scratch.queue, pc + 1);
+                            array.extend(borrow scratch.queue, pc + 1);
                             next = len(scratch.queue);
                         }
                     }
@@ -446,13 +460,13 @@ fn set_atom(p: bytes, i: uint64) -> Result<Atom, RegexError>
     satisfies i < len(p)
 {
     let next = i + 1;
-    if p[i] != '\\' {
-        return new Atom { op: '=', arg: p[i], .next };
+    if array.at(p, i) != '\\' {
+        return new Atom { op: '=', arg: array.at(p, i), .next };
     }
     if next >= len(p) {
         return err(new RegexError { message: "trailing backslash" });
     }
-    return try after_backslash(b: p[next], next: next + 1);
+    return try after_backslash(b: array.at(p, next), next: next + 1);
 }
 
 fn word(b: byte) -> bool {

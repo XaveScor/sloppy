@@ -1,5 +1,6 @@
 module portable;
 import checkout;
+import internal.array;
 import objects;
 import projection;
 import reader;
@@ -16,9 +17,9 @@ import version;
 import wire;
 
 // Validate a published tree independently of the current workspace and refs.
-pub fn check_tree(files: [checkout.File]) -> Result<void, vault.Error> {
-    var sources: [checkout.File] = [];
-    var semantic: [checkout.File] = [];
+pub fn check_tree(files: array.InternalArray<checkout.File>) -> Result<void, vault.Error> {
+    var sources: array.InternalArray<checkout.File> = array.of();
+    var semantic: array.InternalArray<checkout.File> = array.of();
     var revision = b"";
     var data = b"";
     for f in files {
@@ -27,17 +28,17 @@ pub fn check_tree(files: [checkout.File]) -> Result<void, vault.Error> {
         } else if f.name == ".astik/revision" {
             revision = f.data;
         } else if managed(name: f.name) {
-            push(semantic, f);
+            array.extend(borrow semantic, f);
         } else {
             try checkout.validate(f.name);
-            push(sources, f);
+            array.extend(borrow sources, f);
         }
     }
     let lines = store.split(data: revision, sep: '\n');
     if len(lines) < 2 {
         return err(store.error("missing published revision"));
     }
-    let raw = try unescape(lines[0]);
+    let raw = try unescape(array.at(lines, 0));
     let c = try wire.decode(raw);
     let expected = meta(
         schema: wire.get(t: c, k: "schema"),
@@ -73,17 +74,17 @@ fn declaration_key(n: reader.Node, header: bool) -> Result<bytes, vault.Error> {
         if version.FUNCTION_TESTING >= len(fields) {
             return err(store.error("invalid function"));
         }
-        if fields[version.FUNCTION_TESTING].data == "1" {
+        if array.at(fields, version.FUNCTION_TESTING).data == "1" {
             prefix = "3";
         }
     }
-    if index < len(fields) && fields[index].tag == "bytes" {
-        return prefix + fields[index].data;
+    if index < len(fields) && array.at(fields, index).tag == "bytes" {
+        return prefix + array.at(fields, index).data;
     }
     return err(store.error("unsupported declaration"));
 }
 
-pub fn digest(files: [checkout.File]) -> bytes {
+pub fn digest(files: array.InternalArray<checkout.File>) -> bytes {
     var entries = wire.empty();
     for f in files {
         wire.set(t: borrow entries, k: f.name, v: f.mode + " " + vault.digest(f.data));
@@ -91,15 +92,15 @@ pub fn digest(files: [checkout.File]) -> bytes {
     return tree(.entries);
 }
 
-pub fn disk(root: bytes) -> Result<[checkout.File], store.Failure> {
-    var out: [checkout.File] = [];
+pub fn disk(root: bytes) -> Result<array.InternalArray<checkout.File>, store.Failure> {
+    var out: array.InternalArray<checkout.File> = array.of();
     let dir = path.join(base: root, name: ".astik/snapshot");
     if try store.exists(dir) {
-        var files: [checkout.File] = [];
+        var files: array.InternalArray<checkout.File> = array.of();
         try checkout.scan(root: dir, prefix: "", excluded: set.empty(), borrow .files);
         for f in files {
-            push(
-                out,
+            array.extend(
+                borrow out,
                 new checkout.File {
                     name: b".astik/snapshot/" + f.name,
                     mode: f.mode,
@@ -108,14 +109,14 @@ pub fn disk(root: bytes) -> Result<[checkout.File], store.Failure> {
             );
         }
     }
-    let names = [b".astik/meta", ".astik/revision"];
+    let names = array.of(b".astik/meta", ".astik/revision");
     for name in names {
         let full = path.join(base: root, .name);
         if try store.exists(full) {
             if try fs.executable(full) {
                 return err(store.error("executable snapshot metadata"));
             }
-            push(out, file(.name, data: try store.read(full)));
+            array.extend(borrow out, file(.name, data: try store.read(full)));
         }
     }
     return out;
@@ -127,13 +128,13 @@ fn escape(data: bytes) -> bytes {
     var out = b"";
     for c in data {
         if c < 32 || c >= 127 || c == '%' {
-            push(out, '%');
+            array.extend(borrow out, '%');
             for digit in bytes(text(uint64(c))) {
-                push(out, digit);
+                array.extend(borrow out, digit);
             }
-            push(out, ';');
+            array.extend(borrow out, ';');
         } else {
-            push(out, c);
+            array.extend(borrow out, c);
         }
     }
     return out;
@@ -155,13 +156,13 @@ fn layout(items: wire.Table, source: bytes, names: borrow wire.Table) -> Result<
             wire.set(t: borrow names, k: wire.get(t: item, k: "key"), v: id);
         }
     }
-    var rows: [bytes] = [];
+    var rows: array.InternalArray<bytes> = array.of();
     var pos: uint64 = 0;
     for name in wire.keys(names) {
         let entry_id = wire.get(t: names, k: name);
         let named_item = try wire.decode(wire.get(t: items, k: entry_id));
         var row = entry_id + " " + name;
-        let fields = [b"docs", "head", "body"];
+        let fields = array.of(b"docs", "head", "body");
         for field in fields {
             let value = wire.get(t: named_item, k: field);
             assert(pos <= len(source));
@@ -172,13 +173,13 @@ fn layout(items: wire.Table, source: bytes, names: borrow wire.Table) -> Result<
             row = row + " " + bytes(text(at - pos)) + " " + bytes(text(len(value)));
             pos = at + len(value);
         }
-        push(rows, row);
+        array.extend(borrow rows, row);
     }
     return byteops.join(parts: rows, separator: "\n");
 }
 
 pub fn managed(name: bytes) -> bool {
-    return name == ".astik/meta" || name == ".astik/revision" || len(name) > 16 && name[..16] == ".astik/snapshot/";
+    return name == ".astik/meta" || name == ".astik/revision" || len(name) > 16 && array.section(name, end: 16) == ".astik/snapshot/";
 }
 
 fn meta(schema: bytes, sources: bytes, semantic: bytes, revision: bytes) -> bytes {
@@ -191,7 +192,7 @@ fn module_files(
     e: wire.Table,
     id: bytes,
     prefix: bytes,
-    out: borrow [checkout.File]
+    out: borrow array.InternalArray<checkout.File>
 ) -> Result<void, objects.Failure> {
     let source = try objects.get(borrow .db, kind: "source", id: wire.get(t: e, k: "source"));
     let items = try snapshots.load(borrow .db, kind: "unit", id: wire.get(t: e, k: "content"));
@@ -200,49 +201,53 @@ fn module_files(
     let raw = try reader.expand(borrow .db, id: wire.get(t: e, k: "tree"));
     let top = try reader.node(raw);
     let groups = try reader.children(top);
-    var order: [bytes] = [];
+    var order: array.InternalArray<bytes> = array.of();
     for i, group in groups {
-        var nodes: [reader.Node] = [];
+        var nodes: array.InternalArray<reader.Node> = array.of();
         var tag = group.tag;
         if i == 0 {
             tag = "header";
             if group.tag != "Absent" {
-                push(nodes, group);
+                array.extend(borrow nodes, group);
             }
         } else {
             nodes = try reader.children(group);
         }
-        var ids = [tag];
+        var ids = array.of(tag);
         for n in nodes {
             let name = try declaration_key(.n, header: i == 0);
             let decl = wire.get(t: names, k: name);
             if !store.hash(decl) {
                 return err(store.error(b"missing declaration " + name));
             }
-            push(ids, decl);
-            push(
-                out,
+            array.extend(borrow ids, decl);
+            array.extend(
+                borrow out,
                 file(name: prefix + "ast/" + decl, data: escape(n.tag + ":" + n.data) + "\n")
             );
         }
-        push(order, byteops.join(parts: ids, separator: " "));
+        array.extend(borrow order, byteops.join(parts: ids, separator: " "));
     }
     let notes = try objects.get(borrow .db, kind: "comments", id: wire.get(t: e, k: "comments"));
     let manifest = id + "\n" + escape(notes) + "\n" + escape(wire.get(t: items, k: "4")) + "\n" + byteops.join(parts: order, separator: "\n") + "\n" + rows + "\n";
-    push(out, file(name: prefix + "manifest", data: manifest));
+    array.extend(borrow out, file(name: prefix + "manifest", data: manifest));
 }
 
-pub fn render(db: borrow sqlite.Database, rev: bytes, sources: [checkout.File]) -> Result<[checkout.File], objects.Failure> {
+pub fn render(
+    db: borrow sqlite.Database,
+    rev: bytes,
+    sources: array.InternalArray<checkout.File>
+) -> Result<array.InternalArray<checkout.File>, objects.Failure> {
     let commit = try objects.get(borrow .db, kind: "commit", id: rev);
     let c = try wire.decode(commit);
     let entries = try snapshots.snapshot(borrow .db, .rev);
-    var out: [checkout.File] = [];
-    var lines = [escape(commit)];
+    var out: array.InternalArray<checkout.File> = array.of();
+    var lines = array.of(escape(commit));
     for id in wire.keys(entries) {
         let e = try wire.decode(wire.get(t: entries, k: id));
         let name = wire.get(t: e, k: "key");
         let kind = wire.get(t: e, k: "kind");
-        push(lines, id + " " + kind + " " + escape(name));
+        array.extend(borrow lines, id + " " + kind + " " + escape(name));
         if kind == "module" || kind == "tests" {
             try module_files(borrow .db, .e, .id, prefix: b".astik/snapshot/" + name + "/", borrow .out);
         }
@@ -254,18 +259,18 @@ pub fn render(db: borrow sqlite.Database, rev: bytes, sources: [checkout.File]) 
         semantic: digest(files: out),
         .revision
     );
-    push(out, file(name: ".astik/meta", .data));
-    push(out, file(name: ".astik/revision", data: revision));
+    array.extend(borrow out, file(name: ".astik/meta", .data));
+    array.extend(borrow out, file(name: ".astik/revision", data: revision));
     return out;
 }
 
-pub fn restore(db: borrow sqlite.Database, files: [checkout.File]) -> Result<bytes, objects.Failure> {
-    var sources: [checkout.File] = [];
+pub fn restore(db: borrow sqlite.Database, files: array.InternalArray<checkout.File>) -> Result<bytes, objects.Failure> {
+    var sources: array.InternalArray<checkout.File> = array.of();
     var index = wire.empty();
     for f in files {
         if !managed(name: f.name) {
             try checkout.validate(f.name);
-            push(sources, f);
+            array.extend(borrow sources, f);
         }
         wire.set(t: borrow index, k: f.name, v: f.data);
     }
@@ -274,21 +279,25 @@ pub fn restore(db: borrow sqlite.Database, files: [checkout.File]) -> Result<byt
     if len(lines) < 2 {
         return err(store.error("missing snapshot revision"));
     }
-    let commit = try unescape(lines[0]);
+    let commit = try unescape(array.at(lines, 0));
     let c = try wire.decode(commit);
     var records = wire.empty();
     for i, line in lines {
         if i == 0 || len(line) == 0 {
             continue;
         }
-        if len(line) < 67 || line[64] != ' ' || !store.hash(line[..64]) {
+        if len(line) < 67 || array.at(line, 64) != ' ' || !store.hash(array.section(line, end: 64)) {
             return err(store.error("invalid source record"));
         }
         let end: uint64 satisfies end < len(line) = find_byte(data: line, needle: ' ', start: 65) else {
             return err(store.error("missing source path"));
         }
         assert(end + 1 <= len(line));
-        wire.set(t: borrow records, k: try unescape(line[end + 1..]), v: line[..end]);
+        wire.set(
+            t: borrow records,
+            k: try unescape(array.section(line, start: end + 1)),
+            v: array.section(line, .end)
+        );
     }
     var entries = wire.empty();
     for source_file in sources {
@@ -296,8 +305,8 @@ pub fn restore(db: borrow sqlite.Database, files: [checkout.File]) -> Result<byt
         if len(record) < 66 {
             return err(store.error(b"stale snapshot: " + source_file.name));
         }
-        let id = record[..64];
-        let kind = record[65..];
+        let id = array.section(record, end: 64);
+        let kind = array.section(record, start: 65);
         var entry = wire.empty();
         wire.set(t: borrow entry, k: "key", v: source_file.name);
         wire.set(t: borrow entry, k: "kind", v: kind);
@@ -329,7 +338,7 @@ pub fn restore(db: borrow sqlite.Database, files: [checkout.File]) -> Result<byt
     let rev = try objects.put(borrow .db, kind: "commit", data: commit, base: "");
     var expected = sources;
     for item in try render(borrow .db, .rev, .sources) {
-        push(expected, item);
+        array.extend(borrow expected, item);
     }
     if digest(files: expected) != digest(files) {
         return err(store.error("invalid portable metadata"));
@@ -346,43 +355,46 @@ fn restore_module(
     entry: borrow wire.Table
 ) -> Result<void, sqlite.Error | zlib.Error | vault.Error> {
     let lines = store.split(data: wire.get(t: files, k: prefix + "manifest"), sep: '\n');
-    if len(lines) < 5 || lines[0] != id {
+    if len(lines) < 5 || array.at(lines, 0) != id {
         return err(store.error("invalid module manifest"));
     }
-    var groups: [bytes] = [];
-    var rows: [bytes] = [];
+    var groups: array.InternalArray<bytes> = array.of();
+    var rows: array.InternalArray<bytes> = array.of();
     for i, line in lines {
         if i < 3 {
             continue;
         }
         // Each collection starts with its bracketed AST tag. Layout rows
         // begin with a declaration hash, even when the schema adds a group.
-        if i > 3 && (len(rows) > 0 || len(line) == 0 || line[0] != '[') {
-            push(rows, line);
+        if i > 3 && (len(rows) > 0 || len(line) == 0 || array.at(line, 0) != '[') {
+            array.extend(borrow rows, line);
             continue;
         }
         let parts = store.split(data: line, sep: ' ');
         assert(len(parts) > 0);
-        var nodes: [bytes] = [];
+        var nodes: array.InternalArray<bytes> = array.of();
         for j, decl in parts {
             if j == 0 {
                 continue;
             }
             let data = wire.get(t: files, k: prefix + "ast/" + decl);
-            if !store.hash(decl) || len(data) < 2 || data[len(data) - 1] != '\n' {
+            if !store.hash(decl) || len(data) < 2 || array.at(data, len(data) - 1) != '\n' {
                 return err(store.error("missing AST declaration"));
             }
-            push(nodes, wire.frame(try unescape(data[..len(data) - 1])));
+            array.extend(
+                borrow nodes,
+                wire.frame(try unescape(array.section(data, end: len(data) - 1)))
+            );
         }
         if i == 3 {
             if len(nodes) == 0 {
-                push(nodes, wire.frame("Absent:"));
+                array.extend(borrow nodes, wire.frame("Absent:"));
             }
-            push(groups, byteops.join(parts: nodes, separator: ""));
+            array.extend(borrow groups, byteops.join(parts: nodes, separator: ""));
         } else {
-            push(
-                groups,
-                wire.frame(parts[0] + ":" + byteops.join(parts: nodes, separator: ""))
+            array.extend(
+                borrow groups,
+                wire.frame(array.at(parts, 0) + ":" + byteops.join(parts: nodes, separator: ""))
             );
         }
     }
@@ -390,8 +402,8 @@ fn restore_module(
         return err(store.error("invalid module manifest"));
     }
     let syntax = wire.frame(b"File:" + byteops.join(parts: groups, separator: ""));
-    let tail = try unescape(lines[2]);
-    let notes = try unescape(lines[1]);
+    let tail = try unescape(array.at(lines, 2));
+    let notes = try unescape(array.at(lines, 1));
     let content = try unit(rows: byteops.join(parts: rows, separator: "\n"), .source, .tail);
     wire.set(
         t: borrow entry,
@@ -422,15 +434,19 @@ fn tree(entries: wire.Table) -> bytes {
         }
         let at = uint64(slash);
         assert(at < len(name));
-        let folder = name[..at];
+        let folder = array.section(name, end: at);
         if !set.insert(s: borrow folders, key: folder) {
             continue;
         }
         var sub = wire.empty();
         for key in wire.keys(entries) {
-            if len(key) > at && key[..at] == folder && key[at] == '/' {
+            if len(key) > at && array.section(key, end: at) == folder && array.at(key, at) == '/' {
                 assert(at + 1 <= len(key));
-                wire.set(t: borrow sub, k: key[at + 1..], v: wire.get(t: entries, k: key));
+                wire.set(
+                    t: borrow sub,
+                    k: array.section(key, start: at + 1),
+                    v: wire.get(t: entries, k: key)
+                );
             }
         }
         wire.set(t: borrow children, k: folder, v: b"tree " + tree(entries: sub));
@@ -442,10 +458,10 @@ fn unescape(data: bytes) -> Result<bytes, vault.Error> {
     var out = b"";
     var i: uint64 = 0;
     while i < len(data) {
-        let c = data[i];
+        let c = array.at(data, i);
         i += 1;
         if c != '%' {
-            push(out, c);
+            array.extend(borrow out, c);
             continue;
         }
         assert(i <= len(data));
@@ -453,11 +469,11 @@ fn unescape(data: bytes) -> Result<bytes, vault.Error> {
             return err(store.error("bad snapshot escape"));
         }
         assert(i <= end);
-        let n = try wire.number(data[i..end]);
+        let n = try wire.number(array.section(data, start: i, .end));
         if n > 255 {
             return err(store.error("invalid escaped byte"));
         }
-        push(out, byte(n));
+        array.extend(borrow out, byte(n));
         i = end + 1;
     }
     return out;
@@ -471,17 +487,17 @@ fn unit(rows: bytes, source: bytes, tail: bytes) -> Result<bytes, vault.Error> {
             continue;
         }
         let parts = store.split(data: row, sep: ' ');
-        if len(parts) != 8 || !store.hash(parts[0]) {
+        if len(parts) != 8 || !store.hash(array.at(parts, 0)) {
             return err(store.error("invalid declaration layout"));
         }
         var item = wire.empty();
-        wire.set(t: borrow item, k: "key", v: parts[1]);
-        let fields = [b"docs", "head", "body"];
+        wire.set(t: borrow item, k: "key", v: array.at(parts, 1));
+        let fields = array.of(b"docs", "head", "body");
         var i: uint64 = 2;
         for field in fields {
             assert(i < len(parts) && i + 1 < len(parts));
-            let gap = try wire.number(parts[i]);
-            let size = try wire.number(parts[i + 1]);
+            let gap = try wire.number(array.at(parts, i));
+            let size = try wire.number(array.at(parts, i + 1));
             i += 2;
             if pos > len(source) || gap > len(source) - pos {
                 return err(store.error("invalid declaration offset"));
@@ -492,10 +508,10 @@ fn unit(rows: bytes, source: bytes, tail: bytes) -> Result<bytes, vault.Error> {
             }
             let end = pos + size;
             assert(pos <= end && end <= len(source));
-            wire.set(t: borrow item, k: field, v: source[pos..end]);
+            wire.set(t: borrow item, k: field, v: array.section(source, start: pos, .end));
             pos = end;
         }
-        wire.set(t: borrow items, k: parts[0], v: wire.encode(item));
+        wire.set(t: borrow items, k: array.at(parts, 0), v: wire.encode(item));
     }
     if len(tail) > 0 {
         wire.set(t: borrow items, k: "4", v: tail);

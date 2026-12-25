@@ -3,6 +3,7 @@ import actions;
 import ast;
 import generics;
 import integer;
+import internal.array;
 import ir;
 import lexer;
 import lifetime;
@@ -24,13 +25,13 @@ struct Local {
 }
 
 struct State {
-    regions: [bytes],
+    regions: array.InternalArray<bytes>,
     loop_region: uint64,
-    pending_calls: [bytes],
+    pending_calls: array.InternalArray<bytes>,
     table: symbols.Table,
     external: set.Set,
     queued: set.Set,
-    queue: [bytes],
+    queue: array.InternalArray<bytes>,
     declared: set.Set,
     globals: bytes,
     next: uint64,
@@ -42,8 +43,8 @@ struct State {
     loop_locals: uint64,
     loop_depth: bytes,
     result: bytes,
-    failures: [bytes],
-    locals: [Local],
+    failures: array.InternalArray<bytes>,
+    locals: array.InternalArray<Local>,
     entry: bytes,
     code: bytes,
     live: bool,
@@ -63,7 +64,7 @@ pub struct Unsupported {
 
 fn active_region(s: State) -> bytes {
     if len(s.regions) > 0 {
-        return s.regions[len(s.regions) - 1];
+        return array.at(s.regions, len(s.regions) - 1);
     }
     return b"null";
 }
@@ -91,11 +92,16 @@ fn adopt(s: borrow State, ty: ir.Type, address: bytes, region: bytes) -> void {
     );
 }
 
-fn aggregate(fields: [bytes]) -> bytes {
+fn aggregate(fields: array.InternalArray<bytes>) -> bytes {
     return b"{ " + byteops.join(parts: fields, separator: ", ") + " }";
 }
 
-fn aggregate_visitor(s: borrow State, t: bytes, fields: [bytes], tagged: bool) -> bytes {
+fn aggregate_visitor(
+    s: borrow State,
+    t: bytes,
+    fields: array.InternalArray<bytes>,
+    tagged: bool
+) -> bytes {
     var code = b"";
     var cases = b"";
     for i, visit in fields {
@@ -205,7 +211,130 @@ fn arithmetic(
     return extract(borrow .s, t: pair, value: result, index: 0);
 }
 
-fn array(s: borrow State, ty: ir.Type, values: [bytes]) -> bytes {
+fn array_builtin(
+    s: borrow State,
+    node: ir.Node,
+    name: bytes,
+    values: array.InternalArray<bytes>
+) -> bytes {
+    assert(len(node.inputs) > 0 && len(values) > 0);
+    let first = array.at(values, 0);
+    if name == "internal.array.allocate" {
+        let ty = element(node.ty);
+        let visit = visitor(borrow .s, .ty);
+        let allocated = temp(
+            borrow .s,
+            rhs: b"call %fixed @sl.fixed.new(i64 " + first + ", i64 " + stride(layout(ty)) + ", ptr " + visit + ")"
+        );
+        if ir.raw(node.ty) {
+            return temp(borrow .s, rhs: b"call %seq @sl.bytes.view(%fixed " + allocated + ")");
+        }
+        return allocated;
+    }
+    if name == "internal.array.length" {
+        return extract(
+            borrow .s,
+            t: layout(array.at(node.inputs, 0).ty),
+            value: first,
+            index: 1
+        );
+    }
+    if name == "internal.array.capacity" {
+        if ir.raw(array.at(node.inputs, 0).ty) {
+            return temp(borrow .s, rhs: b"call i64 @sl.bytes.capacity(%seq " + first + ")");
+        }
+        return extract(borrow .s, t: "%fixed", value: first, index: 2);
+    }
+    let base: ir.Loan = array.at(node.inputs, 0).ty else {
+        panic("expected array loan");
+    }
+    let item = element(base.target);
+    let t = layout(item);
+    let raw = ir.raw(base.target);
+    if raw {
+        line(borrow .s, code: b"call void @sl.bytes.prepare(ptr " + first + ")");
+    }
+    if name == "internal.array.transfer" {
+        assert(len(values) == 2 && len(node.inputs) == 2);
+        if raw {
+            line(
+                borrow .s,
+                code: b"call void @sl.bytes.prepare(ptr " + array.at(values, 1) + ")"
+            );
+        }
+        line(
+            borrow .s,
+            code: b"call void @sl.fixed.transfer(ptr " + first + ", ptr " + array.at(values, 1) + ", i64 " + stride(t) + ")"
+        );
+        if raw {
+            line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + first + ")");
+            line(
+                borrow .s,
+                code: b"call void @sl.bytes.finish(ptr " + array.at(values, 1) + ")"
+            );
+        }
+        array_owner(borrow .s, node: array.at(node.inputs, 1));
+        return b"0";
+    }
+    let array_value = load(borrow .s, t: "%fixed", address: first);
+    let n = extract(borrow .s, t: "%fixed", value: array_value, index: 1);
+    let adding = name == "internal.array.initialize_next";
+    let taking = name == "internal.array.take_last";
+    var position = n;
+    var limit = n;
+    if adding {
+        limit = extract(borrow .s, t: "%fixed", value: array_value, index: 2);
+    } else if taking {
+        position = temp(borrow .s, rhs: b"sub i64 " + n + ", 1");
+    } else {
+        assert(len(values) == 3 && len(node.inputs) == 3);
+        position = index64(
+            borrow .s,
+            node: array.at(node.inputs, 1),
+            value: array.at(values, 1)
+        );
+    }
+    let valid = temp(borrow .s, rhs: b"icmp ult i64 " + position + ", " + limit);
+    require(borrow .s, at: node.at, cond: valid, message: "array bound");
+    let data = temp(borrow .s, rhs: b"call ptr @sl.fixed.unique(ptr " + first + ")");
+    let address = pointer(borrow .s, .t, .data, index: position);
+    var result = b"0";
+    if !adding {
+        let old = load(borrow .s, .t, .address);
+        if name == "internal.array.set" {
+            if symbols.drops(table: s.table, ty: item) {
+                dispose(borrow .s, ty: item, value: old);
+            }
+        } else {
+            result = old;
+        }
+        references(borrow .s, ty: item, value: old, mode: "0");
+    }
+    if taking {
+        line(
+            borrow .s,
+            code: b"call void @sl.fixed.length(ptr " + first + ", i64 " + position + ")"
+        );
+    } else {
+        let value = array.at(values, len(values) - 1);
+        store_value(borrow .s, .t, .value, .address);
+        references(borrow .s, ty: item, .value, mode: "1");
+        if adding {
+            let size = temp(borrow .s, rhs: b"add i64 " + n + ", 1");
+            line(
+                borrow .s,
+                code: b"call void @sl.fixed.length(ptr " + first + ", i64 " + size + ")"
+            );
+        }
+        array_owner(borrow .s, node: array.at(node.inputs, 0));
+    }
+    if raw {
+        line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + first + ")");
+    }
+    return result;
+}
+
+fn array_literal(s: borrow State, ty: ir.Type, values: array.InternalArray<bytes>) -> bytes {
     let t = layout(ty);
     let visit = visitor(borrow .s, .ty);
     if len(values) == 0 {
@@ -239,109 +368,6 @@ fn array(s: borrow State, ty: ir.Type, values: [bytes]) -> bytes {
     return insert(borrow .s, t: "%seq", base: seq, item: "ptr", value: data, index: 2);
 }
 
-fn array_builtin(s: borrow State, node: ir.Node, name: bytes, values: [bytes]) -> bytes {
-    assert(len(node.inputs) > 0 && len(values) > 0);
-    let first = values[0];
-    if name == "internal.array.allocate" {
-        let ty = element(node.ty);
-        let visit = visitor(borrow .s, .ty);
-        let allocated = temp(
-            borrow .s,
-            rhs: b"call %fixed @sl.fixed.new(i64 " + first + ", i64 " + stride(layout(ty)) + ", ptr " + visit + ")"
-        );
-        if ir.raw(node.ty) {
-            return temp(borrow .s, rhs: b"call %seq @sl.bytes.view(%fixed " + allocated + ")");
-        }
-        return allocated;
-    }
-    if name == "internal.array.length" {
-        return extract(borrow .s, t: layout(node.inputs[0].ty), value: first, index: 1);
-    }
-    if name == "internal.array.capacity" {
-        if ir.raw(node.inputs[0].ty) {
-            return temp(borrow .s, rhs: b"call i64 @sl.bytes.capacity(%seq " + first + ")");
-        }
-        return extract(borrow .s, t: "%fixed", value: first, index: 2);
-    }
-    let base: ir.Loan = node.inputs[0].ty else {
-        panic("expected array loan");
-    }
-    let item = element(base.target);
-    let t = layout(item);
-    let raw = ir.raw(base.target);
-    if raw {
-        line(borrow .s, code: b"call void @sl.bytes.prepare(ptr " + first + ")");
-    }
-    if name == "internal.array.transfer" {
-        assert(len(values) == 2 && len(node.inputs) == 2);
-        if raw {
-            line(borrow .s, code: b"call void @sl.bytes.prepare(ptr " + values[1] + ")");
-        }
-        line(
-            borrow .s,
-            code: b"call void @sl.fixed.transfer(ptr " + first + ", ptr " + values[1] + ", i64 " + stride(t) + ")"
-        );
-        if raw {
-            line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + first + ")");
-            line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + values[1] + ")");
-        }
-        array_owner(borrow .s, node: node.inputs[1]);
-        return b"0";
-    }
-    let array_value = load(borrow .s, t: "%fixed", address: first);
-    let n = extract(borrow .s, t: "%fixed", value: array_value, index: 1);
-    let adding = name == "internal.array.initialize_next";
-    let taking = name == "internal.array.take_last";
-    var position = n;
-    var limit = n;
-    if adding {
-        limit = extract(borrow .s, t: "%fixed", value: array_value, index: 2);
-    } else if taking {
-        position = temp(borrow .s, rhs: b"sub i64 " + n + ", 1");
-    } else {
-        assert(len(values) == 3 && len(node.inputs) == 3);
-        position = index64(borrow .s, node: node.inputs[1], value: values[1]);
-    }
-    let valid = temp(borrow .s, rhs: b"icmp ult i64 " + position + ", " + limit);
-    require(borrow .s, at: node.at, cond: valid, message: "array bound");
-    let data = temp(borrow .s, rhs: b"call ptr @sl.fixed.unique(ptr " + first + ")");
-    let address = pointer(borrow .s, .t, .data, index: position);
-    var result = b"0";
-    if !adding {
-        let old = load(borrow .s, .t, .address);
-        if name == "internal.array.set" {
-            if symbols.drops(table: s.table, ty: item) {
-                dispose(borrow .s, ty: item, value: old);
-            }
-        } else {
-            result = old;
-        }
-        references(borrow .s, ty: item, value: old, mode: "0");
-    }
-    if taking {
-        line(
-            borrow .s,
-            code: b"call void @sl.fixed.length(ptr " + first + ", i64 " + position + ")"
-        );
-    } else {
-        let value = values[len(values) - 1];
-        store_value(borrow .s, .t, .value, .address);
-        references(borrow .s, ty: item, .value, mode: "1");
-        if adding {
-            let size = temp(borrow .s, rhs: b"add i64 " + n + ", 1");
-            line(
-                borrow .s,
-                code: b"call void @sl.fixed.length(ptr " + first + ", i64 " + size + ")"
-            );
-        }
-        array_owner(borrow .s, node: node.inputs[0]);
-    }
-    if raw {
-        line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + first + ")");
-    }
-    return result;
-}
-
 // Mutable calls borrow the original binding. Ownership of moved elements
 // follows that binding even when the operation is inside a nested block.
 fn array_owner(s: borrow State, node: ir.Node) -> void {
@@ -365,7 +391,7 @@ fn attempt(
 ) -> bytes {
     let group = choice.count > 1;
     let t = layout(node.ty);
-    var values: [bytes] = [];
+    var values: array.InternalArray<bytes> = array.of();
     var mark = b"";
     if group {
         mark = load(borrow .s, t: "i64", address: "@sl.stamp");
@@ -373,12 +399,12 @@ fn attempt(
     var success = b"true";
     for i in uint64(0)..choice.count {
         assert(i < len(node.inputs));
-        let part = node.inputs[i];
+        let part = array.at(node.inputs, i);
         let call: ir.Invoke = part.op else {
             panic("expected call");
         }
         let out = expr(borrow .s, node: part);
-        push(values, out);
+        array.extend(borrow values, out);
         let result = result_type(output: part.ty, failures: call.failures);
         if len(choice.missing) > 0 {
             propagate(
@@ -401,7 +427,7 @@ fn attempt(
     if !ir.is(ty: node.ty, name: "void") {
         for j, value in values {
             assert(j < len(node.inputs));
-            let child = node.inputs[j];
+            let child = array.at(node.inputs, j);
             let invoked: ir.Invoke = child.op else {
                 panic("expected call");
             }
@@ -428,15 +454,15 @@ fn attempt(
         assert(len(values) == 1 && len(node.inputs) > 0);
         return status(
             borrow .s,
-            node: node.inputs[0],
-            value: values[0],
+            node: array.at(node.inputs, 0),
+            value: array.at(values, 0),
             ty: choice.status,
             .group
         );
     }
     // Successful siblings belong to the group until every call succeeds.
     line(borrow .s, code: b"call void @sl.unwind(i64 " + mark + ")");
-    let parts: [ir.Type] = choice.status else {
+    let parts: array.InternalArray<ir.Type> = choice.status else {
         panic("grouped status");
     }
     var tuple = b"zeroinitializer";
@@ -444,16 +470,16 @@ fn attempt(
         assert(k < len(node.inputs) && k < len(parts));
         let account = status(
             borrow .s,
-            node: node.inputs[k],
+            node: array.at(node.inputs, k),
             value: outcome,
-            ty: parts[k],
+            ty: array.at(parts, k),
             .group
         );
         tuple = insert(
             borrow .s,
             t: layout(choice.status),
             base: tuple,
-            item: layout(parts[k]),
+            item: layout(array.at(parts, k)),
             value: account,
             index: k
         );
@@ -503,8 +529,8 @@ fn binary(
 
 fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
     if let loan: ir.Loan = ty {
-        push(
-            s.locals,
+        array.extend(
+            borrow s.locals,
             new Local {
                 token: active_region(s),
                 .name,
@@ -535,8 +561,8 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
             code: b"call void @sl.bind(ptr " + entry + ", ptr " + address + ", ptr " + visit + ")"
         );
     }
-    push(
-        s.locals,
+    array.extend(
+        borrow s.locals,
         new Local {
             token: active_region(s),
             .name,
@@ -557,12 +583,12 @@ fn bit(v: bool) -> bytes {
 fn block(s: borrow State, body: ir.Block) -> void {
     let prior = len(s.regions);
     enter_region(borrow s);
-    scoped_block(borrow .s, .body, params: []);
+    scoped_block(borrow .s, .body, params: array.of());
     if s.live {
         leave_regions(borrow .s, offset: prior);
     }
     assert(prior < len(s.regions));
-    s.regions = s.regions[..prior];
+    s.regions = array.section(s.regions, end: prior);
 }
 
 fn branch(s: borrow State, cond: bytes, yes: bytes, no: bytes) -> void {
@@ -576,7 +602,7 @@ fn buffer_slot(s: borrow State, address: bytes) -> bytes {
 
 fn builtin(s: borrow State, node: ir.Node, name: bytes, value: bytes) -> bytes {
     assert(len(node.inputs) == 1);
-    let ty = node.inputs[0].ty;
+    let ty = array.at(node.inputs, 0).ty;
     if name == "len" {
         return extract(borrow .s, t: layout(ty), .value, index: 1);
     }
@@ -612,7 +638,7 @@ fn cancel_calls(s: borrow State) -> void {
     while i > 0 {
         i -= 1;
         assert(i < len(s.pending_calls));
-        let token = s.pending_calls[i];
+        let token = array.at(s.pending_calls, i);
         line(borrow .s, code: b"call void @sl.leave(ptr " + token + ")");
     }
 }
@@ -665,16 +691,16 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
     var ty = choice.status;
     let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
     let subject = match choice.status {
-        (_: ast.Absent) => expr(borrow .s, node: node.inputs[0]),
+        (_: ast.Absent) => expr(borrow .s, node: array.at(node.inputs, 0)),
         (_: ir.Name) => attempt(borrow .s, .node, .choice, .address, .finish),
-        (_: [ir.Type]) => attempt(borrow .s, .node, .choice, .address, .finish),
+        (_: array.InternalArray<ir.Type>) => attempt(borrow .s, .node, .choice, .address, .finish),
         (_: ast.Primitive) => panic("invalid status"),
         (_: ir.List) => panic("invalid status"),
         (_: ir.Refined) => panic("invalid status"),
         (_: ir.Loan) => panic("invalid status"),
     };
     if let _: ast.Absent = ty {
-        ty = node.inputs[0].ty;
+        ty = array.at(node.inputs, 0).ty;
     }
     for i, arm in choice.cases {
         let prior = len(s.regions);
@@ -684,12 +710,12 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
         pattern(borrow .s, .ty, value: subject, item: arm.pattern, .reject);
         let j = choice.count + i;
         assert(j < len(node.inputs));
-        if let handler: ir.Block = node.inputs[j].op {
+        if let handler: ir.Block = array.at(node.inputs, j).op {
             if !handler.falls {
                 cancel_calls(borrow s);
             }
         }
-        let value = expr(borrow .s, node: node.inputs[j]);
+        let value = expr(borrow .s, node: array.at(node.inputs, j));
         if s.live {
             store_value(borrow .s, .t, .value, .address);
             if symbols.drops(table: s.table, ty: node.ty) {
@@ -699,7 +725,7 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
             jump(borrow .s, to: finish);
         }
         assert(prior < len(s.regions));
-        s.regions = s.regions[..prior];
+        s.regions = array.section(s.regions, end: prior);
         start(borrow .s, label: reject);
     }
     end(borrow .s, code: "unreachable");
@@ -741,7 +767,12 @@ fn constant(s: borrow State, lit: ast.Literal) -> bytes {
     }
 }
 
-fn data_op(s: borrow State, node: ir.Node, op: ir.Data, values: [bytes]) -> bytes {
+fn data_op(
+    s: borrow State,
+    node: ir.Node,
+    op: ir.Data,
+    values: array.InternalArray<bytes>
+) -> bytes {
     var data = b"";
     var first = b"0";
     var last = b"";
@@ -749,11 +780,15 @@ fn data_op(s: borrow State, node: ir.Node, op: ir.Data, values: [bytes]) -> byte
     for i, label in op.labels {
         assert(i < len(values) && i < len(node.inputs));
         if label == "data" {
-            data = values[i];
+            data = array.at(values, i);
         } else if label == "needle" {
-            needle = values[i];
+            needle = array.at(values, i);
         } else {
-            let idx = index64(borrow .s, node: node.inputs[i], value: values[i]);
+            let idx = index64(
+                borrow .s,
+                node: array.at(node.inputs, i),
+                value: array.at(values, i)
+            );
             if label == "start" {
                 first = idx;
             } else {
@@ -824,9 +859,9 @@ fn declarations(table: symbols.Table) -> bytes {
         let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, .key) else {
             panic("record");
         }
-        var fields: [bytes] = [];
+        var fields: array.InternalArray<bytes> = array.of();
         for field in rec.value.fields {
-            push(fields, layout(field.ty));
+            array.extend(borrow fields, layout(field.ty));
         }
         var t = named(key);
         if rec.value.drop_fn != "" {
@@ -842,12 +877,12 @@ fn declarations(table: symbols.Table) -> bytes {
         let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: name) else {
             panic("sum");
         }
-        var items = [b"i32"];
+        var items = array.of(b"i32");
         for alt in sum.value.variants {
             if alt.indirect {
-                push(items, "ptr");
+                array.extend(borrow items, "ptr");
             } else {
-                push(items, layout(alt.ty));
+                array.extend(borrow items, layout(alt.ty));
             }
         }
         out += named(name) + " = type " + aggregate(items) + "\n";
@@ -906,13 +941,13 @@ fn element(ty: ir.Type) -> ir.Type {
 // functions are checked in the frontend but need no runtime support.
 pub fn emit(
     table: symbols.Table,
-    functions: [ir.Function],
-    externals: [bytes],
-    tests: [bytes],
+    functions: array.InternalArray<ir.Function>,
+    externals: array.InternalArray<bytes>,
+    tests: array.InternalArray<bytes>,
     runtime: bytes,
     async_runtime: bytes,
-    sources: [bytes],
-    shown: [bytes]
+    sources: array.InternalArray<bytes>,
+    shown: array.InternalArray<bytes>
 ) -> Result<bytes, Unsupported> {
     var external = set.empty();
     for name in externals {
@@ -928,8 +963,10 @@ pub fn emit(
     assert(len(sources) == len(shown));
     for pos, path in sources {
         assert(pos < len(shown));
-        if path != shown[pos] {
-            assert(map.put<bytes>(m: borrow s.paths, key: path, value: shown[pos]));
+        if path != array.at(shown, pos) {
+            assert(
+                map.put<bytes>(m: borrow s.paths, key: path, value: array.at(shown, pos))
+            );
         }
     }
     var bodies = b"";
@@ -941,13 +978,13 @@ pub fn emit(
     }
     var cursor: uint64 = 0;
     while cursor < len(s.queue) {
-        let key = s.queue[cursor];
+        let key = array.at(s.queue, cursor);
         cursor += 1;
         let hit: optional.Some<uint64> = map.get<uint64>(m: index, .key) else {
             return err(new Unsupported { message: b"missing LLVM function '" + key + "'" });
         }
         assert(hit.value < len(functions));
-        let target = functions[hit.value];
+        let target = array.at(functions, hit.value);
         if target.asynchronous {
             driver = async_runtime;
         }
@@ -987,7 +1024,7 @@ fn end_iteration(s: borrow State) -> void {
 
 fn enter_region(s: borrow State) -> void {
     let token = slot(borrow .s, t: "i8");
-    push(s.regions, token);
+    array.extend(borrow s.regions, token);
 }
 
 // Both main and each test are roots. A child writes through a result
@@ -1000,14 +1037,14 @@ fn entry_call(f: ir.Function, t: bytes, target: bytes) -> bytes {
     let driver = target + ".driver";
     let result = target + ".result";
     return byteops.join(
-        parts: [
+        parts: array.of(
             driver + " = alloca ptr",
             b"store ptr null, ptr " + driver,
             result + " = alloca " + t,
             b"call void " + symbol(f.name) + "(ptr " + driver + ", ptr " + result + ")",
             b"call void @sl.drive(ptr " + driver + ")",
             target + " = load " + t + ", ptr " + result
-        ],
+        ),
         separator: "\n  "
     );
 }
@@ -1019,14 +1056,14 @@ fn escaped(data: bytes) -> bytes {
     var out = b"";
     for c in data {
         if c >= 32 && c < 127 && c != '"' && c != '\\' {
-            push(out, c);
+            array.extend(borrow out, c);
         } else {
             let hi = uint64(c / 16);
             let lo = uint64(c % 16);
             assert(hi < len(digits) && lo < len(digits));
-            push(out, '\\');
-            push(out, digits[hi]);
-            push(out, digits[lo]);
+            array.extend(borrow out, '\\');
+            array.extend(borrow out, array.at(digits, hi));
+            array.extend(borrow out, array.at(digits, lo));
         }
     }
     return out;
@@ -1047,11 +1084,16 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     }
     if let probe: ir.Test = node.op {
         assert(len(inputs) > 1);
-        let subject = expr(borrow .s, node: inputs[0]);
+        let subject = expr(borrow .s, node: array.at(inputs, 0));
         let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
         let outer = s.locals;
-        bind(borrow .s, name: probe.binder, ty: inputs[0].ty, value: subject);
-        let ok = logical(borrow .s, items: inputs[1..], all: true);
+        bind(
+            borrow .s,
+            name: probe.binder,
+            ty: array.at(inputs, 0).ty,
+            value: subject
+        );
+        let ok = logical(borrow .s, items: array.section(inputs, start: 1), all: true);
         s.locals = outer;
         pop(borrow .s, .roots);
         return ok;
@@ -1065,13 +1107,13 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     }
     if let _: ir.Index = node.op {
         assert(len(inputs) == 2);
-        inspect = simple_index(inputs[1]);
+        inspect = simple_index(array.at(inputs, 1));
     }
-    var values: [bytes] = [];
+    var values: array.InternalArray<bytes> = array.of();
     let pending = len(s.pending_calls);
     for operand_index, child in inputs {
         let argument = evaluate(borrow .s, node: child, immediate: inspect && operand_index == 0);
-        push(values, argument);
+        array.extend(borrow values, argument);
         if operand_index + 1 < len(inputs) {
             if let _: ir.Invoke = node.op {
                 if symbols.drops(table: s.table, ty: child.ty) {
@@ -1081,13 +1123,13 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                     let arg_slot = slot(borrow .s, t: arg_layout);
                     store_value(borrow .s, t: arg_layout, value: argument, address: arg_slot);
                     adopt(borrow .s, ty: child.ty, address: arg_slot, region: arg_slot);
-                    push(s.pending_calls, arg_slot);
+                    array.extend(borrow s.pending_calls, arg_slot);
                 }
             }
         }
     }
     if pending < len(s.pending_calls) {
-        s.pending_calls = s.pending_calls[..pending];
+        s.pending_calls = array.section(s.pending_calls, end: pending);
     }
     match node.op {
         (lit: ast.Literal) => {
@@ -1114,7 +1156,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
             return s.saved;
         },
         (_: ir.Array) => {
-            return array(borrow .s, ty: element(ty), .values);
+            return array_literal(borrow .s, ty: element(ty), .values);
         },
         (_: ir.Tuple) => {
             var parts = b"zeroinitializer";
@@ -1125,7 +1167,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                     .t,
                     base: parts,
                     item: layout(item.ty),
-                    value: values[i],
+                    value: array.at(values, i),
                     index: i
                 );
             }
@@ -1145,8 +1187,8 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                     borrow .s,
                     t: record_type,
                     base: record,
-                    item: layout(inputs[j].ty),
-                    value: values[j],
+                    item: layout(array.at(inputs, j).ty),
+                    value: array.at(values, j),
                     index: pos
                 );
             }
@@ -1194,18 +1236,23 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                 return load(borrow .s, .t, address: field_ptr);
             }
             assert(len(values) == 1);
-            return read_field(borrow .s, ty: inputs[0].ty, value: values[0], name: f.name);
+            return read_field(
+                borrow .s,
+                ty: array.at(inputs, 0).ty,
+                value: array.at(values, 0),
+                name: f.name
+            );
         },
         (_: ir.Index) => {
             assert(len(inputs) == 2 && len(values) == 2);
-            let index = index64(borrow .s, node: inputs[1], value: values[1]);
+            let index = index64(borrow .s, node: array.at(inputs, 1), value: array.at(values, 1));
             let address = address_at(
                 borrow .s,
                 .at,
                 .t,
-                seq: values[0],
+                seq: array.at(values, 0),
                 .index,
-                container: layout(inputs[0].ty)
+                container: layout(array.at(inputs, 0).ty)
             );
             if !immediate {
                 protect(borrow .s, .ty, .address);
@@ -1221,61 +1268,76 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                     .ty,
                     op: "-",
                     a: "0",
-                    b: values[0],
+                    b: array.at(values, 0),
                     wrapping: u.wrapping
                 );
             }
-            return temp(borrow .s, rhs: b"xor " + t + " " + values[0] + ", -1");
+            return temp(borrow .s, rhs: b"xor " + t + " " + array.at(values, 0) + ", -1");
         },
         (op: ir.Binary) => {
             assert(len(inputs) == 2 && len(values) == 2);
             return binary(
                 borrow .s,
                 .at,
-                ty: inputs[0].ty,
+                ty: array.at(inputs, 0).ty,
                 .op,
-                a: values[0],
-                b: values[1]
+                a: array.at(values, 0),
+                b: array.at(values, 1)
             );
         },
         (bounded: ir.Bounded) => {
             assert(len(inputs) == 1 && len(values) == 1);
             let valid = in_range(
                 borrow .s,
-                ty: inputs[0].ty,
-                value: values[0],
+                ty: array.at(inputs, 0).ty,
+                value: array.at(values, 0),
                 limits: node.range.bounds
             );
             let msg = b"integer out of range " + decimal(bounded.limits.lo) + "..=" + decimal(bounded.limits.hi);
             require(borrow .s, .at, cond: valid, message: msg);
-            return values[0];
+            return array.at(values, 0);
         },
         (_: ir.Convert) => {
             assert(len(inputs) == 1 && len(values) == 1);
-            return cast(borrow .s, value: values[0], source: inputs[0].ty, target: ty);
+            return cast(
+                borrow .s,
+                value: array.at(values, 0),
+                source: array.at(inputs, 0).ty,
+                target: ty
+            );
         },
         (alt: ir.Inject) => {
             assert(len(inputs) == 1 && len(values) == 1);
-            let arg = layout(inputs[0].ty);
+            let arg = layout(array.at(inputs, 0).ty);
             if alt.indirect {
-                let box_visit = visitor(borrow .s, ty: inputs[0].ty);
+                let box_visit = visitor(borrow .s, ty: array.at(inputs, 0).ty);
                 let box = temp(
                     borrow .s,
                     rhs: b"call ptr @sl.alloc(i64 1, i64 " + stride(arg) + ", ptr " + box_visit + ")"
                 );
-                references(borrow .s, ty: inputs[0].ty, value: values[0], mode: "1");
-                store_value(borrow .s, t: arg, value: values[0], address: box);
+                references(
+                    borrow .s,
+                    ty: array.at(inputs, 0).ty,
+                    value: array.at(values, 0),
+                    mode: "1"
+                );
+                store_value(borrow .s, t: arg, value: array.at(values, 0), address: box);
                 return pack(borrow .s, .t, tag: alt.tag, item: "ptr", value: box);
             }
-            return pack(borrow .s, .t, tag: alt.tag, item: arg, value: values[0]);
+            return pack(borrow .s, .t, tag: alt.tag, item: arg, value: array.at(values, 0));
         },
         (_: ir.Extract) => {
             assert(len(inputs) == 1 && len(values) == 1);
-            return extract(borrow .s, t: layout(inputs[0].ty), value: values[0], index: 1);
+            return extract(
+                borrow .s,
+                t: layout(array.at(inputs, 0).ty),
+                value: array.at(values, 0),
+                index: 1
+            );
         },
         (mapping: ir.Remap) => {
             assert(len(values) == 1);
-            return remap(borrow .s, .node, tags: mapping.tags, value: values[0]);
+            return remap(borrow .s, .node, tags: mapping.tags, value: array.at(values, 0));
         },
         (call: ir.Invoke) => {
             return invoke_call(borrow .s, .node, op: call, inputs: values);
@@ -1285,7 +1347,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                 return array_builtin(borrow .s, .node, name: special.name, .values);
             }
             assert(len(values) == 1);
-            return builtin(borrow .s, .node, name: special.name, value: values[0]);
+            return builtin(borrow .s, .node, name: special.name, value: array.at(values, 0));
         },
         (data: ir.Data) => {
             return data_op(borrow .s, .node, op: data, .values);
@@ -1303,10 +1365,10 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     }
 }
 
-fn evaluate_inputs(s: borrow State, items: [ir.Node]) -> [bytes] {
-    var values: [bytes] = [];
+fn evaluate_inputs(s: borrow State, items: array.InternalArray<ir.Node>) -> array.InternalArray<bytes> {
+    var values: array.InternalArray<bytes> = array.of();
     for node in items {
-        push(values, expr(borrow .s, .node));
+        array.extend(borrow values, expr(borrow .s, .node));
     }
     return values;
 }
@@ -1439,7 +1501,11 @@ fn for_loop(s: borrow State, item: ir.For) -> void {
     start(borrow .s, label: finish);
 }
 
-fn foreign(s: borrow State, sig: symbols.Signature, values: [bytes]) -> bytes {
+fn foreign(
+    s: borrow State,
+    sig: symbols.Signature,
+    values: array.InternalArray<bytes>
+) -> bytes {
     var offset: uint64 = 0;
     for pos, c in sig.name {
         if c == '.' {
@@ -1447,18 +1513,18 @@ fn foreign(s: borrow State, sig: symbols.Signature, values: [bytes]) -> bytes {
         }
     }
     assert(offset <= len(sig.name));
-    let name = b"@" + sig.name[offset..];
-    var types: [bytes] = [];
-    var params: [bytes] = [];
-    var copies: [bytes] = [];
+    let name = b"@" + array.section(sig.name, start: offset);
+    var types: array.InternalArray<bytes> = array.of();
+    var params: array.InternalArray<bytes> = array.of();
+    var copies: array.InternalArray<bytes> = array.of();
     for i, ty in sig.params {
         assert(i < len(values));
         if ir.numeric(ty) {
             let t = layout(ty) + " " + c_attr(ty);
-            push(types, t);
-            push(params, t + values[i]);
+            array.extend(borrow types, t);
+            array.extend(borrow params, t + array.at(values, i));
         } else {
-            var data = values[i];
+            var data = array.at(values, i);
             if ir.raw(ty) {
                 // Native bytes have a zero guard, even for a slice.
                 data = temp(borrow .s, rhs: b"call %seq @sl.duplicate(%seq " + data + ", i64 1)");
@@ -1468,11 +1534,11 @@ fn foreign(s: borrow State, sig: symbols.Signature, values: [bytes]) -> bytes {
             }
             let p = extract(borrow .s, t: "%seq", value: data, index: 0);
             if ir.raw(ty) {
-                push(copies, p);
+                array.extend(borrow copies, p);
             }
             let n = extract(borrow .s, t: "%seq", value: data, index: 1);
-            push(types, "ptr, i64");
-            push(params, b"ptr " + p + ", i64 " + n);
+            array.extend(borrow types, "ptr, i64");
+            array.extend(borrow params, b"ptr " + p + ", i64 " + n);
         }
     }
     let unit = ir.is(ty: sig.output, name: "void");
@@ -1520,11 +1586,11 @@ fn fresh(s: borrow State) -> bytes {
 
 fn function(s: borrow State, f: ir.Function) -> bytes {
     s.entry = "";
-    s.regions = [];
+    s.regions = array.of();
     enter_region(borrow s);
     s.scratch = map.empty<bytes>();
     s.code = "";
-    s.locals = [];
+    s.locals = array.of();
     s.live = true;
     s.file = f.file;
     s.failures = f.failures;
@@ -1532,12 +1598,12 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     s.asynchronous = f.asynchronous;
     var output = s.result;
     var attributes = b"";
-    var params: [bytes] = [];
+    var params: array.InternalArray<bytes> = array.of();
     if f.asynchronous {
         output = "void";
         attributes = " presplitcoroutine";
-        push(params, "ptr %driver");
-        push(params, "ptr %out");
+        array.extend(borrow params, "ptr %driver");
+        array.extend(borrow params, "ptr %out");
         begin_coroutine(borrow s);
     }
     line(borrow .s, code: "%roots = load ptr, ptr @sl.roots");
@@ -1558,7 +1624,7 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             shared = false;
         }
     }
-    var owned: [ir.Binding] = [];
+    var owned: array.InternalArray<ir.Binding> = array.of();
     for i, p in f.params {
         let value = b"%arg" + num(i);
         let t = layout(p.ty);
@@ -1567,10 +1633,10 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
                 panic("loan");
             }
             let token = b"%scope" + num(i);
-            push(params, b"ptr " + value);
-            push(params, b"ptr " + token);
-            push(
-                s.locals,
+            array.extend(borrow params, b"ptr " + value);
+            array.extend(borrow params, b"ptr " + token);
+            array.extend(
+                borrow s.locals,
                 new Local {
                     name: p.name,
                     ty: ref.target,
@@ -1582,10 +1648,10 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             continue;
         }
         if indirect_argument(ty: p.ty, asynchronous: f.asynchronous) {
-            push(params, b"ptr " + value);
+            array.extend(borrow params, b"ptr " + value);
             if shared {
-                push(
-                    s.locals,
+                array.extend(
+                    borrow s.locals,
                     new Local {
                         token: active_region(s),
                         name: p.name,
@@ -1597,16 +1663,16 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             } else {
                 let copy = load(borrow .s, .t, address: value);
                 bind(borrow .s, name: p.name, ty: p.ty, value: copy);
-                push(owned, p);
+                array.extend(borrow owned, p);
             }
             continue;
         }
-        push(params, t + " " + value);
+        array.extend(borrow params, t + " " + value);
         if shared {
             let address = slot(borrow .s, .t);
             store_value(borrow .s, .t, .value, .address);
-            push(
-                s.locals,
+            array.extend(
+                borrow s.locals,
                 new Local {
                     token: active_region(s),
                     name: p.name,
@@ -1617,7 +1683,7 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             );
         } else {
             bind(borrow .s, name: p.name, ty: p.ty, .value);
-            push(owned, p);
+            array.extend(borrow owned, p);
         }
     }
     scoped_block(borrow .s, body: f.body, params: owned);
@@ -1680,13 +1746,13 @@ fn indirect_argument(ty: ir.Type, asynchronous: bool) -> bool {
 
 fn initial(table: symbols.Table, external: set.Set) -> State {
     return new State {
-        regions: [],
+        regions: array.of(),
         loop_region: 0,
-        pending_calls: [],
+        pending_calls: array.of(),
         .table,
         .external,
         queued: set.empty(),
-        queue: [],
+        queue: array.of(),
         declared: set.empty(),
         globals: "",
         next: 0,
@@ -1698,8 +1764,8 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         loop_locals: 0,
         loop_depth: "",
         result: "",
-        failures: [],
-        locals: [],
+        failures: array.of(),
+        locals: array.of(),
         entry: "",
         code: "",
         live: false,
@@ -1724,26 +1790,36 @@ fn insert(
     );
 }
 
-fn invoke_call(s: borrow State, node: ir.Node, op: ir.Invoke, inputs: [bytes]) -> bytes {
-    var values: [bytes] = [];
+fn invoke_call(
+    s: borrow State,
+    node: ir.Node,
+    op: ir.Invoke,
+    inputs: array.InternalArray<bytes>
+) -> bytes {
+    var values: array.InternalArray<bytes> = array.of();
     for i in op.order {
         assert(i < len(inputs));
-        push(values, inputs[i]);
+        array.extend(borrow values, array.at(inputs, i));
     }
     let value = invoke_raw(borrow .s, .node, .op, .values);
     if !op.propagate {
         return value;
     }
     let t = result_type(output: node.ty, failures: op.failures);
-    var tags: [uint64] = [];
+    var tags: array.InternalArray<uint64> = array.of();
     for j in uint64(0)..len(op.failures) {
-        push(tags, j);
+        array.extend(borrow tags, j);
     }
     propagate(borrow .s, .t, .value, failures: op.failures, .tags);
     return extract(borrow .s, .t, .value, index: 1);
 }
 
-fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) -> bytes {
+fn invoke_raw(
+    s: borrow State,
+    node: ir.Node,
+    op: ir.Invoke,
+    values: array.InternalArray<bytes>
+) -> bytes {
     let name = op.name;
     let t = result_type(output: node.ty, failures: op.failures);
     if name == "args" {
@@ -1757,32 +1833,37 @@ fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) ->
     }
     if name == "assert" {
         assert(len(values) == 1);
-        require(borrow .s, at: node.at, cond: values[0], message: "assertion failed");
+        require(
+            borrow .s,
+            at: node.at,
+            cond: array.at(values, 0),
+            message: "assertion failed"
+        );
         return b"0";
     }
     if name == "utf8" {
         assert(len(values) == 1);
-        let valid = temp(borrow .s, rhs: b"call i1 @sl.utf8(%seq " + values[0] + ")");
+        let valid = temp(borrow .s, rhs: b"call i1 @sl.utf8(%seq " + array.at(values, 0) + ")");
         return checked_bytes(
             borrow .s,
             .t,
             .valid,
-            data: values[0],
+            data: array.at(values, 0),
             error_name: "Utf8Error",
             message: "invalid UTF-8"
         );
     }
     if name == "buffer" {
         assert(len(values) == 1);
-        return temp(borrow .s, rhs: b"call ptr @sl.buffer(i64 " + values[0] + ")");
+        return temp(borrow .s, rhs: b"call ptr @sl.buffer(i64 " + array.at(values, 0) + ")");
     }
     if name == "freeze" {
         assert(len(values) == 1);
-        return temp(borrow .s, rhs: b"call %seq @sl.freeze(ptr " + values[0] + ")");
+        return temp(borrow .s, rhs: b"call %seq @sl.freeze(ptr " + array.at(values, 0) + ")");
     }
     if name == "buffer_len" || name == "buffer_prefix" || name == "buffer_append" {
         assert(len(values) > 0);
-        let address = buffer_slot(borrow .s, address: values[0]);
+        let address = buffer_slot(borrow .s, address: array.at(values, 0));
         let buf = load(borrow .s, t: "%seq", .address);
         let length = extract(borrow .s, t: "%seq", value: buf, index: 1);
         if name == "buffer_len" {
@@ -1792,13 +1873,16 @@ fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) ->
         if name == "buffer_append" {
             let joined = temp(
                 borrow .s,
-                rhs: b"call %seq @sl.extend(%seq " + buf + ", %seq " + values[1] + ", i64 1, i1 true, ptr null)"
+                rhs: b"call %seq @sl.extend(%seq " + buf + ", %seq " + array.at(values, 1) + ", i64 1, i1 true, ptr null)"
             );
             store_value(borrow .s, t: "%seq", value: joined, .address);
             return b"0";
         }
-        let fits = temp(borrow .s, rhs: b"icmp ule i64 " + values[1] + ", " + length);
-        let count = temp(borrow .s, rhs: b"select i1 " + fits + ", i64 " + values[1] + ", i64 0");
+        let fits = temp(borrow .s, rhs: b"icmp ule i64 " + array.at(values, 1) + ", " + length);
+        let count = temp(
+            borrow .s,
+            rhs: b"select i1 " + fits + ", i64 " + array.at(values, 1) + ", i64 0"
+        );
         let prefix = insert(borrow .s, t: "%seq", base: buf, item: "i64", value: count, index: 1);
         let copy = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + prefix + ", i64 1)");
         return checked_bytes(
@@ -1823,34 +1907,34 @@ fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) ->
         return foreign(borrow .s, sig: sig.value, .values);
     }
     schedule(borrow .s, .name);
-    var params: [bytes] = [];
+    var params: array.InternalArray<bytes> = array.of();
     var destination = b"";
     if op.asynchronous {
         destination = slot(borrow .s, .t);
-        push(params, "ptr %driver");
-        push(params, b"ptr " + destination);
+        array.extend(borrow params, "ptr %driver");
+        array.extend(borrow params, b"ptr " + destination);
     }
     for i, ty in sig.value.params {
         assert(i < len(values));
         let arg_type = layout(ty);
         if region_argument(table: s.table, .name, .ty) {
             assert(i < len(op.order));
-            let index = op.order[i];
+            let index = array.at(op.order, i);
             assert(index < len(node.inputs));
-            let path: ir.Place = node.inputs[index].op else {
+            let path: ir.Place = array.at(node.inputs, index).op else {
                 panic("borrowed argument");
             }
             let owner = local(items: s.locals, name: path.root);
-            push(params, b"ptr " + values[i]);
-            push(params, b"ptr " + owner.token);
+            array.extend(borrow params, b"ptr " + array.at(values, i));
+            array.extend(borrow params, b"ptr " + owner.token);
             continue;
         }
         if indirect_argument(.ty, asynchronous: op.asynchronous) {
             let cell = temporary_slot(borrow .s, t: arg_type, key: num(i) + "/" + arg_type);
-            store_value(borrow .s, t: arg_type, value: values[i], address: cell);
-            push(params, b"ptr " + cell);
+            store_value(borrow .s, t: arg_type, value: array.at(values, i), address: cell);
+            array.extend(borrow params, b"ptr " + cell);
         } else {
-            push(params, arg_type + " " + values[i]);
+            array.extend(borrow params, arg_type + " " + array.at(values, i));
         }
     }
     let call = symbol(name) + "(" + byteops.join(parts: params, separator: ", ") + ")";
@@ -1898,10 +1982,10 @@ fn layout(ty: ir.Type) -> bytes {
         (n: ir.Name) => {
             return named(n.name);
         },
-        (items: [ir.Type]) => {
-            var fields: [bytes] = [];
+        (items: array.InternalArray<ir.Type>) => {
+            var fields: array.InternalArray<bytes> = array.of();
             for part in items {
-                push(fields, layout(part));
+                array.extend(borrow fields, layout(part));
             }
             return aggregate(fields);
         },
@@ -1915,7 +1999,7 @@ fn leave_regions(s: borrow State, offset: uint64) -> void {
     while i > offset {
         i -= 1;
         assert(i < len(s.regions));
-        let token = s.regions[i];
+        let token = array.at(s.regions, i);
         line(borrow .s, code: b"call void @sl.leave(ptr " + token + ")");
     }
 }
@@ -1935,19 +2019,19 @@ fn load(s: borrow State, t: bytes, address: bytes) -> bytes {
     return temp(borrow .s, rhs: b"load " + t + ", ptr " + address);
 }
 
-fn local(items: [Local], name: bytes) -> Local {
+fn local(items: array.InternalArray<Local>, name: bytes) -> Local {
     var i = len(items);
     while i > 0 {
         i -= 1;
         assert(i < len(items));
-        if items[i].name == name {
-            return items[i];
+        if array.at(items, i).name == name {
+            return array.at(items, i);
         }
     }
     panic(b"missing LLVM binding " + name);
 }
 
-fn logical(s: borrow State, items: [ir.Node], all: bool) -> bytes {
+fn logical(s: borrow State, items: array.InternalArray<ir.Node>, all: bool) -> bytes {
     let address = slot(borrow .s, t: "i1");
     let finish = fresh(borrow s);
     for i, node in items {
@@ -2089,7 +2173,7 @@ fn owner_visitor(s: borrow State, ty: ir.Type) -> bytes {
     var code = b"define internal void " + name + "(ptr %p, ptr %scope) {\nentry:\n";
     var t = layout(ty);
     var address = b"%p";
-    var fields: [ir.Type] = [];
+    var fields: array.InternalArray<ir.Type> = array.of();
     let handle = ir.is(ty: base, name: "Buffer") || destructor(table: s.table, ty: base) != "";
     if handle {
         code += "  %ref = load ptr, ptr %p\n  %nil = icmp eq ptr %ref, null\n  br i1 %nil, label %end, label %body\nbody:\n  %payload = getelementptr %owner, ptr %ref, i64 1\n";
@@ -2099,12 +2183,12 @@ fn owner_visitor(s: borrow State, ty: ir.Type) -> bytes {
     if let list: ir.List = base {
         let child = owner_visitor(borrow .s, ty: list.item);
         code += "  %seqval = load " + t + ", ptr %p\n  %data = extractvalue " + t + " %seqval, 0\n  %count = extractvalue " + t + " %seqval, 1\n  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%next, %step]\n  %done = icmp eq i64 %i, %count\n  br i1 %done, label %end, label %step\nstep:\n  %element = getelementptr " + layout(list.item) + ", ptr %data, i64 %i\n  call void " + child + "(ptr %element, ptr %scope)\n  %next = add i64 %i, 1\n  br label %loop\nend:\n";
-    } else if let tuple: [ir.Type] = base {
+    } else if let tuple: array.InternalArray<ir.Type> = base {
         fields = tuple;
     } else if let n: ir.Name = base {
         if let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: s.table.records, key: n.name) {
             for member in rec.value.fields {
-                push(fields, member.ty);
+                array.extend(borrow fields, member.ty);
             }
         } else if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: n.name) {
             var arms = b"";
@@ -2167,14 +2251,14 @@ fn pattern(
             let part = unpack_variant(borrow .s, variant: alt.variant, ty: alt.ty, .value, .reject);
             bind(borrow .s, name: alt.name, ty: alt.ty, value: part);
         },
-        (items: [ir.Pattern]) => {
-            let types: [ir.Type] = ir.base(ty) else {
+        (items: array.InternalArray<ir.Pattern>) => {
+            let types: array.InternalArray<ir.Type> = ir.base(ty) else {
                 panic("tuple pattern");
             }
             for i, child in items {
                 assert(i < len(types));
                 let field = extract(borrow .s, t: layout(ty), .value, index: i);
-                pattern(borrow .s, ty: types[i], value: field, item: child, .reject);
+                pattern(borrow .s, ty: array.at(types, i), value: field, item: child, .reject);
             }
         },
         (values: ir.Values) => {
@@ -2205,7 +2289,12 @@ fn payload(
 
 // Project fields through their declaration indices. Detach a list before
 // exposing writable memory, preserving existing slices and value copies.
-fn place(s: borrow State, node: ir.Node, indices: [bytes], detach: bool) -> bytes {
+fn place(
+    s: borrow State,
+    node: ir.Node,
+    indices: array.InternalArray<bytes>,
+    detach: bool
+) -> bytes {
     let path: ir.Place = node.op else {
         panic("place");
     }
@@ -2228,7 +2317,11 @@ fn place(s: borrow State, node: ir.Node, indices: [bytes], detach: bool) -> byte
             );
         } else {
             assert(j < len(indices) && j < len(node.inputs));
-            let index = index64(borrow .s, node: node.inputs[j], value: indices[j]);
+            let index = index64(
+                borrow .s,
+                node: array.at(node.inputs, j),
+                value: array.at(indices, j)
+            );
             j += 1;
             let t = layout(step.ty);
             let container = layout(ty);
@@ -2263,8 +2356,8 @@ fn propagate(
     s: borrow State,
     t: bytes,
     value: bytes,
-    failures: [bytes],
-    tags: [uint64]
+    failures: array.InternalArray<bytes>,
+    tags: array.InternalArray<uint64>
 ) -> void {
     let tag = extract(borrow .s, .t, .value, index: 0);
     for i in tags {
@@ -2275,7 +2368,7 @@ fn propagate(
         branch(borrow .s, cond: hit, .yes, .no);
         start(borrow .s, label: yes);
         let part = extract(borrow .s, .t, .value, index: i + 2);
-        forward(borrow .s, name: failures[i], value: part);
+        forward(borrow .s, name: array.at(failures, i), value: part);
         start(borrow .s, label: no);
     }
 }
@@ -2331,18 +2424,18 @@ fn record_visitor(s: borrow State, t: bytes, name: bytes) -> bytes {
     if let known: optional.Some<bytes> = map.get<bytes>(m: s.visitors, key: t) {
         return known.value;
     }
-    var fields: [bytes] = [];
+    var fields: array.InternalArray<bytes> = array.of();
     if let record: optional.Some<symbols.Record> = map.get<symbols.Record>(m: s.table.records, key: name) {
         for member in record.value.fields {
-            push(fields, visitor(borrow .s, ty: member.ty));
+            array.extend(borrow fields, visitor(borrow .s, ty: member.ty));
         }
     } else if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: name) {
-        push(fields, "null");
+        array.extend(borrow fields, "null");
         for alt in sum.value.variants {
             if alt.indirect {
-                push(fields, "@sl.box.ref");
+                array.extend(borrow fields, "@sl.box.ref");
             } else {
-                push(fields, visitor(borrow .s, ty: alt.ty));
+                array.extend(borrow fields, visitor(borrow .s, ty: alt.ty));
             }
         }
         return aggregate_visitor(borrow .s, .t, .fields, tagged: true);
@@ -2373,9 +2466,14 @@ fn region_argument(table: symbols.Table, name: bytes, ty: ir.Type) -> bool {
     return false;
 }
 
-fn remap(s: borrow State, node: ir.Node, tags: [uint64], value: bytes) -> bytes {
+fn remap(
+    s: borrow State,
+    node: ir.Node,
+    tags: array.InternalArray<uint64>,
+    value: bytes
+) -> bytes {
     assert(len(node.inputs) == 1);
-    let ty: ir.Name = node.inputs[0].ty else {
+    let ty: ir.Name = array.at(node.inputs, 0).ty else {
         panic("status");
     }
     let hit: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: ty.name) else {
@@ -2392,7 +2490,7 @@ fn remap(s: borrow State, node: ir.Node, tags: [uint64], value: bytes) -> bytes 
             borrow .s,
             .t,
             tag: target,
-            item: layout(hit.value.variants[i].ty),
+            item: layout(array.at(hit.value.variants, i).ty),
             value: part
         );
         let matches = temp(borrow .s, rhs: b"icmp eq i32 " + tag + ", " + num(i));
@@ -2414,13 +2512,13 @@ fn require(s: borrow State, at: lexer.Cursor, cond: bytes, message: bytes) -> vo
     start(borrow .s, label: good);
 }
 
-fn result_type(output: ir.Type, failures: [bytes]) -> bytes {
+fn result_type(output: ir.Type, failures: array.InternalArray<bytes>) -> bytes {
     if len(failures) == 0 {
         return layout(output);
     }
-    var fields = [b"i32", layout(output)];
+    var fields = array.of(b"i32", layout(output));
     for name in failures {
-        push(fields, named(name));
+        array.extend(borrow fields, named(name));
     }
     return aggregate(fields);
 }
@@ -2430,7 +2528,7 @@ fn result_type(output: ir.Type, failures: [bytes]) -> bytes {
 fn roots_added(s: borrow State, offset: uint64) -> bool {
     for index in offset..len(s.locals) {
         assert(index < len(s.locals));
-        if s.locals[index].root != "" {
+        if array.at(s.locals, index).root != "" {
             return true;
         }
     }
@@ -2439,11 +2537,15 @@ fn roots_added(s: borrow State, offset: uint64) -> bool {
 
 fn schedule(s: borrow State, name: bytes) -> void {
     if set.insert(s: borrow s.queued, key: name) {
-        push(s.queue, name);
+        array.extend(borrow s.queue, name);
     }
 }
 
-fn scoped_block(s: borrow State, body: ir.Block, params: [ir.Binding]) -> void {
+fn scoped_block(
+    s: borrow State,
+    body: ir.Block,
+    params: array.InternalArray<ir.Binding>
+) -> void {
     let retire = lifetime.endings(.body, .params);
     for index, stmt in body.statements {
         let depth = load(borrow .s, t: "i64", address: "@sl.depth");
@@ -2465,7 +2567,7 @@ fn scoped_block(s: borrow State, body: ir.Block, params: [ir.Binding]) -> void {
                 pop(borrow .s, .roots);
             }
             assert(index < len(retire));
-            for name in retire[index] {
+            for name in array.at(retire, index) {
                 let binding = local(items: s.locals, .name);
                 let visit = visitor(borrow .s, ty: binding.ty);
                 if visit != "null" {
@@ -2501,12 +2603,12 @@ fn select_cases(s: borrow State, item: ir.Select) -> void {
             item: arm.header.pattern,
             .reject
         );
-        scoped_block(borrow .s, body: arm.body, params: []);
+        scoped_block(borrow .s, body: arm.body, params: array.of());
         if s.live {
             leave_regions(borrow .s, offset: prior);
         }
         assert(prior < len(s.regions));
-        s.regions = s.regions[..prior];
+        s.regions = array.section(s.regions, end: prior);
         falls = falls || s.live;
         jump(borrow .s, to: finish);
         start(borrow .s, label: reject);
@@ -2540,7 +2642,7 @@ fn signed(ty: ir.Type) -> bool {
     let p: ast.Primitive = ir.base(ty) else {
         return false;
     }
-    return len(p.name) > 0 && p.name[0] == 'i';
+    return len(p.name) > 0 && array.at(p.name, 0) == 'i';
 }
 
 // An index expression that cannot write to the list between reading its
@@ -2643,12 +2745,12 @@ fn statement(s: borrow State, item: ir.Statement) -> void {
             enter_region(borrow s);
             narrow(borrow .s, node: l.value, binding: l.binding, mode: l.narrow, .reject);
             let merge = fresh(borrow s);
-            scoped_block(borrow .s, body: l.yes, params: []);
+            scoped_block(borrow .s, body: l.yes, params: array.of());
             if s.live {
                 leave_regions(borrow .s, offset: prior);
             }
             assert(prior < len(s.regions));
-            s.regions = s.regions[..prior];
+            s.regions = array.section(s.regions, end: prior);
             jump(borrow .s, to: merge);
             start(borrow .s, label: reject);
             block(borrow .s, body: l.no);
@@ -2781,9 +2883,9 @@ fn temporary_slot(s: borrow State, t: bytes, key: bytes) -> bytes {
 // Keep the selector out of args(), just like the normal test invocation.
 fn test_runner(
     s: borrow State,
-    tests: [bytes],
+    tests: array.InternalArray<bytes>,
     index: map.Map<uint64>,
-    functions: [ir.Function]
+    functions: array.InternalArray<ir.Function>
 ) -> bytes {
     s.live = true;
     let valid = temp(borrow .s, rhs: "icmp eq i32 %argc, 3");
@@ -2798,7 +2900,7 @@ fn test_runner(
             panic("missing test");
         }
         assert(hit.value < len(functions));
-        let f = functions[hit.value];
+        let f = array.at(functions, hit.value);
         s.file = f.file;
         schedule(borrow .s, name: key);
         let next = fresh(borrow s);
@@ -2894,13 +2996,13 @@ fn visitor(s: borrow State, ty: ir.Type) -> bytes {
         }
         return record_visitor(borrow .s, .t, name: n.name);
     }
-    if let parts: [ir.Type] = ir.base(ty) {
+    if let parts: array.InternalArray<ir.Type> = ir.base(ty) {
         if let hit: optional.Some<bytes> = map.get<bytes>(m: s.visitors, key: t) {
             return hit.value;
         }
-        var fields: [bytes] = [];
+        var fields: array.InternalArray<bytes> = array.of();
         for part in parts {
-            push(fields, visitor(borrow .s, ty: part));
+            array.extend(borrow fields, visitor(borrow .s, ty: part));
         }
         return aggregate_visitor(borrow .s, .t, .fields, tagged: false);
     }
@@ -2957,10 +3059,15 @@ fn write(s: borrow State, item: ir.Store) -> void {
             let current = load(borrow .s, .t, .address);
             let n = extract(borrow .s, .t, value: current, index: 1);
             let next = temp(borrow .s, rhs: b"add i64 " + n + ", 1");
-            let reserve_count = temp(borrow .s, rhs: b"mul i64 " + next + ", 2");
+            let policy = b"std.collections.grow.next_capacity";
+            var callback = b"null";
+            if map.contains<symbols.Signature>(m: s.table.functions, key: policy) {
+                schedule(borrow .s, name: policy);
+                callback = symbol(policy);
+            }
             let data = temp(
                 borrow .s,
-                rhs: b"call ptr @sl.fixed.spare(ptr " + address + ", i64 " + stride(element_ty) + ", ptr " + visit + ", i64 " + reserve_count + ")"
+                rhs: b"call ptr @sl.fixed.spare(ptr " + address + ", i64 " + stride(element_ty) + ", ptr " + visit + ", ptr " + callback + ")"
             );
             let dest = pointer(borrow .s, t: element_ty, .data, index: n);
             store_value(borrow .s, t: element_ty, .value, address: dest);

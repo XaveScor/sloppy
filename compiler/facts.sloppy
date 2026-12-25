@@ -1,6 +1,7 @@
 module facts;
 import ast;
 import integer;
+import internal.array;
 import keys;
 import places;
 
@@ -22,13 +23,13 @@ pub struct Edge {
 
 pub struct Row {
     left: keys.Key,
-    edges: [Edge],
+    edges: array.InternalArray<Edge>,
     impl Copy {
     }
 }
 
 pub struct State {
-    rows: [Row],
+    rows: array.InternalArray<Row>,
     impl Copy {
     }
 }
@@ -165,7 +166,7 @@ fn bind_lengths(s: borrow State, name: bytes, value: ast.Expr) -> void {
                 borrow .s,
                 a: keys.size(name + ".#capacity"),
                 op: "==",
-                b: keys.key(call.arguments_list[0].value)
+                b: keys.key(array.at(call.arguments_list, 0).value)
             );
         }
     }
@@ -180,7 +181,7 @@ fn bind_lengths(s: borrow State, name: bytes, value: ast.Expr) -> void {
         }
         return;
     }
-    if let items: [ast.Expr] = value.kind {
+    if let items: array.InternalArray<ast.Expr> = value.kind {
         for i, item in items {
             if let _: ast.Construct = item.kind {
                 bind_lengths(borrow .s, name: name + "[" + bytes(text(i)) + "]", value: item);
@@ -200,7 +201,7 @@ fn bind_lengths(s: borrow State, name: bytes, value: ast.Expr) -> void {
                 assert(len(source) <= len(l.name));
                 add(
                     borrow .s,
-                    a: keys.size(name + l.name[len(source)..]),
+                    a: keys.size(name + array.section(l.name, start: len(source))),
                     op: "==",
                     b: row.left
                 );
@@ -290,7 +291,7 @@ pub fn comparison(op: bytes) -> bool {
     return op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
 }
 
-fn contains(edges: [Edge], op: bytes, b: keys.Key) -> bool {
+fn contains(edges: array.InternalArray<Edge>, op: bytes, b: keys.Key) -> bool {
     for edge in edges {
         if edge.op == op && keys.same(a: edge.right, .b) {
             return true;
@@ -300,7 +301,7 @@ fn contains(edges: [Edge], op: bytes, b: keys.Key) -> bool {
 }
 
 pub fn empty() -> State {
-    return new State { rows: [] };
+    return new State { rows: array.of() };
 }
 
 fn fits(a: integer.Int, op: bytes, b: integer.Int) -> bool {
@@ -318,7 +319,7 @@ pub fn forget_borrows(s: borrow State, item: ast.Expr) -> void {
     invalidate(borrow .s, effects: places.expression(item));
 }
 
-pub fn forget_writes(s: borrow State, body: [ast.Stmt]) -> bool {
+pub fn forget_writes(s: borrow State, body: array.InternalArray<ast.Stmt>) -> bool {
     let effects = places.block(body);
     invalidate(borrow .s, .effects);
     return effects.exits;
@@ -358,26 +359,26 @@ fn insert(s: borrow State, a: keys.Key, op: bytes, b: keys.Key) -> void {
     let edge = new Edge { .op, right: b };
     let i = row_index(.s, k: a);
     if i < len(s.rows) {
-        if !contains(edges: s.rows[i].edges, .op, .b) {
-            push(s.rows[i].edges, edge);
+        if !contains(edges: array.at(s.rows, i).edges, .op, .b) {
+            array.extend(borrow array.at(s.rows, i).edges, edge);
         }
         return;
     }
-    push(s.rows, new Row { left: a, edges: [edge] });
+    array.extend(borrow s.rows, new Row { left: a, edges: array.of(edge) });
 }
 
 pub fn intersect(s: borrow State, other: State) -> void {
-    var kept: [Row] = [];
+    var kept: array.InternalArray<Row> = array.of();
     for row in s.rows {
         let candidates = outgoing(s: other, k: row.left);
-        var edges: [Edge] = [];
+        var edges: array.InternalArray<Edge> = array.of();
         for edge in row.edges {
             if contains(edges: candidates, op: edge.op, b: edge.right) {
-                push(edges, edge);
+                array.extend(borrow edges, edge);
             }
         }
         if len(edges) > 0 {
-            push(kept, new Row { left: row.left, .edges });
+            array.extend(borrow kept, new Row { left: row.left, .edges });
         }
     }
     s.rows = kept;
@@ -397,7 +398,7 @@ pub fn known(s: State, item: ast.Expr, value: bool) -> bool {
 }
 
 fn literal_collection(item: ast.Expr) -> bool {
-    if let _: [ast.Expr] = item.kind {
+    if let _: array.InternalArray<ast.Expr> = item.kind {
         return true;
     }
     if let lit: ast.Literal = item.kind {
@@ -467,10 +468,10 @@ pub fn ordered(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
     if proves(.s, .a, .op, .b) {
         return true;
     }
-    var work = [new Step { from: a, enough: op == "<=" }];
+    var work = array.of(new Step { from: a, enough: op == "<=" });
     var i: uint64 = 0;
     while i < len(work) {
-        let current = work[i];
+        let current = array.at(work, i);
         i += 1;
         for edge in outgoing(.s, k: current.from) {
             if edge.op != "<" && edge.op != "<=" && edge.op != "==" {
@@ -491,19 +492,19 @@ pub fn ordered(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
             }
             let step = new Step { from: edge.right, .enough };
             if !numeric(edge.right) && !seen(.work, .step) {
-                push(work, step);
+                array.extend(borrow work, step);
             }
         }
     }
     return false;
 }
 
-fn outgoing(s: State, k: keys.Key) -> [Edge] {
+fn outgoing(s: State, k: keys.Key) -> array.InternalArray<Edge> {
     let i = row_index(.s, .k);
     if i < len(s.rows) {
-        return s.rows[i].edges;
+        return array.at(s.rows, i).edges;
     }
-    return [];
+    return array.of();
 }
 
 fn pair(s: borrow State, a: keys.Key, op: bytes, b: keys.Key) -> void {
@@ -580,19 +581,19 @@ pub fn rebind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) ->
 }
 
 fn remove(s: borrow State, name: bytes, length_only: bool) -> void {
-    var kept: [Row] = [];
+    var kept: array.InternalArray<Row> = array.of();
     for row in s.rows {
         if keys.depends(k: row.left, .name, .length_only) {
             continue;
         }
-        var edges: [Edge] = [];
+        var edges: array.InternalArray<Edge> = array.of();
         for edge in row.edges {
             if !keys.depends(k: edge.right, .name, .length_only) {
-                push(edges, edge);
+                array.extend(borrow edges, edge);
             }
         }
         if len(edges) > 0 {
-            push(kept, new Row { left: row.left, .edges });
+            array.extend(borrow kept, new Row { left: row.left, .edges });
         }
     }
     s.rows = kept;
@@ -621,7 +622,7 @@ fn row_index(s: State, k: keys.Key) -> uint64 {
     return len(s.rows);
 }
 
-fn seen(work: [Step], step: Step) -> bool {
+fn seen(work: array.InternalArray<Step>, step: Step) -> bool {
     for prior in work {
         if step.enough == prior.enough && keys.same(a: step.from, b: prior.from) {
             return true;

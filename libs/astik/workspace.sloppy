@@ -2,6 +2,7 @@ module workspace;
 import bare;
 import checkout;
 import git;
+import internal.array;
 import objects;
 import portable;
 import reconcile;
@@ -45,7 +46,7 @@ fn changes(db: borrow sqlite.Database, a: bytes, b: bytes) -> Result<void, Failu
         }
         try io.println(name);
         if !compatible {
-            let sides = [before, after];
+            let sides = array.of(before, after);
             for i, side in sides {
                 let source = wire.get(t: side, k: "source");
                 if len(source) == 0 {
@@ -85,14 +86,16 @@ fn changes(db: borrow sqlite.Database, a: bytes, b: bytes) -> Result<void, Failu
             let from = wire.get(t: first, k: "key");
             let to = wire.get(t: second, k: "key");
             if len(from) == 0 && len(to) > 0 {
-                try io.println(b"  + " + to[1..]);
+                try io.println(b"  + " + array.section(to, start: 1));
             } else if len(to) == 0 && len(from) > 0 {
-                try io.println(b"  - " + from[1..]);
+                try io.println(b"  - " + array.section(from, start: 1));
             } else if len(from) > 0 && len(to) > 0 {
                 if from != to {
-                    try io.println(b"  > " + from[1..] + " -> " + to[1..]);
+                    try io.println(
+                        b"  > " + array.section(from, start: 1) + " -> " + array.section(to, start: 1)
+                    );
                 } else {
-                    try io.println(b"  ~ " + to[1..]);
+                    try io.println(b"  ~ " + array.section(to, start: 1));
                 }
             }
         }
@@ -100,44 +103,52 @@ fn changes(db: borrow sqlite.Database, a: bytes, b: bytes) -> Result<void, Failu
 }
 
 fn convert(db: borrow sqlite.Database, root: bytes) -> Result<bytes, objects.Failure> {
-    let current = try git.command(repo: root, argv: ["branch", "--show-current"]);
+    let current = try git.command(repo: root, argv: array.of("branch", "--show-current"));
     if len(current) == 0 {
         return err(store.error("convert requires a checked-out Git branch"));
     }
     let refs = try git.command(
         repo: root,
-        argv: [
+        argv: array.of(
             "for-each-ref",
             "--format=%(refname:strip=2) %(objectname) %(symref)",
             "refs/heads",
             "refs/remotes"
-        ]
+        )
     );
     for line in store.split(data: refs, sep: '\n') {
         let fields = store.split(data: line, sep: ' ');
         if len(fields) != 3 {
             return err(store.error("invalid or empty Git history"));
         }
-        if len(fields[2]) > 0 {
+        if len(array.at(fields, 2)) > 0 {
             continue;
         }
-        if len(try objects.lookup(borrow .db, key: b"r" + fields[0])) > 0 {
-            return err(store.error(b"ambiguous Git ref " + fields[0]));
+        if len(try objects.lookup(borrow .db, key: b"r" + array.at(fields, 0))) > 0 {
+            return err(store.error(b"ambiguous Git ref " + array.at(fields, 0)));
         }
-        let rev = try git.read(borrow .db, repo: root, ref: fields[1], archive: true, previous: "");
-        try objects.update(borrow .db, key: b"r" + fields[0], value: rev);
+        let rev = try git.read(
+            borrow .db,
+            repo: root,
+            ref: array.at(fields, 1),
+            archive: true,
+            previous: ""
+        );
+        try objects.update(borrow .db, key: b"r" + array.at(fields, 0), value: rev);
     }
     return current;
 }
 
-fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<void, Failure> {
+fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<bytes>) -> Result<void, Failure> {
     assert(len(argv) > 0);
-    let op = argv[0];
+    let op = array.at(argv, 0);
     let count = len(argv);
     let creating = op == "init" || op == "convert";
     var branch = try objects.lookup(borrow .db, key: "HEAD");
     if creating {
-        if len(branch) > 0 || len(try sqlite.query(borrow .db, sql: "SELECT k FROM kv LIMIT 1", params: [])) > 0 {
+        if len(branch) > 0 || len(
+            try sqlite.query(borrow .db, sql: "SELECT k FROM kv LIMIT 1", params: array.of())
+        ) > 0 {
             return err(store.error("existing Astik database"));
         }
         if op == "convert" {
@@ -146,7 +157,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
             branch = "main";
             var initial = wire.empty();
             wire.set(t: borrow initial, k: "message", v: "init");
-            let empty = try snapshots.ingest(borrow .db, files: [], meta: initial, archive: false);
+            let empty = try snapshots.ingest(borrow .db, files: array.of(), meta: initial, archive: false);
             try objects.update(borrow .db, key: "rmain", value: empty);
         }
         try objects.update(borrow .db, key: "HEAD", value: branch);
@@ -173,7 +184,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
             return err(store.error("run astik adopt before using remotes"));
         }
         if op != "pull" {
-            try remote.run(borrow .db, .root, .argv, .branch, .tip, disk: []);
+            try remote.run(borrow .db, .root, .argv, .branch, .tip, disk: array.of());
             return;
         }
     }
@@ -196,8 +207,8 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     }
     if op == "diff" && count == 3 {
         assert(len(argv) == 3);
-        let a = try revision(borrow .db, name: argv[1]);
-        let b = try revision(borrow .db, name: argv[2]);
+        let a = try revision(borrow .db, name: array.at(argv, 1));
+        let b = try revision(borrow .db, name: array.at(argv, 2));
         try changes(borrow .db, .a, .b);
         return;
     }
@@ -205,7 +216,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         let names = try sqlite.query(
             borrow .db,
             sql: "SELECT substr(k,2) FROM kv WHERE k>=x'72' AND k<x'73' ORDER BY k",
-            params: []
+            params: array.of()
         );
         for name in names {
             if name == branch {
@@ -223,7 +234,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         track(names: borrow tracked, name: wire.get(t: entry, k: "key"));
     }
     if op == "convert" {
-        let paths = try git.command(repo: root, argv: ["ls-files", "-z"]);
+        let paths = try git.command(repo: root, argv: array.of("ls-files", "-z"));
         for path_name in store.split(data: paths, sep: 0) {
             track(names: borrow tracked, name: path_name);
         }
@@ -238,10 +249,10 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     if op == "commit" {
         var message = b"";
         if len(argv) == 2 {
-            message = argv[1];
+            message = array.at(argv, 1);
         }
-        if len(argv) == 3 && argv[1] == "-m" {
-            message = argv[2];
+        if len(argv) == 3 && array.at(argv, 1) == "-m" {
+            message = array.at(argv, 2);
         }
         if len(message) == 0 {
             return err(store.error("expected commit MESSAGE"));
@@ -251,21 +262,21 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     if op == "restore" && (count == 1 || count == 2) {
         let restore_base = try snapshots.materialize(borrow .db, rev: tip);
         var selected = set.empty();
-        var files: [checkout.File] = [];
+        var files: array.InternalArray<checkout.File> = array.of();
         for item in restore_base {
-            if len(argv) == 2 && argv[1] != item.name {
+            if len(argv) == 2 && array.at(argv, 1) != item.name {
                 continue;
             }
             assert(set.insert(s: borrow selected, key: item.name));
-            push(files, item);
+            array.extend(borrow files, item);
         }
         if count == 2 && len(files) == 0 {
             return err(store.error("unknown tracked path"));
         }
-        var managed: [checkout.File] = [];
+        var managed: array.InternalArray<checkout.File> = array.of();
         for disk_item in disk {
             if set.contains(s: selected, key: disk_item.name) {
-                push(managed, disk_item);
+                array.extend(borrow managed, disk_item);
             }
         }
         try transaction.install(
@@ -278,7 +289,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         );
         return;
     }
-    try sqlite.execute(borrow .db, sql: "SAVEPOINT working", params: []);
+    try sqlite.execute(borrow .db, sql: "SAVEPOINT working", params: array.of());
     // Status must also report unfinished files. The temporary snapshot is
     // rolled back when the read command closes its database.
     let working = try snapshots.ingest(borrow .db, files: disk, .meta, archive: op == "status");
@@ -297,7 +308,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
     var rev = working;
     var outcome = branch;
     if !dirty || op == "switch" || op == "merge" || op == "rename" {
-        try sqlite.execute(borrow .db, sql: "ROLLBACK TO working", params: []);
+        try sqlite.execute(borrow .db, sql: "ROLLBACK TO working", params: array.of());
         rev = tip;
     }
     if op == "commit" {
@@ -309,13 +320,13 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         }
     } else if op == "branch" && (len(argv) == 2 || len(argv) == 3) {
         assert(len(argv) >= 2);
-        let branch_name = argv[1];
+        let branch_name = array.at(argv, 1);
         if len(branch_name) == 0 || contains_byte(data: branch_name, needle: '\n') || len(try objects.lookup(borrow .db, key: b"r" + branch_name)) > 0 {
             return err(store.error("invalid or existing branch"));
         }
         var start = tip;
         if len(argv) == 3 {
-            start = try revision(borrow .db, name: argv[2]);
+            start = try revision(borrow .db, name: array.at(argv, 2));
         }
         start_rev = start;
         try objects.update(borrow .db, key: b"r" + branch_name, value: start);
@@ -325,21 +336,31 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
             return err(store.error("uncommitted changes"));
         }
         if op == "switch" && len(argv) == 2 {
-            rev = try objects.lookup(borrow .db, key: b"r" + argv[1]);
+            rev = try objects.lookup(borrow .db, key: b"r" + array.at(argv, 1));
             if len(rev) == 0 {
                 return err(store.error("unknown branch"));
             }
-            try objects.update(borrow .db, key: "HEAD", value: argv[1]);
-            outcome = argv[1];
+            try objects.update(borrow .db, key: "HEAD", value: array.at(argv, 1));
+            outcome = array.at(argv, 1);
         } else if op == "merge" && len(argv) == 2 {
-            let other = try revision(borrow .db, name: argv[1]);
+            let other = try revision(borrow .db, name: array.at(argv, 1));
             rev = try snapshots.merge(borrow .db, left: tip, right: other);
             try objects.update(borrow .db, key: ref, value: rev);
             outcome = rev;
         } else if op == "rename" && len(argv) == 3 {
             let rename_base = try snapshots.materialize(borrow .db, rev: tip);
-            let renamed = try rename.apply(files: rename_base, .entries, key: argv[1], to: argv[2], borrow .meta);
-            wire.set(t: borrow meta, k: "message", v: b"rename " + argv[1] + " -> " + argv[2]);
+            let renamed = try rename.apply(
+                files: rename_base,
+                .entries,
+                key: array.at(argv, 1),
+                to: array.at(argv, 2),
+                borrow .meta
+            );
+            wire.set(
+                t: borrow meta,
+                k: "message",
+                v: b"rename " + array.at(argv, 1) + " -> " + array.at(argv, 2)
+            );
             rev = try snapshots.ingest(borrow .db, files: renamed, .meta, archive: false);
             try objects.update(borrow .db, key: ref, value: rev);
             outcome = rev;
@@ -359,7 +380,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
                 .op,
                 target: outcome,
                 rev: start_rev,
-                sources: []
+                sources: array.of()
             );
         } else if rev != tip || op == "switch" {
             change = try bare.plan(
@@ -392,7 +413,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         }
     }
     for f in prior {
-        push(prior_files, f);
+        array.extend(borrow prior_files, f);
     }
     var snapshot = rev;
     if creating || op == "branch" {
@@ -407,7 +428,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: [bytes]) -> Result<voi
         return err(store.error("existing snapshot metadata does not match history"));
     }
     for metadata_file in metadata {
-        push(restored_files, metadata_file);
+        array.extend(borrow restored_files, metadata_file);
     }
     var git_message = b"";
     if op == "commit" && dirty && try store.exists(path.join(base: root, name: ".git")) {
@@ -436,27 +457,27 @@ fn revision(db: borrow sqlite.Database, name: bytes) -> Result<bytes, objects.Fa
     return err(store.error("unknown revision"));
 }
 
-pub fn run(argv: [bytes]) -> Result<void, Failure> {
+pub fn run(argv: array.InternalArray<bytes>) -> Result<void, Failure> {
     assert(len(argv) > 0);
     var root = b".";
-    let creating = argv[0] == "convert" || argv[0] == "init";
-    if argv[0] == "convert" {
+    let creating = array.at(argv, 0) == "convert" || array.at(argv, 0) == "init";
+    if array.at(argv, 0) == "convert" {
         if len(argv) != 2 {
             return err(store.error("expected convert PATH"));
         }
-        root = argv[1];
+        root = array.at(argv, 1);
         if !try fs.info(root).dir {
             return err(store.error("expected repository directory"));
         }
-    } else if argv[0] == "init" && len(argv) != 1 {
+    } else if array.at(argv, 0) == "init" && len(argv) != 1 {
         return err(store.error("expected init"));
     }
-    if argv[0] == "convert" && !try store.exists(path.join(base: root, name: ".git")) {
+    if array.at(argv, 0) == "convert" && !try store.exists(path.join(base: root, name: ".git")) {
         return err(store.error("expected Git working tree root"));
     }
     var db = try objects.open(.root, create: creating);
     let guard = try fs.lock(path.join(base: root, name: ".astik"));
-    if argv[0] == "status" || argv[0] == "diff" || argv[0] == "branch" && len(argv) == 1 {
+    if array.at(argv, 0) == "status" || array.at(argv, 0) == "diff" || array.at(argv, 0) == "branch" && len(argv) == 1 {
         if try store.exists(path.join(base: root, name: ".astik/local/pending")) {
             return err(store.error("interrupted checkout, run a working tree write command to recover"));
         }

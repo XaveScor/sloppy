@@ -4,6 +4,7 @@ import ast;
 import facts;
 import generics;
 import integer;
+import internal.array;
 import keys;
 import lexer;
 import places;
@@ -24,7 +25,7 @@ pub struct Check {
 pub struct Context {
     templates: map.Map<predicate.Template>,
     signatures: map.Map<Signature>,
-    refinements: map.Map<[Layer]>,
+    refinements: map.Map<array.InternalArray<Layer>>,
     impl Copy {
     }
 }
@@ -33,7 +34,7 @@ pub struct Layer {
     file: bytes,
     name: bytes,
     binder: bytes,
-    conditions: [ast.Expr],
+    conditions: array.InternalArray<ast.Expr>,
     impl Copy {
     }
 }
@@ -46,10 +47,10 @@ pub struct Range {
 }
 
 pub struct Signature {
-    labels: [bytes],
-    outputs: [bytes],
-    pre: [Check],
-    post: [Check],
+    labels: array.InternalArray<bytes>,
+    outputs: array.InternalArray<bytes>,
+    pre: array.InternalArray<Check>,
+    post: array.InternalArray<Check>,
     result: facts.State,
     impl Copy {
     }
@@ -62,7 +63,12 @@ pub fn accept(s: borrow facts.State, check: Check) -> Result<void, predicate.Pro
     facts.assume(borrow .s, item: check.expanded, value: true);
 }
 
-pub fn after(ctx: Context, s: borrow facts.State, item: ast.Expr, outputs: [bytes]) -> Result<void, predicate.Problem> {
+pub fn after(
+    ctx: Context,
+    s: borrow facts.State,
+    item: ast.Expr,
+    outputs: array.InternalArray<bytes>
+) -> Result<void, predicate.Problem> {
     let call: ast.Call = item.kind else {
         return;
     }
@@ -84,7 +90,7 @@ pub fn after(ctx: Context, s: borrow facts.State, item: ast.Expr, outputs: [byte
         assert(
             map.put<ast.Expr>(
                 m: borrow bindings,
-                key: sig.outputs[i],
+                key: array.at(sig.outputs, i),
                 value: predicate.variable(at: item.at, .name)
             )
         );
@@ -98,14 +104,18 @@ pub fn after(ctx: Context, s: borrow facts.State, item: ast.Expr, outputs: [byte
     }
 }
 
-fn arguments(labels: [bytes], items: [ast.Arg], indices: [uint64]) -> map.Map<ast.Expr> {
+fn arguments(
+    labels: array.InternalArray<bytes>,
+    items: array.InternalArray<ast.Arg>,
+    indices: array.InternalArray<uint64>
+) -> map.Map<ast.Expr> {
     var bindings = map.empty<ast.Expr>();
     for i, label in labels {
         assert(i < len(indices));
-        let j = indices[i];
+        let j = array.at(indices, i);
         assert(j < len(items));
         assert(
-            map.put<ast.Expr>(m: borrow bindings, key: label, value: items[j].value)
+            map.put<ast.Expr>(m: borrow bindings, key: label, value: array.at(items, j).value)
         );
     }
     return bindings;
@@ -127,7 +137,7 @@ pub fn assume(ctx: Context, s: borrow facts.State, item: ast.Expr, value: bool) 
         }
         if b.op == "satisfies" && value {
             let name = try tested_type(.ctx, item: b.right);
-            if let ref: optional.Some<[Layer]> = map.get<[Layer]>(m: ctx.refinements, key: name) {
+            if let ref: optional.Some<array.InternalArray<Layer>> = map.get<array.InternalArray<Layer>>(m: ctx.refinements, key: name) {
                 if keys.path(b.left) != "" {
                     try assume_type(.ctx, borrow .s, layers: ref.value, actual: b.left);
                 }
@@ -149,7 +159,12 @@ pub fn assume(ctx: Context, s: borrow facts.State, item: ast.Expr, value: bool) 
     facts.assume(borrow .s, .item, .value);
 }
 
-pub fn assume_type(ctx: Context, s: borrow facts.State, layers: [Layer], actual: ast.Expr) -> Result<void, predicate.Problem> {
+pub fn assume_type(
+    ctx: Context,
+    s: borrow facts.State,
+    layers: array.InternalArray<Layer>,
+    actual: ast.Expr
+) -> Result<void, predicate.Problem> {
     for item in try conditions(.layers, .actual) {
         facts.assume(borrow .s, item: try proof(.ctx, .item), value: true);
     }
@@ -160,9 +175,9 @@ pub fn before(
     s: borrow facts.State,
     at: lexer.Cursor,
     name: bytes,
-    items: [ast.Arg],
-    indices: [uint64],
-    ranges: [Range]
+    items: array.InternalArray<ast.Arg>,
+    indices: array.InternalArray<uint64>,
+    ranges: array.InternalArray<Range>
 ) -> Result<void, predicate.Problem> {
     if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
         let sig = hit.value;
@@ -171,7 +186,7 @@ pub fn before(
             var evidence = facts.empty();
             for i, label in sig.labels {
                 assert(i < len(ranges));
-                let range = ranges[i];
+                let range = array.at(ranges, i);
                 if range.known {
                     facts.restrict(s: borrow evidence, name: label, range: range.bounds);
                 }
@@ -202,9 +217,9 @@ pub fn before(
     }
 }
 
-pub fn clauses(ctx: Context, name: bytes, post: bool) -> [Check] {
+pub fn clauses(ctx: Context, name: bytes, post: bool) -> array.InternalArray<Check> {
     let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) else {
-        return [];
+        return array.of();
     }
     if post {
         return hit.value.post;
@@ -235,25 +250,31 @@ pub fn collection(ctx: Context, s: facts.State, item: ast.Expr, stable: bool) ->
     return new facts.Bound { .key, range: facts.bounds(.s, k: key) };
 }
 
-fn conditions(layers: [Layer], actual: ast.Expr) -> Result<[ast.Expr], predicate.Problem> {
-    var out: [ast.Expr] = [];
+fn conditions(layers: array.InternalArray<Layer>, actual: ast.Expr) -> Result<array.InternalArray<ast.Expr>, predicate.Problem> {
+    var out: array.InternalArray<ast.Expr> = array.of();
     for layer in layers {
         for item in layer.conditions {
             var expanded = try predicate.substitute(.item, binder: layer.binder, .actual);
             expanded.at = predicate.located(at: item.at, file: layer.file);
-            push(out, expanded);
+            array.extend(borrow out, expanded);
         }
     }
     return out;
 }
 
 fn failed(at: lexer.Cursor, message: bytes, site: lexer.Cursor) -> predicate.Problem {
-    return new predicate.Problem { .at, code: "E0501", .message, via: [], related: [site] };
+    return new predicate.Problem {
+        .at,
+        code: "E0501",
+        .message,
+        via: array.of(),
+        related: array.of(site),
+    };
 }
 
-pub fn guards(ctx: Context, layers: [Layer], actual: ast.Expr) -> Result<[Check], predicate.Problem> {
+pub fn guards(ctx: Context, layers: array.InternalArray<Layer>, actual: ast.Expr) -> Result<array.InternalArray<Check>, predicate.Problem> {
     var fuel = predicate.budget();
-    var checks: [Check] = [];
+    var checks: array.InternalArray<Check> = array.of();
     for original in try conditions(.layers, .actual) {
         let expanded = try predicate.expand(
             templates: ctx.templates,
@@ -261,7 +282,7 @@ pub fn guards(ctx: Context, layers: [Layer], actual: ast.Expr) -> Result<[Check]
             borrow .fuel,
             file: original.at.file
         );
-        push(checks, new Check { .original, .expanded, pre: false });
+        array.extend(borrow checks, new Check { .original, .expanded, pre: false });
     }
     return checks;
 }
@@ -275,29 +296,29 @@ pub fn mutation(at: lexer.Cursor, loan: bool, projected: bool) -> Result<void, p
     }
 }
 
-fn names(f: ast.Function) -> [bytes] {
-    var labels: [bytes] = [];
+fn names(f: ast.Function) -> array.InternalArray<bytes> {
+    var labels: array.InternalArray<bytes> = array.of();
     for p in f.params {
-        push(labels, p.name);
+        array.extend(borrow labels, p.name);
     }
     return labels;
 }
 
 fn normalize(ctx: Context, f: ast.Function, file: bytes) -> Result<Signature, predicate.Problem> {
     var fuel = predicate.budget();
-    var pre: [Check] = [];
-    var post: [Check] = [];
+    var pre: array.InternalArray<Check> = array.of();
+    var post: array.InternalArray<Check> = array.of();
     var result = facts.empty();
     for original in f.pre {
         let expanded = try predicate.expand(templates: ctx.templates, item: original, borrow .fuel, .file);
-        push(pre, new Check { .original, .expanded, pre: true });
+        array.extend(borrow pre, new Check { .original, .expanded, pre: true });
     }
     for clause in f.post {
         let test_expr = try predicate.expand(templates: ctx.templates, item: clause, borrow .fuel, .file);
         facts.assume(s: borrow result, item: test_expr, value: true);
         var source = clause;
         source.at = predicate.located(at: clause.at, .file);
-        push(post, new Check { original: source, expanded: test_expr, pre: false });
+        array.extend(borrow post, new Check { original: source, expanded: test_expr, pre: false });
     }
     return new Signature {
         labels: names(f),
@@ -316,17 +337,17 @@ pub fn operation(at: lexer.Cursor, string: bool) -> Result<void, predicate.Probl
 
 // The expanded program orders refinement bases before their users.
 // Pure bodies remain available even when a caller's body is deferred.
-pub fn prepare(program: generics.Output, paths: [bytes]) -> Result<Context, predicate.Problem> {
+pub fn prepare(program: generics.Output, paths: array.InternalArray<bytes>) -> Result<Context, predicate.Problem> {
     var ctx = new Context {
         templates: map.empty<predicate.Template>(),
         signatures: map.empty<Signature>(),
-        refinements: map.empty<[Layer]>(),
+        refinements: map.empty<array.InternalArray<Layer>>(),
     };
     for p in program.functions {
         if p.item.is_pure {
             assert(p.file < len(paths));
             let template = new predicate.Template {
-                file: paths[p.file],
+                file: array.at(paths, p.file),
                 labels: names(p.item),
                 body: p.item.body,
             };
@@ -341,22 +362,24 @@ pub fn prepare(program: generics.Output, paths: [bytes]) -> Result<Context, pred
             continue;
         }
         assert(def.file < len(paths) && len(n.variants) == 1);
-        var layers: [Layer] = [];
-        if let base: ast.Named = n.variants[0] {
-            if let parent: optional.Some<[Layer]> = map.get<[Layer]>(m: ctx.refinements, key: base.name) {
+        var layers: array.InternalArray<Layer> = array.of();
+        if let base: ast.Named = array.at(n.variants, 0) {
+            if let parent: optional.Some<array.InternalArray<Layer>> = map.get<array.InternalArray<Layer>>(m: ctx.refinements, key: base.name) {
                 layers = parent.value;
             }
         }
-        push(
-            layers,
+        array.extend(
+            borrow layers,
             new Layer {
-                file: paths[def.file],
+                file: array.at(paths, def.file),
                 name: n.name,
                 binder: n.binder,
                 conditions: n.conditions,
             }
         );
-        assert(map.put<[Layer]>(m: borrow ctx.refinements, key: n.name, value: layers));
+        assert(
+            map.put<array.InternalArray<Layer>>(m: borrow ctx.refinements, key: n.name, value: layers)
+        );
     }
     for entry in program.functions {
         let f = entry.item;
@@ -364,7 +387,7 @@ pub fn prepare(program: generics.Output, paths: [bytes]) -> Result<Context, pred
             continue;
         }
         assert(entry.file < len(paths));
-        let sig = try normalize(.ctx, .f, file: paths[entry.file]);
+        let sig = try normalize(.ctx, .f, file: array.at(paths, entry.file));
         assert(
             map.put<Signature>(m: borrow ctx.signatures, key: f.name, value: sig)
         );
@@ -380,9 +403,9 @@ fn proof(ctx: Context, item: ast.Expr) -> Result<ast.Expr, predicate.Problem> {
 pub fn prove(
     ctx: Context,
     s: facts.State,
-    layers: [Layer],
+    layers: array.InternalArray<Layer>,
     item: ast.Expr,
-    source: [Layer],
+    source: array.InternalArray<Layer>,
     range: Range
 ) -> Result<void, predicate.Problem> {
     // Values returned from calls may have no stable path. Prove properties
@@ -390,7 +413,7 @@ pub fn prove(
     let snapshot = predicate.variable(at: item.at, name: "$value");
     var evidence = facts.empty();
     try assume_type(.ctx, s: borrow evidence, layers: source, actual: snapshot);
-    try after(.ctx, s: borrow evidence, .item, outputs: ["$value"]);
+    try after(.ctx, s: borrow evidence, .item, outputs: array.of("$value"));
     if range.known {
         facts.restrict(s: borrow evidence, name: "$value", range: range.bounds);
     }
@@ -398,7 +421,7 @@ pub fn prove(
     while i > 0 {
         i -= 1;
         assert(i < len(layers));
-        let layer = layers[i];
+        let layer = array.at(layers, i);
         for c in layer.conditions {
             let expanded = try proof(.ctx, item: c);
             let actual = try predicate.substitute(item: expanded, binder: layer.binder, actual: item);
@@ -415,7 +438,12 @@ pub fn prove(
     }
 }
 
-pub fn proven(ctx: Context, s: facts.State, layers: [Layer], actual: ast.Expr) -> Result<bool, predicate.Problem> {
+pub fn proven(
+    ctx: Context,
+    s: facts.State,
+    layers: array.InternalArray<Layer>,
+    actual: ast.Expr
+) -> Result<bool, predicate.Problem> {
     let _: ast.Variable = actual.kind else {
         return false;
     }
@@ -441,11 +469,11 @@ pub fn pure_call(ctx: Context, name: bytes, at: lexer.Cursor) -> Result<void, pr
     }
 }
 
-pub fn refinement(ctx: Context, layers: [Layer], copyable: bool) -> Result<[Check], predicate.Problem> {
+pub fn refinement(ctx: Context, layers: array.InternalArray<Layer>, copyable: bool) -> Result<array.InternalArray<Check>, predicate.Problem> {
     assert(len(layers) > 0);
-    let outer = layers[len(layers) - 1];
+    let outer = array.at(layers, len(layers) - 1);
     assert(len(outer.conditions) > 0);
-    let at = predicate.located(at: outer.conditions[0].at, file: outer.file);
+    let at = predicate.located(at: array.at(outer.conditions, 0).at, file: outer.file);
     if !copyable {
         return err(predicate.issue(.at, message: "expected copyable refinement base"));
     }
@@ -457,7 +485,7 @@ pub fn result_bounds(ctx: Context, name: bytes, length: bool) -> integer.Interva
     if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
         let sig = hit.value;
         if len(sig.outputs) == 1 {
-            let id = sig.outputs[0];
+            let id = array.at(sig.outputs, 0);
             if length {
                 return facts.bounds(s: sig.result, k: keys.size(id));
             }
@@ -494,19 +522,19 @@ pub fn returned(
     }
     if len(sig.outputs) == 1 {
         assert(
-            map.put<ast.Expr>(m: borrow actuals, key: sig.outputs[0], value: item)
+            map.put<ast.Expr>(m: borrow actuals, key: array.at(sig.outputs, 0), value: item)
         );
         facts.bind(borrow .s, name: "$return0", value: item, .aggregate);
         if range.known {
             facts.restrict(borrow .s, name: "$return0", range: range.bounds);
         }
-        try after(.ctx, borrow .s, .item, outputs: ["$return0"]);
+        try after(.ctx, borrow .s, .item, outputs: array.of("$return0"));
     } else if let call: ast.Call = item.kind {
         if call.name == "$tuple" && !places.has_borrow(item) {
             for j, arg in call.arguments_list {
                 assert(j < len(sig.outputs));
                 assert(
-                    map.put<ast.Expr>(m: borrow actuals, key: sig.outputs[j], value: arg.value)
+                    map.put<ast.Expr>(m: borrow actuals, key: array.at(sig.outputs, j), value: arg.value)
                 );
             }
         }
@@ -534,7 +562,7 @@ pub fn returned(
 pub fn tested_type(ctx: Context, item: ast.Expr) -> Result<bytes, predicate.Problem> {
     if let lit: ast.Literal = item.kind {
         if let name: bytes = lit {
-            if map.contains<[Layer]>(m: ctx.refinements, key: name) {
+            if map.contains<array.InternalArray<Layer>>(m: ctx.refinements, key: name) {
                 return name;
             }
             return err(
@@ -542,8 +570,8 @@ pub fn tested_type(ctx: Context, item: ast.Expr) -> Result<bytes, predicate.Prob
                     at: item.at,
                     code: "E0100",
                     message: b"unknown refinement '" + name + "'",
-                    via: [],
-                    related: [],
+                    via: array.of(),
+                    related: array.of(),
                 }
             );
         }
@@ -553,8 +581,8 @@ pub fn tested_type(ctx: Context, item: ast.Expr) -> Result<bytes, predicate.Prob
             at: item.at,
             code: "E0100",
             message: "expected a refinement type",
-            via: [],
-            related: [],
+            via: array.of(),
+            related: array.of(),
         }
     );
 }

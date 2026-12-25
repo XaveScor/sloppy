@@ -1,6 +1,7 @@
 module query;
 import ast;
 import generics;
+import internal.array;
 import lexer;
 import parser;
 import printer;
@@ -29,12 +30,12 @@ pub struct Inferred {
 }
 
 pub struct Input {
-    files: [ast.File],
+    files: array.InternalArray<ast.File>,
     program: generics.Output,
     registry: types.Registry,
     symbol: bytes,
     target: bytes,
-    inferred: [Inferred],
+    inferred: array.InternalArray<Inferred>,
     locals: bool,
     machine: bool,
     impl Copy {
@@ -50,16 +51,16 @@ pub struct Problem {
 struct State {
     start: uint64,
     input: Input,
-    entries: [Entry],
+    entries: array.InternalArray<Entry>,
     impl Copy {
     }
 }
 
-fn bindings(input: Input, f: ast.Function) -> Result<[Entry], Problem> {
-    var s = new State { .input, start: f.at.offset, entries: [] };
+fn bindings(input: Input, f: ast.Function) -> Result<array.InternalArray<Entry>, Problem> {
+    var s = new State { .input, start: f.at.offset, entries: array.of() };
     for p in f.params {
-        push(
-            s.entries,
+        array.extend(
+            borrow s.entries,
             declared(registry: input.registry, name: p.name, kind: "param", item: p.ty)
         );
         elements(borrow .s, item: p.ty);
@@ -71,10 +72,10 @@ fn bindings(input: Input, f: ast.Function) -> Result<[Entry], Problem> {
                 panic("tuple output");
             }
             assert(i < len(tuple.arguments_list));
-            item = tuple.arguments_list[i];
+            item = array.at(tuple.arguments_list, i);
         }
-        push(
-            s.entries,
+        array.extend(
+            borrow s.entries,
             declared(registry: input.registry, name: output, kind: "output", .item)
         );
     }
@@ -94,7 +95,7 @@ fn collect(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void,
             return err(new parser.ParseError { .at, code: "E0100", message: e.message });
         },
     };
-    push(s.entries, entry);
+    array.extend(borrow s.entries, entry);
 }
 
 fn declared(registry: types.Registry, name: bytes, kind: bytes, item: ast.Type) -> Entry {
@@ -153,7 +154,7 @@ fn elements(s: borrow State, item: ast.Type) -> void {
                 item: l.item
             );
             entry.ty += printer.restrictions(l.conditions);
-            push(s.entries, entry);
+            array.extend(borrow s.entries, entry);
         }
         elements(borrow .s, item: l.item);
     } else if let loan: ast.Loan = item {
@@ -167,23 +168,23 @@ fn elements(s: borrow State, item: ast.Type) -> void {
 
 fn encode(entry: Entry) -> json.Value {
     return json.object(
-        [
+        array.of(
             json.member(key: "name", value: string(entry.name)),
             json.member(key: "kind", value: string(entry.kind)),
             json.member(key: "type", value: string(generics.source_names(entry.ty))),
             json.member(key: "mutable", value: json.boolean(entry.kind == "var")),
             json.member(key: "inferred", value: json.boolean(entry.inferred)),
             json.member(key: "needs_drop", value: json.boolean(entry.needs_drop))
-        ]
+        )
     );
 }
 
-fn fields(input: Input, root: Entry, path: [bytes]) -> Result<bytes, Problem> {
+fn fields(input: Input, root: Entry, path: array.InternalArray<bytes>) -> Result<bytes, Problem> {
     var current = root;
     for name in path {
         var base = current.ty;
-        if len(base) >= 7 && base[..7] == "borrow " {
-            base = base[7..];
+        if len(base) >= 7 && array.section(base, end: 7) == "borrow " {
+            base = array.section(base, start: 7);
         }
         var found = false;
         for rec in input.program.records {
@@ -210,7 +211,12 @@ fn fields(input: Input, root: Entry, path: [bytes]) -> Result<bytes, Problem> {
     return line(current);
 }
 
-fn function(input: Input, source: ast.Function, f: ast.Function, path: [bytes]) -> Result<bytes, Problem> {
+fn function(
+    input: Input,
+    source: ast.Function,
+    f: ast.Function,
+    path: array.InternalArray<bytes>
+) -> Result<bytes, Problem> {
     let signature = printer.signature(source);
     if len(path) == 0 && !input.locals && !input.machine {
         return signature;
@@ -218,45 +224,50 @@ fn function(input: Input, source: ast.Function, f: ast.Function, path: [bytes]) 
     let entries = try bindings(.input, .f);
     if len(path) > 0 {
         for entry in entries {
-            if entry.name == path[0] {
-                return try fields(.input, root: entry, path: path[1..]);
+            if entry.name == array.at(path, 0) {
+                return try fields(.input, root: entry, path: array.section(path, start: 1));
             }
         }
-        return err(new Problem {
-            message: b"unknown binding '" + path[0] + "' in '" + source.name + "'",
-        });
+        return err(
+            new Problem {
+                message: b"unknown binding '" + array.at(path, 0) + "' in '" + source.name + "'",
+            }
+        );
     }
-    var lines: [bytes] = [];
-    var params: [json.Value] = [];
-    var locals: [json.Value] = [];
+    var lines: array.InternalArray<bytes> = array.of();
+    var params: array.InternalArray<json.Value> = array.of();
+    var locals: array.InternalArray<json.Value> = array.of();
     for value in entries {
         if input.machine {
             if value.kind == "param" {
-                push(params, encode(value));
+                array.extend(borrow params, encode(value));
             } else {
-                push(locals, encode(value));
+                array.extend(borrow locals, encode(value));
             }
         } else {
-            push(lines, line(value));
+            array.extend(borrow lines, line(value));
         }
     }
     if !input.machine {
         return byteops.join(parts: lines, separator: "\n");
     }
-    var members = [
+    var members = array.of(
         json.member(key: "name", value: string(source.name)),
         json.member(key: "kind", value: json.string("function")),
         json.member(key: "type", value: string(signature)),
-        json.member(key: "params", value: json.array(params)),
+        json.member(key: "params", value: json.array_value(params)),
         json.member(
             key: "return",
             value: string(
                 generics.source_names(generics.result_type(item: f.output, errors: f.failures))
             )
         )
-    ];
+    );
     if input.locals {
-        push(members, json.member(key: "locals", value: json.array(locals)));
+        array.extend(
+            borrow members,
+            json.member(key: "locals", value: json.array_value(locals))
+        );
     }
     return json.encode(json.object(members));
 }
@@ -310,18 +321,18 @@ fn line(entry: Entry) -> bytes {
     return entry.kind + " " + entry.name + ": " + ty;
 }
 
-fn parts(symbol: bytes) -> [bytes] {
-    var out: [bytes] = [];
+fn parts(symbol: bytes) -> array.InternalArray<bytes> {
+    var out: array.InternalArray<bytes> = array.of();
     var part = b"";
     for b in symbol {
         if b == '.' {
-            push(out, part);
+            array.extend(borrow out, part);
             part = "";
         } else {
-            push(part, b);
+            array.extend(borrow part, b);
         }
     }
-    push(out, part);
+    array.extend(borrow out, part);
     return out;
 }
 
@@ -344,13 +355,13 @@ pub fn render(input: Input) -> Result<bytes, Problem> {
     if input.locals && (len(path) != 1 || len(input.target) == 0) {
         return err(new Problem { message: "--locals requires a function name" });
     }
-    let name = path[0];
+    let name = array.at(path, 0);
     for file in input.files {
         for source in file.functions {
             if source.name == name {
                 for checked in input.program.functions {
                     if checked.item.name == input.target {
-                        return try function(.input, .source, f: checked.item, path: path[1..]);
+                        return try function(.input, .source, f: checked.item, path: array.section(path, start: 1));
                     }
                 }
             }
@@ -364,7 +375,7 @@ pub fn render(input: Input) -> Result<bytes, Problem> {
                     needs_drop: set.contains(s: input.registry.info.drops, key: name),
                     inferred: false,
                 };
-                return try fields(.input, root: record, path: path[1..]);
+                return try fields(.input, root: record, path: array.section(path, start: 1));
             }
         }
         for n in file.nominal {
@@ -376,7 +387,7 @@ pub fn render(input: Input) -> Result<bytes, Problem> {
                     needs_drop: false,
                     inferred: false,
                 };
-                return try fields(.input, root: nominal, path: path[1..]);
+                return try fields(.input, root: nominal, path: array.section(path, start: 1));
             }
         }
         for c in file.constants {
@@ -388,7 +399,7 @@ pub fn render(input: Input) -> Result<bytes, Problem> {
                     needs_drop: false,
                     inferred: false,
                 };
-                return try fields(.input, root: constant, path: path[1..]);
+                return try fields(.input, root: constant, path: array.section(path, start: 1));
             }
         }
     }
@@ -422,12 +433,12 @@ fn string(data: bytes) -> json.Value {
 }
 
 // Ask for the opaque template even if there are several concrete instances.
-pub fn target(files: [ast.File], symbol: bytes) -> bytes {
+pub fn target(files: array.InternalArray<ast.File>, symbol: bytes) -> bytes {
     let path = parts(symbol);
     assert(len(path) > 0);
     for file in files {
         for f in file.functions {
-            if f.name == path[0] {
+            if f.name == array.at(path, 0) {
                 return generics.template(name: f.name, params: f.generics);
             }
         }

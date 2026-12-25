@@ -4,6 +4,7 @@ import compiler;
 import embedded;
 import generics;
 import incremental;
+import internal.array;
 import ir;
 import pipeline;
 import std.compiler_host;
@@ -32,7 +33,7 @@ pub struct Counts {
 pub struct Plan {
     key: bytes,
     state: incremental.Plan,
-    prior: [pipeline.Fact],
+    prior: array.InternalArray<pipeline.Fact>,
     graph: bytes,
     changed: bool,
     impl Copy {
@@ -54,8 +55,8 @@ pub struct State {
     root: bytes,
     saved: Snapshot,
     pending: map.Map<ir.Function>,
-    peers: [Snapshot],
-    modules: [cache.Memory],
+    peers: array.InternalArray<Snapshot>,
+    modules: array.InternalArray<cache.Memory>,
     next: uint64,
     counts: Counts,
     impl Copy {
@@ -75,13 +76,13 @@ pub fn begin(
     memory: bool,
     emit: bool,
     saved: Snapshot,
-    peers: [Snapshot],
+    peers: array.InternalArray<Snapshot>,
     next: uint64,
     counts: Counts
 ) -> State {
-    var modules: [cache.Memory] = [];
+    var modules: array.InternalArray<cache.Memory> = array.of();
     for peer in peers {
-        push(modules, peer.slots);
+        array.extend(borrow modules, peer.slots);
     }
     return new State {
         enabled: memory || dir != "",
@@ -188,8 +189,8 @@ pub fn finish(s: borrow State, success: bool) -> Snapshot {
     if success {
         s.saved.bodies = s.pending;
     }
-    s.peers = [];
-    s.modules = [];
+    s.peers = array.of();
+    s.modules = array.of();
     return s.saved;
 }
 
@@ -228,7 +229,7 @@ pub fn prepare(s: borrow State, input: borrow pipeline.Input, tests: bool) -> Re
         key = "suite";
     }
     let data = get(borrow .s, .key, input: "", shared: false);
-    var paths: [bytes] = [];
+    var paths: array.InternalArray<bytes> = array.of();
     if s.emit {
         paths = input.paths;
     }
@@ -242,27 +243,27 @@ pub fn prepare(s: borrow State, input: borrow pipeline.Input, tests: bool) -> Re
     );
     s.counts.shared += state.shared;
     var changed = state.shared > 0 || tests && s.emit;
-    var prior: [pipeline.Fact] = [];
+    var prior: array.InternalArray<pipeline.Fact> = array.of();
     for index, def in input.program.functions {
         if def.item.external {
             continue;
         }
         s.counts.functions += 1;
         assert(index < len(state.reuse));
-        let summary = state.reuse[index];
+        let summary = array.at(state.reuse, index);
         if summary != "" {
             var hit = try pipeline.restore(.input, .index, data: summary);
             if !s.emit || generics.symbolic(def.item.name) {
-                push(prior, hit);
+                array.extend(borrow prior, hit);
                 continue;
             }
             let id = bytes(text(hit.handle));
             if let existing: optional.Some<ir.Function> = body(.s, key: id) {
-                hit.body = [existing.value];
+                hit.body = array.of(existing.value);
                 if map.put<ir.Function>(m: borrow s.pending, key: id, value: existing.value) {
                     assert(hit.handle != 0);
                 }
-                push(prior, hit);
+                array.extend(borrow prior, hit);
                 continue;
             }
         }
@@ -279,7 +280,7 @@ pub fn publish(dir: bytes, key: bytes, input: bytes, value: bytes) -> void {
         return;
     }
     var w = cache.writer(false);
-    for item in [embedded.identity(), key, input, value] {
+    for item in array.of(embedded.identity(), key, input, value) {
         cache.write_bytes(borrow .w, v: item);
     }
     var header = cache.writer(false);
@@ -331,11 +332,15 @@ pub fn save(s: borrow State, plan: Plan, analysis: pipeline.Analysis) -> void {
             s.next += 1;
             handle = s.next;
             assert(
-                map.put<ir.Function>(m: borrow s.pending, key: bytes(text(handle)), value: fact.body[0])
+                map.put<ir.Function>(
+                    m: borrow s.pending,
+                    key: bytes(text(handle)),
+                    value: array.at(fact.body, 0)
+                )
             );
         }
         assert(fact.index < len(summaries));
-        summaries[fact.index] = compiler.save_summary(summary: fact.summary, inferred: fact.inferred, .handle);
+        array.at(summaries, fact.index) = compiler.save_summary(summary: fact.summary, inferred: fact.inferred, .handle);
     }
     put(
         borrow .s,
@@ -350,7 +355,7 @@ fn unpack(data: bytes, key: bytes, input: bytes) -> Result<bytes, cache.Invalid>
     let tag = try cache.read_number(borrow r);
     let start = r.pos;
     assert(start <= len(data));
-    if hash(data[start..]) != tag || try cache.read_bytes(borrow r) != embedded.identity() || try cache.read_bytes(borrow r) != key || try cache.read_bytes(borrow r) != input {
+    if hash(array.section(data, .start)) != tag || try cache.read_bytes(borrow r) != embedded.identity() || try cache.read_bytes(borrow r) != key || try cache.read_bytes(borrow r) != input {
         return err(new cache.Invalid {});
     }
     let payload = try cache.read_bytes(borrow r);
