@@ -38,6 +38,7 @@ struct State {
     visitors: map.Map<bytes>,
     scratch: map.Map<bytes>,
     loop_roots: bytes,
+    loop_locals: uint64,
     loop_depth: bytes,
     result: bytes,
     failures: [bytes],
@@ -830,7 +831,10 @@ fn end_coroutine(s: borrow State) -> void {
 fn end_iteration(s: borrow State) -> void {
     let roots = s.loop_roots;
     let depth = s.loop_depth;
-    pop(borrow .s, .roots);
+    let offset = s.loop_locals;
+    if roots_added(borrow .s, .offset) {
+        pop(borrow .s, .roots);
+    }
     drain(borrow .s, .depth);
 }
 
@@ -1243,6 +1247,8 @@ fn for_loop(s: borrow State, item: ir.For) -> void {
     let more = compare(borrow .s, .ty, .op, a: index, b: limit);
     branch(borrow .s, cond: more, yes: body_label, no: finish);
     start(borrow .s, label: body_label);
+    // A managed element belongs to the iteration, even if the body is empty.
+    let before = len(s.locals);
     let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
     let depth = load(borrow .s, t: "i64", address: "@sl.depth");
     var value = index;
@@ -1255,7 +1261,15 @@ fn for_loop(s: borrow State, item: ir.For) -> void {
         }
     }
     bind(borrow .s, name: item.item.name, ty: item.item.ty, .value);
-    loop_body(borrow .s, .roots, .depth, body: item.body, leave: finish, again: step);
+    loop_body(
+        borrow .s,
+        .roots,
+        .before,
+        .depth,
+        body: item.body,
+        leave: finish,
+        again: step
+    );
     start(borrow .s, label: step);
     if inclusive {
         // Never increment the maximum value of an inclusive range.
@@ -1524,6 +1538,7 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         visitors: map.empty<bytes>(),
         scratch: map.empty<bytes>(),
         loop_roots: "",
+        loop_locals: 0,
         loop_depth: "",
         result: "",
         failures: [],
@@ -1790,6 +1805,7 @@ fn logical(s: borrow State, items: [ir.Node], all: bool) -> bytes {
 fn loop_body(
     s: borrow State,
     roots: bytes,
+    before: uint64,
     depth: bytes,
     body: ir.Block,
     leave: bytes,
@@ -1798,8 +1814,10 @@ fn loop_body(
     let prior_region = s.loop_region;
     s.loop_region = len(s.regions);
     let prior_roots = s.loop_roots;
+    let prior_locals = s.loop_locals;
     let prior_depth = s.loop_depth;
     s.loop_roots = roots;
+    s.loop_locals = before;
     s.loop_depth = depth;
     let outer_leave = s.leave;
     let outer_again = s.again;
@@ -1812,6 +1830,7 @@ fn loop_body(
     }
     s.loop_region = prior_region;
     s.loop_roots = prior_roots;
+    s.loop_locals = prior_locals;
     s.loop_depth = prior_depth;
     s.leave = outer_leave;
     s.again = outer_again;
@@ -2721,14 +2740,26 @@ fn while_loop(s: borrow State, item: ir.While) -> void {
     let finish = fresh(borrow s);
     jump(borrow .s, to: head);
     start(borrow .s, label: head);
+    let before = len(s.locals);
     let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
     let depth = load(borrow .s, t: "i64", address: "@sl.depth");
     let cond = expr(borrow .s, node: item.condition);
-    pop(borrow .s, .roots);
+    if roots_added(borrow .s, offset: before) {
+        pop(borrow .s, .roots);
+    }
     drain(borrow .s, .depth);
     branch(borrow .s, .cond, yes: body_label, no: finish);
     start(borrow .s, label: body_label);
-    loop_body(borrow .s, .roots, .depth, body: item.body, leave: finish, again: head);
+    let after_condition = len(s.locals);
+    loop_body(
+        borrow .s,
+        .roots,
+        before: after_condition,
+        .depth,
+        body: item.body,
+        leave: finish,
+        again: head
+    );
     start(borrow .s, label: finish);
 }
 

@@ -1,0 +1,259 @@
+module benchmark;
+import std.ascii;
+import std.list;
+import std.process;
+import std.time;
+
+pub struct Error {
+    message: bytes,
+    impl Copy {
+    }
+}
+
+pub struct Fail {
+    impl Copy {
+    }
+}
+
+pub struct Noisy {
+    impl Copy {
+    }
+}
+
+pub struct Pair {
+    baseline_ms: uint64,
+    candidate_ms: uint64,
+    impl Copy {
+    }
+}
+
+pub struct Pass {
+    impl Copy {
+    }
+}
+
+pub struct Plan {
+    warmup_pairs: uint32,
+    pairs: uint32,
+    percent: uint32,
+    slack_ms: uint64,
+    impl Copy {
+    }
+}
+
+pub struct Report {
+    pairs: [Pair],
+    baseline_median_ms: uint64,
+    candidate_median_ms: uint64,
+    over: uint64,
+    verdict: Verdict,
+    impl Copy {
+    }
+}
+
+pub struct Sample {
+    elapsed_ms: uint64,
+    checksum: uint64,
+    impl Copy {
+    }
+}
+
+pub type Verdict = Pass | Fail | Noisy;
+
+// Validate the warmup too. Alternate AB and BA to reduce order bias.
+pub fn compare(
+    baseline: bytes,
+    candidate: bytes,
+    arguments: [bytes],
+    checksum: uint64,
+    plan: Plan
+) -> Result<Report, Error> {
+    try validate(plan);
+    var pairs: [Pair] = [];
+    let warmup = uint64(plan.warmup_pairs);
+    for i in uint64(0)..warmup + uint64(plan.pairs) {
+        let reverse = i % 2 != 0;
+        let first = try read_worker(
+            program: match reverse {
+                true => candidate,
+                false => baseline,
+            },
+            .arguments,
+            .checksum
+        );
+        let second = try read_worker(
+            program: match reverse {
+                true => baseline,
+                false => candidate,
+            },
+            .arguments,
+            .checksum
+        );
+        if i < warmup {
+            continue;
+        }
+        if reverse {
+            push(pairs, new Pair { baseline_ms: second, candidate_ms: first });
+        } else {
+            push(pairs, new Pair { baseline_ms: first, candidate_ms: second });
+        }
+    }
+    return try summarize(.pairs, .plan);
+}
+
+pub fn decimal(data: bytes) -> Result<uint64, Error> {
+    if len(data) == 0 {
+        return err(new Error { message: "missing number" });
+    }
+    var n: uint128 = 0;
+    for digit in data {
+        if !ascii.is_digit(digit) {
+            return err(new Error { message: "expected unsigned decimal" });
+        }
+        n = n * 10 + uint128(digit - '0');
+        if n > 18446744073709551615 {
+            return err(new Error { message: "number exceeds uint64" });
+        }
+    }
+    return uint64(n);
+}
+
+pub fn decode(data: bytes) -> Result<Sample, Error> {
+    let space: uint64 satisfies space < len(data) = find_byte(.data, needle: ' ', start: 0) else {
+        return err(new Error { message: "expected elapsed_ms and checksum" });
+    }
+    if space + 1 >= len(data) || data[len(data) - 1] != '\n' {
+        return err(new Error { message: "incomplete sample" });
+    }
+    return new Sample {
+        elapsed_ms: try decimal(data[..space]),
+        checksum: try decimal(data[space + 1..len(data) - 1]),
+    };
+}
+
+// A worker prints exactly one line. Extra output can hide a failed workload.
+pub fn encode(sample: Sample) -> bytes {
+    return bytes(text(sample.elapsed_ms)) + " " + bytes(text(sample.checksum)) + "\n";
+}
+
+pub fn label(outcome: Verdict) -> bytes {
+    return match outcome {
+        (_: Pass) => b"PASS",
+        (_: Fail) => b"FAIL",
+        (_: Noisy) => b"NOISY",
+    };
+}
+
+fn less(a: uint64, b: uint64) -> bool {
+    return a < b;
+}
+
+pub fn limit(metric: bytes, actual: uint64, maximum: uint64) -> Result<void, Error> {
+    if actual > maximum {
+        return err(new Error {
+            message: metric + " " + bytes(text(actual)) + " > " + bytes(text(maximum)),
+        });
+    }
+}
+
+// One invocation measures a whole batch. Keep input generation, process
+// startup, validation of the checksum and printing outside the timed region.
+pub fn measure<T: Copy, run: fn(input: T, index: uint64) -> uint64>(input: T, iterations: uint64) -> Sample
+    satisfies iterations > 0
+{
+    var checksum: uint64 = 0;
+    let start = time.monotonic_ms();
+    for index in uint64(0)..iterations {
+        checksum = number_overflow(checksum + run(.input, .index));
+    }
+    return new Sample { elapsed_ms: time.monotonic_ms() - start, .checksum };
+}
+
+fn read_worker(program: bytes, arguments: [bytes], checksum: uint64) -> Result<uint64, Error> {
+    let out = try process.execute(.program, .arguments, input: "", environment: []) match {
+        (e: process.ProcessError) => {
+            return err(new Error { message: program + " " + bytes(e.message) });
+        },
+    };
+    if out.status.code != 0 || out.status.signal != 0 || out.stderr != "" {
+        return err(new Error {
+            message: program + " exit " + bytes(text(out.status.code)) + " signal " + bytes(text(out.status.signal)) + "\n" + out.stderr,
+        });
+    }
+    let value = try decode(out.stdout) match {
+        (invalid: Error) => {
+            return err(new Error { message: program + " " + invalid.message });
+        },
+    };
+    if value.checksum != checksum {
+        return err(new Error {
+            message: program + " checksum " + bytes(text(value.checksum)) + " expected " + bytes(text(checksum)),
+        });
+    }
+    if value.elapsed_ms == 0 {
+        return err(new Error { message: program + " measured 0 ms, increase the batch size" });
+    }
+    return value.elapsed_ms;
+}
+
+fn slower(pair: Pair, plan: Plan) -> bool {
+    let a = uint128(pair.baseline_ms);
+    let b = uint128(pair.candidate_ms);
+    return b > a + uint128(plan.slack_ms) && b * 100 > a * (100 + uint128(plan.percent));
+}
+
+// Pair before counting. Separate medians are for display only.
+pub fn summarize(pairs: [Pair], plan: Plan) -> Result<Report, Error> {
+    try validate(plan);
+    if len(pairs) != uint64(plan.pairs) {
+        return err(new Error { message: "incomplete set of measured pairs" });
+    }
+    var baseline: [uint64] = [];
+    var candidate: [uint64] = [];
+    var over: uint64 = 0;
+    for pair in pairs {
+        if pair.baseline_ms == 0 || pair.candidate_ms == 0 {
+            return err(new Error { message: "zero duration" });
+        }
+        push(baseline, pair.baseline_ms);
+        push(candidate, pair.candidate_ms);
+        if slower(.pair, .plan) {
+            over += 1;
+        }
+    }
+    list.sort<uint64, less>(borrow baseline);
+    list.sort<uint64, less>(borrow candidate);
+    let middle = len(pairs) / 2;
+    assert(middle < len(baseline) && middle < len(candidate));
+    return new Report {
+        .pairs,
+        baseline_median_ms: baseline[middle],
+        candidate_median_ms: candidate[middle],
+        .over,
+        verdict: verdict(.over, count: len(pairs)),
+    };
+}
+
+pub fn tsv(report: Report) -> bytes {
+    var result = b"pair\tbaseline_ms\tcandidate_ms\n";
+    for i, pair in report.pairs {
+        result += bytes(text(i + 1)) + "\t" + bytes(text(pair.baseline_ms)) + "\t" + bytes(text(pair.candidate_ms)) + "\n";
+    }
+    return result;
+}
+
+fn validate(plan: Plan) -> Result<void, Error> {
+    if plan.pairs % 2 == 0 {
+        return err(new Error { message: "expected an odd number of measured pairs" });
+    }
+}
+
+fn verdict(over: uint64, count: uint64) -> Verdict {
+    if over >= count - count / 4 {
+        return Verdict(new Fail {});
+    }
+    if over <= count / 4 {
+        return Verdict(new Pass {});
+    }
+    return Verdict(new Noisy {});
+}

@@ -1,0 +1,73 @@
+module footprint;
+import benchmark;
+import std.ascii;
+import std.fs;
+import std.lines;
+
+pub struct Size {
+    file_bytes: uint64,
+    code_bytes: uint64,
+    impl Copy {
+    }
+}
+
+pub fn inspect(path: bytes, sections: bytes) -> Result<Size, fs.FileError | benchmark.Error> {
+    var file = try fs.open_read(path);
+    let file_bytes = uint64(try fs.file_size(borrow file));
+    fs.close(move file);
+    let code_bytes = try text_size(sections);
+    if code_bytes > file_bytes {
+        return err(new benchmark.Error { message: "code section larger than file" });
+    }
+    return new Size { .file_bytes, .code_bytes };
+}
+
+fn split(row: bytes) -> (bytes, bytes) {
+    var cursor: uint64 = 0;
+    while cursor < len(row) && ascii.is_space(row[cursor]) {
+        cursor += 1;
+    }
+    let first = cursor;
+    while cursor < len(row) && !ascii.is_space(row[cursor]) {
+        cursor += 1;
+    }
+    assert(first <= cursor && cursor <= len(row));
+    return (row[first..cursor], row[cursor..]);
+}
+
+// Apple size -m lists segments and their sections. GNU size -A -d
+// lists section names followed by their decimal sizes and addresses.
+pub fn text_size(sections: bytes) -> Result<uint64, benchmark.Error> {
+    var pos: uint64 = 0;
+    var in_text = false;
+    var size: uint64 = 0;
+    while pos < len(sections) {
+        let line = lines.next(data: sections, start: pos);
+        pos = line.next;
+        let (head, rest) = split(line.data);
+        let (second, tail) = split(rest);
+        if head == "Segment" {
+            in_text = second == "__TEXT:";
+            continue;
+        }
+        var value = second;
+        if head != ".text" {
+            if !in_text || head != "Section" || second != "__text:" {
+                continue;
+            }
+            let (third, _) = split(tail);
+            value = third;
+        }
+        if size != 0 {
+            return err(new benchmark.Error { message: "multiple code sections" });
+        }
+        size = try benchmark.decimal(value);
+        if size == 0 {
+            return err(new benchmark.Error { message: "empty code section" });
+        }
+    }
+    if size == 0 {
+        return err(new benchmark.Error { message: "missing code section" });
+    }
+    return size;
+}

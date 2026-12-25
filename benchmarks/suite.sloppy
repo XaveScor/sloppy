@@ -1,0 +1,69 @@
+import benchmark;
+import footprint;
+import std.fs;
+import std.io;
+import std.lines;
+
+fn check(timed: bool) -> Result<uint8, benchmark.Error | fs.FileError | io.WriteError> {
+    let base = try sizes("baseline");
+    let current = try sizes("candidate");
+    try check_growth();
+    try benchmark.limit(
+        metric: "file bytes",
+        actual: current.file_bytes,
+        maximum: base.file_bytes + 1024
+    );
+    try benchmark.limit(
+        metric: "code bytes",
+        actual: current.code_bytes,
+        maximum: base.code_bytes + 128
+    );
+    if !timed {
+        return 0;
+    }
+    let plan = new benchmark.Plan { warmup_pairs: 1, pairs: 17, percent: 10, slack_ms: 2 };
+    let result = try benchmark.compare(
+        baseline: "./baseline/worker",
+        candidate: "./candidate/worker",
+        arguments: ["0123456789abcdef"],
+        checksum: 8976,
+        .plan
+    );
+    try fs.write(path: "samples.tsv", data: benchmark.tsv(result));
+    try io.println(benchmark.label(result.verdict) + " median " + bytes(text(result.baseline_median_ms)) + " -> " + bytes(text(result.candidate_median_ms)) + " ms per 128 runs, over budget " + bytes(text(result.over)) + "/" + bytes(text(plan.pairs)));
+    return match result.verdict {
+        (_: benchmark.Pass) => 0,
+        (_: benchmark.Fail) => 1,
+        (_: benchmark.Noisy) => 2,
+    };
+}
+
+fn check_growth() -> Result<void, benchmark.Error | fs.FileError | io.WriteError> {
+    let counts = try fs.read("candidate/counts.txt");
+    assert(len(counts) > 0);
+    let first = lines.next(data: counts, start: 0);
+    assert(first.next < len(counts));
+    let second = lines.next(data: counts, start: first.next);
+    assert(second.next == len(counts));
+    let growths = try benchmark.decimal(first.data);
+    let copied = try benchmark.decimal(second.data);
+    assert(growths > 0 && copied > 0);
+    try io.println(b"growths " + first.data + ", copied prefix " + second.data + " B");
+    try benchmark.limit(metric: "growths", actual: growths, maximum: 16);
+    try benchmark.limit(metric: "copied prefix bytes", actual: copied, maximum: 960000);
+}
+
+fn main() -> uint8 {
+    return try check(timed: len(args()) == 0) match {
+        (bad: benchmark.Error) => panic(bad.message),
+        (file: fs.FileError) => panic(file.message),
+        (write: io.WriteError) => panic(write.message),
+    };
+}
+
+fn sizes(name: bytes) -> Result<footprint.Size, benchmark.Error | fs.FileError | io.WriteError> {
+    let sections = try fs.read(name + "/sections.txt");
+    let size = try footprint.inspect(path: name + "/program", .sections);
+    try io.println(name + " file " + bytes(text(size.file_bytes)) + " B, code " + bytes(text(size.code_bytes)) + " B");
+    return size;
+}

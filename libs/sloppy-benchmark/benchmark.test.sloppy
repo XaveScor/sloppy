@@ -1,0 +1,147 @@
+import std.byteops;
+import std.fs;
+
+fn standard() -> Plan {
+    return new Plan { warmup_pairs: 1, pairs: 17, percent: 10, slack_ms: 2 };
+}
+
+fn timed(input: uint64, index: uint64) -> uint64 {
+    return input + index;
+}
+
+test alternates_workers_and_discards_warmup -> Result<void, fs.FileError | process.ProcessError | Error> {
+    let dir = try process.env("SLOPPY_TEST_DIR") + "/" + bytes(text(process.current_pid()));
+    try fs.mkdir(dir);
+    for name in [b"A", "B"] {
+        let worker = dir + "/" + name;
+        try fs.write(
+            path: worker,
+            data: b"#!/bin/sh\nprintf " + name + " >>\"$1\"\nif [ ! -f \"$0.warm\" ]; then touch \"$0.warm\"; echo 999 7; elif [ " + name + " = A ]; then echo 10 7; else echo 20 7; fi\n"
+        );
+        let status = try process.run(program: "chmod", arguments: ["755", worker]);
+        assert(status.code == 0);
+    }
+    let plan = new Plan { warmup_pairs: 1, pairs: 3, percent: 10, slack_ms: 2 };
+    let report = try compare(
+        baseline: dir + "/A",
+        candidate: dir + "/B",
+        arguments: [dir + "/order"],
+        checksum: 7,
+        .plan
+    );
+    assert(try fs.read(dir + "/order") == "ABBAABBA");
+    assert(report.over == 3 && label(report.verdict) == "FAIL");
+    assert(report.baseline_median_ms == 10 && report.candidate_median_ms == 20);
+    assert(tsv(report) == "pair\tbaseline_ms\tcandidate_ms\n1\t10\t20\n2\t10\t20\n3\t10\t20\n");
+}
+
+test batch_and_worker_protocol -> Result<void, Error> {
+    let batch = measure<uint64, timed>(input: 3, iterations: 4);
+    assert(batch.checksum == 18);
+    let sample = try decode(encode(batch));
+    assert(sample.checksum == batch.checksum && sample.elapsed_ms == batch.elapsed_ms);
+    let wide = try decode("18446744073709551615 0\n");
+    assert(wide.elapsed_ms == 18446744073709551615 && wide.checksum == 0);
+    for data in [
+        b"",
+        " 7\n",
+        "2 \n",
+        "1 2",
+        "1  2\n",
+        "x 1\n",
+        "-1 1\n",
+        "1 2\n3 4\n",
+        "1 18446744073709551616\n"
+    ] {
+        let bad = try decode(data) match {
+            (_: Error) => {
+                continue;
+            },
+        };
+        panic(encode(bad));
+    }
+}
+
+test budget_boundaries_and_large_samples -> Result<void, Error> {
+    let plan = standard();
+    assert(!slower(pair: new Pair { baseline_ms: 100, candidate_ms: 110 }, .plan));
+    assert(slower(pair: new Pair { baseline_ms: 100, candidate_ms: 111 }, .plan));
+    assert(!slower(pair: new Pair { baseline_ms: 10, candidate_ms: 12 }, .plan));
+    assert(slower(pair: new Pair { baseline_ms: 10, candidate_ms: 13 }, .plan));
+    let max: uint64 = 18446744073709551615;
+    assert(!slower(pair: new Pair { baseline_ms: max, candidate_ms: max }, .plan));
+    assert(slower(pair: new Pair { baseline_ms: max / 2, candidate_ms: max }, .plan));
+    try limit(metric: "code", actual: 42, maximum: 42);
+    try limit(metric: "code", actual: 43, maximum: 42) match {
+        (e: Error) => {
+            assert(e.message == "code 43 > 42");
+            return;
+        },
+    };
+    panic("budget ignored");
+}
+
+test failed_workers_and_invalid_warmup_are_errors {
+    for script in [
+        b"echo 4 7; exit 1",
+        "echo 4 7; echo warning >&2",
+        "printf '0 7\\n'",
+        "printf '3 6\\n'",
+        "echo invalid"
+    ] {
+        let result = try compare(
+            baseline: "sh",
+            candidate: "sh",
+            arguments: ["-c", script],
+            checksum: 7,
+            plan: standard()
+        ) match {
+            (_: Error) => {
+                continue;
+            },
+        };
+        panic(tsv(result));
+    }
+}
+
+test incomplete_or_zero_samples_never_pass {
+    var plan = standard();
+    let good = new Pair { baseline_ms: 2, candidate_ms: 2 };
+    let zero = new Pair { baseline_ms: 2, candidate_ms: 0 };
+    let cases: [[Pair]] = [[], [good, good], [good], [zero]];
+    let counts = [uint32(0), 2, 3, 1];
+    for i, pairs in cases {
+        assert(i < len(counts));
+        plan.pairs = counts[i];
+        let report = try summarize(.pairs, .plan) match {
+            (_: Error) => {
+                continue;
+            },
+        };
+        panic(tsv(report));
+    }
+}
+
+test paired_votes_and_medians -> Result<void, Error> {
+    for count in [uint64(4), 5, 12, 13] {
+        var pairs: [Pair] = [];
+        for i in uint64(0)..17 {
+            // Shuffle the durations so reading the middle pair is insufficient.
+            let a = 117 - i * 3 % 17;
+            let b = match i < count {
+                true => a + 20,
+                false => a,
+            };
+            push(pairs, new Pair { baseline_ms: a, candidate_ms: b });
+        }
+        let report = try summarize(.pairs, plan: standard());
+        assert(report.over == count && report.baseline_median_ms == 109);
+        let expected = match count {
+            4 => b"PASS",
+            13 => b"FAIL",
+            else => b"NOISY",
+        };
+        assert(label(report.verdict) == expected);
+        assert(byteops.contains(data: tsv(report), pattern: "\n1\t117\t137\n"));
+    }
+}
