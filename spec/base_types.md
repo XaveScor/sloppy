@@ -116,7 +116,7 @@ See the tests for [type checking](../tests/check/check.test.sloppy),
 [arithmetic](../tests/check/arithmetic.test.sloppy), and
 [range boundaries](../tests/check/syntax.test.sloppy).
 
-## Lists and tuples
+## Arrays and tuples
 
 Import `internal.array` to use `array.InternalArray<T>`. The three logical
 fields are data, length and capacity. Only positions below the length contain
@@ -175,15 +175,19 @@ checker cannot infer that equality across an ordinary function call.
 
 Code that operates directly on storage can import `std.collections.grow`
 and use `grow.append(borrow xs, value)`. The compiler specializes this call
-and the library selects the new capacity.
+and the library selects the new capacity. Import
+[std.collections.algorithms](../std/collections/algorithms.sloppy) for
+`map`, `filter`, `fold`, stable `sort` and other operations on
+`InternalArray<T>`.
 
 A tuple has a fixed number of ordered positions, each with its own type.
 A tuple must contain at least two values.
 
 Arrays and tuples support copying when all their elements support `Copy`.
-Modifying a copy of an array leaves the original unchanged. An array or tuple
-can own buffers and other values with `Drop`. Transfer such a collection
-with `move`. Collection-dependent indices and `void` cannot be stored.
+Writing to an element of a shared array preserves its capacity and leaves
+the original unchanged. An array or tuple can own buffers and other values
+with `Drop`. Transfer such a collection with `move`. Collection-dependent
+indices and `void` cannot be stored.
 
 See the tests for [array storage](../tests/check/arrays.test.sloppy),
 [dynamic arrays](../std/collections/array.test.sloppy), [copying and mutation](../tests/check/aliases.test.sloppy)

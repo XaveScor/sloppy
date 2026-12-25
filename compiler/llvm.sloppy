@@ -365,7 +365,7 @@ fn array_literal(s: borrow State, ty: ir.Type, values: array.InternalArray<bytes
         let n = insert(borrow .s, t: "%fixed", base: p, item: "i64", value: count, index: 1);
         return insert(borrow .s, t: "%fixed", base: n, item: "i64", value: count, index: 2);
     }
-    let seq = sequence(borrow .s, .data, .count);
+    let seq = byte_view(borrow .s, .data, .count);
     return insert(borrow .s, t: "%seq", base: seq, item: "ptr", value: data, index: 2);
 }
 
@@ -511,7 +511,10 @@ fn binary(
 ) -> bytes {
     if ir.string(ir.base(ty)) {
         if op.op == "+" {
-            return temp(borrow .s, rhs: b"call %seq @sl.append(%seq " + a + ", %seq " + b + ", i64 1)");
+            return temp(
+                borrow .s,
+                rhs: b"call %seq @sl.bytes.extend(%seq " + a + ", %seq " + b + ", i1 false)"
+            );
         }
         let same = temp(borrow .s, rhs: b"call i1 @sl.equal(%seq " + a + ", %seq " + b + ")");
         if op.op == "!=" {
@@ -624,6 +627,18 @@ fn builtin(s: borrow State, node: ir.Node, name: bytes, value: bytes) -> bytes {
     panic("unknown builtin");
 }
 
+fn byte_view(s: borrow State, data: bytes, count: bytes) -> bytes {
+    let p = insert(
+        borrow .s,
+        t: "%seq",
+        base: "zeroinitializer",
+        item: "ptr",
+        value: data,
+        index: 0
+    );
+    return insert(borrow .s, t: "%seq", base: p, item: "i64", value: count, index: 1);
+}
+
 fn c_attr(ty: ir.Type) -> bytes {
     if ir.width(ty) >= 32 {
         return b"";
@@ -696,7 +711,7 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
         (_: ir.Name) => attempt(borrow .s, .node, .choice, .address, .finish),
         (_: array.InternalArray<ir.Type>) => attempt(borrow .s, .node, .choice, .address, .finish),
         (_: ast.Primitive) => panic("invalid status"),
-        (_: ir.List) => panic("invalid status"),
+        (_: ir.ArrayType) => panic("invalid status"),
         (_: ir.Refined) => panic("invalid status"),
         (_: ir.Loan) => panic("invalid status"),
     };
@@ -840,7 +855,7 @@ fn data_op(
         );
     }
     let backing = extract(borrow .s, t: "%seq", value: data, index: 2);
-    let view = sequence(borrow .s, data: ptr, .count);
+    let view = byte_view(borrow .s, data: ptr, .count);
     return insert(borrow .s, t: "%seq", base: view, item: "ptr", value: backing, index: 2);
 }
 
@@ -860,7 +875,7 @@ fn declarations(table: symbols.Table) -> bytes {
         let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, .key) else {
             panic("record");
         }
-        var fields: array.InternalArray<bytes> = array.of();
+        var fields = array.allocate<bytes>(len(rec.value.fields));
         for field in rec.value.fields {
             grow.append(borrow fields, layout(field.ty));
         }
@@ -932,7 +947,7 @@ fn drain(s: borrow State, depth: bytes) -> void {
 }
 
 fn element(ty: ir.Type) -> ir.Type {
-    if let l: ir.List = ir.base(ty) {
+    if let l: ir.ArrayType = ir.base(ty) {
         return l.item;
     }
     return ir.primitive("uint8");
@@ -1070,7 +1085,7 @@ fn escaped(data: bytes) -> bytes {
     return out;
 }
 
-// A list read for len or an immediate element load cannot publish the
+// An array read for len or an immediate element load cannot publish the
 // backing array. All other aggregate reads, including a whole record,
 // may preserve a snapshot that a later indexed write must respect.
 fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
@@ -1367,7 +1382,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
 }
 
 fn evaluate_inputs(s: borrow State, items: array.InternalArray<ir.Node>) -> array.InternalArray<bytes> {
-    var values: array.InternalArray<bytes> = array.of();
+    var values = array.allocate<bytes>(len(items));
     for node in items {
         grow.append(borrow values, expr(borrow .s, .node));
     }
@@ -1528,7 +1543,7 @@ fn foreign(
             var data = array.at(values, i);
             if ir.raw(ty) {
                 // Native bytes have a zero guard, even for a slice.
-                data = temp(borrow .s, rhs: b"call %seq @sl.duplicate(%seq " + data + ", i64 1)");
+                data = temp(borrow .s, rhs: b"call %seq @sl.bytes.duplicate(%seq " + data + ")");
             } else {
                 let address = buffer_slot(borrow .s, address: data);
                 data = load(borrow .s, t: "%seq", .address);
@@ -1797,7 +1812,7 @@ fn invoke_call(
     op: ir.Invoke,
     inputs: array.InternalArray<bytes>
 ) -> bytes {
-    var values: array.InternalArray<bytes> = array.of();
+    var values = array.allocate<bytes>(len(op.order));
     for i in op.order {
         assert(i < len(inputs));
         grow.append(borrow values, array.at(inputs, i));
@@ -1824,13 +1839,7 @@ fn invoke_raw(
     let name = op.name;
     let t = result_type(output: node.ty, failures: op.failures);
     if name == "args" {
-        let arguments_value = load(borrow .s, t: "%seq", address: "@sl.arguments");
-        let argv = extract(borrow .s, t: "%seq", value: arguments_value, index: 0);
-        let argc = extract(borrow .s, t: "%seq", value: arguments_value, index: 1);
-        return temp(
-            borrow .s,
-            rhs: b"call %fixed @sl.fixed.copy(ptr " + argv + ", i64 " + argc + ", i64 " + argc + ", i64 " + stride("%seq") + ", ptr @sl.seq.ref)"
-        );
+        return load(borrow .s, t: "%fixed", address: "@sl.arguments");
     }
     if name == "assert" {
         assert(len(values) == 1);
@@ -1874,7 +1883,7 @@ fn invoke_raw(
         if name == "buffer_append" {
             let joined = temp(
                 borrow .s,
-                rhs: b"call %seq @sl.extend(%seq " + buf + ", %seq " + array.at(values, 1) + ", i64 1, i1 true, ptr null)"
+                rhs: b"call %seq @sl.bytes.extend(%seq " + buf + ", %seq " + array.at(values, 1) + ", i1 true)"
             );
             store_value(borrow .s, t: "%seq", value: joined, .address);
             return b"0";
@@ -1885,7 +1894,7 @@ fn invoke_raw(
             rhs: b"select i1 " + fits + ", i64 " + array.at(values, 1) + ", i64 0"
         );
         let prefix = insert(borrow .s, t: "%seq", base: buf, item: "i64", value: count, index: 1);
-        let copy = temp(borrow .s, rhs: b"call %seq @sl.copy(%seq " + prefix + ", i64 1)");
+        let copy = temp(borrow .s, rhs: b"call %seq @sl.bytes.copy(%seq " + prefix + ")");
         return checked_bytes(
             borrow .s,
             .t,
@@ -1971,7 +1980,7 @@ fn layout(ty: ir.Type) -> bytes {
             }
             return b"%seq";
         },
-        (_: ir.List) => {
+        (_: ir.ArrayType) => {
             if !ir.raw(ty) {
                 return b"%fixed";
             }
@@ -1984,7 +1993,7 @@ fn layout(ty: ir.Type) -> bytes {
             return named(n.name);
         },
         (items: array.InternalArray<ir.Type>) => {
-            var fields: array.InternalArray<bytes> = array.of();
+            var fields = array.allocate<bytes>(len(items));
             for part in items {
                 grow.append(borrow fields, layout(part));
             }
@@ -2162,7 +2171,7 @@ fn num(n: uint64) -> bytes {
 }
 
 // A distinct helper per concrete type, registered before descending through
-// lists and boxed alternatives so recursive types refer to the same helper.
+// arrays and boxed alternatives so recursive types refer to the same helper.
 fn owner_visitor(s: borrow State, ty: ir.Type) -> bytes {
     let key = b"owner:" + ir.display(ty);
     if let hit: optional.Some<bytes> = map.get<bytes>(m: s.visitors, .key) {
@@ -2181,9 +2190,9 @@ fn owner_visitor(s: borrow State, ty: ir.Type) -> bytes {
         t = fields_type(ir.display(base));
         address = "%payload";
     }
-    if let list: ir.List = base {
-        let child = owner_visitor(borrow .s, ty: list.item);
-        code += "  %seqval = load " + t + ", ptr %p\n  %data = extractvalue " + t + " %seqval, 0\n  %count = extractvalue " + t + " %seqval, 1\n  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%next, %step]\n  %done = icmp eq i64 %i, %count\n  br i1 %done, label %end, label %step\nstep:\n  %element = getelementptr " + layout(list.item) + ", ptr %data, i64 %i\n  call void " + child + "(ptr %element, ptr %scope)\n  %next = add i64 %i, 1\n  br label %loop\nend:\n";
+    if let sequence: ir.ArrayType = base {
+        let child = owner_visitor(borrow .s, ty: sequence.item);
+        code += "  %seqval = load " + t + ", ptr %p\n  %data = extractvalue " + t + " %seqval, 0\n  %count = extractvalue " + t + " %seqval, 1\n  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%next, %step]\n  %done = icmp eq i64 %i, %count\n  br i1 %done, label %end, label %step\nstep:\n  %element = getelementptr " + layout(sequence.item) + ", ptr %data, i64 %i\n  call void " + child + "(ptr %element, ptr %scope)\n  %next = add i64 %i, 1\n  br label %loop\nend:\n";
     } else if let tuple: array.InternalArray<ir.Type> = base {
         fields = tuple;
     } else if let n: ir.Name = base {
@@ -2288,7 +2297,7 @@ fn payload(
     return part;
 }
 
-// Project fields through their declaration indices. Detach a list before
+// Project fields through their declaration indices. Detach an array before
 // exposing writable memory, preserving existing slices and value copies.
 fn place(
     s: borrow State,
@@ -2326,18 +2335,16 @@ fn place(
             j += 1;
             let t = layout(step.ty);
             let container = layout(ty);
-            if detach && container == "%fixed" {
+            if detach {
+                if container == "%seq" {
+                    line(borrow .s, code: b"call void @sl.bytes.prepare(ptr " + address + ")");
+                }
                 line(borrow .s, code: b"call ptr @sl.fixed.unique(ptr " + address + ")");
+                if container == "%seq" {
+                    line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + address + ")");
+                }
             }
-            var seq = load(borrow .s, t: container, .address);
-            if detach && container != "%fixed" {
-                let visit = visitor(borrow .s, ty: step.ty);
-                seq = temp(
-                    borrow .s,
-                    rhs: b"call %seq @sl.detach(%seq " + seq + ", i64 " + stride(t) + ", ptr " + visit + ")"
-                );
-                store_value(borrow .s, t: "%seq", value: seq, .address);
-            }
+            let seq = load(borrow .s, t: container, .address);
             address = address_at(borrow .s, at: step.at, .t, .seq, .index, .container);
         }
         ty = step.ty;
@@ -2620,18 +2627,6 @@ fn select_cases(s: borrow State, item: ir.Select) -> void {
     }
 }
 
-fn sequence(s: borrow State, data: bytes, count: bytes) -> bytes {
-    let p = insert(
-        borrow .s,
-        t: "%seq",
-        base: "zeroinitializer",
-        item: "ptr",
-        value: data,
-        index: 0
-    );
-    return insert(borrow .s, t: "%seq", base: p, item: "i64", value: count, index: 1);
-}
-
 fn sign(ty: ir.Type) -> bytes {
     return match signed(ty) {
         true => b"s",
@@ -2646,7 +2641,7 @@ fn signed(ty: ir.Type) -> bool {
     return len(p.name) > 0 && array.at(p.name, 0) == 'i';
 }
 
-// An index expression that cannot write to the list between reading its
+// An index expression that cannot write to the array between reading its
 // descriptor and loading the element. Calls and handler blocks are excluded.
 fn simple_index(node: ir.Node) -> bool {
     if let _: ast.Literal = node.op {
@@ -2895,7 +2890,7 @@ fn test_runner(
     let selector = temp(borrow .s, rhs: "getelementptr ptr, ptr %argv, i64 2");
     let name = load(borrow .s, t: "ptr", address: selector);
     let size = temp(borrow .s, rhs: b"call i64 @strlen(ptr " + name + ")");
-    let selected = sequence(borrow .s, data: name, count: size);
+    let selected = byte_view(borrow .s, data: name, count: size);
     for key in tests {
         let hit: optional.Some<uint64> = map.get<uint64>(m: index, .key) else {
             panic("missing test");
@@ -2981,7 +2976,7 @@ fn unpack_variant(
 }
 
 // The layout of each value determines the references that it owns. Inactive
-// payloads are zero-initialized. A box or list visits its children only once,
+// payloads are zero-initialized. A box or array visits its children only once,
 // when the backing allocation is initialized or its last reference expires.
 fn visitor(s: borrow State, ty: ir.Type) -> bytes {
     let t = layout(ty);
@@ -3001,7 +2996,7 @@ fn visitor(s: borrow State, ty: ir.Type) -> bytes {
         if let hit: optional.Some<bytes> = map.get<bytes>(m: s.visitors, key: t) {
             return hit.value;
         }
-        var fields: array.InternalArray<bytes> = array.of();
+        var fields = array.allocate<bytes>(len(parts));
         for part in parts {
             grow.append(borrow fields, visitor(borrow .s, ty: part));
         }
@@ -3053,7 +3048,7 @@ fn write(s: borrow State, item: ir.Store) -> void {
     var value = expr(borrow .s, node: item.value);
     s.saved = previous;
     let address = place(borrow .s, node: target, .indices, detach: true);
-    if let _: ir.Push = item.write {
+    if let _: ir.AppendElement = item.write {
         let visit = visitor(borrow .s, ty: item.value.ty);
         let element_ty = layout(item.value.ty);
         if t == "%seq" {
@@ -3082,11 +3077,11 @@ fn write(s: borrow State, item: ir.Store) -> void {
             array_owner(borrow .s, node: target);
         }
         return;
-    } else if let _: ir.Append = item.write {
+    } else if let _: ir.AppendBytes = item.write {
         let prefix = load(borrow .s, .t, .address);
         value = temp(
             borrow .s,
-            rhs: b"call %seq @sl.append(%seq " + prefix + ", %seq " + value + ", i64 1)"
+            rhs: b"call %seq @sl.bytes.extend(%seq " + prefix + ", %seq " + value + ", i1 false)"
         );
     }
     let dropping = symbols.drops(table: s.table, ty: target.ty);

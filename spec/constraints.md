@@ -41,7 +41,7 @@ The failure branch must exit. The expression `x satisfies Positive` tests a
 value of the base type and establishes the property on the successful path.
 A negated test can exclude the failure path through an early return.
 A write invalidates facts about the affected paths. A write to an element
-preserves the length of its containing list. A join retains shared facts.
+preserves the length of its containing array. A join retains shared facts.
 
 Use a named type such as `type Small = n: uint8 satisfies n < 5;` to restrict
 each element of `array.InternalArray<Small>`.

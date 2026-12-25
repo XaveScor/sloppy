@@ -27,7 +27,7 @@ cd "$out"
         "$compiler" --version
         cksum "$compiler"
     done
-    cksum *.sloppy growth.c "$SLOPPY_STD"/*.sloppy "$SLOPPY_STD"/*.c "$SLOPPY_STD"/*.h
+    cksum *.sloppy growth.c "$SLOPPY_STD"/*.sloppy "$SLOPPY_STD"/collections/*.sloppy "$SLOPPY_STD"/*.c "$SLOPPY_STD"/*.h
 } >environment.txt
 chunk=0123456789abcdef
 awk -v s="$chunk" 'BEGIN {for (i=0; i<30000; i++) printf "%s",s}' >expected
@@ -78,10 +78,10 @@ build baseline "$baseline"
 build candidate "$candidate"
 # Count only prefix copies in the grow branch. Fail closed if the hook changes.
 awk '
-    /^define .* @sl\.extend\(/ {extend=1}
-    /^}/ {extend=0}
-    extend && /call void @llvm\.memcpy\.p0\.p0\.i64\(ptr %fresh, ptr %p, i64 %left, i1 false\)/ {
-        print "  call void @count_growth(i64 %left)"
+    /^define .* @sl\.bytes\.grow\(/ {grow=1}
+    /^}/ {grow=0}
+    grow && /call void @llvm\.memcpy\.p0\.p0\.i64\(ptr %fresh, ptr %p, i64 %m, i1 false\)/ {
+        print "  call void @count_growth(i64 %m)"
         hooks++
     }
     {print}
@@ -89,7 +89,7 @@ awk '
         print "declare void @count_growth(i64)"
         if (hooks != 1) exit 1
     }
-' candidate/program.ll >candidate/meter.ll || { echo "expected one prefix copy in sl.extend" >&2; exit 1; }
+' candidate/program.ll >candidate/meter.ll || { echo "expected one prefix copy in sl.bytes.grow" >&2; exit 1; }
 diagnostic candidate/meter.ll growth.c -o candidate/meter
 candidate/meter "$chunk" >actual 2>candidate/counts.txt
 cmp expected actual

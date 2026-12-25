@@ -498,9 +498,9 @@ fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> Result<
 fn environment(files: array.InternalArray<ast.File>) -> bytes {
     var w = cache.writer(false);
     for unit in files {
-        cache.write_list<ast.Protocol, codec.write_protocol>(borrow .w, items: unit.protocols);
-        cache.write_list<ast.Record, codec.write_record>(borrow .w, items: unit.records);
-        cache.write_list<ast.Nominal, codec.write_nominal>(borrow .w, items: unit.nominal);
+        cache.write_array<ast.Protocol, codec.write_protocol>(borrow .w, items: unit.protocols);
+        cache.write_array<ast.Record, codec.write_record>(borrow .w, items: unit.records);
+        cache.write_array<ast.Nominal, codec.write_nominal>(borrow .w, items: unit.nominal);
         cache.write_number(borrow .w, v: len(unit.functions));
         for item in unit.functions {
             var f = item;
@@ -600,7 +600,7 @@ pub fn expand_cached(
 }
 
 fn failures(s: borrow State, items: array.InternalArray<ast.ErrorType>) -> Result<array.InternalArray<ast.ErrorType>, parser.ParseError> {
-    var out: array.InternalArray<ast.ErrorType> = array.of();
+    var out = array.allocate<ast.ErrorType>(len(items));
     for original in items {
         var v = original;
         v.ty = try ty(borrow .s, at: v.at, item: v.ty);
@@ -625,8 +625,7 @@ fn function(
     s.file = def.file;
     var v = def.item;
     v.name = name;
-    // An older generic library can still be called until bootstrap moves
-    // forward. Its specialization must not silently copy a new owner.
+    // Check every bound on the concrete type, including Copy for owned arrays.
     for param in v.generics {
         for bound in param.bounds {
             if !protocols.known(all: s.protocols, name: bound) {
@@ -824,7 +823,7 @@ fn nominal(
     var v = def.item;
     v.name = name;
     v.generics = array.of();
-    var variants: array.InternalArray<ast.Type> = array.of();
+    var variants = array.allocate<ast.Type>(len(v.variants));
     for item in v.variants {
         let value = try ty(borrow .s, at: v.at, .item);
         grow.append(borrow variants, value);
@@ -1043,7 +1042,7 @@ pub fn result_type(item: ast.Type, errors: array.InternalArray<ast.ErrorType>) -
     if len(errors) == 0 {
         return output;
     }
-    var names: array.InternalArray<bytes> = array.of();
+    var names = array.allocate<bytes>(len(errors));
     for e in errors {
         grow.append(borrow names, spelling(item: e.ty, key: false));
     }
@@ -1086,15 +1085,15 @@ pub fn spelling(item: ast.Type, key: bool) -> bytes {
         (p: ast.Primitive) => {
             return canonical(p.name);
         },
-        (l: ast.List) => {
-            return b"internal.array.InternalArray<" + spelling(item: l.item, .key) + ">";
-        },
         (loan: ast.Loan) => {
             return b"borrow " + spelling(item: loan.target, .key);
         },
         (n: ast.Named) => {
+            if ast.is_array(n) {
+                return n.name + "<" + spelling(item: ast.element(n), .key) + ">";
+            }
             if n.name == "$tuple" {
-                var parts: array.InternalArray<bytes> = array.of();
+                var parts = array.allocate<bytes>(len(n.arguments_list));
                 for arg in n.arguments_list {
                     grow.append(borrow parts, spelling(item: arg, .key));
                 }
@@ -1132,19 +1131,14 @@ pub fn template(name: bytes, params: array.InternalArray<ast.Generic>) -> bytes 
 }
 
 fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
-    if let l: ast.List = item {
-        var list = l;
-        list.item = try ty(borrow .s, .at, item: l.item);
-        return ast.Type(list);
-    }
     if let loan: ast.Loan = item {
         return ast.Type(new ast.Loan { target: try ty(borrow .s, .at, item: loan.target) });
     }
     let n: ast.Named = item else {
         return item;
     }
-    if n.name == "$tuple" {
-        var arguments_list: array.InternalArray<ast.Type> = array.of();
+    if n.name == "$tuple" || ast.is_array(n) {
+        var arguments_list = array.allocate<ast.Type>(len(n.arguments_list));
         for arg in n.arguments_list {
             let resolved = try ty(borrow .s, .at, item: arg);
             grow.append(borrow arguments_list, resolved);
@@ -1315,12 +1309,8 @@ fn unpack(data: bytes, bodies: borrow array.InternalArray<trees.Body>) -> Result
 }
 
 fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> Result<void, parser.ParseError> {
-    if let l: ast.List = item {
-        try value_type(.s, .at, item: l.item);
-        return;
-    }
     if let n: ast.Named = item {
-        if n.name == "$tuple" {
+        if n.name == "$tuple" || ast.is_array(n) {
             for arg in n.arguments_list {
                 try value_type(.s, .at, item: arg);
             }

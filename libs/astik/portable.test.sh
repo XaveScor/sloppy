@@ -32,6 +32,7 @@ for key in 2Read 2Value; do
     test -n "$name" && test -s ".astik/snapshot/src/owner.sloppy/ast/$name"
 done
 dir=.astik/snapshot/src/math.sloppy
+grep -q '^array\.InternalArray<Function> ' "$dir/manifest"
 test ! -e .astik/snapshot/image
 test ! -e .astik/snapshot/fixture.sloppy
 sum=$(awk '$2=="2sum"{print $1}' "$dir/manifest")

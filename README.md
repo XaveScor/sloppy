@@ -36,7 +36,7 @@ Sloppy генерирует LLVM IR и собирает программы че�
 Для сборки нужны Clang, заголовки POSIX и компилятор C11.
 Для `std.http` нужен `/usr/bin/curl`.
 
-Для первой сборки нужен Sloppy v0.14.0.
+Для первой сборки нужен Sloppy v0.15.0.
 Сохраните компилятор в `bootstrap/sloppy` и выполните `chmod +x bootstrap/sloppy`
 или укажите путь к исполняемому файлу в `SLOPPY_STAGE0`.
 

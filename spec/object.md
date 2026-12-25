@@ -112,7 +112,7 @@ test point_copy {
 
 Частичное перемещение запрещено. Операндом `move` может быть только
 переменная, владеющая значением целиком. Нельзя переместить отдельное
-поле или элемент списка, даже внутри `impl` или при вызове метода.
+поле или элемент массива, даже внутри `impl` или при вызове метода.
 Правило действует и для полей с `Copy`. Такие поля можно копировать
 без `move`. Заимствование полей подчиняется обычным правилам `borrow`.
 
@@ -373,9 +373,9 @@ test reinitialize_ticket {
 
 ### Очистка вложенных значений
 
-Структура может владеть списком, кортежем или объединением с некопируемыми
+Структура может владеть массивом, кортежем или объединением с некопируемыми
 значениями. Например, поле `files: array.InternalArray<File>` очищается на своём месте
-в порядке полей. Внутри списка файлы закрываются от последнего к первому.
+в порядке полей. Внутри массива файлы закрываются от последнего к первому.
 В объединении очищается только активный вариант. Такая структура без
 собственного обработчика по-прежнему не удовлетворяет `T: Drop`.
 
@@ -546,7 +546,7 @@ fn encode<T: Serialize>(value: T, format: Format) -> bytes {
 
 ```sloppy
 import internal.array;
-import std.list;
+import std.collections.algorithms;
 
 interface Reversible {
     fn reverse(self: borrow Self) -> void;
@@ -557,7 +557,7 @@ struct Playlist {
 
     impl Reversible {
         fn reverse(self: borrow Self) -> void {
-            list.reverse<str>(borrow self.tracks);
+            algorithms.reverse<str>(borrow self.tracks);
         }
     }
 }
@@ -858,7 +858,7 @@ struct Playlist {
 - Для `User` и `Order` с `impl Serialize` вызовы `encode<User>` и
   `encode<Order>` выбирают реализацию соответствующей структуры.
 - Компилятор отклоняет `Serialize` в качестве типа переменной, поля,
-  параметра функции, результата или элемента списка, а также в качестве
+  параметра функции, результата или элемента массива, а также в качестве
   аргумента типа в `encode<Serialize>`.
 - На двух экземплярах `User` с одинаковыми полями вызовы
   `(move first).Display.format()` и `(move second).Debug.format()` возвращают
@@ -900,4 +900,4 @@ struct Playlist {
   `User` допускается `(move user).Display.format()`. Вызовы
   `user.Display.format()` и `(borrow user).Display.format()` отклоняются.
 - В свободной функции с параметром `playlist: borrow Playlist` вызов
-  `list.reverse<str>(borrow playlist.tracks)` отклоняется из-за `private`.
+  `algorithms.reverse<str>(borrow playlist.tracks)` отклоняется из-за `private`.

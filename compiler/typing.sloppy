@@ -86,11 +86,11 @@ fn aggregate(ty: ir.Type) -> bool {
     if let _: ir.Name = ty {
         return true;
     }
-    if let _: ir.List = ty {
+    if let _: ir.ArrayType = ty {
         return true;
     }
     if let loan: ir.Loan = ty {
-        if let _: ir.List = loan.target {
+        if let _: ir.ArrayType = loan.target {
             return true;
         }
     }
@@ -138,7 +138,7 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     if name == "internal.array.allocate" {
         let count = try one(.at, .call, label: "capacity");
         let n = try typed(.scope, borrow .s, item: count, ty: size);
-        return ir.node(.at, ty: ir.sequence(declared), .op, inputs: array.of(n));
+        return ir.node(.at, ty: ir.array_type(declared), .op, inputs: array.of(n));
     }
     let labels = match name {
         "internal.array.get" => array.of(b"xs", "index"),
@@ -177,10 +177,10 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         target = loan.value;
     }
     let base = try view(.scope, borrow .s, item: target);
-    let list: ir.List = base.ty else {
+    let sequence: ir.ArrayType = base.ty else {
         return err(symbols.error(.at, message: "expected InternalArray"));
     }
-    if len(call.types) > 0 && !ir.same(a: list.item, b: declared) {
+    if len(call.types) > 0 && !ir.same(a: sequence.item, b: declared) {
         return err(symbols.error(.at, message: "expected matching InternalArray element type"));
     }
     if reading {
@@ -190,7 +190,7 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
             let pos = try subscript(.scope, borrow .s, .at, .idx);
             return ir.node(
                 .at,
-                ty: list.item,
+                ty: sequence.item,
                 op: ir.Operation(new ir.Index {}),
                 inputs: array.of(base, pos)
             );
@@ -208,12 +208,17 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         try array_bound(s: s.proof, .at, a: count_key, op: "<", b: keys.capacity(target));
         grow.append(
             borrow inputs,
-            try typed(.scope, borrow .s, item: array.at(args_list, 1).value, ty: list.item)
+            try typed(
+                .scope,
+                borrow .s,
+                item: array.at(args_list, 1).value,
+                ty: sequence.item
+            )
         );
         facts.append(s: borrow s.proof, .target);
     } else if name == "internal.array.take_last" {
         try array_bound(s: s.proof, .at, a: zero, op: "<", b: count_key);
-        result = list.item;
+        result = sequence.item;
         facts.shrink(s: borrow s.proof, .target);
     } else if name == "internal.array.transfer" {
         assert(len(args_list) == 2);
@@ -237,14 +242,19 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         grow.append(borrow inputs, try subscript(.scope, borrow .s, .at, idx: key));
         grow.append(
             borrow inputs,
-            try typed(.scope, borrow .s, item: array.at(args_list, 2).value, ty: list.item)
+            try typed(
+                .scope,
+                borrow .s,
+                item: array.at(args_list, 2).value,
+                ty: sequence.item
+            )
         );
         facts.write(
             s: borrow s.proof,
             target: new ast.Expr { .at, kind: ast.Expression(key) }
         );
         if name == "internal.array.replace" {
-            result = list.item;
+            result = sequence.item;
         }
     }
     return ir.node(.at, ty: result, .op, .inputs);
@@ -259,7 +269,7 @@ fn array_literal(
 ) -> Result<ir.Node, predicate.Problem> {
     var inputs: array.InternalArray<ir.Node> = array.of();
     var element = ir.absent();
-    if let l: ir.List = hint {
+    if let l: ir.ArrayType = hint {
         element = l.item;
     }
     for e in items {
@@ -275,11 +285,11 @@ fn array_literal(
         return err(
             symbols.error(
                 .at,
-                message: "cannot infer the element type of an empty list, add a type annotation"
+                message: "cannot infer the element type of an empty array, add a type annotation"
             )
         );
     }
-    let ty = ir.sequence(element);
+    let ty = ir.array_type(element);
     try symbols.validate(table: scope.table, .at, .ty);
     return ir.node(.at, .ty, op: ir.Operation(new ir.Array {}), .inputs);
 }
@@ -297,31 +307,32 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
     let root = try symbols.lookup(locals: scope.locals, .at, .name);
     var ty = target.ty;
     var write = ir.Write(new ir.Replace {});
-    if op == "push" {
-        let l: ir.List = ty else {
+    let appending = ast.is_append(op);
+    if appending {
+        let l: ir.ArrayType = ty else {
             return err(symbols.error(.at, message: "append requires a mutable array"));
         }
         ty = l.item;
-        write = ir.Write(new ir.Push {});
+        write = ir.Write(new ir.AppendElement {});
     } else if op == "+=" && ir.string(ty) && local && !keys.changes(item: rhs, base: lhs) {
-        write = ir.Write(new ir.Append {});
+        write = ir.Write(new ir.AppendBytes {});
     } else if op != "=" {
         write = ir.Write(new ir.Update {});
     }
     let value = match write {
         (_: ir.Update) => try compound(.scope, borrow .s, item: rhs, .lhs, assignment: op, target: ty),
         (_: ir.Replace) => try typed(.scope, borrow .s, item: rhs, .ty),
-        (_: ir.Push) => try typed(.scope, borrow .s, item: rhs, .ty),
-        (_: ir.Append) => try typed(.scope, borrow .s, item: rhs, .ty),
+        (_: ir.AppendElement) => try typed(.scope, borrow .s, item: rhs, .ty),
+        (_: ir.AppendBytes) => try typed(.scope, borrow .s, item: rhs, .ty),
     };
-    if op == "push" {
+    if appending {
         facts.forget(s: borrow s.proof, name: keys.path(lhs) + ".#capacity");
         facts.append(s: borrow s.proof, target: lhs);
     } else {
         facts.write(s: borrow s.proof, target: lhs);
     }
     declare(borrow .s, .name, ty: root.ty);
-    if op != "push" {
+    if !appending {
         let path = keys.path(lhs);
         if value.range.known && path != "" {
             facts.restrict(s: borrow s.proof, name: path, range: value.range.bounds);
@@ -755,7 +766,7 @@ fn builtin(
         let item = try one(.at, .call, .label);
         let data = try view(.scope, borrow .s, .item);
         if !ir.string(data.ty) {
-            let _: ir.List = data.ty else {
+            let _: ir.ArrayType = data.ty else {
                 return err(symbols.error(.at, message: b"'" + name + "' requires str or bytes"));
             }
             if name != "len" {
@@ -937,7 +948,7 @@ fn data_operation(
         if arg.label == "data" {
             let data = try expr(.scope, borrow .s, .item, hint: ir.absent());
             if !ir.string(data.ty) {
-                let _: ir.List = data.ty else {
+                let _: ir.ArrayType = data.ty else {
                     return err(symbols.error(.at, message: b"'" + name + "' requires str or bytes"));
                 }
                 if name != "slice" {
@@ -1334,8 +1345,8 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
     let source = try expr(.scope, borrow .s, item: f.value, hint: ir.absent());
     var element = ir.primitive("uint8");
     if !ir.string(source.ty) {
-        let l: ir.List = source.ty else {
-            return err(symbols.error(.at, message: "for requires a list, bytes, str or range"));
+        let l: ir.ArrayType = source.ty else {
+            return err(symbols.error(.at, message: "for requires an array, bytes, str or range"));
         }
         element = l.item;
     }
@@ -1389,13 +1400,13 @@ fn function_call(
     let items = call.arguments_list;
     let order = try predicate.order(.at, .name, .items, labels: sig.labels);
     var formals = order;
-    var ranges: array.InternalArray<contracts.Range> = array.of();
+    var ranges = array.allocate<contracts.Range>(len(order));
     for i, j in order {
         assert(j < len(formals));
         array.at(formals, j) = i;
         grow.append(borrow ranges, ir.range(ir.absent()));
     }
-    var inputs: array.InternalArray<ir.Node> = array.of();
+    var inputs = array.allocate<ir.Node>(len(items));
     for source_index, arg in items {
         assert(source_index < len(formals));
         let k = array.at(formals, source_index);
@@ -1490,19 +1501,19 @@ fn if_let(scope: Scope, s: borrow State, item: ast.IfLet) -> Result<ir.IfLet, pr
 }
 
 fn index(scope: Scope, s: borrow State, at: lexer.Cursor, idx: ast.Subscript) -> Result<ir.Node, predicate.Problem> {
-    let list = try view(.scope, borrow .s, item: idx.base);
+    let sequence = try view(.scope, borrow .s, item: idx.base);
     var ty = ir.primitive("uint8");
-    if let l: ir.List = list.ty {
+    if let l: ir.ArrayType = sequence.ty {
         ty = l.item;
-    } else if !ir.string(list.ty) {
-        return err(symbols.error(.at, message: "only lists and strings can be indexed"));
+    } else if !ir.string(sequence.ty) {
+        return err(symbols.error(.at, message: "only arrays and strings can be indexed"));
     }
     let i = try subscript(.scope, borrow .s, .at, .idx);
     return ir.node(
         .at,
         .ty,
         op: ir.Operation(new ir.Index {}),
-        inputs: array.of(list, i)
+        inputs: array.of(sequence, i)
     );
 }
 
@@ -1917,8 +1928,8 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
             name = f.name;
             ty = try symbols.field(.table, caller: scope.caller, at: e.at, .ty, .name);
         } else if let sub: ast.Subscript = e.kind {
-            let l: ir.List = ty else {
-                return err(symbols.error(at: e.at, message: "index assignment requires a list"));
+            let l: ir.ArrayType = ty else {
+                return err(symbols.error(at: e.at, message: "index assignment requires an array"));
             }
             grow.append(borrow inputs, try subscript(.scope, borrow .s, at: e.at, idx: sub));
             ty = l.item;
@@ -1934,7 +1945,7 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
                 symbols.issue(
                     .at,
                     code: "E0704",
-                    message: "borrow requires a Buffer, struct, list or aggregate nominal type"
+                    message: "borrow requires a Buffer, struct, array or aggregate nominal type"
                 )
             );
         }
@@ -2290,12 +2301,6 @@ fn statement(scope: borrow Scope, s: borrow State, stmt: ast.Stmt) -> Result<(ir
                 true
             );
         },
-        (p: ast.Push) => {
-            return (
-                try assign(.scope, borrow .s, lhs: p.target, op: "push", rhs: p.item),
-                true
-            );
-        },
         (c: ast.Invoke) => {
             let value = try discarded(.scope, borrow .s, item: c.value);
             try check_discard(at: value.at, ty: value.ty);
@@ -2476,8 +2481,8 @@ fn typed(scope: Scope, s: borrow State, item: ast.Expr, ty: ir.Type) -> Result<i
 }
 
 pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predicate.Problem> {
-    if let list: ir.List = ty {
-        try validate(.scope, ty: list.item, .initial);
+    if let sequence: ir.ArrayType = ty {
+        try validate(.scope, ty: sequence.item, .initial);
     } else if let loan: ir.Loan = ty {
         try validate(.scope, ty: loan.target, .initial);
     } else if let parts: array.InternalArray<ir.Type> = ty {
@@ -2542,11 +2547,11 @@ fn visible(ty: ir.Type) -> ir.Type {
             return visible(r.base);
         }
     }
-    if let l: ir.List = ty {
-        return ir.sequence(visible(l.item));
+    if let l: ir.ArrayType = ty {
+        return ir.array_type(visible(l.item));
     }
     if let parts: array.InternalArray<ir.Type> = ty {
-        var out: array.InternalArray<ir.Type> = array.of();
+        var out = array.allocate<ir.Type>(len(parts));
         for part in parts {
             grow.append(borrow out, visible(part));
         }

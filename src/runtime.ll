@@ -2,6 +2,7 @@
 ; A slice holds its own data pointer and the base of its allocation. Null
 ; base means static/borrowed bytes. Only the base can be retained or freed.
 %seq = type {ptr, i64, ptr}
+%fixed = type { ptr, i64, i64 }
 ; References, initialized elements, stride, element visitor, capacity, padding.
 %storage = type {i64, i64, i64, ptr, i64, i64}
 %binding = type {ptr, ptr, ptr}
@@ -10,9 +11,10 @@
 @sl.depth = internal global i64 0
 @sl.capacity = internal global i64 0
 declare ptr @realloc(ptr, i64)
-@sl.arguments = internal global %seq zeroinitializer
+@sl.arguments = internal global %fixed zeroinitializer
 @sl.nl = private constant [1 x i8] c"\0A"
 @sl.oom.msg = private constant [23 x i8] c"panic: buffer too large"
+declare ptr @malloc(i64)
 declare ptr @calloc(i64, i64)
 declare void @free(ptr)
 declare void @exit(i32) noreturn
@@ -196,7 +198,8 @@ done:
 }
 
 ; Private buffers and temporary C copies are not shared until publication.
-define internal ptr @sl.reserve(i64 %count, i64 %size) {
+; Only initialized storage is zeroed. A reserve starts with no live elements.
+define internal ptr @sl.reserve(i64 %count, i64 %size, i1 %zero) {
   %product = call {i64,i1} @llvm.umul.with.overflow.i64(i64 %count, i64 %size)
   %bytes = extractvalue {i64,i1} %product, 0
   %overflow = extractvalue {i64,i1} %product, 1
@@ -205,14 +208,23 @@ define internal ptr @sl.reserve(i64 %count, i64 %size) {
   br i1 %failed, label %bad, label %allocate
 allocate:
   %total = add i64 %bytes, 49
-  %head = call ptr @calloc(i64 1, i64 %total)
+  br i1 %zero, label %initialized, label %empty
+initialized:
+  %cleared = call ptr @calloc(i64 1, i64 %total)
+  br label %check
+empty:
+  %raw = call ptr @malloc(i64 %total)
+  br label %check
+check:
+  %head = phi ptr [%cleared, %initialized], [%raw, %empty]
   %null = icmp eq ptr %head, null
   br i1 %null, label %bad, label %done
 done:
   %n = getelementptr %storage, ptr %head, i32 0, i32 1
   %stride = getelementptr %storage, ptr %head, i32 0, i32 2
   %cap = getelementptr %storage, ptr %head, i32 0, i32 4
-  store i64 %count, ptr %n
+  %live = select i1 %zero, i64 %count, i64 0
+  store i64 %live, ptr %n
   store i64 %size, ptr %stride
   store i64 %count, ptr %cap
   %data = getelementptr %storage, ptr %head, i64 1
@@ -238,7 +250,7 @@ define internal void @sl.discard(ptr %data) {
 }
 
 define internal ptr @sl.alloc(i64 %count, i64 %size, ptr %visit) {
-  %data = call ptr @sl.reserve(i64 %count, i64 %size)
+  %data = call ptr @sl.reserve(i64 %count, i64 %size, i1 true)
   call void @sl.publish(ptr %data, ptr %visit)
   ret ptr %data
 }
@@ -386,7 +398,7 @@ done:
 ; A Buffer owns its data exclusively. Reallocation changes the data pointer
 ; but never the owner stamp, even when a callee grows a borrowed buffer.
 define internal ptr @sl.buffer(i64 %n) {
-  %data = call ptr @sl.reserve(i64 %n, i64 1)
+  %data = call ptr @sl.reserve(i64 %n, i64 1, i1 true)
   %p = call ptr @sl.own(i64 ptrtoint (ptr getelementptr (%seq, ptr null, i64 1) to i64), ptr @sl.drop.buffer, ptr null)
   %slot = getelementptr %owner, ptr %p, i64 1
   %s = insertvalue %seq zeroinitializer, ptr %data, 0
@@ -471,58 +483,40 @@ define internal void @sl.oom() noreturn {
   unreachable
 }
 
-define internal %seq @sl.copy(%seq %a, i64 %stride) {
-  %copy = call %seq @sl.duplicate(%seq %a, i64 %stride)
+define internal %seq @sl.bytes.copy(%seq %a) {
+  %copy = call %seq @sl.bytes.duplicate(%seq %a)
   %data = extractvalue %seq %copy, 0
   call void @sl.publish(ptr %data, ptr null)
   ret %seq %copy
 }
 
-define internal %seq @sl.duplicate(%seq %a, i64 %stride) {
+define internal %seq @sl.bytes.duplicate(%seq %a) {
   %p = extractvalue %seq %a, 0
   %m = extractvalue %seq %a, 1
-  %dst = call ptr @sl.reserve(i64 %m, i64 %stride)
-  %bytes = mul i64 %m, %stride
-  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %p, i64 %bytes, i1 false)
+  %dst = call ptr @sl.reserve(i64 %m, i64 1, i1 true)
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %p, i64 %m, i1 false)
   %s = insertvalue %seq zeroinitializer, ptr %dst, 0
   %pair = insertvalue %seq %s, i64 %m, 1
   %result = insertvalue %seq %pair, ptr %dst, 2
   ret %seq %result
 }
 
-; A write through a shared list, literal or partial slice detaches the view.
-; Retain nested elements before retiring the previous storage.
-define internal %seq @sl.detach(%seq %a, i64 %stride, ptr %visit) {
-  %base = extractvalue %seq %a, 2
-  %data = extractvalue %seq %a, 0
-  %len = extractvalue %seq %a, 1
-  %managed = icmp ne ptr %base, null
-  br i1 %managed, label %check, label %copy
-check:
-  %h = getelementptr %storage, ptr %base, i64 -1
-  %refs = load i64, ptr %h
-  %single = icmp eq i64 %refs, 1
-  br i1 %single, label %keep, label %copy
-keep:
-  ret %seq %a
-copy:
-  %b = call %seq @sl.duplicate(%seq %a, i64 %stride)
-  %fresh = extractvalue %seq %b, 0
-  call void @sl.publish(ptr %fresh, ptr %visit)
-  call void @sl.visit(ptr %fresh, i64 0, i8 1)
-  call void @sl.ref(ptr %fresh, i8 1)
-  call void @sl.defer(ptr %base)
-  ret %seq %b
+; Keep the allocation and prefix copy out of each inlined append site.
+define internal ptr @sl.bytes.grow(ptr %p, i64 %m, i64 %len, i1 %exclusive) noinline {
+  %space = mul i64 %len, 2
+  %fresh = call ptr @sl.reserve(i64 %space, i64 1, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %p, i64 %m, i1 false)
+  br i1 %exclusive, label %replace, label %share
+replace:
+  call void @sl.discard(ptr %p)
+  ret ptr %fresh
+share:
+  call void @sl.publish(ptr %fresh, ptr null)
+  ret ptr %fresh
 }
 
-define internal %seq @sl.append(%seq %a, %seq %b, i64 %stride) {
-  %result = call %seq @sl.extend(%seq %a, %seq %b, i64 %stride, i1 false, ptr null)
-  ret %seq %result
-}
-
-; Never append references to shared storage. The appended element might
-; itself contain an older version of this list. Plain bytes can share a prefix.
-define internal %seq @sl.extend(%seq %a, %seq %b, i64 %stride, i1 %exclusive, ptr %visit) {
+; Bytes may share a prefix. Extend only the most recent view in place.
+define internal %seq @sl.bytes.extend(%seq %a, %seq %b, i1 %exclusive) {
   %p = extractvalue %seq %a, 0
   %m = extractvalue %seq %a, 1
   %base = extractvalue %seq %a, 2
@@ -543,7 +537,6 @@ bad:
   call void @sl.oom()
   unreachable
 check:
-  %left = mul i64 %m, %stride
   %managed = icmp ne ptr %base, null
   %whole = icmp eq ptr %base, %p
   %candidate = and i1 %managed, %whole
@@ -554,35 +547,19 @@ snapshot:
   %space_at = getelementptr %storage, ptr %h, i32 0, i32 4
   %used = load i64, ptr %size
   %cap = load i64, ptr %space_at
-  %refs = load i64, ptr %h
-  %unique = icmp eq i64 %refs, 1
-  %plain = icmp eq ptr %visit, null
-  %safe = or i1 %unique, %plain
   %fits = icmp ule i64 %len, %cap
   %latest = icmp eq i64 %m, %used
   %room = and i1 %fits, %latest
-  %reuse = and i1 %room, %safe
-  br i1 %reuse, label %append, label %grow
+  br i1 %room, label %append, label %grow
 grow:
-  %space = mul i64 %len, 2
-  %fresh = call ptr @sl.reserve(i64 %space, i64 %stride)
-  call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %p, i64 %left, i1 false)
-  br i1 %exclusive, label %replace, label %share
-replace:
-  call void @sl.discard(ptr %p)
-  br label %append
-share:
-  call void @sl.publish(ptr %fresh, ptr %visit)
+  %fresh = call ptr @sl.bytes.grow(ptr %p, i64 %m, i64 %len, i1 %exclusive)
   br label %append
 append:
-  %dst = phi ptr [%p, %snapshot], [%fresh, %share], [%fresh, %replace]
-  %first = phi i64 [%m, %snapshot], [0, %share], [0, %replace]
+  %dst = phi ptr [%p, %snapshot], [%fresh, %grow]
   %last = getelementptr %storage, ptr %dst, i64 -1, i32 1
   store i64 %len, ptr %last
-  %right = mul i64 %n, %stride
-  %tail = getelementptr i8, ptr %dst, i64 %left
-  call void @llvm.memcpy.p0.p0.i64(ptr %tail, ptr %q, i64 %right, i1 false)
-  call void @sl.visit(ptr %dst, i64 %first, i8 1)
+  %tail = getelementptr i8, ptr %dst, i64 %m
+  call void @llvm.memcpy.p0.p0.i64(ptr %tail, ptr %q, i64 %n, i1 false)
   %s = insertvalue %seq zeroinitializer, ptr %dst, 0
   %pair = insertvalue %seq %s, i64 %len, 1
   %result = insertvalue %seq %pair, ptr %dst, 2
@@ -621,7 +598,7 @@ define internal i64 @sl.find(%seq %a, i8 %needle, i64 %start) {
 
 define internal %seq @sl.lower(%seq %a) {
 entry:
-  %s = call %seq @sl.copy(%seq %a, i64 1)
+  %s = call %seq @sl.bytes.copy(%seq %a)
   %p = extractvalue %seq %s, 0
   %n = extractvalue %seq %s, 1
   br label %loop
@@ -685,10 +662,11 @@ entry:
   %count = sub i32 %argc, 1
   %size = select i1 %positive, i32 %count, i32 0
   %n = zext i32 %size to i64
-  %data = call ptr @sl.alloc(i64 %n, i64 ptrtoint (ptr getelementptr (%seq, ptr null, i64 1) to i64), ptr null)
-  %s = insertvalue %seq zeroinitializer, ptr %data, 0
-  %out = insertvalue %seq %s, i64 %n, 1
-  store %seq %out, ptr @sl.arguments
+  %data = call ptr @sl.alloc(i64 %n, i64 ptrtoint (ptr getelementptr (%seq, ptr null, i64 1) to i64), ptr @sl.seq.ref)
+  %s = insertvalue %fixed zeroinitializer, ptr %data, 0
+  %out = insertvalue %fixed %s, i64 %n, 1
+  %args = insertvalue %fixed %out, i64 %n, 2
+  store %fixed %args, ptr @sl.arguments
   br label %loop
 loop:
   %i = phi i64 [0, %entry], [%next, %body]
@@ -765,37 +743,13 @@ bad:
 
 ; An InternalArray owns a complete allocation. The initialized prefix is
 ; mirrored in the refcount header so cleanup never visits the spare tail.
-%fixed = type { ptr, i64, i64 }
-declare ptr @malloc(i64)
-
 define internal %fixed @sl.fixed.new(i64 %cap, i64 %stride, ptr %visit) {
   %empty = icmp eq i64 %cap, 0
   br i1 %empty, label %none, label %check
 none:
   ret %fixed zeroinitializer
 check:
-  %product = call {i64,i1} @llvm.umul.with.overflow.i64(i64 %cap, i64 %stride)
-  %bytes = extractvalue {i64,i1} %product, 0
-  %overflow = extractvalue {i64,i1} %product, 1
-  %large = icmp ugt i64 %bytes, 9223372036854775758
-  %badsize = or i1 %overflow, %large
-  br i1 %badsize, label %bad, label %allocate
-allocate:
-  %total = add i64 %bytes, 49
-  %head = call ptr @malloc(i64 %total)
-  %null = icmp eq ptr %head, null
-  br i1 %null, label %bad, label %done
-bad:
-  call void @sl.oom()
-  unreachable
-done:
-  %n = getelementptr %storage, ptr %head, i32 0, i32 1
-  %size = getelementptr %storage, ptr %head, i32 0, i32 2
-  %capacity = getelementptr %storage, ptr %head, i32 0, i32 4
-  store i64 0, ptr %n
-  store i64 %stride, ptr %size
-  store i64 %cap, ptr %capacity
-  %data = getelementptr %storage, ptr %head, i64 1
+  %data = call ptr @sl.reserve(i64 %cap, i64 %stride, i1 false)
   call void @sl.publish(ptr %data, ptr %visit)
   %out = insertvalue %fixed zeroinitializer, ptr %data, 0
   %result = insertvalue %fixed %out, i64 %cap, 2

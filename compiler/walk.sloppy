@@ -19,7 +19,7 @@ pub type Origin = ast.Bind | ast.Guard | ast.Type | ast.Unpack | ast.For | ast.V
 // Both passes rewrite a call before descending into its arguments.
 // A rewritten field may become a constant, in which case its base is not visited.
 fn arguments<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, items: array.InternalArray<ast.Arg>) -> Result<array.InternalArray<ast.Arg>, parser.ParseError> {
-    var out: array.InternalArray<ast.Arg> = array.of();
+    var out = array.allocate<ast.Arg>(len(items));
     for original in items {
         var v = original;
         v.value = try expr<S, ty, head, binding>(borrow .s, item: v.value);
@@ -43,7 +43,7 @@ fn arm<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Ty
 }
 
 pub fn block<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, items: array.InternalArray<ast.Stmt>) -> Result<array.InternalArray<ast.Stmt>, parser.ParseError> {
-    var out: array.InternalArray<ast.Stmt> = array.of();
+    var out = array.allocate<ast.Stmt>(len(items));
     for original in items {
         var v = original;
         v.kind = try statement<S, ty, head, binding>(borrow .s, at: v.at, kind: v.kind);
@@ -153,7 +153,7 @@ fn expression<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result
 }
 
 pub fn expressions<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, items: array.InternalArray<ast.Expr>) -> Result<array.InternalArray<ast.Expr>, parser.ParseError> {
-    var out: array.InternalArray<ast.Expr> = array.of();
+    var out = array.allocate<ast.Expr>(len(items));
     for item in items {
         let e = try expr<S, ty, head, binding>(borrow .s, .item);
         grow.append(borrow out, e);
@@ -169,7 +169,7 @@ fn maybe<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.
 }
 
 fn patterns<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError>, head: fn(s: borrow S, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError>, binding: fn(s: borrow S, at: lexer.Cursor, local: Local) -> Result<void, parser.ParseError>>(s: borrow S, items: array.InternalArray<ast.Pattern>) -> Result<array.InternalArray<ast.Pattern>, parser.ParseError> {
-    var out: array.InternalArray<ast.Pattern> = array.of();
+    var out = array.allocate<ast.Pattern>(len(items));
     for original in items {
         var v = original;
         v.start = try expr<S, ty, head, binding>(borrow .s, item: v.start);
@@ -194,7 +194,7 @@ fn selector<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<a
             return ast.Selector(v);
         },
         (p: ast.Product) => {
-            var children: array.InternalArray<ast.Selector> = array.of();
+            var children = array.allocate<ast.Selector>(len(p.items));
             for child in p.items {
                 let sub = try selector<S, ty, head, binding>(borrow .s, .at, item: child);
                 grow.append(borrow children, sub);
@@ -304,17 +304,11 @@ fn statement<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<
             assignment.value = try expr<S, ty, head, binding>(borrow .s, item: assignment.value);
             return ast.Statement(assignment);
         },
-        (original_push: ast.Push) => {
-            var appended = original_push;
-            appended.target = try expr<S, ty, head, binding>(borrow .s, item: appended.target);
-            appended.item = try expr<S, ty, head, binding>(borrow .s, item: appended.item);
-            return ast.Statement(appended);
-        },
         (original_invoke: ast.Invoke) => {
             var invocation = original_invoke;
             invocation.value = try expr<S, ty, head, binding>(borrow .s, item: invocation.value);
             if let operation: ast.Call = invocation.value.kind {
-                if operation.name == "std.collections.grow.append" && len(operation.types) == 0 {
+                if ast.is_append(operation.name) && len(operation.types) == 0 {
                     let args_list = operation.arguments_list;
                     if len(args_list) != 2 || operation.propagate || operation.awaited || array.at(args_list, 0).label != "" || array.at(args_list, 1).label != "" {
                         return err(
@@ -335,7 +329,11 @@ fn statement<S, ty: fn(s: borrow S, at: lexer.Cursor, item: ast.Type) -> Result<
                         );
                     }
                     return ast.Statement(
-                        new ast.Push { target: loan.value, item: array.at(args_list, 1).value }
+                        new ast.Assign {
+                            target: loan.value,
+                            op: operation.name,
+                            value: array.at(args_list, 1).value,
+                        }
                     );
                 }
             }

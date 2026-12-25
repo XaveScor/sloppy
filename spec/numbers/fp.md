@@ -31,7 +31,7 @@ remain open for each type.
 | Conversions | Which conversions between floating-point and integer types or between widths are permitted? How is loss of precision handled? |
 | Checks | How are overflow, underflow, division by zero and invalid operations handled at compile time and at runtime? |
 | Comparisons | How do equality, ordering and range restrictions treat special values? |
-| Layout | How are scalar values, struct fields and list elements packed and aligned? |
+| Layout | How are scalar values, struct fields and array elements packed and aligned? |
 
 For example, an eight-bit width alone cannot select between four exponent
 bits with three fraction bits and five exponent bits with two fraction
