@@ -149,22 +149,24 @@ fn arithmetic(
     s: borrow State,
     at: lexer.Cursor,
     ty: ir.Type,
-    op: bytes,
+    binary_op: ir.Binary,
     a: bytes,
-    b: bytes,
-    wrapping: bool
+    b: bytes
 ) -> bytes {
+    let op = binary_op.op;
     let t = layout(ty);
     let operands = t + " " + a + ", " + b;
     if op == "/" || op == "%" {
-        let valid = compare(borrow .s, .ty, op: "!=", a: b, b: "0");
-        require(borrow .s, .at, cond: valid, message: "division by zero");
+        if binary_op.guard_zero {
+            let valid = compare(borrow .s, .ty, op: "!=", a: b, b: "0");
+            require(borrow .s, .at, cond: valid, message: "division by zero");
+        }
         var divisor = b;
         if signed(ty) {
             let low = compare(borrow .s, .ty, op: "==", .a, b: decimal(ir.limits(ty).lo));
             let minus = compare(borrow .s, .ty, op: "==", a: b, b: "-1");
             let overflow = temp(borrow .s, rhs: b"and i1 " + low + ", " + minus);
-            if wrapping {
+            if binary_op.wrapping {
                 // MIN / 1 and MIN % 1 have the required wrapped values.
                 divisor = temp(borrow .s, rhs: b"select i1 " + overflow + ", " + t + " 1, " + t + " " + b);
             } else {
@@ -194,7 +196,7 @@ fn arithmetic(
             return compare(borrow .s, .ty, .op, .a, .b);
         },
     };
-    if wrapping || !(op == "+" || op == "-" || op == "*") {
+    if binary_op.wrapping || !(op == "+" || op == "-" || op == "*") {
         return temp(borrow .s, rhs: operation + " " + operands);
     }
     let name = b"@llvm." + sign(ty) + operation + ".with.overflow." + t;
@@ -528,7 +530,7 @@ fn binary(
         let right = extract(borrow .s, t: layout(ty), value: b, index: 1);
         return binary(borrow .s, .at, ty: scalar, .op, a: left, b: right);
     }
-    return arithmetic(borrow .s, .at, .ty, op: op.op, .a, .b, wrapping: op.wrapping);
+    return arithmetic(borrow .s, .at, .ty, binary_op: op, .a, .b);
 }
 
 fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
@@ -1282,10 +1284,9 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                     borrow .s,
                     .at,
                     .ty,
-                    op: "-",
+                    binary_op: new ir.Binary { op: "-", wrapping: u.wrapping, guard_zero: false },
                     a: "0",
-                    b: array.at(values, 0),
-                    wrapping: u.wrapping
+                    b: array.at(values, 0)
                 );
             }
             return temp(borrow .s, rhs: b"xor " + t + " " + array.at(values, 0) + ", -1");
