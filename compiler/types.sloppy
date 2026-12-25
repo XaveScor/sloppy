@@ -11,8 +11,9 @@ import std.set;
 pub struct Registry {
     info: properties.Info,
     records: set.Set,
-    resources: set.Set,
     nominal: map.Map<uint64>,
+    impl Copy {
+    }
 }
 
 pub fn builtin_records() -> [bytes] {
@@ -23,7 +24,6 @@ pub fn collect(program: generics.Output) -> Result<Registry, generics.Failure> {
     var registry = new Registry {
         info: properties.analyze(program),
         records: set.empty(),
-        resources: set.empty(),
         nominal: map.empty<uint64>(),
     };
     for builtin_name in builtin_records() {
@@ -54,9 +54,6 @@ pub fn collect(program: generics.Output) -> Result<Registry, generics.Failure> {
                 )
             );
         }
-        if r.item.linear {
-            assert(set.insert(s: borrow registry.resources, key: name));
-        }
         var fields = set.empty();
         for field in r.item.fields {
             if !set.insert(s: borrow fields, key: field.name) {
@@ -86,25 +83,13 @@ pub fn collect(program: generics.Output) -> Result<Registry, generics.Failure> {
                     )
                 );
             }
-            try member(
-                .registry,
-                file: rec.file,
-                at: member_field.at,
-                item: member_field.ty,
-                owner: "struct"
-            );
+            try validate(.registry, file: rec.file, at: member_field.at, item: member_field.ty);
         }
     }
     for definition in program.nominal {
         var seen = set.empty();
         for item in definition.item.variants {
-            try member(
-                .registry,
-                file: definition.file,
-                at: definition.item.at,
-                .item,
-                owner: "nominal type"
-            );
+            try validate(.registry, file: definition.file, at: definition.item.at, .item);
             if !set.insert(s: borrow seen, key: generics.spelling(.item, key: true)) {
                 let label = generics.spelling(.item, key: false);
                 return err(
@@ -147,16 +132,6 @@ pub fn declared(registry: Registry, name: bytes) -> bool {
     return set.contains(s: registry.records, key: name) || map.contains<uint64>(m: registry.nominal, key: name);
 }
 
-pub fn is_resource(registry: Registry, item: ast.Type) -> bool {
-    if let p: ast.Primitive = item {
-        return p.name == "Buffer";
-    }
-    if let n: ast.Named = item {
-        return !n.parameter && set.contains(s: registry.resources, key: n.name);
-    }
-    return false;
-}
-
 pub fn issue(file: uint64, at: lexer.Cursor, code: str, message: bytes) -> generics.Failure {
     return new generics.Failure {
         .file,
@@ -164,54 +139,23 @@ pub fn issue(file: uint64, at: lexer.Cursor, code: str, message: bytes) -> gener
     };
 }
 
-// Fields and alternatives have no parameter scope for collection-dependent indices.
-fn member(
-    registry: Registry,
-    file: uint64,
-    at: lexer.Cursor,
-    item: ast.Type,
-    owner: bytes
-) -> Result<void, generics.Failure> {
-    try validate(.registry, .file, .at, .item);
-    if !registry.info.model && is_resource(.registry, .item) {
-        return err(
-            issue(
-                .file,
-                .at,
-                code: "E0705",
-                message: b"a " + owner + " cannot contain a resource"
-            )
-        );
-    }
+pub fn needs_drop(registry: Registry, item: ast.Type) -> bool {
+    return properties.has(items: registry.info.drops, .item);
 }
 
 // All declaration sites share the rules for list elements and named values.
 pub fn validate(registry: Registry, file: uint64, at: lexer.Cursor, item: ast.Type) -> Result<void, generics.Failure> {
     var ty = item;
-    var nested = false;
     while true {
         let list: ast.List = ty else {
             break;
         }
-        nested = true;
         ty = list.item;
-    }
-    if nested {
-        if !registry.info.model && is_resource(.registry, item: ty) {
-            return err(
-                issue(.file, .at, code: "E0705", message: "a list cannot contain linear values")
-            );
-        }
     }
     if let n: ast.Named = ty {
         if n.name == "$tuple" {
             for arg in n.arguments_list {
                 try validate(.registry, .file, .at, item: arg);
-                if !registry.info.model && is_resource(.registry, item: arg) {
-                    return err(
-                        issue(.file, .at, code: "E0705", message: "cannot store a resource in a tuple")
-                    );
-                }
             }
             return;
         }

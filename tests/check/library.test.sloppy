@@ -1,16 +1,19 @@
 test buffers_require_exclusive_access_and_one_consumer {
     check.rejects(src: "fn f(b:Buffer)->bytes{return freeze(b);}", message: "E0703");
-    check.rejects(src: "fn f(b:Buffer)->void{release(move b);release(move b);}", message: "E0701");
     check.rejects(
-        src: "fn f(b:Buffer)->void{buffer_append(output: borrow b, data: freeze(move b));}",
+        src: "fn f(b:Buffer)->void{let first=freeze(move b);let second=freeze(move b);assert(first==second);}",
+        message: "E0701"
+    );
+    check.rejects(
+        src: "fn f(value:Buffer)->void{var b=move value;buffer_append(output: borrow b, data: freeze(move b));}",
         message: "E0704"
     );
-    check.rejects(src: "fn f(b:Buffer)->uint64{return buffer_len(borrow b);}", message: "E0702");
+    check.accepts("fn f(value:Buffer)->uint64{var b=move value;return buffer_len(borrow b);}");
     check.rejects(
         src: "fn f(b:borrow Buffer)->bytes{return buffer_prefix(buffer: borrow b, length: 1);}",
         message: "E0201"
     );
-    check.rejects(src: "fn f(b:[Buffer])->void{}", message: "E0705");
+    check.accepts("fn f(b:[Buffer])->void{}");
 }
 
 test child_processes_are_opaque_and_have_one_owner_until_wait {
@@ -38,7 +41,7 @@ test child_processes_are_opaque_and_have_one_owner_until_wait {
     invalid_api(
         name: "process",
         src: "fn f(c:process.Child)->void{release(move c);}",
-        message: "only the defining module"
+        message: "unknown function"
     );
     check.accepts("import std.process; fn f()->int32{return process.current_pid();}");
     invalid_api(
@@ -46,11 +49,7 @@ test child_processes_are_opaque_and_have_one_owner_until_wait {
         src: "fn f()->process.Status{return process.run(program:\"true\",arguments:[]);}",
         message: "E0201"
     );
-    invalid_api(
-        name: "process",
-        src: "fn f()->Result<void,process.ProcessError> {let s:process.Child=try process.spawn(program:\"true\",arguments:[]);}",
-        message: "E0702"
-    );
+    check.accepts("import std.process;fn f()->Result<void,process.ProcessError>{let child=try process.spawn(program:\"true\",arguments:[]);}");
     invalid_api(
         name: "process",
         src: "fn f(c:borrow process.Child)->process.Status{return process.wait(move c);}",
@@ -58,7 +57,7 @@ test child_processes_are_opaque_and_have_one_owner_until_wait {
     );
     invalid_api(
         name: "process",
-        src: "fn f(c:process.Child)->Result<void,process.ProcessError> {let r:process.Status=try process.wait(move c);try process.kill(borrow c);assert(r.code==0);}",
+        src: "fn f(owner:process.Child)->Result<void,process.ProcessError> {var c=move owner;let r:process.Status=try process.wait(move c);try process.kill(borrow c);assert(r.code==0);}",
         message: "E0701"
     );
     invalid_api(
@@ -71,30 +70,6 @@ test child_processes_are_opaque_and_have_one_owner_until_wait {
         src: "fn f()->bytes{return process.output(program:\"true\",arguments:[]).stdout;}",
         message: "E0201"
     );
-}
-
-test cleanup_is_private_and_cannot_return_errors {
-    let src: bytes = "resource R cleanup finish {id:uint8} fn finish(r:borrow R)->void{if len(args())==uint64(r.id){return;}}";
-    check.accepts(src + " fn consume(r:R)->void{release(move r);}");
-    check.rejects(
-        src: src + " fn consume(r:borrow R)->void{finish(borrow r);}",
-        message: "only by resource release"
-    );
-    let cases: [bytes] = [
-        "",
-        "fn finish(r:R)->void{release(move r);}",
-        "fn finish()->void{}",
-        "fn finish(r:borrow R,x:byte)->void{}",
-        "resource S{} fn finish(r:borrow S)->void{}",
-        "fn finish(r:borrow R)->void satisfies true {}",
-        "fn finish<T>(r:borrow R)->void{}",
-        "fn finish(r:borrow R)->bool{return r.id==0;}",
-        "fn finish(r:borrow R)->Result<void,Utf8Error> {panic(try utf8(bytes(text(r.id))));}",
-        "pub fn finish(r:borrow R)->void{if r.id==1{return;}}"
-    ];
-    for definition in cases {
-        check.rejects(src: "pub resource R cleanup finish {id:uint8} " + definition, message: "E0705");
-    }
 }
 
 test constants_and_bitwise_operators_are_width_checked {
@@ -127,6 +102,24 @@ test constants_and_bitwise_operators_are_width_checked {
     check.rejects(src: "fn f(x:bool)->bool{return x | true;}", message: "fixed-width");
 }
 
+test drop_is_automatic_and_infallible {
+    let src = b"struct R{id:uint8,impl Drop{fn drop(self:borrow Self)->void{}}}";
+    check.accepts(src + "fn consume(r:R)->void{}");
+    check.rejects(src: src + "fn f(r:borrow R)->void{(borrow r).Drop.drop();}", message: "Drop");
+    check.rejects(src: "resource R cleanup finish {id:uint8}", message: "E0001");
+    check.rejects(src: "struct R{impl Drop{fn drop(self:Self)->void{}}}", message: "Drop");
+    check.rejects(
+        src: "struct R{impl Drop{fn drop(self:borrow Self)->bool{return true;}}}",
+        message: "Drop"
+    );
+    check.rejects(
+        src: "struct E{} struct R{impl Drop{fn drop(self:borrow Self)->Result<void,E>{}}}",
+        message: "Drop"
+    );
+    check.rejects(src: "struct R{impl Drop{}}", message: "Drop");
+    check.rejects(src: "fn f(x:Buffer)->void{release(move x);}", message: "unknown function");
+}
+
 test file_api_rejects_private_access_and_bad_arguments {
     check.rejects(
         src: "import std.fs; fn fake()->fs.File{return new fs.File{fd:0};}",
@@ -142,7 +135,7 @@ test file_api_rejects_private_access_and_bad_arguments {
     );
     check.rejects(
         src: "import std.fs; fn x(f:fs.File)->void{release(move f);}",
-        message: "only the defining module"
+        message: "unknown function"
     );
     check.rejects(
         src: "import std.fs; fn bad(path:str)->bytes{return fs.read(path);}",
@@ -158,29 +151,24 @@ test resource_types_are_nominal_linear_and_not_specific_to_files {
     check.accepts(
         check.source(
             [
-                "resource Ticket {number:uint16}",
+                "struct Ticket {number:uint16}",
                 "fn number(t:borrow Ticket)->uint16{return t.number;}",
                 "fn issue()->Ticket{return new Ticket{number:12};}",
-                "fn redeem(t:Ticket)->uint16{",
+                "fn redeem(owner:Ticket)->uint16{var t=move owner;",
                 "    let id:uint16=number(borrow t);",
-                "    release(move t);",
                 "    return id;",
                 "}"
             ]
         )
     );
     invalid_resource(src: "fn f(x:A)->B{return move x;}", message: "expected B");
-    invalid_resource(src: "fn f(x:int64)->int64{return move x;}", message: "E0703");
-    invalid_resource(src: "fn f(x:bytes)->bytes{return move x;}", message: "E0703");
+    check.accepts("fn f(x:int64)->int64{return move x;}");
+    check.accepts("fn f(x:bytes)->bytes{return move x;}");
     check.accepts("fn f(x:borrow bytes)->void{push(x, 0);}");
-    invalid_resource(src: "fn f(x:borrow A)->void{release(move x);}", message: "E0704");
-    invalid_resource(src: "fn f(x:A)->void{release(move x);release(move x);}", message: "E0701");
-    invalid_resource(src: "fn f(x:A)->void{}", message: "E0702");
+    invalid_resource(src: "fn f(x:borrow A)->A{return move x;}", message: "E0704");
+    invalid_resource(src: "fn f(x:A)->(A,A){return (move x,move x);}", message: "E0701");
     invalid_resource(src: "fn f(x:A)->A{return x;}", message: "E0703");
-    invalid_resource(src: "fn f()->void{release(5);}", message: "E0703");
-    invalid_resource(src: "struct Bad{a:A}", message: "E0705");
-    invalid_resource(src: "resource Bad{a:A}", message: "E0705");
-    invalid_resource(src: "fn f(x:borrow A)->void{release(borrow x);}", message: "E0704");
+    invalid_resource(src: "struct Bad{a:A,impl Copy{}}", message: "prevents Copy");
 }
 
 test search_and_line_processing_signatures {
@@ -243,7 +231,7 @@ test search_library_enforces_public_contracts {
         message: "cannot prove precondition of 'std.lines.next'"
     );
     check.rejects(
-        src: "import std.regex; fn f(re:regex.Regex)->bytes{return re.literal;}",
+        src: "import std.regex; fn f(re:regex.Regex)->bytes{return re.program;}",
         message: "private field"
     );
     check.rejects(
@@ -251,7 +239,7 @@ test search_library_enforces_public_contracts {
         message: "E0704"
     );
     check.rejects(
-        src: "import std.regex; fn f(s:borrow regex.Scratch)->void{s.queue=[];}",
+        src: "import std.regex; fn f(s:borrow regex.Scratch)->void{s.state=[];}",
         message: "private field"
     );
     check.rejects(

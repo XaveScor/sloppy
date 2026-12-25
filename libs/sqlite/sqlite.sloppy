@@ -1,23 +1,51 @@
 module sqlite;
 
-pub resource Database cleanup close_db {
+pub struct Database {
     private handle: int64,
+    impl Handle {
+        fn create(handle: int64) -> Self {
+            return new Self { .handle };
+        }
+        fn raw(self: borrow Self) -> int64 {
+            return self.handle;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_sql_close(self.handle);
+        }
+    }
 }
 
 pub struct Error {
     message: bytes,
+    impl Copy {
+    }
 }
 
-resource Statement cleanup finalize {
+interface Handle {
+    fn create(handle: int64) -> Self;
+    fn raw(self: borrow Self) -> int64;
+}
+
+struct Statement {
     private handle: int64,
+    impl Handle {
+        fn create(handle: int64) -> Self {
+            return new Self { .handle };
+        }
+        fn raw(self: borrow Self) -> int64 {
+            return self.handle;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_sql_finalize(self.handle);
+        }
+    }
 }
 
 pub fn close(db: Database) -> void {
-    release(move db);
-}
-
-fn close_db(db: borrow Database) -> void {
-    sl_sql_close(db.handle);
 }
 
 pub fn execute(db: borrow Database, sql: bytes, params: [bytes]) -> Result<void, Error> {
@@ -27,52 +55,46 @@ pub fn execute(db: borrow Database, sql: bytes, params: [bytes]) -> Result<void,
     }
 }
 
-fn finalize(st: borrow Statement) -> void {
-    sl_sql_finalize(st.handle);
-}
-
 pub fn open(path: bytes) -> Result<Database, Error> {
     let handle = sl_sql_open(path);
     if handle <= 0 {
         return err(new Error { message: b"cannot open SQLite database " + path });
     }
-    return new Database { .handle };
+    return Database.Handle.create(handle);
 }
 
 // Execute one statement with blob parameters. Collect the first column of each row.
 pub fn query(db: borrow Database, sql: bytes, params: [bytes]) -> Result<[bytes], Error> {
-    let handle = sl_sql_prepare(h: db.handle, .sql, count: int64(len(params)));
+    let handle = sl_sql_prepare(h: (borrow db).Handle.raw(), .sql, count: int64(len(params)));
     if handle <= 0 {
         return err(new Error { message: b"cannot prepare " + sql });
     }
-    let st = new Statement { .handle };
+    var st = Statement.Handle.create(handle);
     for i, data in params {
-        if sl_sql_bind(h: st.handle, i: int64(i + 1), .data) != 0 {
+        if sl_sql_bind(h: (borrow st).Handle.raw(), i: int64(i + 1), .data) != 0 {
             return err(new Error { message: "cannot bind blob" });
         }
     }
     var rows: [bytes] = [];
     while true {
-        let code = sl_sql_step(st.handle);
+        let code = sl_sql_step((borrow st).Handle.raw());
         if code == 101 {
             break;
         }
         if code != 100 {
             return err(new Error { message: b"SQLite error " + bytes(text(code)) + " in " + sql });
         }
-        let probe = buffer(0);
-        let n = sl_sql_column(h: st.handle, out: borrow probe);
-        release(move probe);
+        var probe = buffer(0);
+        let n = sl_sql_column(h: (borrow st).Handle.raw(), out: borrow probe);
         if n < 0 {
             return err(new Error { message: "cannot read blob" });
         }
-        let buf = buffer(uint64(n));
-        if sl_sql_column(h: st.handle, out: borrow buf) != n {
+        var buf = buffer(uint64(n));
+        if sl_sql_column(h: (borrow st).Handle.raw(), out: borrow buf) != n {
             return err(new Error { message: "blob length changed" });
         }
         push(rows, freeze(move buf));
     }
-    release(move st);
     return rows;
 }
 

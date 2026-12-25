@@ -4,8 +4,8 @@ test aggregate_arguments_keep_distinct_snapshots_and_visit_only_the_active_varia
         .p,
         source: fixture.source(
             [
-                "struct Text {value:bytes}",
-                "struct Values {items:[bytes]}",
+                "struct Text {value:bytes,impl Copy{}}",
+                "struct Values {items:[bytes],impl Copy{}}",
                 "type Choice=Text|Values;",
                 "fn combine(left:Text,right:Text)->Text{return new Text{value:left.value+right.value};}",
                 "fn replace(saved:Text,target:borrow Text)->Text{target.value=\"new\";return saved;}",
@@ -42,8 +42,8 @@ test emits_only_concrete_specializations_once {
     let ir = emit(p: fixture.project(), source: fixture.source(
         [
             "struct Box<T> { value: T }",
-            "fn wrap<T>(x: T) -> Box<T> { return new Box<T> { value: x }; }",
-            "fn unused<T>(x: T) -> T { return x; }",
+            "fn wrap<T>(x: T) -> Box<T> { return new Box<T> { value: move x }; }",
+            "fn unused<T>(x: T) -> T { return move x; }",
             "fn one(x: str) -> str { return wrap<str>(wrap<str>(x).value).value; }",
             "fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }",
             "fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }",
@@ -114,17 +114,14 @@ test errors_drop_moved_owners_but_preserve_the_callers_other_handles {
             [
                 "import std.io;",
                 "struct Failed {}",
-                "resource Ticket cleanup finish { id:int32 }",
+                "struct Ticket{id:int32,impl Drop{fn drop(self:borrow Self)->void{log(self.id);}}}",
                 "fn log(n:int32)->void {",
                 "    try io.print(bytes(text(n))) match {(e:io.WriteError)=>{panic(e.message);}};",
                 "}",
-                "fn finish(t:borrow Ticket)->void {log(t.id);}",
                 "fn fail()->Result<void,Failed> {return err(new Failed{});}",
                 "fn pass(t:Ticket)->Result<void,Failed> {",
                 "    let x=new Ticket{id:3};",
                 "    try fail();",
-                "    release(move t);",
-                "    release(move x);",
                 "}",
                 "fn main()->uint8 {",
                 "    let a=new Ticket{id:1};",
@@ -132,8 +129,6 @@ test errors_drop_moved_owners_but_preserve_the_callers_other_handles {
                 "    let c=new Ticket{id:4};",
                 "    if len(args())>0 {panic(\"stop\");}",
                 "    try pass(move b) match {(_:Failed)=>{log(5);}};",
-                "    release(move a);",
-                "    release(move c);",
                 "    return 0;",
                 "}"
             ]
@@ -145,7 +140,7 @@ test errors_drop_moved_owners_but_preserve_the_callers_other_handles {
             argv: ["build", "app.sloppy", "--backend", "llvm", "--no-cache", "-o", "app"]
         ) == ""
     );
-    assert(fixture.call([p + "/app"]).stdout == "32514");
+    assert(fixture.call([p + "/app"]).stdout == "32541");
     let out = fixture.execute(argv: [p + "/app", "panic"], input: "");
     fixture.expect(.out, code: 101);
     assert(out.stdout == "421");
@@ -166,7 +161,7 @@ test frontend_and_backend_errors_do_not_emit_a_module {
             b"E0301"
         ],
         [
-            b"async fn task(b:Buffer)->void{release(move b);} async fn main()->uint8{let b=buffer(0);await task(move b);release(move b);return 0;}",
+            b"async fn task(b:Buffer)->void{} async fn main()->uint8{let b=buffer(0);await task(move b);await task(move b);return 0;}",
             b"E0701"
         ]
     ];

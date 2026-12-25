@@ -15,25 +15,32 @@ import std.set;
 pub struct Alternative {
     ty: ir.Type,
     indirect: bool,
+    impl Copy {
+    }
 }
 
 pub struct Local {
     name: bytes,
     ty: ir.Type,
     mutable: bool,
+    impl Copy {
+    }
 }
 
 pub struct Member {
     name: bytes,
     ty: ir.Type,
     hidden: bool,
+    impl Copy {
+    }
 }
 
 pub struct Record {
     name: bytes,
     fields: [Member],
-    linear: bool,
-    cleanup_fn: bytes,
+    drop_fn: bytes,
+    impl Copy {
+    }
 }
 
 pub struct Signature {
@@ -43,11 +50,15 @@ pub struct Signature {
     output: ir.Type,
     asynchronous: bool,
     failures: [bytes],
+    impl Copy {
+    }
 }
 
 pub struct Sum {
     name: bytes,
     variants: [Alternative],
+    impl Copy {
+    }
 }
 
 pub struct Table {
@@ -56,13 +67,15 @@ pub struct Table {
     sums: map.Map<Sum>,
     functions: map.Map<Signature>,
     refinements: map.Map<ir.Type>,
-    cleanup_fn: set.Set,
+    drop_fn: set.Set,
+    impl Copy {
+    }
 }
 
 fn add_record(table: borrow Table, r: Record) -> void {
     assert(map.put<Record>(m: borrow table.records, key: r.name, value: r));
-    if r.cleanup_fn != "" && !set.contains(s: table.cleanup_fn, key: r.cleanup_fn) {
-        assert(set.insert(s: borrow table.cleanup_fn, key: r.cleanup_fn));
+    if r.drop_fn != "" && !set.contains(s: table.drop_fn, key: r.drop_fn) {
+        assert(set.insert(s: borrow table.drop_fn, key: r.drop_fn));
     }
 }
 
@@ -83,7 +96,7 @@ pub fn aggregate(table: Table, ty: ir.Type) -> bool {
         }
         return true;
     }
-    return map.contains<Record>(m: table.records, key: n.name) && !linear(.table, .ty);
+    return map.contains<Record>(m: table.records, key: n.name);
 }
 
 fn builtin(
@@ -110,7 +123,7 @@ pub fn collect(records: [Record], sums: [Sum], functions: [Signature], refinemen
         sums: map.empty<Sum>(),
         functions: map.empty<Signature>(),
         refinements: map.empty<ir.Type>(),
-        cleanup_fn: set.empty(),
+        drop_fn: set.empty(),
     };
     for r in records {
         add_record(borrow .table, .r);
@@ -196,12 +209,7 @@ pub fn field(table: Table, caller: bytes, at: lexer.Cursor, ty: ir.Type, name: b
             if let rec: optional.Some<Record> = map.get<Record>(m: table.records, key: n.name) {
                 for member in rec.value.fields {
                     if member.name == name {
-                        if member.hidden && !properties.accessible(
-                            info: table.info,
-                            owner: n.name,
-                            .caller,
-                            local: local(a: caller, b: n.name)
-                        ) {
+                        if member.hidden && !properties.accessible(owner: n.name, .caller) {
                             return err(
                                 issue(.at, code: "E0601", message: b"private field '" + n.name + "." + name + "'")
                             );
@@ -217,19 +225,6 @@ pub fn field(table: Table, caller: bytes, at: lexer.Cursor, ty: ir.Type, name: b
 
 pub fn issue(at: lexer.Cursor, code: str, message: bytes) -> predicate.Problem {
     return new predicate.Problem { .at, .code, .message, via: [], related: [] };
-}
-
-pub fn linear(table: Table, ty: ir.Type) -> bool {
-    if ir.is(.ty, name: "Buffer") {
-        return true;
-    }
-    let n: ir.Name = ty else {
-        return false;
-    }
-    let rec: optional.Some<Record> = map.get<Record>(m: table.records, key: n.name) else {
-        return false;
-    }
-    return !n.parameter && rec.value.linear;
 }
 
 pub fn local(a: bytes, b: bytes) -> bool {
@@ -269,19 +264,9 @@ fn prelude() -> Table {
     let message = new Member { name: "message", ty: string, hidden: false };
     return collect(
         records: [
-            new Record {
-                name: "BufferError",
-                fields: [message],
-                linear: false,
-                cleanup_fn: "",
-            },
-            new Record {
-                name: "Utf8Error",
-                fields: [message],
-                linear: false,
-                cleanup_fn: "",
-            },
-            new Record { name: "Success", fields: [], linear: false, cleanup_fn: "" }
+            new Record { name: "BufferError", fields: [message], drop_fn: "" },
+            new Record { name: "Utf8Error", fields: [message], drop_fn: "" },
+            new Record { name: "Success", fields: [], drop_fn: "" }
         ],
         sums: [],
         functions: [
@@ -401,12 +386,7 @@ pub fn prepare(program: generics.Output, indirect: [layout.Indirect], paths: [by
         }
         add_record(
             borrow .table,
-            r: new Record {
-                name: r.name,
-                .fields,
-                linear: r.linear,
-                cleanup_fn: r.cleanup_fn,
-            }
+            r: new Record { name: r.name, .fields, drop_fn: r.drop_fn }
         );
     }
     for cb in program.callbacks {
@@ -558,14 +538,8 @@ pub fn validate(table: Table, at: lexer.Cursor, ty: ir.Type) -> Result<void, pre
     } else if let items: [ir.Type] = ty {
         for item in items {
             try validate(.table, .at, ty: item);
-            if !table.info.model && linear(.table, ty: item) {
-                return err(issue(.at, code: "E0705", message: "cannot store linear values in a tuple"));
-            }
         }
     } else if let l: ir.List = ty {
-        if !table.info.model && linear(.table, ty: l.item) {
-            return err(issue(.at, code: "E0705", message: "a list cannot contain linear values"));
-        }
         try validate(.table, .at, ty: l.item);
     } else if let n: ir.Name = ty {
         if !n.parameter && !map.contains<Record>(m: table.records, key: n.name) && !map.contains<Sum>(m: table.sums, key: n.name) {

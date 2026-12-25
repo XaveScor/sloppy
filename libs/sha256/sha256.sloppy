@@ -3,10 +3,87 @@ import std.byteops;
 
 // FIPS 180-4, sections 4.2.2, 5.3.3 and 6.2. Keep only a partial block
 // between updates. The words and round constants are unsigned 32-bit values.
+interface Digest {
+    fn finish(state: State) -> bytes;
+    fn init() -> State;
+    fn update(state: borrow State, data: bytes) -> void;
+}
+
 pub struct State {
     private words: [uint32],
     private tail: bytes,
     private size: uint64,
+    impl Copy {
+    }
+    impl Digest {
+        fn finish(state: State) -> bytes {
+            var words = state.words;
+            var pad = state.tail;
+            push(pad, 128);
+            while len(pad) % 64 != 56 {
+                push(pad, 0);
+            }
+            let bits = state.size * 8;
+            for i in uint64(0)..8 {
+                push(pad, byte(bits >> (7 - i) * 8 & 255));
+            }
+            assert(len(pad) == 64 || len(pad) == 128);
+            assert(len(pad) >= 64);
+            block(borrow .words, data: pad[..64]);
+            if len(pad) == 128 {
+                block(borrow .words, data: pad[64..]);
+            }
+            var out = b"";
+            for word in words {
+                push(out, byte(word >> 24));
+                push(out, byte(word >> 16 & 255));
+                push(out, byte(word >> 8 & 255));
+                push(out, byte(word & 255));
+            }
+            return out;
+        }
+        fn init() -> State {
+            return new State {
+                words: [
+                    1779033703,
+                    3144134277,
+                    1013904242,
+                    2773480762,
+                    1359893119,
+                    2600822924,
+                    528734635,
+                    1541459225
+                ],
+                tail: "",
+                size: 0,
+            };
+        }
+        fn update(state: borrow State, data: bytes) -> void {
+            assert(len(data) <= 2305843009213693951 - state.size);
+            state.size += len(data);
+            var i: uint64 = 0;
+            if len(state.tail) > 0 {
+                assert(len(state.tail) < 64);
+                let need = 64 - len(state.tail);
+                if len(data) < need {
+                    state.tail += data;
+                    return;
+                }
+                let full = state.tail + data[..need];
+                block(words: borrow state.words, data: full);
+                state.tail = "";
+                i = need;
+            }
+            while i < len(data) && len(data) - i >= 64 {
+                assert(i <= i + 64 && i + 64 <= len(data));
+                block(words: borrow state.words, data: data[i..i + 64]);
+                i += 64;
+            }
+            if i < len(data) {
+                state.tail = byteops.copy(data[i..]);
+            }
+        }
+    }
 }
 
 fn add(a: uint32, b: uint32) -> uint32 {
@@ -141,30 +218,7 @@ pub fn digest(data: bytes) -> bytes {
 }
 
 pub fn finish(state: State) -> bytes {
-    var words = state.words;
-    var pad = state.tail;
-    push(pad, 128);
-    while len(pad) % 64 != 56 {
-        push(pad, 0);
-    }
-    let bits = state.size * 8;
-    for i in uint64(0)..8 {
-        push(pad, byte(bits >> (7 - i) * 8 & 255));
-    }
-    assert(len(pad) == 64 || len(pad) == 128);
-    assert(len(pad) >= 64);
-    block(borrow .words, data: pad[..64]);
-    if len(pad) == 128 {
-        block(borrow .words, data: pad[64..]);
-    }
-    var out = b"";
-    for word in words {
-        push(out, byte(word >> 24));
-        push(out, byte(word >> 16 & 255));
-        push(out, byte(word >> 8 & 255));
-        push(out, byte(word & 255));
-    }
-    return out;
+    return State.Digest.finish(.state);
 }
 
 pub fn hex(data: bytes) -> bytes {
@@ -181,44 +235,9 @@ pub fn hex(data: bytes) -> bytes {
 }
 
 pub fn init() -> State {
-    return new State {
-        words: [
-            1779033703,
-            3144134277,
-            1013904242,
-            2773480762,
-            1359893119,
-            2600822924,
-            528734635,
-            1541459225
-        ],
-        tail: "",
-        size: 0,
-    };
+    return State.Digest.init();
 }
 
 pub fn update(state: borrow State, data: bytes) -> void {
-    assert(len(data) <= 2305843009213693951 - state.size);
-    state.size += len(data);
-    var i: uint64 = 0;
-    if len(state.tail) > 0 {
-        assert(len(state.tail) < 64);
-        let need = 64 - len(state.tail);
-        if len(data) < need {
-            state.tail += data;
-            return;
-        }
-        let full = state.tail + data[..need];
-        block(words: borrow state.words, data: full);
-        state.tail = "";
-        i = need;
-    }
-    while i < len(data) && len(data) - i >= 64 {
-        assert(i <= i + 64 && i + 64 <= len(data));
-        block(words: borrow state.words, data: data[i..i + 64]);
-        i += 64;
-    }
-    if i < len(data) {
-        state.tail = byteops.copy(data[i..]);
-    }
+    State.Digest.update(borrow .state, .data);
 }

@@ -11,30 +11,34 @@ import walk;
 
 // The loader registers direct imports before descending into dependencies.
 pub struct Imports {
-    private paths: map.Map<bytes>,
+    paths: map.Map<bytes>,
+    impl Copy {
+    }
 }
 
 // Only qualified names cross module boundaries.
 pub struct Registry {
-    private exports: set.Set,
-    private models: set.Set,
-    private constants: map.Map<ast.Constant>,
+    exports: set.Set,
+    constants: map.Map<ast.Constant>,
+    impl Copy {
+    }
 }
 
 pub struct Scope {
-    private registry: Registry,
-    private prefix: bytes,
-    private imports: map.Map<bytes>,
-    private used: set.Set,
-    private locals: set.Set,
-    private in_function: bool,
-    private model: bool,
-    private receiver: [ast.Type],
-    private function_names: set.Set,
-    private params: set.Set,
-    private outputs: set.Set,
-    private loans: set.Set,
-    private postcondition: bool,
+    registry: Registry,
+    prefix: bytes,
+    imports: map.Map<bytes>,
+    used: set.Set,
+    locals: set.Set,
+    in_function: bool,
+    receiver: [ast.Type],
+    function_names: set.Set,
+    params: set.Set,
+    outputs: set.Set,
+    loans: set.Set,
+    postcondition: bool,
+    impl Copy {
+    }
 }
 
 pub fn add_import(table: borrow Imports, alias: bytes, path: bytes) -> bool {
@@ -45,16 +49,6 @@ pub fn add_import(table: borrow Imports, alias: bytes, path: bytes) -> bool {
 }
 
 pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
-    var model = false;
-    if set.count(registry.models) > 0 {
-        for alias in map.keys<bytes>(table.paths) {
-            if let path: optional.Some<bytes> = map.get<bytes>(m: table.paths, key: alias) {
-                if set.contains(s: registry.models, key: path.value + ".") {
-                    model = true;
-                }
-            }
-        }
-    }
     return new Scope {
         .registry,
         .prefix,
@@ -62,7 +56,6 @@ pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
         used: set.empty(),
         locals: set.empty(),
         in_function: false,
-        .model,
         receiver: [],
         function_names: set.empty(),
         params: set.empty(),
@@ -129,7 +122,7 @@ pub fn builtin(name: bytes) -> bool {
         "$tuple", "$try", "Success" => true,
         "int8", "int16", "int32", "int64", "int128", "uint8", "uint16", "uint32", "uint64", "uint128", "byte" => true,
         "number_overflow", "len", "text", "lower", "slice", "find_byte", "contains_byte", "args" => true,
-        "Buffer", "BufferError", "buffer", "buffer_len", "buffer_prefix", "buffer_append", "freeze", "release" => true,
+        "Buffer", "BufferError", "buffer", "buffer_len", "buffer_prefix", "buffer_append", "freeze" => true,
         "assert", "panic", "utf8", "str", "bytes", "bool", "Utf8Error" => true,
         else => false,
     };
@@ -138,14 +131,10 @@ pub fn builtin(name: bytes) -> bool {
 // Register all declarations before visiting any body, including adjacent tests.
 pub fn collect(s: borrow Scope, file: ast.File) -> Result<void, parser.ParseError> {
     for p in file.protocols {
-        s.model = true;
         try declare(borrow .s, at: p.at, name: p.name, public: p.public);
         try identifier(at: p.at, name: p.name, style: "PascalCase");
     }
     for d in file.records {
-        if len(d.implementations) > 0 || d.model {
-            s.model = true;
-        }
         try declare(borrow .s, at: d.at, name: d.name, public: d.public);
         try identifier(at: d.at, name: d.name, style: "PascalCase");
     }
@@ -176,14 +165,6 @@ pub fn collect(s: borrow Scope, file: ast.File) -> Result<void, parser.ParseErro
         try identifier(at: nominal_decl.at, name: nominal_decl.name, style: "PascalCase");
     }
     for function_decl in file.functions {
-        if function_decl.model {
-            s.model = true;
-        }
-        for param in function_decl.generics {
-            if len(param.bounds) > 0 {
-                s.model = true;
-            }
-        }
         try declare(
             borrow .s,
             at: function_decl.at,
@@ -209,7 +190,6 @@ fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Resu
 pub fn empty() -> Registry {
     return new Registry {
         exports: set.empty(),
-        models: set.empty(),
         constants: map.empty<ast.Constant>(),
     };
 }
@@ -225,11 +205,7 @@ fn failures(s: borrow Scope, items: [ast.ErrorType], public: bool) -> Result<[as
 }
 
 pub fn finish(s: Scope) -> Registry {
-    var result = s.registry;
-    if s.model {
-        assert(set.insert(s: borrow result.models, key: s.prefix));
-    }
-    return result;
+    return s.registry;
 }
 
 fn generic_error(at: lexer.Cursor, message: bytes) -> parser.ParseError {
@@ -387,7 +363,7 @@ pub fn headers(file: ast.File) -> Result<void, parser.ParseError> {
 }
 
 fn identifier(at: lexer.Cursor, name: bytes, style: bytes) -> Result<void, parser.ParseError> {
-    if builtin(name) || name == "err" || name == "main" || name == "cleanup" || name == "std" || name == "_" {
+    if builtin(name) || name == "err" || name == "main" || name == "std" || name == "_" {
         return err(
             new parser.ParseError {
                 .at,
@@ -421,10 +397,6 @@ fn local_type(s: borrow Scope, at: lexer.Cursor, item: ast.Type) -> Result<ast.T
 
 // qualify only observes exported names. head also substitutes the full
 // constant node, including its declaration site, into the importing tree.
-pub fn modern(s: Scope) -> bool {
-    return s.model;
-}
-
 fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> Result<ast.Named, parser.ParseError> {
     if item.name == "Self" && len(item.arguments_list) == 0 && len(s.receiver) == 1 {
         let this: ast.Named = s.receiver[0] else {
@@ -527,18 +499,14 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
         var r = record_decl;
         r.generics = try generics(borrow .s, items: r.generics, public: r.public);
         r.fields = try bindings(borrow .s, items: r.fields, public: r.public, parameters: false);
-        if len(r.cleanup_fn) > 0 {
-            r.cleanup_fn = s.prefix + r.cleanup_fn;
-        }
         r.name = s.prefix + r.name;
-        r.model = s.model;
         r.implementations = [];
         var implemented = set.empty();
         s.receiver = [self_type(name: r.name, params: r.generics)];
         for source in record_decl.implementations {
             var impl_item = source;
             let id = try bound(borrow .s, at: source.at, name: source.name, public: false);
-            if r.linear || !set.insert(s: borrow implemented, key: id) {
+            if !set.insert(s: borrow implemented, key: id) {
                 return err(
                     issue(
                         at: source.at,
@@ -564,7 +532,7 @@ pub fn rewrite(s: borrow Scope, file: ast.File) -> Result<ast.File, parser.Parse
                 var operation = try routine(borrow .s, original: method_source);
                 operation.name = r.name + "$" + id + "$" + original_op.name;
                 if id == "#Drop" {
-                    r.cleanup_fn = operation.name;
+                    r.drop_fn = operation.name;
                 }
                 push(out.functions, operation);
                 operation.body = [];
@@ -637,7 +605,6 @@ fn routine(s: borrow Scope, original: ast.Function) -> Result<ast.Function, pars
     f.body = try walk.block<Scope, local_type, head, binding>(borrow .s, items: f.body);
     s.in_function = false;
     f.name = s.prefix + f.name;
-    f.model = original.model || s.model;
     return f;
 }
 

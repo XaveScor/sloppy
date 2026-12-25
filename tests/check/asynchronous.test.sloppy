@@ -49,7 +49,7 @@ test async_standard_library_signatures_are_strict {
         message: "E0501"
     );
     check.rejects(
-        src: prefix + "async fn f(s:net.TcpStream)->Result<void,net.Error>{net.close(move s);try await net.write(stream:borrow s,data:\"x\");}",
+        src: prefix + "async fn f(owner:net.TcpStream)->Result<void,net.Error>{var s=move owner;net.close(move s);try await net.write(stream:borrow s,data:\"x\");}",
         message: "E0701"
     );
     check.rejects(
@@ -59,30 +59,24 @@ test async_standard_library_signatures_are_strict {
 }
 
 test await_keeps_ownership_checks {
+    check.rejects(src: "struct R{impl Drop{async fn drop(self:borrow Self)->void{}}}", message: "E0");
     check.rejects(
-        src: "resource R cleanup done{} async fn done(r:borrow R)->void{}",
-        message: "E0705"
-    );
-    check.rejects(
-        src: "async fn take(b:Buffer)->void{release(move b);} async fn f(b:Buffer)->void{await take(move b);release(move b);}",
+        src: "async fn take(b:Buffer)->void{} async fn f(b:Buffer)->void{await take(move b);await take(move b);}",
         message: "E0701"
     );
-    check.rejects(
-        src: "async fn f(b:Buffer)->void{await pause();} async fn pause()->void{}",
-        message: "E0702"
-    );
+    check.accepts("async fn f(b:Buffer)->void{await pause();} async fn pause()->void{}");
     check.rejects(
         src: check.source(
             [
                 "async fn length(b:borrow Buffer)->uint64{return buffer_len(borrow b);}",
                 "async fn use(b:borrow Buffer,n:uint64)->void{assert(buffer_len(borrow b)==n);}",
-                "async fn f(b:Buffer)->void{await use(b:borrow b,n:await length(borrow b));release(move b);}"
+                "async fn f(owner:Buffer)->void{var b=move owner;await use(b:borrow b,n:await length(borrow b));}"
             ]
         ),
         message: "E0704"
     );
     check.rejects(
-        src: "import std.process; async fn f(c:process.Child)->Result<void,process.ProcessError> {let x:process.Status=try await process.wait_async(move c);assert(process.pid(borrow c)==x.code);}",
+        src: "import std.process; async fn f(owner:process.Child)->Result<void,process.ProcessError> {var c=move owner;let x:process.Status=try await process.wait_async(move c);assert(process.pid(borrow c)==x.code);}",
         message: "E0701"
     );
 }
@@ -114,7 +108,7 @@ test await_obeys_error_and_contract_rules {
 }
 
 async test calls_resume_in_source_order_and_release_loans {
-    let buf: Buffer = buffer(0);
+    var buf: Buffer = buffer(0);
     assert(
         await pair(
             b: await step(borrow .buf, data: "b"),
@@ -129,7 +123,7 @@ async test calls_resume_in_source_order_and_release_loans {
 
 async test checked_errors_resume_at_the_handler -> Result<void, Failure> {
     assert(try await checked(12) == 12);
-    let buf: Buffer = buffer(0);
+    var buf: Buffer = buffer(0);
     while true {
         assert(await step(borrow .buf, data: "x") == 1);
         panic(text(try await checked(0) match {
@@ -144,7 +138,7 @@ async test checked_errors_resume_at_the_handler -> Result<void, Failure> {
 }
 
 async test errors_in_arguments_end_loans_and_skip_the_call {
-    let buf: Buffer = buffer(0);
+    var buf: Buffer = buffer(0);
     while true {
         assert(
             await step(
@@ -214,7 +208,7 @@ test socket_types_and_timeouts_are_strict {
         message: "TcpListener"
     );
     check.rejects(
-        src: prefix + "async fn f(s:net.UnixStream)->Result<void,net.Error>{net.unix_close(move s);try await net.unix_write(stream:borrow s,data:\"x\");}",
+        src: prefix + "async fn f(owner:net.UnixStream)->Result<void,net.Error>{var s=move owner;net.unix_close(move s);try await net.unix_write(stream:borrow s,data:\"x\");}",
         message: "E0701"
     );
     check.rejects(
@@ -255,7 +249,7 @@ async test unix_socket_between_processes -> Result<void, net.Error | process.Pro
                 "try await exchange(paths[0]) match {(e:net.Error)=>{panic(e.message);}};",
                 "return 0;}",
                 "async fn exchange(path:bytes)->Result<void,net.Error>{",
-                "let s=try await net.unix_connect_timeout(.path,timeout_ms:5000);",
+                "var s=try await net.unix_connect_timeout(.path,timeout_ms:5000);",
                 "let request=try await net.unix_read_chunk_timeout(stream:borrow s,limit:1,timeout_ms:5000);",
                 "assert(request.data==\"?\");",
                 "try await net.unix_write_timeout(stream:borrow s,data:freeze(buffer(1048576)),timeout_ms:5000);",
@@ -265,9 +259,9 @@ async test unix_socket_between_processes -> Result<void, net.Error | process.Pro
     );
     assert(cli.success(["build", "client.sloppy", "-o", "client"]) == "");
     let path = check.path("socket");
-    let listener = try net.unix_listen(path);
+    var listener = try net.unix_listen(path);
     let child = try process.spawn(program: check.path("client"), arguments: [path]);
-    let peer = try await net.unix_accept_timeout(borrow .listener, timeout_ms: 5000);
+    var peer = try await net.unix_accept_timeout(borrow .listener, timeout_ms: 5000);
     net.unix_close_listener(move listener);
     try await net.unix_write_timeout(stream: borrow peer, data: "?", timeout_ms: 5000);
     var received: uint64 = 0;

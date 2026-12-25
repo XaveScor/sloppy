@@ -3,16 +3,55 @@ import std.errno;
 import std.fs;
 import std.path;
 
-pub resource AnalysisStack cleanup restore {
+pub struct AnalysisStack {
     private previous: uint64,
+    impl StackLimit {
+        fn create(previous: uint64) -> Self {
+            return new Self { .previous };
+        }
+        fn raw(self: borrow Self) -> uint64 {
+            return self.previous;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_host_restore_stack(self.previous);
+        }
+    }
 }
 
-pub resource Directory cleanup remove {
+pub struct Directory {
     private name: bytes,
+    impl DirectoryPath {
+        fn create(name: bytes) -> Self {
+            return new Self { .name };
+        }
+        fn raw(self: borrow Self) -> bytes {
+            return self.name;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            try clean(self.name) match {
+                (_: fs.FileError) => {
+                },
+            };
+        }
+    }
+}
+
+interface DirectoryPath {
+    fn create(name: bytes) -> Self;
+    fn raw(self: borrow Self) -> bytes;
+}
+
+interface StackLimit {
+    fn create(previous: uint64) -> Self;
+    fn raw(self: borrow Self) -> uint64;
 }
 
 pub fn analysis_stack() -> AnalysisStack {
-    return new AnalysisStack { previous: sl_host_stack() };
+    return AnalysisStack.StackLimit.create(sl_host_stack());
 }
 
 pub fn background(root: bytes, standard: bytes, idle: uint64) -> Result<int32, fs.FileError> {
@@ -25,13 +64,12 @@ pub fn background(root: bytes, standard: bytes, idle: uint64) -> Result<int32, f
 }
 
 pub fn canonical(name: bytes) -> Result<bytes, fs.FileError> {
-    let storage = buffer(4096);
+    var storage = buffer(4096);
     let n = sl_host_canonical(.name, dst: borrow storage);
     if n <= 4096 {
         return try prefix(move .storage, .n);
     }
-    release(move storage);
-    let large = buffer(uint64(n));
+    var large = buffer(uint64(n));
     let size = sl_host_canonical(.name, dst: borrow large);
     return try prefix(storage: move large, n: size);
 }
@@ -47,11 +85,10 @@ fn clean(name: bytes) -> Result<void, fs.FileError> {
 }
 
 pub fn close(dir: Directory) -> void {
-    release(move dir);
 }
 
 pub fn directory(dir: borrow Directory) -> bytes {
-    return dir.name;
+    return (borrow dir).DirectoryPath.raw();
 }
 
 pub fn exited(pid: int32) -> bool {
@@ -63,11 +100,10 @@ fn failure(code: int64) -> fs.FileError {
 }
 
 pub fn finish(stack: AnalysisStack) -> void {
-    release(move stack);
 }
 
 pub fn identity(name: bytes) -> bytes {
-    let buf = buffer(64);
+    var buf = buffer(64);
     let n = sl_identity(.name, out: borrow buf);
     return try prefix(storage: move buf, .n) match {
         (_: fs.FileError) => b"",
@@ -75,29 +111,16 @@ pub fn identity(name: bytes) -> bytes {
 }
 
 fn prefix(storage: Buffer, n: int64) -> Result<bytes, fs.FileError> {
+    var owned = move storage;
     if n < 0 {
-        release(move storage);
         return err(failure(n));
     }
-    let data = try buffer_prefix(buffer: borrow storage, length: uint64(n)) match {
+    let data = try buffer_prefix(buffer: borrow owned, length: uint64(n)) match {
         (e: BufferError) => {
-            release(move storage);
             return err(new fs.FileError { missing: false, message: e.message });
         },
     };
-    release(move storage);
     return data;
-}
-
-fn remove(dir: borrow Directory) -> void {
-    try clean(dir.name) match {
-        (_: fs.FileError) => {
-        },
-    };
-}
-
-fn restore(stack: borrow AnalysisStack) -> void {
-    sl_host_restore_stack(stack.previous);
 }
 
 pub fn safe(name: bytes, folder: bool, create: bool) -> Result<bool, fs.FileError> {
@@ -150,9 +173,9 @@ pub fn stopped() -> bool {
 }
 
 pub fn temporary() -> Result<Directory, fs.FileError> {
-    let storage = buffer(64);
+    var storage = buffer(64);
     let n = sl_host_temp(dst: borrow storage);
-    return new Directory { name: try prefix(move .storage, .n) };
+    return Directory.DirectoryPath.create(try prefix(move .storage, .n));
 }
 
 pub fn uid() -> uint64 {

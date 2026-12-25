@@ -4,48 +4,127 @@ import std.time;
 
 const BLOCK: uint64 = 65536;
 
+interface Descriptor {
+    fn create(fd: int32) -> Self;
+    fn raw(self: borrow Self) -> int32;
+}
+
 pub struct Error {
     timed_out: bool,
     message: str,
+    impl Copy {
+    }
 }
 
 const FOREVER: uint64 = 18446744073709551615;
 
+interface Handle {
+    fn create(handle: int64) -> Self;
+    fn raw(self: borrow Self) -> int64;
+}
+
 pub struct ReadChunk {
     data: bytes,
     eof: bool,
+    impl Copy {
+    }
 }
 
-pub resource TcpListener cleanup dispose_listener {
+pub struct TcpListener {
     private fd: int32,
+    impl Descriptor {
+        fn create(fd: int32) -> Self {
+            return new Self { .fd };
+        }
+        fn raw(self: borrow Self) -> int32 {
+            return self.fd;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_net_close(self.fd);
+        }
+    }
 }
 
-pub resource TcpStream cleanup dispose_stream {
+pub struct TcpStream {
     private fd: int32,
+    impl Descriptor {
+        fn create(fd: int32) -> Self {
+            return new Self { .fd };
+        }
+        fn raw(self: borrow Self) -> int32 {
+            return self.fd;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_net_close(self.fd);
+        }
+    }
 }
 
-pub resource UnixListener cleanup dispose_unix_listener {
+pub struct UnixListener {
     private fd: int32,
+    impl Descriptor {
+        fn create(fd: int32) -> Self {
+            return new Self { .fd };
+        }
+        fn raw(self: borrow Self) -> int32 {
+            return self.fd;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_net_close(self.fd);
+        }
+    }
 }
 
 // One owner for a listener and all its accepted descriptors. Slot zero is
 // the listener. A slot cannot be read or written after removal.
-pub resource UnixPool cleanup dispose_pool {
+pub struct UnixPool {
     private handle: int64,
+    impl Handle {
+        fn create(handle: int64) -> Self {
+            return new Self { .handle };
+        }
+        fn raw(self: borrow Self) -> int64 {
+            return self.handle;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_pool_dispose(self.handle);
+        }
+    }
 }
 
-pub resource UnixStream cleanup dispose_unix_stream {
+pub struct UnixStream {
     private fd: int32,
+    impl Descriptor {
+        fn create(fd: int32) -> Self {
+            return new Self { .fd };
+        }
+        fn raw(self: borrow Self) -> int32 {
+            return self.fd;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_net_close(self.fd);
+        }
+    }
 }
 
 pub async fn accept(listener: borrow TcpListener) -> Result<TcpStream, Error> {
-    return try tcp_stream(await sl_net_accept(fd: listener.fd, until: FOREVER));
+    return try tcp_stream(await sl_net_accept(fd: (borrow listener).Descriptor.raw(), until: FOREVER));
 }
 
 // All *_timeout calls take a single budget in milliseconds. Zero only probes
 // for immediate progress. A timeout leaves the borrowed resource usable.
 pub async fn accept_timeout(listener: borrow TcpListener, timeout_ms: uint64) -> Result<TcpStream, Error> {
-    return try tcp_stream(await sl_net_accept(fd: listener.fd, until: deadline(timeout_ms)));
+    return try tcp_stream(await sl_net_accept(fd: (borrow listener).Descriptor.raw(), until: deadline(timeout_ms)));
 }
 
 fn address(host: str) -> Result<bytes, Error> {
@@ -65,11 +144,9 @@ fn check(code: int32) -> Result<void, Error> {
 }
 
 pub fn close(stream: TcpStream) -> void {
-    release(move stream);
 }
 
 pub fn close_listener(listener: TcpListener) -> void {
-    release(move listener);
 }
 
 pub async fn connect(host: str, port: uint16) -> Result<TcpStream, Error>
@@ -100,42 +177,22 @@ fn deadline(timeout_ms: uint64) -> uint64 {
 }
 
 fn descriptor(pool: borrow UnixPool, slot: uint64) -> Result<int32, Error> {
-    let fd = sl_pool_get(handle: pool.handle, .slot);
+    let fd = sl_pool_get(handle: (borrow pool).Handle.raw(), .slot);
     try check(fd);
     return fd;
-}
-
-fn dispose_listener(listener: borrow TcpListener) -> void {
-    sl_net_close(listener.fd);
-}
-
-fn dispose_pool(pool: borrow UnixPool) -> void {
-    sl_pool_dispose(pool.handle);
-}
-
-fn dispose_stream(stream: borrow TcpStream) -> void {
-    sl_net_close(stream.fd);
-}
-
-fn dispose_unix_listener(listener: borrow UnixListener) -> void {
-    sl_net_close(listener.fd);
-}
-
-fn dispose_unix_stream(stream: borrow UnixStream) -> void {
-    sl_net_close(stream.fd);
 }
 
 // Bind a numeric IPv4 or IPv6 address. Port zero lets the OS choose a port.
 pub fn listen(host: str, port: uint16) -> Result<TcpListener, Error> {
     let fd = sl_net_listen(host: try address(host), .port);
     try check(fd);
-    return new TcpListener { .fd };
+    return TcpListener.Descriptor.create(fd);
 }
 
 pub fn local_port(listener: borrow TcpListener) -> Result<port: uint16, Error>
     satisfies port > 0
 {
-    let number = sl_net_port(listener.fd);
+    let number = sl_net_port((borrow listener).Descriptor.raw());
     try check(number);
     if number <= 0 || number > 65535 {
         return err(new Error { timed_out: false, message: "invalid TCP port" });
@@ -145,11 +202,11 @@ pub fn local_port(listener: borrow TcpListener) -> Result<port: uint16, Error>
 
 // A short read is data. Only a zero-byte read signals the end of the stream.
 pub async fn read_chunk(stream: borrow TcpStream, limit: uint64) -> Result<ReadChunk, Error> {
-    return try await read_from(fd: stream.fd, .limit, until: FOREVER);
+    return try await read_from(fd: (borrow stream).Descriptor.raw(), .limit, until: FOREVER);
 }
 
 pub async fn read_chunk_timeout(stream: borrow TcpStream, limit: uint64, timeout_ms: uint64) -> Result<ReadChunk, Error> {
-    return try await read_from(fd: stream.fd, .limit, until: deadline(timeout_ms));
+    return try await read_from(fd: (borrow stream).Descriptor.raw(), .limit, until: deadline(timeout_ms));
 }
 
 // Keep the borrowed buffer out of the event loop. Retry spurious readiness
@@ -162,7 +219,7 @@ async fn read_from(fd: int32, limit: uint64, until: uint64) -> Result<ReadChunk,
     if limit < BLOCK {
         capacity = limit;
     }
-    let buf = buffer(capacity);
+    var buf = buffer(capacity);
     var n = sl_net_read(.fd, data: borrow buf);
     while n == sl_net_again() {
         try check(await sl_net_readable(.fd, .until));
@@ -177,7 +234,6 @@ async fn read_from(fd: int32, limit: uint64, until: uint64) -> Result<ReadChunk,
             return err(new Error { timed_out: false, message: e.message });
         },
     };
-    release(move buf);
     return new ReadChunk { .data, eof: n == 0 };
 }
 
@@ -219,33 +275,30 @@ extern "C" fn sl_pool_remove(handle: int64, slot: uint64) -> int32;
 
 fn tcp_stream(fd: int32) -> Result<TcpStream, Error> {
     try check(fd);
-    return new TcpStream { .fd };
+    return TcpStream.Descriptor.create(fd);
 }
 
 pub async fn unix_accept(listener: borrow UnixListener) -> Result<UnixStream, Error> {
-    return try unix_stream(await sl_net_accept(fd: listener.fd, until: FOREVER));
+    return try unix_stream(await sl_net_accept(fd: (borrow listener).Descriptor.raw(), until: FOREVER));
 }
 
 pub async fn unix_accept_timeout(listener: borrow UnixListener, timeout_ms: uint64) -> Result<UnixStream, Error> {
-    return try unix_stream(await sl_net_accept(fd: listener.fd, until: deadline(timeout_ms)));
+    return try unix_stream(await sl_net_accept(fd: (borrow listener).Descriptor.raw(), until: deadline(timeout_ms)));
 }
 
 pub fn unix_add(pool: borrow UnixPool) -> Result<uint64, Error> {
-    let index = sl_pool_add(pool.handle);
+    let index = sl_pool_add((borrow pool).Handle.raw());
     try check(index);
     return uint64(index);
 }
 
 pub fn unix_close(stream: UnixStream) -> void {
-    release(move stream);
 }
 
 pub fn unix_close_listener(listener: UnixListener) -> void {
-    release(move listener);
 }
 
 pub fn unix_close_pool(pool: UnixPool) -> void {
-    release(move pool);
 }
 
 pub async fn unix_connect(path: bytes) -> Result<UnixStream, Error> {
@@ -261,15 +314,15 @@ pub async fn unix_connect_timeout(path: bytes, timeout_ms: uint64) -> Result<Uni
 pub fn unix_listen(path: bytes) -> Result<UnixListener, Error> {
     let fd = sl_net_unix_listen(path);
     try check(fd);
-    return new UnixListener { .fd };
+    return UnixListener.Descriptor.create(fd);
 }
 
 // One byte per slot for this round. A read may still report a timeout.
 pub fn unix_poll(pool: borrow UnixPool, timeout_ms: int32) -> Result<bytes, Error>
     satisfies timeout_ms >= 0
 {
-    let buf = buffer(64);
-    try check(sl_pool_poll(handle: pool.handle, .timeout_ms, ready: borrow buf));
+    var buf = buffer(64);
+    try check(sl_pool_poll(handle: (borrow pool).Handle.raw(), .timeout_ms, ready: borrow buf));
     return freeze(move buf);
 }
 
@@ -281,15 +334,15 @@ pub fn unix_pool(path: bytes) -> Result<UnixPool, Error> {
         sl_net_close(fd);
         return err(new Error { timed_out: false, message: "cannot allocate Unix pool" });
     }
-    return new UnixPool { .handle };
+    return UnixPool.Handle.create(handle);
 }
 
 pub async fn unix_read_chunk(stream: borrow UnixStream, limit: uint64) -> Result<ReadChunk, Error> {
-    return try await read_from(fd: stream.fd, .limit, until: FOREVER);
+    return try await read_from(fd: (borrow stream).Descriptor.raw(), .limit, until: FOREVER);
 }
 
 pub async fn unix_read_chunk_timeout(stream: borrow UnixStream, limit: uint64, timeout_ms: uint64) -> Result<ReadChunk, Error> {
-    return try await read_from(fd: stream.fd, .limit, until: deadline(timeout_ms));
+    return try await read_from(fd: (borrow stream).Descriptor.raw(), .limit, until: deadline(timeout_ms));
 }
 
 pub async fn unix_receive(pool: borrow UnixPool, slot: uint64, limit: uint64) -> Result<ReadChunk, Error> {
@@ -298,7 +351,7 @@ pub async fn unix_receive(pool: borrow UnixPool, slot: uint64, limit: uint64) ->
 }
 
 pub fn unix_remove(pool: borrow UnixPool, slot: uint64) -> Result<void, Error> {
-    try check(sl_pool_remove(handle: pool.handle, .slot));
+    try check(sl_pool_remove(handle: (borrow pool).Handle.raw(), .slot));
 }
 
 pub async fn unix_send(pool: borrow UnixPool, slot: uint64, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
@@ -308,23 +361,23 @@ pub async fn unix_send(pool: borrow UnixPool, slot: uint64, data: bytes, timeout
 
 fn unix_stream(fd: int32) -> Result<UnixStream, Error> {
     try check(fd);
-    return new UnixStream { .fd };
+    return UnixStream.Descriptor.create(fd);
 }
 
 pub async fn unix_write(stream: borrow UnixStream, data: bytes) -> Result<void, Error> {
-    try check(await sl_net_write(fd: stream.fd, .data, until: FOREVER));
+    try check(await sl_net_write(fd: (borrow stream).Descriptor.raw(), .data, until: FOREVER));
 }
 
 // An error, including a timeout, can follow a partial write.
 pub async fn unix_write_timeout(stream: borrow UnixStream, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
-    try check(await sl_net_write(fd: stream.fd, .data, until: deadline(timeout_ms)));
+    try check(await sl_net_write(fd: (borrow stream).Descriptor.raw(), .data, until: deadline(timeout_ms)));
 }
 
 pub async fn write(stream: borrow TcpStream, data: bytes) -> Result<void, Error> {
-    try check(await sl_net_write(fd: stream.fd, .data, until: FOREVER));
+    try check(await sl_net_write(fd: (borrow stream).Descriptor.raw(), .data, until: FOREVER));
 }
 
 // An error, including a timeout, can follow a partial write.
 pub async fn write_timeout(stream: borrow TcpStream, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
-    try check(await sl_net_write(fd: stream.fd, .data, until: deadline(timeout_ms)));
+    try check(await sl_net_write(fd: (borrow stream).Descriptor.raw(), .data, until: deadline(timeout_ms)));
 }

@@ -6,7 +6,7 @@ excludes the following words wherever an ordinary identifier is required.
 | Group | Reserved words |
 | --- | --- |
 | Modules and visibility | `module`, `import`, `pub`, `private` |
-| Declarations | `const`, `type`, `struct`, `resource`, `fn`, `extern`, `test` |
+| Declarations | `const`, `type`, `struct`, `fn`, `extern`, `test` |
 | Contracts and asynchronous calls | `pure`, `satisfies`, `async`, `await` |
 | Bindings and operations | `let`, `var`, `new`, `move`, `borrow`, `push` |
 | Control flow | `if`, `else`, `for`, `in`, `while`, `break`, `continue`, `return`, `match`, `try` |
@@ -23,14 +23,14 @@ user declarations and bindings, including fields and parameters (`E0105`).
 | --- | --- |
 | [Integer overflow](numbers/int.md#explicit-overflow) | `number_overflow` |
 | [Bytes and text](base_types.md#bytes-and-text) and collections | `len`, `text`, `lower`, `slice`, `find_byte`, `contains_byte`, `utf8` |
-| [Buffers and ownership](base_types.md#buffers-and-ownership) | `buffer`, `buffer_len`, `buffer_prefix`, `buffer_append`, `freeze`, `release` |
+| [Buffers and ownership](base_types.md#buffers-and-ownership) | `buffer`, `buffer_len`, `buffer_prefix`, `buffer_append`, `freeze` |
 | [Built-in structs](base_types.md#function-results-and-built-in-structs) | `Success`, `BufferError`, `Utf8Error` |
 | Other built-in functions | `args`, `assert`, `panic` |
 
 The following names are reserved for specific contexts.
 
 - `main` names the entry point. See `function` in the [grammar](grammar.ebnf).
-- `cleanup` introduces a resource cleanup function. See `record` in the [grammar](grammar.ebnf).
+- `interface` introduces an interface declaration. Inside a struct, `impl` starts an implementation. See the [object model](object.md).
 - `err` appears in [`return err(...)`](grammar.ebnf). A named output in a [constraint](constraints.md) can use any ordinary identifier, including `result`.
 - `std` may start an import path such as `std.map`.
 - `_` discards a value, for example in `let (_, b) = (false, true);`.

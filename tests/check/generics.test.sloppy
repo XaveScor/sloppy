@@ -25,7 +25,7 @@ test angle_brackets_do_not_change_comparisons_or_shifts {
         name: "app.sloppy",
         src: check.source(
             [
-                "struct S<T>{x:T} fn id<T>(x:T)->T{return x;}",
+                "struct S<T>{x:T,impl Copy{}} fn id<T>(x:T)->T{return move x;}",
                 "fn f(x:int64,y:int64)->bool{",
                 "let box:S<S<int64>>=new S<S<int64>>{x:new S<int64>{x:x}};",
                 "let z:S<int64>=id<S<int64>>(box.x);",
@@ -43,7 +43,7 @@ test angle_brackets_do_not_change_comparisons_or_shifts {
     assert(cli.success(["check", "app.sloppy"]) == "");
     check.put(
         name: "app.sloppy",
-        src: "fn id<T>(x:T)->T{return x;}fn f()->str{return id(true);}"
+        src: "fn id<T>(x:T)->T{return move x;}fn f()->str{return id(true);}"
     );
     cli.includes(
         data: cli.invoke(argv: ["check", "app.sloppy", "--json"], code: 2, custom_std: false),
@@ -53,7 +53,7 @@ test angle_brackets_do_not_change_comparisons_or_shifts {
 }
 
 test arguments_are_explicit_and_type_identity_is_preserved {
-    let id: bytes = "fn id<T>(x:T)->T{return x;} ";
+    let id: bytes = "fn id<T>(x:T)->T{return move x;} ";
     check.rejects(
         src: id + "fn g()->str{return id(x:\"ok\");}",
         message: "takes 1 generic argument, got 0"
@@ -66,17 +66,20 @@ test arguments_are_explicit_and_type_identity_is_preserved {
         src: "fn f(x:bool)->bool{return x;}fn g()->bool{return f<bool>(true);}",
         message: "takes 0 generic arguments"
     );
-    check.rejects(src: "struct S<T>{x:T} struct A{s:S}", message: "takes 1 generic argument");
     check.rejects(
-        src: "struct S<T>{x:T} fn f()->S<int64>{return new S{x:1};}",
+        src: "struct S<T>{x:T,impl Copy{}} struct A{s:S}",
         message: "takes 1 generic argument"
     );
     check.rejects(
-        src: "struct S<T>{x:T} fn f()->S<int64>{return new S<str>{x:\"\"};}",
+        src: "struct S<T>{x:T,impl Copy{}} fn f()->S<int64>{return new S{x:1};}",
+        message: "takes 1 generic argument"
+    );
+    check.rejects(
+        src: "struct S<T>{x:T,impl Copy{}} fn f()->S<int64>{return new S<str>{x:\"\"};}",
         message: "expected S<int64>, got S<str>"
     );
     check.rejects(
-        src: "type Id=uint64; struct S<T>{x:T} fn f(x:S<Id>)->S<uint64>{return x;}",
+        src: "type Id=uint64; struct S<T>{x:T,impl Copy{}} fn f(x:S<Id>)->S<uint64>{return x;}",
         message: "expected S<uint64>, got S<Id>"
     );
     check.rejects(
@@ -187,7 +190,7 @@ test callback_error_sets_and_borrow_modes_are_exact {
 }
 
 test callback_signature_includes_effects_labels_and_exact_types {
-    let source: bytes = "fn run<T,op:fn(T)->T>(x:T)->T{return op(x);} fn g()->int64{return run<int64,f>(7);} ";
+    let source: bytes = "fn run<T,op:fn(T)->T>(x:T)->T{return op(move x);} fn g()->int64{return run<int64,f>(7);} ";
     let mismatches: [bytes] = [
         "fn f(x:bool)->bool{return x;}",
         "fn f(x:int64)->bool{return x==0;}",
@@ -251,9 +254,8 @@ test callbacks_preserve_writes_on_normal_and_error_exits {
     }
     edit<bytes, append>(borrow cursor.data);
     assert(consume_last(borrow cursor) == '!');
-    let owned: Buffer = buffer(12);
+    var owned: Buffer = buffer(12);
     assert(capacity<measure>(borrow owned) == 12);
-    release(move owned);
 }
 
 async test generic_functions_keep_async_and_checked_errors -> Result<void, Missing> {
@@ -266,35 +268,16 @@ async test generic_functions_keep_async_and_checked_errors -> Result<void, Missi
     });
 }
 
-test linear_types_loans_and_dependent_indices_cannot_escape_as_type_arguments {
-    let source: bytes = "resource File{fd:int32} struct Tag<T>{} struct Holder{x:Tag<";
-    let invalid_types: [bytes] = ["Buffer", "File", "[File]", "void"];
-    for name in invalid_types {
-        check.rejects(src: source + name + ">}", message: "expected a copyable value type");
-    }
-    check.rejects(src: source + "borrow File>}", message: "E0704");
-    check.rejects(src: source + "Unknown>}", message: "unknown type argument");
-    check.rejects(src: "resource Handle<T>{x:T}", message: "E0901");
-    check.rejects(
-        src: "fn f<T>(x:borrow T)->T{return x;} fn g(x:borrow [int64])->int64{return f<int64>(borrow x[0]);}",
-        message: "E0704"
-    );
-    check.rejects(
-        src: "fn f<T>()->uint64{return 1;} fn g()->uint64{return f<Buffer>();}",
-        message: "E0901"
-    );
-}
-
 test module_visibility_follows_declarations_and_callbacks_resolve_at_the_call_site {
     check.put(
         name: "boxes.sloppy",
         src: check.source(
             [
                 "module boxes;",
-                "pub struct Box<T>{private value:T}",
-                "pub fn make<T>(x:T)->Box<T>{return new Box<T>{value:x};}",
-                "pub fn read<T>(x:Box<T>)->T{return x.value;}",
-                "pub fn apply<T,op:fn(T)->T>(x:Box<T>)->T{return op(read<T>(x));}",
+                "pub struct Hidden<T>{private value:T} pub struct Box<T>{value:T,impl Copy{}}",
+                "pub fn make<T>(x:T)->Box<T>{return new Box<T>{value:move x};}",
+                "pub fn read<T:Copy>(x:Box<T>)->T{return x.value;}",
+                "pub fn apply<T:Copy,op:fn(T)->T>(x:Box<T>)->T{return op(read<T>(x));}",
                 "fn hidden(x:int64)->int64{return x;}"
             ]
         )
@@ -304,11 +287,11 @@ test module_visibility_follows_declarations_and_callbacks_resolve_at_the_call_si
         src: "module ops;pub type Id=uint64;pub fn inc(n:int64)->int64{return n+1;}"
     );
     check.rejects(
-        src: "import boxes;fn f(x:boxes.Box<str>)->str{return x.value;}",
+        src: "import boxes;fn f(x:boxes.Hidden<str>)->str{return x.value;}",
         message: "private field"
     );
     check.rejects(
-        src: "import boxes;fn f()->boxes.Box<str>{return new boxes.Box<str>{value:\"x\"};}",
+        src: "import boxes;fn f()->boxes.Hidden<str>{return new boxes.Hidden<str>{value:\"x\"};}",
         message: "opaque type"
     );
     check.rejects(
@@ -316,7 +299,7 @@ test module_visibility_follows_declarations_and_callbacks_resolve_at_the_call_si
         message: "private or unknown"
     );
     check.rejects(
-        src: "struct Private{} pub struct S<T>{x:T} pub fn f(x:S<Private>)->void{}",
+        src: "struct Private{} pub struct S<T>{x:T,impl Copy{}} pub fn f(x:S<Private>)->void{}",
         message: "private type"
     );
     check.rejects(
@@ -365,8 +348,24 @@ test nested_types_and_snapshot_of_a_borrowed_generic_aggregate {
     assert(len(nested.first) == 1 && nested.first[0] == 42 && nested.second.first == "abc");
 }
 
+test owned_arguments_are_allowed_but_loans_and_dependent_indices_cannot_escape {
+    let source: bytes = "struct File{fd:int32,impl Drop{fn drop(self:borrow Self)->void{}}} struct Tag<T>{} struct Holder{x:Tag<";
+    let owned_types: [bytes] = ["Buffer", "File", "[File]"];
+    for name in owned_types {
+        check.accepts(source + name + ">}");
+    }
+    check.rejects(src: source + "borrow File>}", message: "E0704");
+    check.rejects(src: source + "Unknown>}", message: "unknown type argument");
+    check.rejects(src: source + "void>}", message: "expected a value type");
+    check.rejects(
+        src: "fn f<T>(x:borrow T)->T{return x;} fn g(x:borrow [int64])->int64{return f<int64>(borrow x[0]);}",
+        message: "E0704"
+    );
+    check.accepts("fn f<T>()->uint64{return 1;} fn g()->uint64{return f<Buffer>();}");
+}
+
 test same_specialization_can_recur_but_expansion_must_terminate {
-    check.accepts("fn f<T>(x:T,n:uint64)->T{if n==0{return x;}return f<T>(x:x,n:n-1);}");
+    check.accepts("fn f<T>(x:T,n:uint64)->T{if n==0{return move x;}return f<T>(x:move x,n:n-1);}");
     check.rejects(src: "fn f<T>(x:T)->void{f<[T]>([x]);}", message: "recursive specialization");
     check.rejects(
         src: "fn a<T>(x:T)->void{b<T>(x);} fn b<U>(x:U)->void{a<[U]>([x]);}",
@@ -410,8 +409,8 @@ test template_diagnostics_use_source_names_and_are_reported_once {
         [
             "struct Box<T>{value:T}",
             "fn bad<T>(x:Box<T>)->T{return x.missing;}",
-            "fn a(x:Box<int64>)->int64{return bad<int64>(x);}",
-            "fn b(x:Box<bool>)->bool{return bad<bool>(x);}"
+            "fn a(x:Box<int64>)->int64{return bad<int64>(move x);}",
+            "fn b(x:Box<bool>)->bool{return bad<bool>(move x);}"
         ]
     );
     check.diagnostics(.src, expected: ["E0100 no field 'missing' on Box<T>"]);
@@ -430,23 +429,26 @@ test template_diagnostics_use_source_names_and_are_reported_once {
 }
 
 test unused_templates_are_checked_with_distinct_opaque_types {
-    check.rejects(src: "fn f<T>(x:T)->T{return x+x;}", message: "operator '+' is not defined for T");
     check.rejects(
-        src: "fn f<T>(x:T)->bool{return x==x;}",
+        src: "fn f<T:Copy>(x:T)->T{return x+x;}",
+        message: "operator '+' is not defined for T"
+    );
+    check.rejects(
+        src: "fn f<T:Copy>(x:T)->bool{return x==x;}",
         message: "operator '==' is not defined for T"
     );
     check.rejects(src: "fn f<T>(x:T)->uint64{return x.n;}", message: "no field 'n' on T");
-    check.rejects(src: "fn f<T,U>(x:T)->U{return x;}", message: "expected U, got T");
+    check.rejects(src: "fn f<T,U>(x:T)->U{return move x;}", message: "expected U, got T");
     check.rejects(src: "fn f<T>(x:T)->T{return 0;}", message: "expected T, got int64");
     check.rejects(
-        src: "fn f<T>(x:T)->T{return x+x;} fn g()->int64{return f<int64>(2);}",
+        src: "fn f<T:Copy>(x:T)->T{return x+x;} fn g()->int64{return f<int64>(2);}",
         message: "not defined for T"
     );
     check.rejects(src: "struct S<T>{x:Unknown}", message: "unknown type 'Unknown'");
     check.rejects(
-        src: "fn f<T,op:fn(T)->bool>(x:T)->T{return op(x);}",
+        src: "fn f<T,op:fn(T)->bool>(x:T)->T{return op(move x);}",
         message: "expected T, got bool"
     );
-    check.rejects(src: "fn f<T>(x:T)->T{let unused:T=x;return x;}", message: "E0401");
-    check.rejects(src: "fn f<T>(x:T)->T{let b:Buffer=buffer(0);return x;}", message: "E0702");
+    check.rejects(src: "fn f<T:Copy>(x:T)->T{let unused:T=x;return x;}", message: "E0401");
+    check.accepts("fn f<T>(x:T)->T{let b:Buffer=buffer(0);return move x;}");
 }

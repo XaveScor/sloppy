@@ -3,8 +3,10 @@ import actions;
 import ast;
 import generics;
 import printer;
+import properties;
 import std.byteops;
 import std.json;
+import std.set;
 import types;
 
 fn constant(value: ast.Literal) -> bytes {
@@ -81,6 +83,7 @@ pub fn encode(files: [ast.File], root: uint64, registry: types.Registry) -> byte
     var functions: [json.Value] = [];
     var constants: [json.Value] = [];
     var has_constants = false;
+    var hidden = set.empty();
     for i, file in files {
         if i >= root {
             for dep in file.imports {
@@ -88,7 +91,9 @@ pub fn encode(files: [ast.File], root: uint64, registry: types.Registry) -> byte
             }
         }
         for protocol in file.protocols {
-            if visible(name: protocol.name, exported: protocol.public) {
+            if !visible(name: protocol.name, exported: protocol.public) {
+                assert(set.insert(s: borrow hidden, key: protocol.name));
+            } else {
                 var ops: [json.Value] = [];
                 for op in protocol.methods {
                     push(ops, function(f: op, .registry));
@@ -135,7 +140,7 @@ pub fn encode(files: [ast.File], root: uint64, registry: types.Registry) -> byte
     for source in files {
         for r in source.records {
             if visible(name: r.name, exported: r.public) {
-                push(declarations, record(.r, .registry));
+                push(declarations, record(.r, .registry, .hidden));
             }
         }
     }
@@ -167,13 +172,12 @@ fn fields(items: [ast.Binding], registry: types.Registry) -> json.Value {
             json.member(key: "name", value: json.string(string(p.name))),
             json.member(key: "type", value: json.string(string(spelling(ty))))
         ];
-        let linear = types.is_resource(.registry, item: ty);
-        if linear {
-            push(members, json.member(key: "linear", value: json.boolean(true)));
+        if types.needs_drop(.registry, item: ty) {
+            push(members, json.member(key: "needs_drop", value: json.boolean(true)));
         }
         if borrowed {
             push(members, json.member(key: "mode", value: json.string("borrow")));
-        } else if linear {
+        } else if properties.has(items: registry.info.blocked, item: ty) {
             push(members, json.member(key: "mode", value: json.string("move")));
         }
         push(entries, json.object(members));
@@ -197,8 +201,8 @@ fn function(f: ast.Function, registry: types.Registry) -> json.Value {
         item,
         json.member(key: "return", value: result(output: f.output, failures: f.failures))
     );
-    if types.is_resource(.registry, item: f.output) {
-        push(item, json.member(key: "return_linear", value: json.boolean(true)));
+    if types.needs_drop(.registry, item: f.output) {
+        push(item, json.member(key: "return_needs_drop", value: json.boolean(true)));
     }
     if f.is_pure {
         push(item, json.member(key: "pure", value: json.boolean(true)));
@@ -302,7 +306,7 @@ fn nominal(n: ast.Nominal, registry: types.Registry) -> json.Value {
     return json.object(item);
 }
 
-fn record(r: ast.Record, registry: types.Registry) -> json.Value {
+fn record(r: ast.Record, registry: types.Registry, hidden: set.Set) -> json.Value {
     var members = header(
         name: r.name,
         exported: r.public,
@@ -313,6 +317,9 @@ fn record(r: ast.Record, registry: types.Registry) -> json.Value {
     if len(r.implementations) > 0 {
         var impls: [json.Value] = [];
         for p in r.implementations {
+            if set.contains(s: hidden, key: p.name) {
+                continue;
+            }
             var methods: [json.Value] = [];
             for f in p.methods {
                 push(methods, function(.f, .registry));
@@ -327,24 +334,23 @@ fn record(r: ast.Record, registry: types.Registry) -> json.Value {
                 )
             );
         }
-        push(members, json.member(key: "implementations", value: json.array(impls)));
-    }
-    if r.linear {
-        push(members, json.member(key: "resource", value: json.boolean(true)));
-        push(members, json.member(key: "linear", value: json.boolean(true)));
-        push(members, json.member(key: "opaque", value: json.boolean(true)));
-    } else {
-        for field in r.fields {
-            if field.hidden {
-                push(members, json.member(key: "opaque", value: json.boolean(true)));
-                break;
-            }
+        if len(impls) > 0 {
+            push(members, json.member(key: "implementations", value: json.array(impls)));
         }
-        push(
-            members,
-            json.member(key: "fields", value: fields(items: r.fields, .registry))
-        );
     }
+    if set.contains(s: registry.info.drops, key: r.name) {
+        push(members, json.member(key: "needs_drop", value: json.boolean(true)));
+    }
+    for field in r.fields {
+        if field.hidden {
+            push(members, json.member(key: "opaque", value: json.boolean(true)));
+            break;
+        }
+    }
+    push(
+        members,
+        json.member(key: "fields", value: fields(items: r.fields, .registry))
+    );
     return json.object(members);
 }
 

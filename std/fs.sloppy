@@ -7,29 +7,86 @@ const BLOCK: uint64 = 65536;
 
 const DIRECTORY: int32 = 2;
 
-resource Dir cleanup dispose_dir {
-    private handle: int64,
+interface Descriptor {
+    fn create(fd: int32) -> Self;
+    fn raw(self: borrow Self) -> int32;
 }
 
-pub resource File cleanup dispose_file {
+struct Dir {
+    private handle: int64,
+    impl Handle {
+        fn create(handle: int64) -> Self {
+            return new Self { .handle };
+        }
+        fn raw(self: borrow Self) -> int64 {
+            return self.handle;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            sl_closedir(self.handle);
+        }
+    }
+}
+
+pub struct File {
     private fd: int32,
+    impl Descriptor {
+        fn create(fd: int32) -> Self {
+            return new Self { .fd };
+        }
+        fn raw(self: borrow Self) -> int32 {
+            return self.fd;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            if self.fd >= 0 && sl_close(self.fd) < 0 {
+                return;
+            }
+        }
+    }
 }
 
 pub struct FileError {
     missing: bool,
     message: str,
+    impl Copy {
+    }
+}
+
+interface Handle {
+    fn create(handle: int64) -> Self;
+    fn raw(self: borrow Self) -> int64;
 }
 
 pub struct Info {
     file: bool,
     dir: bool,
     link: bool,
+    impl Copy {
+    }
 }
 
 const LINK: int32 = 4;
 
-pub resource Lock cleanup dispose_lock {
+pub struct Lock {
     private fd: int32,
+    impl Descriptor {
+        fn create(fd: int32) -> Self {
+            return new Self { .fd };
+        }
+        fn raw(self: borrow Self) -> int32 {
+            return self.fd;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            if sl_close(self.fd) < 0 {
+                return;
+            }
+        }
+    }
 }
 
 const REGULAR: int32 = 1;
@@ -37,6 +94,8 @@ const REGULAR: int32 = 1;
 pub struct ReadChunk {
     data: bytes,
     eof: bool,
+    impl Copy {
+    }
 }
 
 fn before(a: bytes, b: bytes) -> bool {
@@ -58,27 +117,10 @@ fn check_code(code: int32) -> Result<void, FileError> {
 }
 
 pub fn chmod(file: borrow File, mode: int32) -> Result<void, FileError> {
-    try check_code(sl_fchmod(fd: file.fd, .mode));
+    try check_code(sl_fchmod(fd: (borrow file).Descriptor.raw(), .mode));
 }
 
 pub fn close(file: File) -> void {
-    release(move file);
-}
-
-fn dispose_dir(dir: borrow Dir) -> void {
-    sl_closedir(dir.handle);
-}
-
-fn dispose_file(file: borrow File) -> void {
-    if file.fd >= 0 && sl_close(file.fd) < 0 {
-        return;
-    }
-}
-
-fn dispose_lock(guard: borrow Lock) -> void {
-    if sl_close(guard.fd) < 0 {
-        return;
-    }
 }
 
 pub fn executable(path: bytes) -> Result<bool, FileError> {
@@ -88,7 +130,7 @@ pub fn executable(path: bytes) -> Result<bool, FileError> {
 }
 
 pub fn file_size(file: borrow File) -> Result<int64, FileError> {
-    let n = sl_size(file.fd);
+    let n = sl_size((borrow file).Descriptor.raw());
     if n < 0 {
         return err(os_error(n));
     }
@@ -118,11 +160,11 @@ pub fn list_dir(path: bytes) -> Result<[bytes], FileError> {
     if handle < 0 {
         return err(os_error(handle));
     }
-    let dir = new Dir { .handle };
-    let buf = buffer(4096);
+    var dir = Dir.Handle.create(handle);
+    var buf = buffer(4096);
     var names: [bytes] = [];
     while true {
-        let n = sl_readdir(handle: dir.handle, data: borrow buf);
+        let n = sl_readdir(handle: (borrow dir).Handle.raw(), data: borrow buf);
         if n < 0 {
             return err(os_error(n));
         }
@@ -134,8 +176,6 @@ pub fn list_dir(path: bytes) -> Result<[bytes], FileError> {
             push(names, name);
         }
     }
-    release(move buf);
-    release(move dir);
     list.sort<bytes, before>(borrow names);
     return names;
 }
@@ -144,7 +184,7 @@ pub fn list_dir(path: bytes) -> Result<[bytes], FileError> {
 pub fn lock(path: bytes) -> Result<Lock, FileError> {
     let fd = sl_lock_dir(path);
     try check_code(fd);
-    return new Lock { .fd };
+    return Lock.Descriptor.create(fd);
 }
 
 pub fn mkdir(path: bytes) -> Result<void, FileError> {
@@ -198,7 +238,7 @@ pub fn open_read(path: bytes) -> Result<File, FileError> {
     if fd < 0 {
         return err(os_error(int64(fd)));
     }
-    return new File { .fd };
+    return File.Descriptor.create(fd);
 }
 
 // Open for reading and writing at offset zero without truncation.
@@ -209,7 +249,7 @@ pub fn open_write(path: bytes, exclusive: bool) -> Result<File, FileError> {
     }
     let fd = sl_open_write(.path, exclusive: flag);
     try check_code(fd);
-    return new File { .fd };
+    return File.Descriptor.create(fd);
 }
 
 fn os_error(code: int64) -> FileError {
@@ -236,7 +276,7 @@ pub fn random_bytes(count: uint64) -> Result<bytes, FileError> {
     if count == 0 {
         return "";
     }
-    let file = try open_read("/dev/urandom");
+    var file = try open_read("/dev/urandom");
     let chunk = try read_chunk(borrow .file, limit: count);
     close(move file);
     if len(chunk.data) != count {
@@ -246,7 +286,7 @@ pub fn random_bytes(count: uint64) -> Result<bytes, FileError> {
 }
 
 pub fn read(path: bytes) -> Result<bytes, FileError> {
-    let file = try open_read(path);
+    var file = try open_read(path);
     let data = try read_all(borrow file);
     close(move file);
     return data;
@@ -262,33 +302,32 @@ pub fn read_chunk(file: borrow File, limit: uint64) -> Result<ReadChunk, FileErr
     if limit == 0 {
         return err(new FileError { missing: false, message: "chunk size must be positive" });
     }
-    let output = buffer(0);
+    var output = buffer(0);
     var remaining = limit;
     while remaining > 0 {
         var capacity = BLOCK;
         if remaining < BLOCK {
             capacity = remaining;
         }
-        let buf = buffer(capacity);
-        let n = sl_read(fd: file.fd, data: borrow buf);
+        var buf = buffer(capacity);
+        let n = sl_read(fd: (borrow file).Descriptor.raw(), data: borrow buf);
         if n < 0 {
             return err(os_error(n));
         }
         if n == 0 {
-            release(move buf);
             break;
         }
         let count = uint64(n);
         if count == capacity {
             // A complete single-block request can transfer its storage directly.
             if count == limit {
-                release(move output);
                 return new ReadChunk { data: freeze(move buf), eof: false };
             }
             buffer_append(borrow .output, data: freeze(move buf));
+            remaining = remaining - count;
+            continue;
         } else {
             let part = try prefix(borrow .buf, n: count);
-            release(move buf);
             buffer_append(borrow .output, data: part);
         }
         remaining = remaining - count;
@@ -310,7 +349,7 @@ pub fn rename_replace(source: bytes, target: bytes) -> Result<void, FileError> {
 }
 
 pub fn seek(file: borrow File, offset: int64) -> Result<void, FileError> {
-    try check_code(sl_seek(fd: file.fd, .offset));
+    try check_code(sl_seek(fd: (borrow file).Descriptor.raw(), .offset));
 }
 
 extern "C" fn sl_close(fd: int32) -> int32;
@@ -358,15 +397,14 @@ extern "C" fn sl_sync(fd: int32) -> int32;
 extern "C" fn sl_truncate(fd: int32, size: int64) -> int32;
 
 pub fn sync(file: borrow File) -> Result<void, FileError> {
-    try check_code(sl_sync(file.fd));
+    try check_code(sl_sync((borrow file).Descriptor.raw()));
 }
 
 pub fn truncate(file: borrow File, size: int64) -> Result<void, FileError> {
-    try check_code(sl_truncate(fd: file.fd, .size));
+    try check_code(sl_truncate(fd: (borrow file).Descriptor.raw(), .size));
 }
 
 pub fn unlock(guard: Lock) -> void {
-    release(move guard);
 }
 
 // Create or truncate the file. A failure can leave a partial write.
@@ -380,7 +418,7 @@ pub fn write(path: bytes, data: bytes) -> Result<void, FileError> {
 }
 
 pub fn write_all(file: borrow File, data: bytes) -> Result<void, FileError> {
-    try check_code(byteops.write_all<sl_fs_write_once>(fd: file.fd, .data));
+    try check_code(byteops.write_all<sl_fs_write_once>(fd: (borrow file).Descriptor.raw(), .data));
 }
 
 // File cleanup is infallible. For one-shot writes keep the descriptor

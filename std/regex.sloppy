@@ -6,42 +6,94 @@ struct Atom {
     op: byte,
     arg: byte,
     next: uint64,
+    impl Copy {
+    }
 }
 
 struct ByteSet {
     bits: [bool],
     end: uint64,
+    impl Copy {
+    }
+}
+
+interface Compiled {
+    fn create(program: Program) -> Self;
+    fn read(self: Self) -> Program;
 }
 
 struct Group {
     start: uint64,
     branch: uint64,
     tail: uint64,
+    impl Copy {
+    }
 }
 
 struct Inst {
     op: byte,
     arg: uint64,
+    impl Copy {
+    }
 }
 
 const MAX_GENERATION: uint64 = 18446744073709551615;
 
+interface Matcher {
+    fn create() -> Self;
+    fn run(self: borrow Self, re: Program, line: bytes) -> bool;
+}
+
+struct Program {
+    insensitive: bool,
+    literal: bytes,
+    code: [Inst],
+    sets: [[bool]],
+    impl Copy {
+    }
+}
+
 pub struct Regex {
-    private insensitive: bool,
-    private literal: bytes,
-    private code: [Inst],
-    private sets: [[bool]],
+    private program: Program,
+    impl Copy {
+    }
+    impl Compiled {
+        fn create(program: Program) -> Self {
+            return new Self { .program };
+        }
+        fn read(self: Self) -> Program {
+            return self.program;
+        }
+    }
 }
 
 pub struct RegexError {
     message: str,
+    impl Copy {
+    }
+}
+
+pub struct Scratch {
+    private state: Workspace,
+    impl Copy {
+    }
+    impl Matcher {
+        fn create() -> Self {
+            return new Self { state: new Workspace { seen: [], queue: [], generation: 0 } };
+        }
+        fn run(self: borrow Self, re: Program, line: bytes) -> bool {
+            return execute(.re, .line, scratch: borrow self.state);
+        }
+    }
 }
 
 // One workspace per search worker. It can be reused with different patterns.
-pub struct Scratch {
-    private seen: [uint64],
-    private queue: [uint64],
-    private generation: uint64,
+struct Workspace {
+    seen: [uint64],
+    queue: [uint64],
+    generation: uint64,
+    impl Copy {
+    }
 }
 
 fn accepts(sets: [[bool]], ins: Inst, b: byte) -> bool {
@@ -99,7 +151,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, 
         if insensitive {
             value = lower(pattern);
         }
-        return new Regex { .insensitive, literal: value, code: [], sets: [] };
+        return Regex.Compiled.create(new Program { .insensitive, literal: value, code: [], sets: [] });
     }
     // A ':' falls through. A quantifier or alternative can replace it
     // with a fork once both targets are known. Slot zero belongs to the
@@ -210,7 +262,15 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, 
         }
     }
     push(code, inst(op: '#', arg: 0));
-    return new Regex { .insensitive, literal: "", .code, .sets };
+    return Regex.Compiled.create(new Program { .insensitive, literal: "", .code, .sets });
+}
+
+// Each instruction is visited at most once per byte, even with nested empty loops.
+fn execute(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
+    if re.insensitive {
+        return search(.re, line: lower(line), borrow .scratch);
+    }
+    return search(.re, .line, borrow .scratch);
 }
 
 fn inst(op: byte, arg: uint64) -> Inst {
@@ -227,14 +287,11 @@ fn is_literal(p: bytes) -> bool {
 }
 
 pub fn matches(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
-    if re.insensitive {
-        return search(.re, line: lower(line), borrow .scratch);
-    }
-    return search(.re, .line, borrow .scratch);
+    return (borrow scratch).Matcher.run(re: re.Compiled.read(), .line);
 }
 
 pub fn new_scratch() -> Scratch {
-    return new Scratch { seen: [], queue: [], generation: 0 };
+    return Scratch.Matcher.create();
 }
 
 fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, RegexError>
@@ -291,8 +348,7 @@ fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, Rege
     return err(new RegexError { message: "invalid character class" });
 }
 
-// Each instruction is visited at most once per byte, even with nested empty loops.
-fn search(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
+fn search(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
     let code = re.code;
     if len(code) == 0 {
         return byteops.contains(data: line, pattern: re.literal);

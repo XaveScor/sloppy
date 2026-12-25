@@ -12,19 +12,19 @@ test argument_evaluation_uses_source_order_including_nested_calls {
     );
     accepts(funcs + " fn f(x:borrow fs.File)->bool{return one(b:probe(borrow x),a:borrow x);}");
     rejects(
-        src: funcs + " fn f(x:fs.File)->bool{return one(a:borrow x,b:probe(borrow x));}",
+        src: funcs + " fn f(owner:fs.File)->bool{var x=move owner;return one(a:borrow x,b:probe(borrow x));}",
         message: "E0704"
     );
     rejects(
-        src: funcs + " fn f(x:fs.File)->bool{return two(a:borrow x,b:borrow x);}",
+        src: funcs + " fn f(owner:fs.File)->bool{var x=move owner;return two(a:borrow x,b:borrow x);}",
         message: "E0704"
     );
     rejects(
-        src: funcs + " fn f(x:fs.File)->bool{return both(a:borrow x,b:move x);}",
+        src: funcs + " fn f(owner:fs.File)->bool{var x=move owner;return both(a:borrow x,b:move x);}",
         message: "E0704"
     );
     rejects(
-        src: funcs + " fn f(x:fs.File)->bool{return both(b:move x,a:borrow x);}",
+        src: funcs + " fn f(owner:fs.File)->bool{var x=move owner;return both(b:move x,a:borrow x);}",
         message: "E0701"
     );
     rejects(src: funcs + " fn f(x:fs.File)->void{sink(a:move x,b:move x);}", message: "E0701");
@@ -72,7 +72,7 @@ test byte_paths_are_not_converted_to_utf8 {
                 "import std.fs;",
                 "fn main()->uint8{return try run() match {(e:fs.FileError)=>panic(e.message)};}fn run()->Result<uint8,fs.FileError>{",
                 "while true {fs.close(try fs.open_read(b\"raw-\\xff\") match {(e:fs.FileError)=>{assert(len(e.message)>0);break;}});panic(\"opened invalid path\");}",
-                "    let r:fs.File=try fs.open_read(b\"raw-\\xef\\xbf\\xbd\");",
+                "    var r:fs.File=try fs.open_read(b\"raw-\\xef\\xbf\\xbd\");",
                 "    let data:bytes=try fs.read_all(borrow r);",
                 "    fs.close(move r);",
                 "    assert(data==b\"\\x80\\x00\");",
@@ -94,14 +94,14 @@ test cursor_moves_reborrows_chunks_and_eof {
                 "import std.fs;",
                 "fn main()->uint8{return try run() match {(e:fs.FileError)=>panic(e.message)};}fn run()->Result<uint8,fs.FileError>{",
                 "    let path:str=\"input.bin\";",
-                "    let opened:fs.File=try fs.open_read(bytes(path));",
+                "    var opened:fs.File=try fs.open_read(bytes(path));",
                 "while true {panic(try fs.read_chunk(file:borrow opened,limit:0) match {(limit_error:fs.FileError)=>{assert(len(limit_error.message)>0);break;}}.data);}",
                 "    let first:fs.ReadChunk=try fs.read_chunk(file: borrow opened, limit: 2);",
                 "    assert(!first.eof && first.data==b\"\\x00\\xff\");",
-                "    let file:fs.File=move opened;",
+                "    var file:fs.File=move opened;",
                 "    let second:fs.ReadChunk=try fs.read_chunk(file: borrow file, limit: 2);",
                 "    assert(!second.eof && second.data==b\"\\x01\\x02\");",
-                "    let next:fs.File=move file;",
+                "    var next:fs.File=move file;",
                 "    let tail:bytes=try fs.read_all(borrow next);",
                 "    assert(tail==b\"\\x03\\x04\\x05\");",
                 "    let again:bytes=try fs.read_all(borrow next);",
@@ -111,11 +111,11 @@ test cursor_moves_reborrows_chunks_and_eof {
                 "    fs.close(move next);",
                 "    assert(first.data==b\"\\x00\\xff\");",
                 "",
-                "    let reopened:fs.File=try fs.open_read(bytes(path));",
+                "    var reopened:fs.File=try fs.open_read(bytes(path));",
                 "    let whole:fs.ReadChunk=try fs.read_chunk(file: borrow reopened, limit: 18446744073709551615);",
                 "    fs.close(move reopened);",
                 "    assert(!whole.eof && len(whole.data)==7);",
-                "    let empty:fs.File=try fs.open_read(\"empty\");",
+                "    var empty:fs.File=try fs.open_read(\"empty\");",
                 "    let e:fs.ReadChunk=try fs.read_chunk(file: borrow empty, limit: 8192);",
                 "    assert(e.eof && e.data==\"\");",
                 "    fs.close(move empty);",
@@ -176,13 +176,10 @@ test inferred_owners_survive_destructuring_and_branch_joins {
         src: prefix + "if flag{fs.close(move y);}}",
         message: "E0706 inconsistent ownership of 'y'"
     );
-    rejects(
-        src: prefix + "if flag{fs.close(move y);return;}}",
-        message: "E0702 unconsumed resource 'y'"
-    );
+    accepts(prefix + "if flag{fs.close(move y);return;}}");
     rejects(
         src: prefix + "if flag{fs.close(move y);fs.close(move y);}else{fs.close(move y);}}",
-        message: "E0701 use of moved resource 'y'"
+        message: "E0701 use of moved value 'y'"
     );
 }
 
@@ -192,13 +189,13 @@ test loops_check_normal_back_edges_break_continue_and_return {
             [
                 "fn loop_files(xs:[bytes])->void{",
                 "    for path in xs {",
-                "let file=try fs.open_read(path) match {(_:fs.FileError)=>{continue;}};",
+                "var file=try fs.open_read(path) match {(_:fs.FileError)=>{continue;}};",
                 "let data=try fs.read_all(borrow file) match {(_:fs.FileError)=>{fs.close(move file);continue;}};",
                 "            fs.close(move file);",
                 "            if len(data)==0 {break;}",
                 "    }",
                 "}",
-                "fn loop_outer(f:fs.File,b:bool)->Result<void,fs.FileError> {",
+                "fn loop_outer(owner:fs.File,b:bool)->Result<void,fs.FileError> {var f=move owner;",
                 "    while b {if try fs.read_chunk(file: borrow f, limit: 1).eof {continue;}break;}",
                 "    fs.close(move f);",
                 "}",
@@ -215,19 +212,13 @@ test loops_check_normal_back_edges_break_continue_and_return {
     }
     let inner_edges: [bytes] = ["", "break;", "continue;", "return;"];
     for inner_edge in inner_edges {
-        rejects(
-            src: "fn f(b:bool)->Result<void,fs.FileError> {while b{let x:fs.File=try fs.open_read(\"a\");" + inner_edge + "}}",
-            message: "E0702"
-        );
+        accepts("fn f(b:bool)->Result<void,fs.FileError> {while b{var x:fs.File=try fs.open_read(\"a\");" + inner_edge + "}}");
     }
     rejects(
         src: "fn end(x:fs.File)->bool{fs.close(move x);return true;}fn f(x:fs.File)->void{while end(move x){continue;}}",
         message: "E0707"
     );
-    rejects(
-        src: "fn f(b:bool)->Result<void,fs.FileError> {while b{let x:fs.File=try fs.open_read(\"a\");while b{break;}break;}}",
-        message: "E0702"
-    );
+    accepts("fn f(b:bool)->Result<void,fs.FileError> {while b{var x:fs.File=try fs.open_read(\"a\");while b{break;}break;}}");
 }
 
 test nested_consumption_obeys_evaluation_order {
@@ -249,9 +240,12 @@ test nested_consumption_obeys_evaluation_order {
         "let a:int64=consume(move x);return consume(move x);"
     ];
     for body in bodies {
-        rejects(src: prelude + " fn f(x:fs.File)->int64{" + body + "}", message: "E0701");
+        rejects(
+            src: prelude + " fn f(owner:fs.File)->int64{var x=move owner;" + body + "}",
+            message: "E0701"
+        );
     }
-    accepts(prelude + " fn f(x:fs.File)->Pair{return new Pair{b:probe(borrow x),a:consume(move x)};}");
+    accepts(prelude + " fn f(owner:fs.File)->Pair{var x=move owner;return new Pair{b:probe(borrow x),a:consume(move x)};}");
 }
 
 test ownership_at_branches_short_circuits_and_panics {
@@ -296,10 +290,7 @@ test ownership_on_error_tracks_the_exact_point_of_failure {
         src: prelude + "fn use_file(f:fs.File)->void{try fail() match {(_:E)=>{fs.close(move f);}};fs.close(move f);}",
         message: "E0706"
     );
-    rejects(
-        src: prelude + "fn use_file(f:fs.File)->void{try fail() match {(_:E)=>return};fs.close(move f);}",
-        message: "E0702"
-    );
+    accepts(prelude + "fn use_file(f:fs.File)->void{try fail() match {(_:E)=>return};fs.close(move f);}");
     rejects(
         src: prelude + "fn use_file(f:fs.File)->void{try fail() match {(_:E)=>{fs.close(move f);}};}",
         message: "E0706"
@@ -313,7 +304,7 @@ test ownership_transfers_and_unused_resources {
                 "fn identity(f:fs.File)->fs.File{return move f;}",
                 "fn use_file(f:fs.File)->Result<bytes,fs.FileError> {",
                 "    let a:fs.File=identity(move f);",
-                "    let b:fs.File=move a;",
+                "    var b:fs.File=move a;",
                 "    let data:bytes=try fs.read_all(borrow b);",
                 "    fs.close(move b);",
                 "    return data;",
@@ -323,16 +314,16 @@ test ownership_transfers_and_unused_resources {
             ]
         )
     );
-    let leaks: [bytes] = [
+    let implicit_drops: [bytes] = [
         "fn f(x:fs.File)->void{}",
         "fn f(x:fs.File)->void{return;}",
         "fn f(x:fs.File)->void{let a:fs.File=move x;}",
-        "fn f(x:fs.File)->Result<bytes,fs.FileError> {return try fs.read_all(borrow x);}",
+        "fn f(owner:fs.File)->Result<bytes,fs.FileError> {var x=move owner;return try fs.read_all(borrow x);}",
         "fn f(x:fs.File,b:bool)->void{if b{return;}fs.close(move x);}",
-        "fn unused_file()->Result<void,fs.FileError> {let f:fs.File=try fs.open_read(\"x\");}"
+        "fn unused_file()->Result<void,fs.FileError> {var f:fs.File=try fs.open_read(\"x\");}"
     ];
-    for src in leaks {
-        rejects(.src, message: "E0702");
+    for src in implicit_drops {
+        accepts(src);
     }
     let copies: [bytes] = [
         "fn f(x:fs.File)->fs.File{return x;}",
@@ -346,7 +337,7 @@ test ownership_transfers_and_unused_resources {
     }
     let after_move: [bytes] = [
         "fn f(x:fs.File)->void{fs.close(move x);fs.close(move x);}",
-        "fn f(x:fs.File)->Result<bytes,fs.FileError> {fs.close(move x);return try fs.read_all(borrow x);}",
+        "fn f(owner:fs.File)->Result<bytes,fs.FileError> {var x=move owner;fs.close(move x);return try fs.read_all(borrow x);}",
         "fn f(x:fs.File)->fs.File{let y:fs.File=move x;fs.close(move y);return move x;}"
     ];
     for moved in after_move {
@@ -361,10 +352,7 @@ test resources_cannot_be_fabricated_or_stored_in_copyable_types {
         message: "E0601 cannot construct opaque type"
     );
     rejects(src: "fn f()->fs.File{return fs.File(0);}", message: "E0100 unknown function");
-    rejects(
-        src: "type Alias=fs.File;",
-        message: "E0705 a nominal type cannot contain a resource"
-    );
+    accepts("type Alias=fs.File;");
     rejects(src: "fn move()->void{}", message: "E0001 expected identifier");
     rejects(src: "fn borrow()->void{}", message: "E0001 expected identifier");
     rejects(src: "fn f(borrow:fs.File)->void{}", message: "E0001 expected identifier");
@@ -375,12 +363,12 @@ test resources_cannot_be_fabricated_or_stored_in_copyable_types {
         "fn f(x:[fs.File])->void{}",
         "fn f()->[fs.File]{return [];}",
         "fn f(x:fs.File)->void{var y:fs.File=move x;}",
-        "fn f()->void{var r:fs.File=fs.open_read(\"x\");}",
         "fn f()->void{let a:[fs.File]=[];}"
     ];
     for src in stored {
-        rejects(.src, message: "E0705");
+        accepts(src);
     }
+    rejects(src: "struct S{file:fs.File,impl Copy{}}", message: "prevents Copy");
     rejects(src: "fn f(x:fs.File,y:fs.File)->void{x=move y;}", message: "immutable");
 }
 
@@ -398,7 +386,7 @@ test stream_with_multiple_files_short_final_chunk_and_io_errors {
             [
                 "import std.fs; import std.io;",
                 "fn print_file(path:bytes)->Result<void,fs.FileError|io.WriteError>{",
-                "        let f:fs.File=try fs.open_read(path);",
+                "        var f:fs.File=try fs.open_read(path);",
                 "        while true {",
                 "            let part:fs.ReadChunk=try fs.read_chunk(file: borrow f, limit: 4096);",
                 "            if part.eof {",
@@ -413,7 +401,7 @@ test stream_with_multiple_files_short_final_chunk_and_io_errors {
                 "            assert(len(e.message)>0 && (path==\"missing\" || path==\"bad\\0path\"));",
                 "},(write_error:io.WriteError)=>panic(write_error.message)};",
                 "    }",
-                "let dir=try fs.open_read(\".\") match {(open_error:fs.FileError)=>{assert(len(open_error.message)>0);return 0;}};",
+                "var dir=try fs.open_read(\".\") match {(open_error:fs.FileError)=>{assert(len(open_error.message)>0);return 0;}};",
                 "while true {panic(try fs.read_chunk(file:borrow dir,limit:2) match {(chunk_error:fs.FileError)=>{assert(len(chunk_error.message)>0);break;}}.data);}",
                 "while true {panic(try fs.read_all(borrow dir) match {(read_error:fs.FileError)=>{assert(len(read_error.message)>0);break;}});}",
                 "        fs.close(move dir);",

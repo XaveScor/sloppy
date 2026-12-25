@@ -31,7 +31,7 @@ test adjacent_tests_check_ranges_and_errors_across_modules {
         src: check.source(
             [
                 "import levels; import std.io;",
-                "type Count=n:uint8 satisfies n>=1 && n<=10;struct Label { name: str, count: Count }",
+                "type Count=n:uint8 satisfies n>=1 && n<=10;struct Label { name: str, count: Count,impl Copy{} }",
                 "fn render(item: Label) -> str { return item.name + \" \" + text(item.count); }",
                 "fn show(n:uint8) -> Result<void, io.WriteError> satisfies n>=1 && n<=9  {",
                 "    try levels.write(render(new Label { name: \"level\", count: levels.next(n) }));",
@@ -117,9 +117,9 @@ test error_identity_and_visibility_across_modules {
             src: check.source(
                 [
                     "module " + name + ";",
-                    "pub struct Fault { origin:bytes, private secret:int32 }",
+                    "interface Make {fn create(origin:bytes)->Self;}pub struct Fault { origin:bytes, private secret:int32,impl Make{fn create(origin:bytes)->Self{return new Self{.origin,secret:7};}}}",
                     "pub fn fail()->Result<void,Fault> {",
-                    "    return err(new Fault{origin:\"" + name + "\",secret:7});",
+                    "    return err(Fault.Make.create(\"" + name + "\"));",
                     "}"
                 ]
             )
@@ -192,13 +192,13 @@ test inferred_locals_round_trip_and_report_mutability {
         src: check.source(
             [
                 "struct Box<T>{value:T}",
-                "fn id<T>(x:T)->T{let copy=x;return copy;}",
+                "fn id<T>(x:T)->T{let copy=move x;return move copy;}",
                 "fn main()->uint8{",
                 "let n=42;let s=\"abc\";let raw=b\"abc\";let ok=s==\"abc\"&&raw==b\"abc\";",
                 "let item=new Box<int64>{value:id<int64>(n)};",
                 "var total=match ok{true=>item.value,false=>0};total+=1;",
                 "let pair=(total,ok);let (answer,flag)=pair;assert(answer==43&&flag);",
-                "let buf=buffer(0);release(move buf);return 0;}"
+                "let buf=buffer(0);return 0;}"
             ]
         )
     );
@@ -217,7 +217,7 @@ test inferred_locals_round_trip_and_report_mutability {
         parts: [
             "\"name\":\"item\",\"kind\":\"let\",\"type\":\"Box<int64>\",\"mutable\":false,\"inferred\":true",
             "\"name\":\"total\",\"kind\":\"var\",\"type\":\"int64\",\"mutable\":true,\"inferred\":true",
-            "\"name\":\"buf\",\"kind\":\"let\",\"type\":\"Buffer\",\"mutable\":false,\"inferred\":true,\"resource\":true"
+            "\"name\":\"buf\",\"kind\":\"let\",\"type\":\"Buffer\",\"mutable\":false,\"inferred\":true,\"needs_drop\":true"
         ]
     );
     assert(success(["run", "app.sloppy"]) == "");
@@ -245,7 +245,7 @@ test linear_interfaces_across_modules_and_adjacent_tests {
                 "module files; import std.fs;",
                 "pub fn pass(f:fs.File)->fs.File{return move f;}",
                 "pub fn chunk(f:borrow fs.File,n:uint64)->Result<fs.ReadChunk,fs.FileError> {return try fs.read_chunk(file: borrow f, limit: n);}",
-                "pub fn remaining(f:fs.File)->Result<bytes,fs.FileError> {",
+                "pub fn remaining(owner:fs.File)->Result<bytes,fs.FileError> {var f=move owner;",
                 "    let data:bytes=try fs.read_all(borrow f);",
                 "    fs.close(move f);",
                 "    return data;",
@@ -265,7 +265,7 @@ test linear_interfaces_across_modules_and_adjacent_tests {
                 "fn next(f:borrow fs.File)->Result<fs.ReadChunk,fs.FileError> {",
                 "    return try files.chunk(n:2,f:borrow f);",
                 "}",
-                "fn finish(h:fs.File)->Result<bytes,fs.FileError> {",
+                "fn finish(owner:fs.File)->Result<bytes,fs.FileError> {var h=move owner;",
                 "    let a:fs.ReadChunk=try next(borrow h);",
                 "    assert(a.data==\"ab\");",
                 "    let b:fs.ReadChunk=try next(borrow h);",
@@ -295,19 +295,19 @@ test linear_interfaces_across_modules_and_adjacent_tests {
     includes(
         data: success(["inspect", "app.sloppy"]),
         parts: [
-            "\"type\":\"std.fs.File\",\"linear\":true,\"mode\":\"borrow\"",
-            "\"type\":\"std.fs.File\",\"linear\":true,\"mode\":\"move\"",
+            "\"type\":\"std.fs.File\",\"needs_drop\":true,\"mode\":\"borrow\"",
+            "\"type\":\"std.fs.File\",\"needs_drop\":true,\"mode\":\"move\"",
             "\"return\":\"Result<std.fs.ReadChunk, std.fs.FileError>\""
         ]
     );
     includes(data: success(["test", "app.sloppy"]), parts: ["2 passed"]);
     check.put(
         name: "app.test.sloppy",
-        src: "test leak -> Result<void,fs.FileError>{let h:fs.File=try open(\"input\");}"
+        src: "test twice -> Result<void,fs.FileError>{let h:fs.File=try open(\"input\");fs.close(move h);fs.close(move h);}"
     );
     includes(
         data: invoke(argv: ["check", "app.test.sloppy", "--json"], code: 2, custom_std: false),
-        parts: ["E0702", "app.test.sloppy"]
+        parts: ["E0701", "app.test.sloppy"]
     );
 }
 
@@ -360,7 +360,7 @@ test machine_diagnostics_and_interface {
     let expected: [bytes] = [
         "{\"module\":null,\"imports\":[],\"types\":[{\"name\":\"Pair\",\"public\":false,\"fields\":[",
         "{\"name\":\"a\",\"type\":\"str\"},{\"name\":\"b\",\"type\":\"str\"}]}],\"functions\":[",
-        "{\"name\":\"verify\",\"public\":false,\"params\":[{\"name\":\"pair\",\"type\":\"Pair\"}],",
+        "{\"name\":\"verify\",\"public\":false,\"params\":[{\"name\":\"pair\",\"type\":\"Pair\",\"mode\":\"move\"}],",
         "\"return\":\"void\",\"satisfies\":[]},",
         "{\"name\":\"head\",\"public\":false,\"params\":[{\"name\":\"s\",\"type\":\"[uint8]\"}],",
         "\"return\":\"uint8\",\"satisfies\":[\"(len(s) > 0)\"]}]}",
@@ -430,15 +430,13 @@ test nested_modules_constants_and_opaque_records {
                 "pub const LIMIT: uint8 = 7;",
                 "const MASK:uint8=15;",
                 "type Key=uint8;",
-                "pub struct Label {visible: uint8, private key: Key}",
-                "pub resource Ticket {number:uint8}",
-                "pub fn make()->Label{return new Label{visible:LIMIT,key:Key(MASK)};}",
-                "pub fn issue(label:Label)->Ticket{return new Ticket{number:uint8(label.key)};}",
-                "pub fn use_ticket(t:Ticket)->uint8{",
-                "    let n:uint8=t.number;",
-                "    release(move t);",
-                "    return n;",
-                "}"
+                "interface Labels{fn make()->Self;fn read(self:Self)->uint8;}",
+                "pub struct Label{visible:uint8,private key:Key,impl Copy{} impl Labels{fn make()->Self{return new Self{visible:LIMIT,key:Key(MASK)};}fn read(self:Self)->uint8{return uint8(self.key);}}}",
+                "interface Tickets{fn issue(number:uint8)->Self;fn redeem(self:Self)->uint8;}",
+                "pub struct Ticket {private number:uint8,impl Drop{fn drop(self:borrow Self)->void{}}impl Tickets{fn issue(number:uint8)->Self{return new Self{.number};}fn redeem(self:Self)->uint8{return self.number;}}}",
+                "pub fn make()->Label{return Label.Labels.make();}",
+                "pub fn issue(label:Label)->Ticket{return Ticket.Tickets.issue(label.Labels.read());}",
+                "pub fn use_ticket(t:Ticket)->uint8{return (move t).Tickets.redeem();}"
             ]
         )
     );
@@ -464,7 +462,7 @@ test nested_modules_constants_and_opaque_records {
         parts: [
             "pkg.core.tickets.LIMIT",
             "pkg.core.tickets.Ticket",
-            "\"resource\":true",
+            "\"needs_drop\":true",
             "\"opaque\":true",
             "visible"
         ]
@@ -487,7 +485,7 @@ test nested_modules_constants_and_opaque_records {
     );
     check.rejects(
         src: "import pkg.core.tickets; fn x(t:tickets.Ticket)->void{release(move t);}",
-        message: "only the defining module"
+        message: "unknown function"
     );
     check.rejects(
         src: "import pkg.core.tickets; fn x(a:tickets.Label)->uint8{return uint8(a.key);}",
@@ -513,7 +511,7 @@ test ownership_diagnostics_include_original_locations {
                 "    fs.close(move f);",
                 "    fs.close(move f);",
                 "}",
-                "fn leak(f:fs.File)->void {}",
+                "fn copy(f:fs.File)->fs.File{return f;}",
                 "fn reader(f:borrow fs.File)->Result<bytes,fs.FileError> {return try fs.read_all(borrow f);}",
                 "fn top(f:borrow fs.File)->bytes{return reader(borrow f);}"
             ]
@@ -523,7 +521,7 @@ test ownership_diagnostics_include_original_locations {
         data: invoke(argv: ["check", "--json", "app.sloppy"], code: 2, custom_std: false),
         parts: [
             "\"code\":\"E0701\"",
-            "\"code\":\"E0702\"",
+            "\"code\":\"E0703\"",
             "\"function\":\"bad\"",
             "\"location\":{\"file\":\"app.sloppy\",\"line\":3,\"column\":14}",
             "\"label\":\"binding\",\"location\":{\"file\":\"app.sloppy\",\"line\":1",
@@ -531,7 +529,7 @@ test ownership_diagnostics_include_original_locations {
             "\"chain\":[\"top\",\"reader\"]"
         ]
     );
-    for i in 1..8 {
+    for i in [1, 3, 4, 5, 6, 7] {
         assert(len(success(["explain", "E070" + bytes(text(i))])) > 0);
     }
     check.rejects(
@@ -555,7 +553,7 @@ test type_queries_preserve_contracts_and_respect_module_privacy {
         src: check.source(
             [
                 "import dep;",
-                "struct Box<T>{private value:T}",
+                "struct Box<T>{value:T}",
                 "struct E{}",
                 "fn size(box:borrow Box<dep.Info>)->uint32{return box.value.size;}",
                 "fn source(b:bool)->Result<[n:uint8 satisfies n<5],E>{if b{return err(new E{});}return [1,2];}",
@@ -587,7 +585,7 @@ test type_queries_use_the_checked_function_and_its_fields {
         src: check.source(
             [
                 "struct Missing {}",
-                "struct Size { width: uint16 }",
+                "struct Size { width: uint16,impl Copy{} }",
                 "struct Box<T> { value: T }",
                 "const TOP: uint16 = 7;",
                 "fn load(b: bool) -> Result<Box<Size>, Missing> {",
@@ -602,8 +600,8 @@ test type_queries_use_the_checked_function_and_its_fields {
                 "    for i, size in sizes { if i == 0 { total = size.width; } }",
                 "    return total;",
                 "}",
-                "fn pick<T>(box: Box<T>) -> T { let (item, _) = (box.value, true); return item; }",
-                "fn concrete(box: Box<Size>) -> Size {return pick<Size>(box);}",
+                "fn pick<T:Copy>(box: Box<T>) -> T { let (item, _) = (box.value, true); return item; }",
+                "fn concrete(box: Box<Size>) -> Size {return pick<Size>(move box);}",
                 "fn choose(n: uint16) -> uint16 { return match n { 0 => 1, other => other }; }",
                 "fn snapshot() -> bytes {let output:Buffer=buffer(0);return freeze(move output);}"
             ]
@@ -642,7 +640,7 @@ test type_queries_use_the_checked_function_and_its_fields {
     );
     includes(
         data: success(["type", "--json", "app.sloppy", "snapshot.output"]),
-        parts: ["\"resource\":true", "\"type\":\"Buffer\""]
+        parts: ["\"needs_drop\":true", "\"type\":\"Buffer\""]
     );
     check.put(
         name: "app.test.sloppy",

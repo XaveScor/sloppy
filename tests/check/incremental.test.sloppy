@@ -43,7 +43,7 @@ fn run_suite(dir: bytes, code: int32, parts: [bytes]) -> void {
 test cached_callback_contract_depends_on_the_actual_error_set {
     let file: bytes = "callbacks.sloppy";
     let lib: bytes = "module ops;pub struct Failure{}pub struct Other{}pub fn read(x:byte)->Result<byte,Failure>{if x==0{return x;}return err(new Failure{});}";
-    let src: bytes = "import ops;fn apply<T,op:fn(T)->Result<T,ops.Failure>>(x:T)->Result<T,ops.Failure>{return try op(x);}fn run(x:uint8)->Result<uint8,ops.Failure>{return try apply<uint8,ops.read>(x);}";
+    let src: bytes = "import ops;fn apply<T,op:fn(T)->Result<T,ops.Failure>>(x:T)->Result<T,ops.Failure>{return try op(move x);}fn run(x:uint8)->Result<uint8,ops.Failure>{return try apply<uint8,ops.read>(x);}";
     check.put(name: "ops.sloppy", src: lib);
     check.put(name: file, .src);
     valid(.file, stats: "validated 1/1 effect graphs");
@@ -193,7 +193,7 @@ test disk_hits_recover_all_local_types_and_original_templates {
         name: file,
         src: check.source(
             [
-                "fn id<T>(x:T)->T{let y=x;return y;}",
+                "fn id<T>(x:T)->T{let y=move x;return move y;}",
                 "fn use_id(x:uint8)->uint8{let y=id<uint8>(x);return y;}"
             ]
         )
@@ -318,7 +318,7 @@ test generic_instances_and_resolved_constants {
     let src: bytes = check.source(
         [
             "const N:uint8=1;",
-            "fn id<T>(v:T)->T{return v;}",
+            "fn id<T:Copy>(v:T)->T{return v;}",
             "fn one()->uint8{return id<uint8>(N);}",
             "fn two()->bool{return id<bool>(true);}"
         ]
@@ -345,8 +345,8 @@ test indirect_refinement_checks_and_ownership {
         [
             "type Valid=n:int64 satisfies n>0;",
             "fn positive(n:int64)->bool{return n satisfies Valid;}",
-            "resource Handle{}",
-            "fn drop_it(h:Handle)->void{release(move h);}",
+            "type Handle=Buffer;",
+            "fn drop_it(h:Handle)->void{let a=move h;}",
             "fn other()->bool{return true;}"
         ]
     );
@@ -359,7 +359,7 @@ test indirect_refinement_checks_and_ownership {
     invalid(.file, stats: "checked 1/3 functions", message: "unknown refinement");
     check.put(
         name: file,
-        src: check.replace(.src, old: "release(move h);", value: "release(move h);release(move h);")
+        src: check.replace(.src, old: "let a=move h;", value: "let a=move h;let b=move h;")
     );
     invalid(.file, stats: "checked 1/3 functions", message: "E0701");
 }
@@ -442,8 +442,8 @@ test one_check_answers_many_symbols_and_inspect -> Result<void, process.ProcessE
         name: file,
         src: check.source(
             [
-                "struct Box<T>{value:T}",
-                "fn pick<T>(b:Box<T>)->T{let item=b.value;return item;}",
+                "struct Box<T>{value:T,impl Copy{}}",
+                "fn pick<T:Copy>(b:Box<T>)->T{let item=b.value;return item;}",
                 "fn first(b:Box<uint16>)->uint16{let item=pick<uint16>(b);return item;}",
                 "fn second()->bytes{let item=buffer(8);return freeze(move item);}"
             ]
@@ -460,7 +460,7 @@ test one_check_answers_many_symbols_and_inspect -> Result<void, process.ProcessE
     );
     cli.includes(data: template, parts: ["\"type\":\"T\""]);
     cli.includes(data: first, parts: ["\"name\":\"item\",\"kind\":\"let\",\"type\":\"uint16\""]);
-    cli.includes(data: second, parts: ["\"type\":\"Buffer\"", "\"resource\":true"]);
+    cli.includes(data: second, parts: ["\"type\":\"Buffer\"", "\"needs_drop\":true"]);
     let result = try requests(
         .file,
         input: "check\ntype pick.item\ntype first --locals\ninspect\ntype missing\ntype second.item\ninspect\ncheck\n",
@@ -544,7 +544,7 @@ test session_diagnostics_and_test_source_are_checked -> Result<void, process.Pro
 
 test specialization_moves_between_files {
     let file: bytes = "shared.sloppy";
-    let lib: bytes = "module util;pub fn id<T>(v:T)->T{return v;}pub fn zero()->uint8{return 0;}";
+    let lib: bytes = "module util;pub fn id<T:Copy>(v:T)->T{return v;}pub fn zero()->uint8{return 0;}";
     let mid: bytes = "module client;import util;pub fn call()->uint8{return util.id<uint8>(1);}";
     check.put(name: "util.sloppy", src: lib);
     check.put(name: "client.sloppy", src: mid);
@@ -620,13 +620,12 @@ test test_cache_follows_calls_specializations_and_cleanups -> Result<void, fs.Fi
             "import dep;",
             "fn apply<op:fn()->byte>()->byte{return op();}",
             "fn outer()->byte{return apply<dep.value>();}",
-            "resource Token cleanup finish {id:byte}",
-            "fn finish(t:borrow Token)->void{assert(t.id==1);}",
+            "struct Token{id:byte,impl Drop{fn drop(self:borrow Self)->void{assert(self.id==1);}}}",
             "fn unused()->bool{return true;}"
         ]
     );
     check.put(name: dir + "/app.sloppy", .src);
-    let suite: bytes = "test call {assert(outer()>0);} test drop {let t:Token=new Token{id:1};release(move t);} async test steady {assert(true);}";
+    let suite: bytes = "test call {assert(outer()>0);} test drop {let t:Token=new Token{id:1};} async test steady {assert(true);}";
     check.put(name: dir + "/app.test.sloppy", src: suite);
     run_suite(.dir, code: 0, parts: ["running 3/3 tests", "3 passed"]);
     check.put(
@@ -713,8 +712,7 @@ test test_cache_never_reuses_external_inputs -> Result<void, fs.FileError> {
                 "import std.fs;import std.process;",
                 "fn read()->Result<bytes,fs.FileError>{return try fs.read(\"value\");}",
                 "fn call<op:fn()->int32>()->int32{return op();}",
-                "resource Token cleanup dispose {id:int32}",
-                "fn dispose(t:borrow Token)->void{assert(process.current_pid()>t.id);}"
+                "struct Token{id:int32,impl Drop{fn drop(self:borrow Self)->void{assert(process.current_pid()>self.id);}}}"
             ]
         )
     );
@@ -726,7 +724,7 @@ test test_cache_never_reuses_external_inputs -> Result<void, fs.FileError> {
                 "test stable {assert(true);}",
                 "test input -> Result<void,fs.FileError>{assert(try read()==\"yes\");}",
                 "test child {assert(call<process.current_pid>()>0);}",
-                "test drop {let t:Token=new Token{id:0};release(move t);}",
+                "test drop {let t:Token=new Token{id:0};}",
                 "test arguments {assert(len(args())>0);}",
                 "async test timer {await time.sleep(0);}"
             ]

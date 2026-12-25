@@ -8,6 +8,8 @@ import std.set;
 struct Edges {
     next: [Slot],
     done: [Slot],
+    impl Copy {
+    }
 }
 
 pub struct Problem {
@@ -15,20 +17,25 @@ pub struct Problem {
     code: str,
     message: bytes,
     related: [Related],
+    impl Copy {
+    }
 }
 
 pub struct Related {
     label: str,
     at: lexer.Cursor,
+    impl Copy {
+    }
 }
 
 struct Slot {
     name: bytes,
     origin: lexer.Cursor,
     owned: bool,
-    implicit: bool,
     moved: optional.Optional<lexer.Cursor>,
     loan: optional.Optional<lexer.Cursor>,
+    impl Copy {
+    }
 }
 
 struct State {
@@ -37,7 +44,16 @@ struct State {
     slots: [Slot],
     loops: [Edges],
     loans: set.Set,
-    writes: set.Set,
+    writes: Writes,
+    impl Copy {
+    }
+}
+
+pub struct Writes {
+    visible: set.Set,
+    drops: set.Set,
+    impl Copy {
+    }
 }
 
 fn access(s: borrow State, place: ast.Expr, at: lexer.Cursor, moving: bool) -> Result<void, Problem> {
@@ -68,7 +84,7 @@ fn available(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
                 .slot,
                 .at,
                 code: "E0701",
-                message: b"use of moved resource '" + slot.name + "'",
+                message: b"use of moved value '" + slot.name + "'",
                 label: "move",
                 site: m.value
             )
@@ -89,22 +105,19 @@ fn available(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
 }
 
 fn bind(s: borrow State, at: lexer.Cursor, name: bytes, kind: flow.Kind) -> void {
-    if s.input.model && kind.owned {
-        flow.add(s: borrow s.writes, key: name);
+    if kind.owned {
+        flow.add(s: borrow s.writes.drops, key: name);
     }
-    if kind.tracked || s.input.model {
-        push(
-            s.slots,
-            new Slot {
-                .name,
-                origin: at,
-                owned: kind.owned && (!s.input.model || s.input.pure_fn),
-                implicit: s.input.model,
-                moved: optional.none<lexer.Cursor>(),
-                loan: optional.none<lexer.Cursor>(),
-            }
-        );
-    }
+    push(
+        s.slots,
+        new Slot {
+            .name,
+            origin: at,
+            owned: kind.owned && s.input.pure_fn,
+            moved: optional.none<lexer.Cursor>(),
+            loan: optional.none<lexer.Cursor>(),
+        }
+    );
 }
 
 // False means control cannot reach the following statement.
@@ -136,7 +149,7 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
             },
             (assignment: ast.Assign) => {
                 write(borrow .s, place: assignment.target);
-                if s.input.model && assignment.op == "=" {
+                if assignment.op == "=" {
                     if let local: ast.Variable = assignment.target.kind {
                         try expr(borrow .s, item: assignment.value);
                         for index, owner in s.slots {
@@ -221,12 +234,10 @@ fn block(s: borrow State, body: [ast.Stmt]) -> Result<bool, Problem> {
                 try expr(borrow .s, item: for_loop.value);
                 try maybe(borrow .s, item: for_loop.end);
                 let loop_slots = s.slots;
-                if s.input.model {
-                    let counter = new flow.Kind { tracked: true, owned: false };
-                    bind(borrow .s, .at, name: for_loop.name, kind: counter);
-                    if for_loop.index != "" {
-                        bind(borrow .s, .at, name: for_loop.index, kind: counter);
-                    }
+                let counter = new flow.Kind { tracked: true, owned: false };
+                bind(borrow .s, .at, name: for_loop.name, kind: counter);
+                if for_loop.index != "" {
+                    bind(borrow .s, .at, name: for_loop.index, kind: counter);
                 }
                 try loop_body(borrow .s, body: for_loop.body, .at, next: loop_slots);
                 s.slots = loop_slots;
@@ -263,7 +274,7 @@ fn branches(
     try expr(borrow .s, item: condition);
     let before = s.slots;
     for arm in captures {
-        if s.input.model && arm.name != "_" {
+        if arm.name != "_" {
             let kind = flow.classify(input: s.input, item: arm.ty);
             bind(borrow .s, at: arm.at, name: arm.name, .kind);
         }
@@ -284,19 +295,19 @@ fn branches(
     return first || second;
 }
 
-pub fn check(input: flow.Input, f: ast.Function) -> Result<set.Set, Problem> {
+pub fn check(input: flow.Input, f: ast.Function) -> Result<Writes, Problem> {
     var s = new State {
         .input,
         post: f.post,
         slots: [],
         loops: [],
         loans: set.empty(),
-        writes: set.empty(),
+        writes: new Writes { visible: set.empty(), drops: set.empty() },
     };
     for p in f.params {
         if let loan: ast.Loan = p.ty {
             let target = flow.classify(.input, item: loan.target);
-            if target.tracked && (!target.owned || input.model) {
+            if target.tracked {
                 flow.add(s: borrow s.loans, key: p.name);
             }
         }
@@ -321,16 +332,14 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
     var falls = expression && flow.calls(item: v.value, name: "$try");
     for arm in v.cases {
         s.slots = before;
-        if s.input.model {
-            if flow.escapes(input: s.input, at: arm.at) {
-                // This handler leaves the enclosing expression, so none of
-                // the loans reserved for the cancelled call survive.
-                for index in 0..len(s.slots) {
-                    s.slots[index].loan = optional.none<lexer.Cursor>();
-                }
+        if flow.escapes(input: s.input, at: arm.at) {
+            // This handler leaves the enclosing expression, so none of
+            // the loans reserved for the cancelled call survive.
+            for index in 0..len(s.slots) {
+                s.slots[index].loan = optional.none<lexer.Cursor>();
             }
-            pattern(borrow .s, at: arm.at, item: arm.selector);
         }
+        pattern(borrow .s, at: arm.at, item: arm.selector);
         if let body: [ast.Stmt] = arm.action {
             if !try block(borrow .s, .body) {
                 continue;
@@ -363,24 +372,12 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
 fn consumed(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
     if slot.owned {
         if let _: optional.None = slot.moved {
-            if slot.implicit {
-                return err(
-                    problem(
-                        .slot,
-                        .at,
-                        code: "E0501",
-                        message: b"pure function may invoke Drop for '" + slot.name + "'",
-                        label: "",
-                        site: at
-                    )
-                );
-            }
             return err(
                 problem(
                     .slot,
                     .at,
-                    code: "E0702",
-                    message: b"unconsumed resource '" + slot.name + "'",
+                    code: "E0501",
+                    message: b"pure function may invoke Drop for '" + slot.name + "'",
                     label: "",
                     site: at
                 )
@@ -598,9 +595,9 @@ fn write(s: borrow State, place: ast.Expr) -> void {
     if set.contains(s: s.loans, key: name) {
         let path = flow.local_path(place);
         if path == "" {
-            flow.add(s: borrow s.writes, key: name);
+            flow.add(s: borrow s.writes.visible, key: name);
         } else {
-            flow.add(s: borrow s.writes, key: path);
+            flow.add(s: borrow s.writes.visible, key: path);
         }
     }
 }

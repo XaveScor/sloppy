@@ -7,13 +7,42 @@ import std.path;
 
 const BLOCK: uint64 = 65536;
 
-pub resource Child cleanup dispose_child {
+pub struct Child {
     private handle: int64,
+    impl Handle {
+        fn create(handle: int64) -> Self {
+            return new Self { .handle };
+        }
+        fn raw(self: borrow Self) -> int64 {
+            return self.handle;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            if sl_process_wait(handle: self.handle, block: 0) == 0 {
+                let sent = sl_process_stop(handle: self.handle, force: 1);
+                if sent == 0 || sent == sl_process_gone() {
+                    if sl_process_wait(handle: self.handle, block: 1) < 0 {
+                        sl_process_dispose(self.handle);
+                        return;
+                    }
+                }
+            }
+            sl_process_dispose(self.handle);
+        }
+    }
+}
+
+interface Descriptor {
+    fn create(fd: int32) -> Self;
+    fn raw(self: borrow Self) -> int32;
 }
 
 struct Environment {
     vars: bytes,
     search: bytes,
+    impl Copy {
+    }
 }
 
 // Normal exit has code 0..255 and signal 0. Death by signal has code -1.
@@ -21,23 +50,49 @@ pub type ExitCode = n: int32 satisfies n >= -1 && n <= 255;
 
 type Flag = n: int32 satisfies n >= 0 && n <= 1;
 
-resource Input cleanup dispose_input {
+interface Handle {
+    fn create(handle: int64) -> Self;
+    fn raw(self: borrow Self) -> int64;
+}
+
+struct Input {
     private fd: int32,
+    impl Descriptor {
+        fn create(fd: int32) -> Self {
+            return new Self { .fd };
+        }
+        fn raw(self: borrow Self) -> int32 {
+            return self.fd;
+        }
+    }
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            if self.fd >= 0 {
+                sl_process_close(self.fd);
+            }
+        }
+    }
 }
 
 pub struct Output {
     status: Status,
     stdout: bytes,
     stderr: bytes,
+    impl Copy {
+    }
 }
 
 pub struct ProcessError {
     message: str,
+    impl Copy {
+    }
 }
 
 pub struct Status {
     code: ExitCode,
     signal: int32,
+    impl Copy {
+    }
 }
 
 fn check(code: int32) -> Result<void, ProcessError> {
@@ -51,25 +106,6 @@ pub fn current_pid() -> int32 {
 }
 
 // Unwinding or a capture failure must not leave a live child or a zombie.
-fn dispose_child(child: borrow Child) -> void {
-    if sl_process_wait(handle: child.handle, block: 0) == 0 {
-        let sent = sl_process_stop(handle: child.handle, force: 1);
-        if sent == 0 || sent == sl_process_gone() {
-            if sl_process_wait(handle: child.handle, block: 1) < 0 {
-                sl_process_dispose(child.handle);
-                return;
-            }
-        }
-    }
-    sl_process_dispose(child.handle);
-}
-
-fn dispose_input(input: borrow Input) -> void {
-    if input.fd >= 0 {
-        sl_process_close(input.fd);
-    }
-}
-
 // Drain both pipes as data arrives. Waiting first or reading one to EOF
 // before the other can block a writer on a full pipe.
 fn drain(
@@ -82,7 +118,7 @@ fn drain(
     if stream < 0 {
         return err(new ProcessError { message: errno.message(int64(stream)) });
     }
-    let n = sl_process_read(handle: child.handle, .stream, data: borrow buf);
+    let n = sl_process_read(handle: (borrow child).Handle.raw(), .stream, data: borrow buf);
     if n < 0 {
         return err(new ProcessError { message: errno.message(n) });
     }
@@ -106,13 +142,12 @@ pub fn env(name: bytes) -> Result<bytes, ProcessError> {
     if len(name) == 0 || contains_byte(data: name, needle: 0) || contains_byte(data: name, needle: '=') {
         return err(new ProcessError { message: "invalid environment variable name" });
     }
-    let probe = buffer(0);
+    var probe = buffer(0);
     let n = sl_process_env(.name, data: borrow probe);
-    release(move probe);
     if n < 0 {
         return err(new ProcessError { message: errno.message(n) });
     }
-    let buf = buffer(uint64(n));
+    var buf = buffer(uint64(n));
     if sl_process_env(.name, data: borrow buf) != n {
         return err(new ProcessError { message: "environment variable changed" });
     }
@@ -121,18 +156,17 @@ pub fn env(name: bytes) -> Result<bytes, ProcessError> {
 
 // Capture both streams with finite binary stdin and child-only NAME=value overrides.
 pub fn execute(program: bytes, arguments: [bytes], input: bytes, environment: [bytes]) -> Result<Output, ProcessError> {
-    let child = try start_child(.program, .arguments, capture: 1, .input, .environment);
-    let stdout = buffer(0);
-    let stderr = buffer(0);
-    let buf = buffer(BLOCK);
+    var child = try start_child(.program, .arguments, capture: 1, .input, .environment);
+    var stdout = buffer(0);
+    var stderr = buffer(0);
+    var buf = buffer(BLOCK);
     while true {
-        let stream = sl_process_ready(child.handle);
+        let stream = sl_process_ready((borrow child).Handle.raw());
         if stream == 0 {
             break;
         }
         try drain(borrow .child, .stream, borrow .buf, borrow .stdout, borrow .stderr);
     }
-    release(move buf);
     let done = try wait(move child);
     return new Output {
         status: done,
@@ -142,12 +176,12 @@ pub fn execute(program: bytes, arguments: [bytes], input: bytes, environment: [b
 }
 
 fn finish(child: Child, state: int32) -> Result<Status, ProcessError> {
+    var owned = move child;
     if state < 0 {
         return err(new ProcessError { message: errno.message(int64(state)) });
     }
-    let code = sl_process_code(child.handle);
-    let signal = sl_process_signal(child.handle);
-    release(move child);
+    let code = sl_process_code((borrow owned).Handle.raw());
+    let signal = sl_process_signal((borrow owned).Handle.raw());
     if code < -1 || code > 255 || code == -1 != signal > 0 {
         return err(new ProcessError { message: "invalid process status" });
     }
@@ -155,13 +189,12 @@ fn finish(child: Child, state: int32) -> Result<Status, ProcessError> {
 }
 
 fn inherited() -> Result<bytes, ProcessError> {
-    let probe = buffer(0);
+    var probe = buffer(0);
     let size = sl_process_environ(borrow probe);
-    release(move probe);
     if size < 0 {
         return err(new ProcessError { message: "cannot read environment" });
     }
-    let buf = buffer(uint64(size));
+    var buf = buffer(uint64(size));
     if sl_process_environ(borrow buf) != size {
         return err(new ProcessError { message: "environment changed" });
     }
@@ -213,18 +246,17 @@ pub fn output(program: bytes, arguments: [bytes]) -> Result<Output, ProcessError
 }
 
 pub async fn output_async(program: bytes, arguments: [bytes]) -> Result<Output, ProcessError> {
-    let child = try start_child(.program, .arguments, capture: 1, input: "", environment: []);
-    let stdout = buffer(0);
-    let stderr = buffer(0);
-    let buf = buffer(BLOCK);
+    var child = try start_child(.program, .arguments, capture: 1, input: "", environment: []);
+    var stdout = buffer(0);
+    var stderr = buffer(0);
+    var buf = buffer(BLOCK);
     while true {
-        let stream = await sl_process_ready_async(child.handle);
+        let stream = await sl_process_ready_async((borrow child).Handle.raw());
         if stream == 0 {
             break;
         }
         try drain(borrow .child, .stream, borrow .buf, borrow .stdout, borrow .stderr);
     }
-    release(move buf);
     let done = try await wait_async(move child);
     return new Output {
         status: done,
@@ -234,7 +266,7 @@ pub async fn output_async(program: bytes, arguments: [bytes]) -> Result<Output, 
 }
 
 pub fn pid(child: borrow Child) -> int32 {
-    return sl_process_pid(child.handle);
+    return sl_process_pid((borrow child).Handle.raw());
 }
 
 pub fn run(program: bytes, arguments: [bytes]) -> Result<Status, ProcessError> {
@@ -249,7 +281,7 @@ pub async fn run_async(program: bytes, arguments: [bytes]) -> Result<Status, Pro
 
 // A completed child's status remains available to wait.
 pub fn running(child: borrow Child) -> Result<bool, ProcessError> {
-    let state = sl_process_wait(handle: child.handle, block: 0);
+    let state = sl_process_wait(handle: (borrow child).Handle.raw(), block: 0);
     if state < 0 {
         return err(new ProcessError { message: errno.message(int64(state)) });
     }
@@ -312,11 +344,11 @@ pub fn spawn(program: bytes, arguments: [bytes]) -> Result<Child, ProcessError> 
 // Only stage once, even when PATH requires several launch attempts.
 fn stage(data: bytes) -> Result<Input, ProcessError> {
     if len(data) == 0 {
-        return new Input { fd: -1 };
+        return Input.Descriptor.create(-1);
     }
     let fd = sl_process_tmp();
     try check(fd);
-    let input = new Input { .fd };
+    let input = Input.Descriptor.create(fd);
     try check(byteops.write_all<sl_process_write>(.fd, .data));
     try check(sl_process_rewind(fd));
     return move input;
@@ -336,7 +368,7 @@ fn start_child(
         return err(new ProcessError { message: "zero byte in program" });
     }
     // The C adapter gets one NUL-delimited argv, including argv[0].
-    let argv = buffer(0);
+    var argv = buffer(0);
     buffer_append(output: borrow argv, data: program);
     for arg in arguments {
         if contains_byte(data: arg, needle: 0) {
@@ -346,20 +378,25 @@ fn start_child(
         buffer_append(output: borrow argv, data: arg);
     }
     let vars = try variables(environment);
-    let staged = try stage(input);
-    let handle = launch(.program, argv: freeze(move argv), .capture, input: staged.fd, .vars);
-    release(move staged);
+    var staged = try stage(input);
+    let handle = launch(
+        .program,
+        argv: freeze(move argv),
+        .capture,
+        input: (borrow staged).Descriptor.raw(),
+        .vars
+    );
     if handle < 0 {
         return err(new ProcessError { message: errno.message(handle) });
     }
-    return new Child { .handle };
+    return Child.Handle.create(handle);
 }
 
 fn stop(child: borrow Child, force: Flag) -> Result<void, ProcessError> {
     if !try running(borrow child) {
         return err(new ProcessError { message: errno.message(int64(sl_process_gone())) });
     }
-    let code = sl_process_stop(handle: child.handle, .force);
+    let code = sl_process_stop(handle: (borrow child).Handle.raw(), .force);
     if code < 0 {
         return err(new ProcessError { message: errno.message(int64(code)) });
     }
@@ -419,11 +456,13 @@ fn variables(environment: [bytes]) -> Result<Environment, ProcessError> {
 
 // Consume the handle even if waiting fails. Every exit code is a valid status.
 pub fn wait(child: Child) -> Result<Status, ProcessError> {
-    let state = sl_process_wait(handle: child.handle, block: 1);
-    return try finish(move .child, .state);
+    var owned = move child;
+    let state = sl_process_wait(handle: (borrow owned).Handle.raw(), block: 1);
+    return try finish(child: move owned, .state);
 }
 
 pub async fn wait_async(child: Child) -> Result<Status, ProcessError> {
-    let state = await sl_process_wait_async(child.handle);
-    return try finish(move .child, .state);
+    var owned = move child;
+    let state = await sl_process_wait_async((borrow owned).Handle.raw());
+    return try finish(child: move owned, .state);
 }

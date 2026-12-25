@@ -2,28 +2,38 @@ module liveness;
 import ast;
 import flow;
 import lexer;
+import ownership;
 import std.set;
 
 struct Analysis {
     input: flow.Input,
     outputs: Live,
+    drops: set.Set,
     loops: [Edges],
     errors: [Problem],
+    impl Copy {
+    }
 }
 
 struct Edges {
     done: Live,
     next: Live,
+    impl Copy {
+    }
 }
 
 struct Live {
     reads: set.Set,
     mutations: set.Set,
+    impl Copy {
+    }
 }
 
 pub struct Problem {
     at: lexer.Cursor,
     message: bytes,
+    impl Copy {
+    }
 }
 
 fn arm_live(a: borrow Analysis, arm: ast.Case, after: Live, statement: bool) -> Live {
@@ -57,7 +67,7 @@ fn assign(
     if path != "" {
         key = path;
     }
-    if !used(.live, name: key) && !(a.input.model && used(live: a.outputs, .name)) {
+    if !used(.live, name: key) && !set.contains(s: a.drops, key: name) {
         push(a.errors, new Problem { .at, message: b"unread assignment to '" + key + "'" });
     }
     flow.add(s: borrow live.mutations, key: name);
@@ -80,8 +90,7 @@ fn binding(
     loan: bool
 ) -> void {
     let changed = set.contains(s: live.mutations, key: name);
-    // Ownership checks linear bindings on normal exits. Unwinding releases
-    // them even when no explicit read occurs in the source.
+    // Automatic Drop observes a value even when the source has no explicit read.
     if !owned {
         if !used(.live, .name) && !(loan && changed) {
             if changed {
@@ -284,9 +293,15 @@ fn branch(live: borrow Live, other: Live) -> void {
     }
 }
 
-pub fn check(input: flow.Input, f: ast.Function, writes: set.Set) -> [Problem] {
-    let outputs = new Live { reads: writes, mutations: set.empty() };
-    var a = new Analysis { .input, .outputs, loops: [], errors: [] };
+pub fn check(input: flow.Input, f: ast.Function, writes: ownership.Writes) -> [Problem] {
+    let outputs = new Live { reads: writes.visible, mutations: set.empty() };
+    var a = new Analysis {
+        .input,
+        .outputs,
+        drops: writes.drops,
+        loops: [],
+        errors: [],
+    };
     var live = block(borrow .a, body: f.body, after: outputs);
     for pre in f.pre {
         expr(borrow .a, borrow .live, item: pre);
@@ -297,7 +312,7 @@ pub fn check(input: flow.Input, f: ast.Function, writes: set.Set) -> [Problem] {
     for p in f.params {
         // A required receiver can be unused, for example an empty marker
         // whose destructor only records the end of its lifetime.
-        if input.model && p.name == "self" && contains_byte(data: f.name, needle: '$') {
+        if p.name == "self" && contains_byte(data: f.name, needle: '$') {
             continue;
         }
         typed(

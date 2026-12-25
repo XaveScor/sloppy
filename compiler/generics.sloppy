@@ -16,19 +16,24 @@ struct Batch {
     input: bytes,
     names: bytes,
     output: bytes,
+    impl Copy {
+    }
 }
 
 struct Bindings {
-    model: bool,
     receivers: map.Map<ast.Type>,
     requirements: [ast.Requirement],
     types: map.Map<ast.Type>,
     functions: map.Map<bytes>,
+    impl Copy {
+    }
 }
 
 pub struct Callback {
     name: bytes,
     proto: Located<ast.Prototype>,
+    impl Copy {
+    }
 }
 
 pub struct Check {
@@ -37,17 +42,23 @@ pub struct Check {
     name: bytes,
     expected: Located<ast.Prototype>,
     actual: Located<ast.Prototype>,
+    impl Copy {
+    }
 }
 
 pub struct Failure {
     file: uint64,
     error: parser.ParseError,
+    impl Copy {
+    }
 }
 
 // A declaration keeps its source file even when instantiated by another module.
 pub struct Located<T> {
     file: uint64,
     item: T,
+    impl Copy {
+    }
 }
 
 pub struct Output {
@@ -56,6 +67,8 @@ pub struct Output {
     functions: [Located<ast.Function>],
     callbacks: [Callback],
     checks: [Check],
+    impl Copy {
+    }
 }
 
 // Reuse a file's contribution to the specialization pass only at a template
@@ -65,6 +78,8 @@ pub struct Replay {
     bodies: [trees.Body],
     data: bytes,
     expanded: uint64,
+    impl Copy {
+    }
 }
 
 struct State {
@@ -79,6 +94,8 @@ struct State {
     file: uint64,
     env: Bindings,
     out: Output,
+    impl Copy {
+    }
 }
 
 fn actual_callback(s: borrow State, at: lexer.Cursor, name: bytes) -> Result<Located<ast.Prototype>, parser.ParseError> {
@@ -98,8 +115,7 @@ fn actual_callback(s: borrow State, at: lexer.Cursor, name: bytes) -> Result<Loc
         );
     }
     let item = new ast.Prototype { params: f.params, output: f.output, failures: f.failures };
-    var env = empty();
-    env.model = f.model;
+    let env = empty();
     return try prototype(borrow .s, at: f.at, .item, .env, file: def.value.file);
 }
 
@@ -172,7 +188,6 @@ fn bind(
 ) -> Result<Bindings, parser.ParseError> {
     try arity(.at, .name, expected: len(params), got: len(items));
     var env = empty();
-    env.model = s.env.model;
     for i, p in params {
         assert(i < len(items));
         if let _: ast.Prototype = p.callback {
@@ -212,23 +227,21 @@ fn bind(
 
 fn binding(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void, parser.ParseError> {
     let name = local.name;
-    if s.env.model {
-        var receiver = ast.Type(new ast.Primitive { name: "void" });
-        if let decl: ast.Unpack = local.origin {
-            if len(decl.names) == 1 && len(decl.record) == 0 {
-                receiver = try receiver_type(borrow .s, item: decl.value);
-            }
-        } else if let variable: ast.InferredVar = local.origin {
-            receiver = try receiver_type(borrow .s, item: variable.value);
-        } else if let explicit: ast.Bind = local.origin {
-            receiver = try ty(borrow .s, .at, item: explicit.ty);
-        } else if let pattern: ast.Type = local.origin {
-            receiver = try ty(borrow .s, .at, item: pattern);
+    var receiver = ast.Type(new ast.Primitive { name: "void" });
+    if let decl: ast.Unpack = local.origin {
+        if len(decl.names) == 1 && len(decl.record) == 0 {
+            receiver = try receiver_type(borrow .s, item: decl.value);
         }
-        if let _: ast.Named = receiver {
-            if !map.put<ast.Type>(m: borrow s.env.receivers, key: name, value: receiver) {
-                return err(issue(.at, message: b"duplicate binding '" + name + "'"));
-            }
+    } else if let variable: ast.InferredVar = local.origin {
+        receiver = try receiver_type(borrow .s, item: variable.value);
+    } else if let explicit: ast.Bind = local.origin {
+        receiver = try ty(borrow .s, .at, item: explicit.ty);
+    } else if let pattern: ast.Type = local.origin {
+        receiver = try ty(borrow .s, .at, item: pattern);
+    }
+    if let _: ast.Named = receiver {
+        if !map.put<ast.Type>(m: borrow s.env.receivers, key: name, value: receiver) {
+            return err(issue(.at, message: b"duplicate binding '" + name + "'"));
         }
     }
     if map.contains<ast.Type>(m: s.env.types, key: name) || map.contains<bytes>(m: s.env.functions, key: name) {
@@ -247,7 +260,7 @@ fn bindings(s: borrow State, items: [ast.Binding], callback: bool) -> Result<[as
         v.ty = try ty(borrow .s, at: v.at, item: v.ty);
         if callback {
             if let _: ast.Loan = v.ty {
-                // The type checker validates loans once resource declarations are known.
+                // The type checker validates loans once all types are known.
             } else {
                 try value_type(.s, at: v.at, item: v.ty);
             }
@@ -443,7 +456,6 @@ fn emitted(part: Output) -> bytes {
 
 fn empty() -> Bindings {
     return new Bindings {
-        model: false,
         receivers: map.empty<ast.Type>(),
         requirements: [],
         types: map.empty<ast.Type>(),
@@ -603,8 +615,6 @@ fn function(
     v.name = name;
     // An older generic library can still be called until bootstrap moves
     // forward. Its specialization must not silently copy a new owner.
-    v.model = v.model || env.model && len(v.generics) > 0;
-    s.env.model = v.model;
     for param in v.generics {
         for bound in param.bounds {
             if !protocols.known(all: s.protocols, name: bound) {
@@ -617,12 +627,10 @@ fn function(
     s.env.requirements = v.requirements;
     v.generics = [];
     v.params = try bindings(borrow .s, items: v.params, callback: false);
-    if v.model {
-        for arg in v.params {
-            assert(
-                map.put<ast.Type>(m: borrow s.env.receivers, key: arg.name, value: arg.ty)
-            );
-        }
+    for arg in v.params {
+        assert(
+            map.put<ast.Type>(m: borrow s.env.receivers, key: arg.name, value: arg.ty)
+        );
     }
     v.output = try ty(borrow .s, at: v.at, item: v.output);
     v.failures = try failures(borrow .s, items: v.failures);
@@ -747,7 +755,7 @@ fn issue(at: lexer.Cursor, message: bytes) -> parser.ParseError {
     return new parser.ParseError { .at, code: "E0901", .message };
 }
 
-fn lookup<T>(m: map.Map<T>, key: bytes) -> T {
+fn lookup<T: Copy>(m: map.Map<T>, key: bytes) -> T {
     let hit: optional.Some<T> = map.get<T>(.m, .key) else {
         panic("missing specialization argument");
     }
@@ -940,7 +948,6 @@ fn record(
     var v = def.item;
     v.name = name;
     v.generics = [];
-    s.env.model = v.model;
     v.fields = try bindings(borrow .s, items: v.fields, callback: false);
     if len(def.item.generics) > 0 {
         for implementation in v.implementations {
@@ -952,7 +959,7 @@ fn record(
                     );
                     let op_name = try function(borrow .s, .at, def: target_fn, .env);
                     if implementation.name == "#Drop" {
-                        v.cleanup_fn = op_name;
+                        v.drop_fn = op_name;
                     }
                 }
             }
@@ -1175,7 +1182,6 @@ fn type_templates(s: borrow State, files: [ast.File]) -> Result<void, parser.Par
         for proto in unit_file.protocols {
             for method in proto.methods {
                 var signature_env = opaque(name: proto.name, params: method.generics);
-                signature_env.model = true;
                 let own = ast.Type(new ast.Named { name: "Self", parameter: true, arguments_list: [] });
                 if !map.put<ast.Type>(m: borrow signature_env.types, key: "Self", value: own) {
                     return err(issue(at: method.at, message: "reserved Self parameter"));
@@ -1280,10 +1286,8 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> Result<void, parser
         if n.parameter || contains_byte(data: n.name, needle: '<') {
             return;
         }
-        if let r: optional.Some<Located<ast.Record>> = map.get<Located<ast.Record>>(m: s.records, key: n.name) {
-            if s.env.model || !r.value.item.linear {
-                return;
-            }
+        if map.contains<Located<ast.Record>>(m: s.records, key: n.name) {
+            return;
         } else {
             if map.contains<Located<ast.Nominal>>(m: s.nominal, key: n.name) || n.name == "BufferError" || n.name == "Utf8Error" || n.name == "Success" {
                 return;
@@ -1292,14 +1296,11 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> Result<void, parser
         }
     }
     if let p: ast.Primitive = item {
-        if (s.env.model || p.name != "Buffer") && p.name != "void" {
+        if p.name != "void" {
             return;
         }
     }
     return err(
-        issue(
-            .at,
-            message: b"expected a copyable value type, got " + spelling(.item, key: false)
-        )
+        issue(.at, message: b"expected a value type, got " + spelling(.item, key: false))
     );
 }

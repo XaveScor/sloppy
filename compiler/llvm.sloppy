@@ -18,10 +18,11 @@ struct Local {
     ty: ir.Type,
     address: bytes,
     root: bytes,
+    impl Copy {
+    }
 }
 
 struct State {
-    model: bool,
     regions: [bytes],
     loop_region: uint64,
     pending_calls: [bytes],
@@ -48,10 +49,14 @@ struct State {
     again: bytes,
     saved: bytes,
     asynchronous: bool,
+    impl Copy {
+    }
 }
 
 pub struct Unsupported {
     message: bytes,
+    impl Copy {
+    }
 }
 
 fn active_region(s: State) -> bytes {
@@ -374,22 +379,14 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
         );
         return;
     }
-    if name == "_" && s.model && symbols.drops(table: s.table, .ty) {
+    if name == "_" && symbols.drops(table: s.table, .ty) {
         dispose(borrow .s, .ty, .value);
         return;
     }
     let t = layout(ty);
-    if s.model {
-        // The complete value is adopted once its storage has been initialized.
-    } else if ir.is(.ty, name: "Buffer") {
-        line(borrow .s, code: b"call void @sl.move(ptr " + value + ")");
-    } else if destructor(table: s.table, .ty) != "" {
-        let handle = extract(borrow .s, .t, .value, index: 0);
-        line(borrow .s, code: b"call void @sl.move(ptr " + handle + ")");
-    }
     let address = slot(borrow .s, .t);
     store_value(borrow .s, .t, .value, .address);
-    if s.model && symbols.drops(table: s.table, .ty) {
+    if symbols.drops(table: s.table, .ty) {
         let token = active_region(s);
         adopt(borrow .s, .ty, .address, region: token);
     }
@@ -423,17 +420,13 @@ fn bit(v: bool) -> bytes {
 
 fn block(s: borrow State, body: ir.Block) -> void {
     let prior = len(s.regions);
-    if s.model {
-        enter_region(borrow s);
-    }
+    enter_region(borrow s);
     scoped_block(borrow .s, .body, params: []);
-    if s.model {
-        if s.live {
-            leave_regions(borrow .s, offset: prior);
-        }
-        assert(prior < len(s.regions));
-        s.regions = s.regions[..prior];
+    if s.live {
+        leave_regions(borrow .s, offset: prior);
     }
+    assert(prior < len(s.regions));
+    s.regions = s.regions[..prior];
 }
 
 fn branch(s: borrow State, cond: bytes, yes: bytes, no: bytes) -> void {
@@ -465,14 +458,7 @@ fn builtin(s: borrow State, node: ir.Node, name: bytes, value: bytes) -> bytes {
         fail(borrow .s, at: node.at, message: value);
         return b"0";
     }
-    assert(name == "release");
-    if ir.is(.ty, name: "Buffer") {
-        line(borrow .s, code: b"call void @sl.release(ptr " + value + ")");
-    } else if destructor(table: s.table, .ty) != "" {
-        let handle = extract(borrow .s, t: layout(ty), .value, index: 0);
-        line(borrow .s, code: b"call void @sl.release(ptr " + handle + ")");
-    }
-    return b"0";
+    panic("unknown builtin");
 }
 
 fn c_attr(ty: ir.Type) -> bytes {
@@ -557,9 +543,7 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
     for i, arm in choice.cases {
         let prior = len(s.regions);
         let outer_scope = active_region(s);
-        if s.model {
-            enter_region(borrow s);
-        }
+        enter_region(borrow s);
         let reject = fresh(borrow s);
         pattern(borrow .s, .ty, value: subject, item: arm.pattern, .reject);
         let j = choice.count + i;
@@ -572,18 +556,14 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
         let value = expr(borrow .s, node: node.inputs[j]);
         if s.live {
             store_value(borrow .s, .t, .value, .address);
-            if s.model {
-                if symbols.drops(table: s.table, ty: node.ty) {
-                    adopt(borrow .s, ty: node.ty, .address, region: outer_scope);
-                }
-                leave_regions(borrow .s, offset: prior);
+            if symbols.drops(table: s.table, ty: node.ty) {
+                adopt(borrow .s, ty: node.ty, .address, region: outer_scope);
             }
+            leave_regions(borrow .s, offset: prior);
             jump(borrow .s, to: finish);
         }
-        if s.model {
-            assert(prior < len(s.regions));
-            s.regions = s.regions[..prior];
-        }
+        assert(prior < len(s.regions));
+        s.regions = s.regions[..prior];
         start(borrow .s, label: reject);
     }
     end(borrow .s, code: "unreachable");
@@ -701,7 +681,7 @@ fn declarations(table: symbols.Table) -> bytes {
             push(fields, layout(field.ty));
         }
         var t = named(key);
-        if rec.value.cleanup_fn != "" {
+        if rec.value.drop_fn != "" {
             out += t + " = type { ptr }\n";
             t = fields_type(key);
         }
@@ -742,7 +722,7 @@ fn destructor(table: symbols.Table, ty: ir.Type) -> bytes {
     let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: n.name) else {
         return b"";
     }
-    return rec.value.cleanup_fn;
+    return rec.value.drop_fn;
 }
 
 fn dispose(s: borrow State, ty: ir.Type, value: bytes) -> void {
@@ -941,7 +921,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     for operand_index, child in inputs {
         let argument = evaluate(borrow .s, node: child, immediate: inspect && operand_index == 0);
         push(values, argument);
-        if s.model && operand_index + 1 < len(inputs) {
+        if operand_index + 1 < len(inputs) {
             if let _: ir.Invoke = node.op {
                 if symbols.drops(table: s.table, ty: child.ty) {
                     // Keep an evaluated argument alive until the callee
@@ -973,7 +953,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
             let owned = local(items: s.locals, name: taken.name);
             protect(borrow .s, .ty, address: owned.address);
             let moved = load(borrow .s, .t, address: owned.address);
-            if s.model && symbols.drops(table: s.table, .ty) {
+            if symbols.drops(table: s.table, .ty) {
                 references(borrow .s, .ty, value: moved, mode: "0");
                 store_value(borrow .s, .t, value: "zeroinitializer", address: owned.address);
             }
@@ -1353,9 +1333,6 @@ fn forward(s: borrow State, name: bytes, value: bytes) -> void {
     for i, err_name in failures {
         if err_name == name {
             let result = pack(borrow .s, .t, tag: i + 1, item: named(name), .value);
-            if !s.model {
-                line(borrow .s, code: "call void @sl.unwind(i64 %frame)");
-            }
             transfer(borrow .s, ty: ir.named(name), .value);
             finish_call(borrow .s, .t, value: result);
             return;
@@ -1372,11 +1349,8 @@ fn fresh(s: borrow State) -> bytes {
 
 fn function(s: borrow State, f: ir.Function) -> bytes {
     s.entry = "";
-    s.model = set.contains(s: s.table.info.functions, key: f.name);
     s.regions = [];
-    if s.model {
-        enter_region(borrow s);
-    }
+    enter_region(borrow s);
     s.scratch = map.empty<bytes>();
     s.code = "";
     s.locals = [];
@@ -1406,7 +1380,7 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     // store, so keep independent roots for those signatures.
     var shared = true;
     for param in f.params {
-        if param.linear || param.mutable {
+        if param.needs_drop || param.mutable {
             shared = false;
         }
         if let _: ir.Loan = param.ty {
@@ -1535,7 +1509,6 @@ fn indirect_argument(ty: ir.Type, asynchronous: bool) -> bool {
 
 fn initial(table: symbols.Table, external: set.Set) -> State {
     return new State {
-        model: false,
         regions: [],
         loop_region: 0,
         pending_calls: [],
@@ -1874,7 +1847,7 @@ fn narrow(
     let name = binding.name;
     let ty = binding.ty;
     if let variant: ir.Variant = mode {
-        if s.model && symbols.drops(table: s.table, ty: node.ty) {
+        if symbols.drops(table: s.table, ty: node.ty) {
             let t = layout(variant.owner);
             let tag = extract(borrow .s, .t, .value, index: 0);
             let matched = temp(borrow .s, rhs: b"icmp eq i32 " + tag + ", " + num(variant.tag));
@@ -2206,7 +2179,7 @@ fn references(s: borrow State, ty: ir.Type, value: bytes, mode: bytes) -> void {
 
 fn region_argument(table: symbols.Table, name: bytes, ty: ir.Type) -> bool {
     if let loan: ir.Loan = ty {
-        return set.contains(s: table.info.functions, key: name) && !set.contains(s: table.cleanup_fn, key: name) && symbols.drops(.table, ty: loan.target);
+        return !set.contains(s: table.drop_fn, key: name) && symbols.drops(.table, ty: loan.target);
     }
     return false;
 }
@@ -2330,9 +2303,7 @@ fn select_cases(s: borrow State, item: ir.Select) -> void {
     var falls = false;
     for arm in item.arms {
         let prior = len(s.regions);
-        if s.model {
-            enter_region(borrow s);
-        }
+        enter_region(borrow s);
         let reject = fresh(borrow s);
         pattern(
             borrow .s,
@@ -2342,13 +2313,11 @@ fn select_cases(s: borrow State, item: ir.Select) -> void {
             .reject
         );
         scoped_block(borrow .s, body: arm.body, params: []);
-        if s.model {
-            if s.live {
-                leave_regions(borrow .s, offset: prior);
-            }
-            assert(prior < len(s.regions));
-            s.regions = s.regions[..prior];
+        if s.live {
+            leave_regions(borrow .s, offset: prior);
         }
+        assert(prior < len(s.regions));
+        s.regions = s.regions[..prior];
         falls = falls || s.live;
         jump(borrow .s, to: finish);
         start(borrow .s, label: reject);
@@ -2482,19 +2451,15 @@ fn statement(s: borrow State, item: ir.Statement) -> void {
         (l: ir.IfLet) => {
             let reject = fresh(borrow s);
             let prior = len(s.regions);
-            if s.model {
-                enter_region(borrow s);
-            }
+            enter_region(borrow s);
             narrow(borrow .s, node: l.value, binding: l.binding, mode: l.narrow, .reject);
             let merge = fresh(borrow s);
             scoped_block(borrow .s, body: l.yes, params: []);
-            if s.model {
-                if s.live {
-                    leave_regions(borrow .s, offset: prior);
-                }
-                assert(prior < len(s.regions));
-                s.regions = s.regions[..prior];
+            if s.live {
+                leave_regions(borrow .s, offset: prior);
             }
+            assert(prior < len(s.regions));
+            s.regions = s.regions[..prior];
             jump(borrow .s, to: merge);
             start(borrow .s, label: reject);
             block(borrow .s, body: l.no);
@@ -2686,16 +2651,14 @@ fn test_runner(
 // A result first survives the callee's scope, then belongs to its caller's
 // expression. Error payloads use this same transfer, including early try.
 fn transfer(s: borrow State, ty: ir.Type, value: bytes) -> void {
-    if s.model {
-        if symbols.drops(table: s.table, .ty) {
-            let t = layout(ty);
-            let returned = slot(borrow .s, .t);
-            store_value(borrow .s, .t, .value, address: returned);
-            adopt(borrow .s, .ty, address: returned, region: "null");
-        }
-        cancel_calls(borrow s);
-        leave_regions(borrow .s, offset: 0);
+    if symbols.drops(table: s.table, .ty) {
+        let t = layout(ty);
+        let returned = slot(borrow .s, .t);
+        store_value(borrow .s, .t, .value, address: returned);
+        adopt(borrow .s, .ty, address: returned, region: "null");
     }
+    cancel_calls(borrow s);
+    leave_regions(borrow .s, offset: 0);
     references(borrow .s, .ty, .value, mode: "1");
     if roots_added(borrow .s, offset: 0) {
         pop(borrow .s, roots: "%roots");
@@ -2801,7 +2764,7 @@ fn write(s: borrow State, item: ir.Store) -> void {
             rhs: b"call %seq @sl.append(%seq " + prefix + ", %seq " + value + ", i64 1)"
         );
     }
-    let dropping = s.model && symbols.drops(table: s.table, ty: target.ty);
+    let dropping = symbols.drops(table: s.table, ty: target.ty);
     if dropping {
         if let _: ir.Push = item.write {
         } else {

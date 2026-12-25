@@ -14,7 +14,7 @@ the set of values an integer can hold. Lists and tuples combine other types.
 | `bytes` | Another name for `[uint8]`, equivalent to `[byte]` |
 | `str` | UTF-8 text |
 | `(A, B)` | A tuple of two or more values, shown here as a pair |
-| `Buffer` | A linear resource for accumulating bytes |
+| `Buffer` | An owned buffer for accumulating bytes |
 | `void` | No return value |
 
 Sloppy currently has no built-in type for floating-point numbers or
@@ -132,9 +132,10 @@ fn summary() -> (uint64, bool) {
 }
 ```
 
-Lists and tuples have value semantics. Modifying a copy of a list leaves
-the original unchanged. Neither lists nor tuples can contain linear
-resources, collection-dependent indices, or `void`.
+Lists and tuples support copying when all their elements support `Copy`.
+Modifying a copy of a list leaves the original unchanged. A list or tuple
+can own buffers and other values with `Drop`. Transfer such a collection
+with `move`. Collection-dependent indices and `void` cannot be stored.
 
 See the tests for [list copying and mutation](../tests/check/aliases.test.sloppy)
 and [tuples](../tests/results/tuples.test.sloppy).
@@ -203,13 +204,14 @@ See the [index tests](../tests/check/indices.test.sloppy).
 
 ## Buffers and ownership
 
-`Buffer` is a built-in linear resource with a single owner. Passing a
-buffer with `borrow` grants temporary access. Passing it with `move`
-transfers ownership and ends the previous owner's access.
+`Buffer` has a single owner. Use `var` to allow exclusive temporary access
+with `borrow`. Passing a buffer with `move` transfers ownership and ends
+the previous owner's access. The compiler releases a buffer automatically
+when its owner leaves scope.
 
 ```sloppy
 fn with_header(data: bytes) -> bytes {
-    let output: Buffer = buffer(2);
+    var output: Buffer = buffer(2);
     buffer_append(output: borrow output, data: data);
     return freeze(move output);
 }
