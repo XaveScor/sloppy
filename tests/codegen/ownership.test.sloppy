@@ -2,6 +2,19 @@ test capacity_does_not_retain_internal_array {
     metadata_read(expression: "array.capacity(xs)", expected: "4");
 }
 
+test later_argument_can_mutate_the_owner_after_a_read {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn first(xs:array.InternalArray<uint64>,fallback:uint64)->uint64{if len(xs)>0{return array.at(xs,0);}return fallback;}",
+            "fn edit(xs:borrow array.InternalArray<uint64>)->uint64{if len(xs)>0{array.at(xs,0)=7;}return 0;}",
+            "fn probe(xs:borrow array.InternalArray<uint64>)->uint64{return first(.xs,fallback:edit(borrow xs));}",
+            "fn main()->uint8{var xs=array.of(uint64(5));assert(probe(borrow xs)==5);assert(len(xs)==1 && array.at(xs,0)==7);return 0;}"
+        )
+    );
+    codegen.runs(source);
+}
+
 test len_does_not_retain_bytes {
     let body = codegen.probe(b"fn probe(xs:bytes)->uint64{return len(xs);}\nfn main()->uint8{assert(probe(\"abc\")==3);return 0;}");
     codegen.present(.body, pattern: "extractvalue %seq ");
@@ -14,6 +27,18 @@ test len_does_not_retain_internal_array {
 
 test length_does_not_retain_internal_array {
     metadata_read(expression: "array.length(xs)", expected: "0");
+}
+
+test loan_in_callee_keeps_the_first_argument_independent {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn update(old:array.InternalArray<uint64>,xs:borrow array.InternalArray<uint64>)->uint64{xs=array.of();return len(old);}",
+            "fn probe(xs:borrow array.InternalArray<uint64>)->uint64{return update(old:xs,borrow .xs);}",
+            "fn main()->uint8{var xs=array.of(uint64(5));assert(probe(borrow xs)==1 && len(xs)==0);return 0;}"
+        )
+    );
+    codegen.runs(source);
 }
 
 test managed_record_copy_preserves_the_reference {
@@ -45,6 +70,19 @@ test scalar_record_copy_needs_no_visitor {
     let body = codegen.probe(record_copy(field: "uint64", value: "1"));
     codegen.present(.body, pattern: "ret %");
     no_reference_visits(body);
+}
+
+test user_function_shares_reads_in_named_argument_order {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn size(xs:array.InternalArray<uint64>,extra:uint64)->uint64{return len(xs)+extra;}",
+            "fn probe(xs:array.InternalArray<uint64>)->uint64{return size(extra:2,.xs);}",
+            "fn main()->uint8{assert(probe(array.of(uint64(5)))==3);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    no_reference_visits(codegen.probe(source));
 }
 
 test wrapped_get_does_not_retain_array {

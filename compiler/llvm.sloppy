@@ -32,6 +32,7 @@ struct State {
     pending_calls: array.InternalArray<bytes>,
     table: symbols.Table,
     external: set.Set,
+    shared_calls: set.Set,
     queued: set.Set,
     queue: array.InternalArray<bytes>,
     declared: set.Set,
@@ -651,6 +652,23 @@ fn c_attr(ty: ir.Type) -> bytes {
     };
 }
 
+// An index expression that cannot write to the array between reading its
+// descriptor and loading the element. Calls and handler blocks are excluded.
+// A synchronous callee with shared parameters and a scalar result
+// cannot keep the argument. Require stable inputs in source order:
+// even a read-only callee can receive f(xs, edit(borrow xs)).
+fn can_share_reads(calls: set.Set, name: bytes, inputs: array.InternalArray<ir.Node>) -> bool {
+    if !set.contains(s: calls, key: name) {
+        return false;
+    }
+    for input in inputs {
+        if !stable_input(input) {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn cancel_calls(s: borrow State) -> void {
     var i = len(s.pending_calls);
     while i > 0 {
@@ -982,11 +1000,14 @@ pub fn emit(
     for name in externals {
         assert(set.insert(s: borrow external, key: name));
     }
+    var s = initial(.table, .external);
     var index = map.empty<uint64>();
     for i, f in functions {
         assert(map.put<uint64>(m: borrow index, key: f.name, value: i));
+        if !f.asynchronous && len(f.failures) == 0 && len(f.params) > 0 && lifetime.scalar_type(f.output) && shared_parameters(f.params) {
+            assert(set.insert(s: borrow s.shared_calls, key: f.name));
+        }
     }
-    var s = initial(.table, .external);
     // Resolve diagnostic filenames before escaping literals and computing
     // their byte lengths. User string constants never undergo substitution.
     assert(len(sources) == len(shown));
@@ -1102,9 +1123,8 @@ fn escaped(data: bytes) -> bytes {
     return out;
 }
 
-// An array read for len or an immediate element load cannot publish the
-// backing array. All other aggregate reads, including a whole record,
-// may preserve a snapshot that a later indexed write must respect.
+// Immediate reads use the lifetime of their source binding. A later
+// write must still see a shared snapshot for all other aggregate reads.
 fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     let at = node.at;
     let ty = node.ty;
@@ -1140,12 +1160,22 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     }
     if let _: ir.Index = node.op {
         assert(len(inputs) == 2);
-        inspect = simple_index(array.at(inputs, 1));
+        inspect = stable_input(array.at(inputs, 1));
+    }
+    var share_reads = false;
+    if let callee: ir.Invoke = node.op {
+        share_reads = can_share_reads(calls: s.shared_calls, name: callee.name, .inputs);
     }
     var values: array.InternalArray<bytes> = array.of();
     let pending = len(s.pending_calls);
     for operand_index, child in inputs {
-        let argument = evaluate(borrow .s, node: child, immediate: inspect && operand_index == 0);
+        var direct = inspect && operand_index == 0;
+        if share_reads {
+            if let _: ir.Read = child.op {
+                direct = true;
+            }
+        }
+        let argument = evaluate(borrow .s, node: child, immediate: direct);
         grow.append(borrow values, argument);
         if operand_index + 1 < len(inputs) {
             if let _: ir.Invoke = node.op {
@@ -1622,21 +1652,14 @@ fn fresh(s: borrow State) -> bytes {
 fn function(s: borrow State, f: ir.Function) -> bytes {
     s.entry = "";
     s.regions = array.of();
-    // The caller keeps every argument alive through the call. Without
-    // writable aliases or moved resources, immutable parameters can use
-    // that lifetime directly. A loan could replace an argument's backing
-    // store, so keep independent roots for those signatures.
-    var shared = true;
+    let shared = shared_parameters(f.params);
     var scalar = !f.asynchronous && len(f.failures) == 0 && lifetime.scalar_type(f.output);
-    for param in f.params {
-        if scalar && (param.needs_drop || !lifetime.scalar_type(param.ty)) {
-            scalar = false;
-        }
-        if param.needs_drop || param.mutable {
-            shared = false;
-        }
-        if let _: ir.Loan = param.ty {
-            shared = false;
+    if scalar {
+        for param in f.params {
+            if param.needs_drop || !lifetime.scalar_type(param.ty) {
+                scalar = false;
+                break;
+            }
         }
     }
     var owned: array.InternalArray<ir.Binding> = array.of();
@@ -1793,6 +1816,7 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         pending_calls: array.of(),
         .table,
         .external,
+        shared_calls: set.empty(),
         queued: set.empty(),
         queue: array.of(),
         declared: set.empty(),
@@ -2623,6 +2647,20 @@ fn select_cases(s: borrow State, item: ir.Select) -> void {
     }
 }
 
+// The caller keeps every argument alive through the call. A writable
+// alias could replace an argument's backing store during the call.
+fn shared_parameters(params: array.InternalArray<ir.Binding>) -> bool {
+    for param in params {
+        if param.needs_drop || param.mutable {
+            return false;
+        }
+        if let _: ir.Loan = param.ty {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn sign(ty: ir.Type) -> bytes {
     return match signed(ty) {
         true => b"s",
@@ -2635,26 +2673,6 @@ fn signed(ty: ir.Type) -> bool {
         return false;
     }
     return len(p.name) > 0 && array.at(p.name, 0) == 'i';
-}
-
-// An index expression that cannot write to the array between reading its
-// descriptor and loading the element. Calls and handler blocks are excluded.
-fn simple_index(node: ir.Node) -> bool {
-    if let _: ast.Literal = node.op {
-        return true;
-    }
-    if let _: ir.Read = node.op {
-        return true;
-    }
-    if let _: ir.Binary = node.op {
-        for child in node.inputs {
-            if !simple_index(child) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return false;
 }
 
 fn site(file: bytes, at: lexer.Cursor, paths: map.Map<bytes>) -> bytes {
@@ -2674,6 +2692,24 @@ fn slot(s: borrow State, t: bytes) -> bytes {
     let address = b"%" + fresh(borrow s);
     s.entry += b"  " + address + " = alloca " + t + "\n";
     return address;
+}
+
+fn stable_input(node: ir.Node) -> bool {
+    if let _: ast.Literal = node.op {
+        return true;
+    }
+    if let _: ir.Read = node.op {
+        return true;
+    }
+    if let _: ir.Binary = node.op {
+        for child in node.inputs {
+            if !stable_input(child) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 fn start(s: borrow State, label: bytes) -> void {
