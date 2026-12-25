@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 a="$PWD/target/astik/astik"
-sloppy=${SLOPPY:-"$PWD/target/release/sloppy"}
+sloppy=${SLOPPY:-"$PWD/target/llvm/sloppy"}
 export SLOPPY_STD="$PWD/target/astik/std"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

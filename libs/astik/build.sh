@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 out="$PWD/target/astik"
-sloppy=${SLOPPY:-"$PWD/target/release/sloppy"}
+sloppy=${SLOPPY:-"$PWD/target/llvm/sloppy"}
 mkdir -p "$out/std"
 cp std/*.sloppy std/*.c std/*.h libs/sqlite/* libs/zlib/* "$out/std/"
 export SLOPPY_STD="$out/std"

@@ -7,7 +7,7 @@ portable_tests="$PWD/libs/astik/portable.test.sh"
 commit_tests="$PWD/libs/astik/commit.test.sh"
 bare_tests="$PWD/libs/astik/bare.test.sh"
 remote_tests="$PWD/libs/astik/remote.test.sh"
-sloppy=${SLOPPY:-"$PWD/target/release/sloppy"}
+sloppy=${SLOPPY:-"$PWD/target/llvm/sloppy"}
 SLOPPY_STD="$PWD/std" "$sloppy" test "$PWD/libs/sha256/sha256.test.sloppy"
 for lib in sqlite zlib; do
     SLOPPY_STD="$PWD/target/astik/std" "$sloppy" test "$PWD/target/astik/std/$lib.test.sloppy"
