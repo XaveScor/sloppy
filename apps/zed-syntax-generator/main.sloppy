@@ -1,0 +1,97 @@
+import generator;
+import grammar;
+import internal.array;
+import lexical;
+import nodes;
+import std.collections.grow;
+import std.fs;
+import std.io;
+import std.json;
+import std.path;
+import syntax;
+import vocabulary;
+
+fn generate() -> Result<uint8, grammar.Error | fs.FileError | io.WriteError> {
+    let argv = args();
+    if len(argv) != 4 {
+        try io.stderr("usage: zed-syntax-generator LEXICAL.ebnf GRAMMAR.ebnf QUERIES.scm OUT_DIR\n");
+        return 1;
+    }
+    let lex_data = try fs.read(array.at(argv, 0));
+    let syntax_data = try fs.read(array.at(argv, 1));
+    let (lex, parsed, visible) = try generator.read(lexical: lex_data, syntax: syntax_data);
+    let v = try vocabulary.read(.lex, g: parsed);
+    var g = parsed;
+    try syntax.prepare(borrow g);
+    let data = try language(.lex, .g, .visible, .v);
+    let queries = try fs.read(array.at(argv, 2));
+    let base = array.at(argv, 3);
+    try fs.write(path: path.join(.base, name: "grammar.json"), .data);
+    try fs.write(
+        path: path.join(.base, name: "highlights.scm"),
+        data: vocabulary.highlights(v) + "\n" + queries
+    );
+    return 0;
+}
+
+fn language(
+    lex: grammar.Grammar,
+    g: grammar.Grammar,
+    visible: array.InternalArray<bytes>,
+    v: vocabulary.Vocabulary
+) -> Result<bytes, grammar.Error> {
+    var rules: array.InternalArray<json.Member> = array.of();
+    for name in g.names {
+        // The file entry expands both fragments. The name guard generates
+        // reserved words and call_start occurs only as lookahead.
+        if name == "fragment" || name == "test_file" || name == "name" || name == "call_start" {
+            continue;
+        }
+        let value = try syntax.production(.g, .name);
+        grow.append(borrow rules, json.member(key: nodes.spelling(name), .value));
+    }
+    grow.append(borrow rules, json.member(key: "name", value: vocabulary.names(v)));
+    for category in visible {
+        if category != "symbol" && category != "space" {
+            let token = try lexical.convert(g: lex, name: category);
+            grow.append(borrow rules, json.member(key: nodes.spelling(category), value: token));
+        }
+    }
+    let escape = try lexical.convert(g: lex, name: "escape");
+    grow.append(borrow rules, json.member(key: "escape", value: escape));
+    let space = try lexical.convert(g: lex, name: "space");
+    let extras = json.array_value(array.of(space, nodes.symbol("comment")));
+    return json.encode(
+        json.object(
+            array.of(
+                json.member(key: "name", value: json.string("sloppy")),
+                json.member(key: "word", value: json.string("identifier")),
+                json.member(key: "extras", value: extras),
+                json.member(key: "reserved", value: vocabulary.reserved_words(v)),
+                json.member(key: "conflicts", value: syntax.conflicts()),
+                json.member(key: "rules", value: json.object(rules))
+            )
+        )
+    );
+}
+
+fn main() -> uint8 {
+    return try generate() match {
+        (e: grammar.Error) => {
+            return report(e.message);
+        },
+        (file_error: fs.FileError) => {
+            return report(bytes(file_error.message));
+        },
+        (_: io.WriteError) => 1,
+    };
+}
+
+fn report(message: bytes) -> uint8 {
+    try io.stderr(message + "\n") match {
+        (_: io.WriteError) => {
+            return 1;
+        },
+    };
+    return 1;
+}

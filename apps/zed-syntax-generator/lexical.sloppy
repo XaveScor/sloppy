@@ -1,0 +1,147 @@
+module lexical;
+import automata;
+import grammar;
+import internal.array;
+import nodes;
+import std.byteops;
+import std.collections.grow;
+import std.json;
+
+// Tree-sitter reads Unicode scalars. The EBNF classes only distinguish ASCII
+// bytes. Use the complement for sets that include non-ASCII input.
+fn character_class(t: grammar.Term, negative: bool) -> Result<bytes, grammar.Error> {
+    let inverted = try automata.matches_byte(.t, b: 128);
+    var charset = b"[";
+    if inverted != negative {
+        charset += "^";
+    }
+    for b in byte(0)..=127 {
+        if try automata.matches_byte(.t, .b) != inverted {
+            charset += hex(b);
+        }
+    }
+    if charset == "[^" {
+        return "[\\s\\S]";
+    }
+    if charset == "[" {
+        return err(new grammar.Error { message: "empty byte class" });
+    }
+    return charset + "]";
+}
+
+pub fn convert(g: grammar.Grammar, name: bytes) -> Result<json.Value, grammar.Error> {
+    let t = try nodes.rule(.g, .name);
+    if name == "string" || name == "binary" || name == "character" {
+        return try quoted(.g, .t);
+    }
+    return try token(.g, .t, immediate: name == "escape");
+}
+
+fn hex(b: byte) -> bytes {
+    let digits = b"0123456789abcdef";
+    let hi = uint64(b) / 16;
+    let lo = uint64(b) % 16;
+    assert(hi < len(digits) && lo < len(digits));
+    return b"\\x" + array.of(array.at(digits, hi), array.at(digits, lo));
+}
+
+pub fn pattern(g: grammar.Grammar, t: grammar.Term, depth: uint64) -> Result<bytes, grammar.Error> {
+    if t.op == '@' {
+        if depth >= len(g.rules) {
+            return err(new grammar.Error { message: b"recursive lexical rule " + t.value });
+        }
+        let ref = try nodes.rule(.g, name: t.value);
+        return try pattern(.g, t: ref, depth: depth + 1);
+    }
+    if t.op == '=' {
+        var literal = b"";
+        for b in t.value {
+            literal += hex(b);
+        }
+        return literal;
+    }
+    if t.op == '?' {
+        return try character_class(.t, negative: false);
+    }
+    if t.op == '&' && len(t.children) == 2 && array.at(t.children, 0).op == '!' {
+        let pred = array.at(t.children, 0);
+        let target = array.at(t.children, 1);
+        if target.op != '?' || target.value != "byte" {
+            return err(new grammar.Error { message: "expected a byte after lexical exclusion" });
+        }
+        assert(len(pred.children) == 1);
+        return try character_class(t: array.at(pred.children, 0), negative: true);
+    }
+    var parts: array.InternalArray<bytes> = array.of();
+    for child in t.children {
+        grow.append(borrow parts, try pattern(.g, t: child, .depth));
+    }
+    let separator = match t.op {
+        '|' => b"|",
+        else => b"",
+    };
+    let suffix = match t.op {
+        '[' => b"?",
+        '{' => b"*",
+        '&', '|' => b"",
+        else => {
+            return err(new grammar.Error { message: "unsupported lexical predicate" });
+        },
+    };
+    return b"(" + byteops.join(.parts, .separator) + ")" + suffix;
+}
+
+// Expose escapes as separate syntax nodes. Keep the binary prefix and
+// opening quote in one token so they cannot be separated by trivia.
+fn quoted(g: grammar.Grammar, t: grammar.Term) -> Result<json.Value, grammar.Error> {
+    var seq = t.children;
+    if len(seq) == 2 && array.at(seq, 1).op == '@' {
+        let inner = try nodes.rule(.g, name: array.at(seq, 1).value);
+        if len(inner.children) == 3 && array.at(seq, 0).op == '=' && array.at(inner.children, 0).op == '=' {
+            let start = array.at(seq, 0).value + array.at(inner.children, 0).value;
+            seq = array.of(
+                new grammar.Term { op: '=', value: start, children: array.of() },
+                array.at(inner.children, 1),
+                array.at(inner.children, 2)
+            );
+        }
+    }
+    if len(seq) != 3 {
+        return err(new grammar.Error { message: "expected delimited literal" });
+    }
+    let body = array.at(seq, 1);
+    var choice = body;
+    if body.op == '{' {
+        assert(len(body.children) == 1);
+        choice = array.at(body.children, 0);
+    }
+    if choice.op != '|' {
+        return err(new grammar.Error { message: "expected literal alternatives" });
+    }
+    var items: array.InternalArray<json.Value> = array.of();
+    for part in choice.children {
+        if part.op == '@' && part.value == "escape" {
+            grow.append(borrow items, nodes.symbol("escape"));
+        } else {
+            grow.append(borrow items, try token(.g, t: part, immediate: true));
+        }
+    }
+    var content = nodes.group(kind: "CHOICE", .items);
+    if body.op == '{' {
+        content = nodes.wrap(kind: "REPEAT", .content);
+    }
+    let open = try token(.g, t: array.at(seq, 0), immediate: false);
+    let close = try token(.g, t: array.at(seq, 2), immediate: true);
+    return nodes.group(kind: "SEQ", items: array.of(open, content, close));
+}
+
+fn token(g: grammar.Grammar, t: grammar.Term, immediate: bool) -> Result<json.Value, grammar.Error> {
+    let regex = try pattern(.g, .t, depth: 0);
+    let value = nodes.leaf(kind: "PATTERN", key: "value", data: regex);
+    if immediate {
+        // Inside quotes even a longer comment or whitespace token must lose.
+        let content = nodes.precedence(kind: "PREC", rank: 1, content: value);
+        return nodes.wrap(kind: "IMMEDIATE_TOKEN", .content);
+    }
+    return value;
+}

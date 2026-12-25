@@ -1,0 +1,45 @@
+import std.byteops;
+import std.set;
+
+test operator_levels_keep_spelling_and_associativity -> Result<void, grammar.Error> {
+    let input = b"%binary sum : Value operand atom left 'or' right '**' {{ = value }} ; atom = 'a' ;";
+    let g = try grammar.read(data: input, lexical: false);
+    assert(len(g.options.binaries) == 1);
+    let levels = array.at(g.options.binaries, 0).operators;
+    assert(len(levels) == 2 && len(array.at(levels, 0)) == 1);
+    assert(array.at(array.at(levels, 0), 0) == "or");
+    let expression = try syntax.production(.g, name: "sum");
+    let data = json.encode(expression);
+    assert(byteops.contains(.data, pattern: "\"PREC_LEFT\",\"value\":1"));
+    assert(byteops.contains(.data, pattern: "\"PREC_RIGHT\",\"value\":2"));
+    assert(byteops.contains(.data, pattern: "\"value\":\"**\""));
+}
+
+test translation_uses_the_compiler_rules -> Result<void, fs.FileError | grammar.Error> {
+    let text_lex = try fs.read("spec/lexical.ebnf");
+    let text_syntax = try fs.read("spec/grammar.ebnf");
+    let (lex, tree, visible) = try generator.read(lexical: text_lex, syntax: text_syntax);
+    let words = try vocabulary.read(.lex, g: tree);
+    assert(set.contains(s: words.reserved, key: "await"));
+    assert(set.contains(s: words.contextual, key: "impl"));
+    assert(!set.contains(s: words.reserved, key: "impl"));
+    var g = tree;
+    try syntax.prepare(borrow g);
+    let emitted = try language(.lex, .g, .visible, v: words);
+    assert(!byteops.contains(data: emitted, pattern: "actions."));
+    assert(!byteops.contains(data: emitted, pattern: "ast."));
+    assert(byteops.contains(data: emitted, pattern: "\"access\""));
+    assert(byteops.contains(data: emitted, pattern: "\"PREC_LEFT\""));
+    assert(emitted == try language(.lex, .g, .visible, v: words));
+}
+
+test unsupported_predicates_fail_explicitly -> Result<void, grammar.Error> {
+    let g = try grammar.read(data: "root = ! 'future' 'ok' ;", lexical: false);
+    let output = try syntax.production(.g, name: "root") match {
+        (e: grammar.Error) => {
+            assert(byteops.contains(data: e.message, pattern: "unsupported PEG"));
+            return;
+        },
+    };
+    panic(json.encode(output));
+}

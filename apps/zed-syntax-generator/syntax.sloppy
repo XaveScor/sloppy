@@ -1,0 +1,192 @@
+module syntax;
+import grammar;
+import internal.array;
+import nodes;
+import std.collections.grow;
+import std.json;
+
+fn binary(b: grammar.Binary) -> json.Value {
+    var choices = array.of(nodes.symbol(b.operand));
+    for i, level in b.operators {
+        var ops: array.InternalArray<json.Value> = array.of();
+        for op in level {
+            grow.append(borrow ops, nodes.literal(op));
+        }
+        let expr = nodes.symbol(b.name);
+        let operator = nodes.group(kind: "CHOICE", items: ops);
+        let seq = nodes.group(kind: "SEQ", items: array.of(expr, operator, expr));
+        assert(i < len(b.right));
+        var assoc = "PREC_LEFT";
+        if array.at(b.right, i) {
+            assoc = "PREC_RIGHT";
+        }
+        grow.append(borrow choices, nodes.precedence(kind: assoc, rank: i + 1, content: seq));
+    }
+    return nodes.group(kind: "CHOICE", items: choices);
+}
+
+pub fn conflicts() -> json.Value {
+    return json.array_value(
+        array.of(
+            // Signed integer literals and unary minus.
+            json.strings(array.of("prefix", "unary")),
+            // Calls, fields and type arguments vs comparisons.
+            json.strings(array.of("primary")),
+            json.strings(array.of("primary", "module_base")),
+            json.strings(array.of("qualified", "method_receiver")),
+            json.strings(array.of("access")),
+            // A match can also be an expression, a pattern can start a tuple.
+            json.strings(array.of("statement_kind", "primary")),
+            json.strings(array.of("pattern", "tuple"))
+        )
+    );
+}
+
+fn convert(g: grammar.Grammar, t: grammar.Term) -> Result<json.Value, grammar.Error> {
+    match t.op {
+        '=' => {
+            return nodes.literal(t.value);
+        },
+        '?' => {
+            return try terminal(.g, name: t.value);
+        },
+        '@' => {
+            if t.value == "fragment" {
+                return try fragment(g);
+            }
+            return nodes.symbol(t.value);
+        },
+        ':', '{', '[' => {
+            assert(len(t.children) == 1);
+            let child = array.at(t.children, 0);
+            let value = try convert(.g, t: child);
+            if t.op == ':' {
+                if child.value == "fragment" {
+                    return value;
+                }
+                return nodes.field(name: t.value, content: value);
+            }
+            if t.op == '{' {
+                return nodes.wrap(kind: "REPEAT", content: value);
+            }
+            return nodes.group(kind: "CHOICE", items: array.of(value, nodes.blank()));
+        },
+        '|', '&' => {
+            var items: array.InternalArray<json.Value> = array.of();
+            for part in t.children {
+                if part.op != '~' {
+                    grow.append(borrow items, try convert(.g, t: part));
+                }
+            }
+            if len(items) == 0 {
+                return nodes.blank();
+            }
+            let kind = match t.op {
+                '|' => "CHOICE",
+                else => "SEQ",
+            };
+            return nodes.group(.kind, .items);
+        },
+        '!' => {
+            // Lookahead for calls and standalone match is resolved by GLR.
+            assert(len(t.children) == 1);
+            let look = array.at(t.children, 0);
+            if look.op == '@' && look.value == "call_start" || look.op == '=' && look.value == "match" {
+                return nodes.blank();
+            }
+        },
+        else => {
+        },
+    }
+    return err(new grammar.Error { message: "unsupported PEG term" });
+}
+
+// A single grammar serves both .sloppy and .test.sloppy. Combine the two
+// lists of imports and items at the file root (only the root may be empty).
+fn fragment(g: grammar.Grammar) -> Result<json.Value, grammar.Error> {
+    let normal = try nodes.rule(.g, name: "fragment");
+    let tests = try nodes.rule(.g, name: "test_file");
+    var steps: array.InternalArray<json.Value> = array.of();
+    var index: uint64 = 0;
+    for step in normal.children {
+        if step.op == '~' {
+            continue;
+        }
+        while index < len(tests.children) && array.at(tests.children, index).op == '~' {
+            index += 1;
+        }
+        if step.op != '{' || index >= len(tests.children) || array.at(tests.children, index).op != '{' {
+            return err(new grammar.Error { message: "incompatible file entries" });
+        }
+        let other = array.at(tests.children, index);
+        index += 1;
+        assert(len(step.children) == 1 && len(other.children) == 1);
+        let a = try convert(.g, t: array.at(step.children, 0));
+        let b = try convert(.g, t: array.at(other.children, 0));
+        var item = a;
+        if json.encode(a) != json.encode(b) {
+            item = nodes.group(kind: "CHOICE", items: array.of(a, b));
+        }
+        grow.append(borrow steps, nodes.wrap(kind: "REPEAT", content: item));
+    }
+    return nodes.group(kind: "SEQ", items: steps);
+}
+
+pub fn prepare(g: borrow grammar.Grammar) -> Result<void, grammar.Error> {
+    let i = try grammar.lookup(.g, name: "prefix");
+    assert(i < len(g.rules));
+    var parts: array.InternalArray<grammar.Term> = array.of();
+    let prefix = split_access(t: array.at(g.rules, i), borrow .parts);
+    if len(parts) != 1 {
+        return err(new grammar.Error { message: "expected one postfix repetition" });
+    }
+    array.at(g.rules, i) = prefix;
+    try grammar.add(items: borrow g.names, value: "access");
+    grow.append(borrow g.rules, array.at(parts, 0));
+}
+
+pub fn production(g: grammar.Grammar, name: bytes) -> Result<json.Value, grammar.Error> {
+    for b in g.options.binaries {
+        if b.name == name {
+            return binary(b);
+        }
+    }
+    let t = try nodes.rule(.g, .name);
+    return try convert(.g, .t);
+}
+
+// A repetition normally becomes an invisible Tree-sitter auxiliary rule.
+// A named rule lets GLR defer the field vs protocol-call decision until '('.
+fn split_access(t: grammar.Term, parts: borrow array.InternalArray<grammar.Term>) -> grammar.Term {
+    if t.op == '{' {
+        assert(len(t.children) == 1);
+        grow.append(borrow parts, array.at(t.children, 0));
+        let ref = new grammar.Term { op: '@', value: "access", children: array.of() };
+        return new grammar.Term { op: '{', value: "", children: array.of(ref) };
+    }
+    var children: array.InternalArray<grammar.Term> = array.of();
+    for child in t.children {
+        grow.append(borrow children, split_access(t: child, borrow .parts));
+    }
+    return new grammar.Term { op: t.op, value: t.value, .children };
+}
+
+fn terminal(g: grammar.Grammar, name: bytes) -> Result<json.Value, grammar.Error> {
+    for item in g.options.terminals {
+        if item.name == name {
+            // The compiler consumes one '>' from the beginning of a token.
+            // Tree-sitter's contextual lexer can read that prefix directly.
+            if name == "angle" && item.starts.op == '|' && len(item.starts.children) > 0 {
+                let first = array.at(item.starts.children, 0);
+                if first.op == '=' && len(first.value) == 1 {
+                    return nodes.literal(first.value);
+                }
+            }
+            if name == "c_abi" && item.starts.op == '?' {
+                return nodes.symbol(item.starts.value);
+            }
+            return err(new grammar.Error { message: b"unsupported custom terminal " + name });
+        }
+    }
+    return nodes.symbol(name);
+}
