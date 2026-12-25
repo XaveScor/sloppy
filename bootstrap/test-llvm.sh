@@ -2,16 +2,10 @@
 # Run after bootstrap/llvm.sh, from any working directory.
 set -eu
 cd "$(dirname "$0")/.."
-compiler="$PWD/target/llvm/sloppy"
+compiler="${SLOPPY_OUT:-$PWD/target/llvm}/sloppy"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sloppy-native.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 unset SLOPPY_STD
-mkdir "$tmp/bin"
-for tool in cargo rustc; do
-    printf '%s\n' '#!/bin/sh' 'echo "$0" >>"$FORBIDDEN_LOG"' 'exit 99' >"$tmp/bin/$tool"
-    chmod +x "$tmp/bin/$tool"
-done
-export FORBIDDEN_LOG="$tmp/invoked" PATH="$tmp/bin:$PATH"
 test "$("$compiler" run examples/bytes.sloppy -- Ada)" = 'Hello, Ada!'
 "$compiler" test examples/contracts.sloppy
 "$compiler" test tests/check/ffi.sloppy
@@ -83,5 +77,4 @@ SLOPPY_STD="$tmp/std" "$compiler" check link.sloppy 2>link.error || code=$?
 test "$code" = 2 && grep -q E0601 link.error || exit 1
 "$compiler" daemon stop
 test "$("$compiler" daemon status)" = stopped
-test ! -e "$FORBIDDEN_LOG"
 echo 'Standalone LLVM compiler checks passed'

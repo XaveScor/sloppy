@@ -61,17 +61,30 @@ fn aggregate(fields: [bytes]) -> bytes {
     return b"{ " + byteops.join(parts: fields, separator: ", ") + " }";
 }
 
-fn aggregate_visitor(s: borrow State, t: bytes, fields: [bytes]) -> bytes {
+fn aggregate_visitor(s: borrow State, t: bytes, fields: [bytes], tagged: bool) -> bytes {
     var code = b"";
+    var cases = b"";
     for i, visit in fields {
         if visit != "null" {
+            if tagged {
+                assert(i > 0);
+                let label = b"case" + num(i);
+                cases += b"    i32 " + num(i - 1) + ", label %" + label + "\n";
+                code += label + ":\n";
+            }
             let field = b"%p" + num(i);
             code += b"  " + field + " = getelementptr " + t + ", ptr %value, i32 0, i32 " + num(i) + "\n";
             code += b"  call void " + visit + "(ptr " + field + ", i8 %mode)\n";
+            if tagged {
+                code += "  ret void\n";
+            }
         }
     }
     var name = b"null";
     if code != "" {
+        if tagged {
+            code = b"  %tag = load i32, ptr %value\n  switch i32 %tag, label %done [\n" + cases + "  ]\n" + code + "done:\n";
+        }
         name = b"@sl.visit." + fresh(borrow s);
         s.globals += b"define internal void " + name + "(ptr %value, i8 %mode) {\n" + code + "  ret void\n}\n";
     }
@@ -1258,12 +1271,48 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     if len(f.failures) > 0 {
         line(borrow .s, code: "%frame = load i64, ptr @sl.stamp");
     }
+    // The caller keeps every argument alive through the call. Without
+    // writable aliases or moved resources, immutable parameters can use
+    // that lifetime directly. A loan could replace an argument's backing
+    // store, so keep independent roots for those signatures.
+    var shared = true;
+    for param in f.params {
+        if param.linear || param.mutable {
+            shared = false;
+        }
+        if let _: ir.Loan = param.ty {
+            shared = false;
+        }
+    }
+    var owned: [ir.Binding] = [];
     for i, p in f.params {
         let value = b"%arg" + num(i);
-        push(params, layout(p.ty) + " " + value);
-        bind(borrow .s, name: p.name, ty: p.ty, .value);
+        let t = layout(p.ty);
+        if indirect_argument(ty: p.ty, asynchronous: f.asynchronous) {
+            push(params, b"ptr " + value);
+            if shared {
+                push(
+                    s.locals,
+                    new Local { name: p.name, ty: p.ty, address: value, root: "" }
+                );
+            } else {
+                let copy = load(borrow .s, .t, address: value);
+                bind(borrow .s, name: p.name, ty: p.ty, value: copy);
+                push(owned, p);
+            }
+            continue;
+        }
+        push(params, t + " " + value);
+        if shared {
+            let address = slot(borrow .s, .t);
+            store_value(borrow .s, .t, .value, .address);
+            push(s.locals, new Local { name: p.name, ty: p.ty, .address, root: "" });
+        } else {
+            bind(borrow .s, name: p.name, ty: p.ty, .value);
+            push(owned, p);
+        }
     }
-    scoped_block(borrow .s, body: f.body, params: f.params);
+    scoped_block(borrow .s, body: f.body, params: owned);
     if s.live {
         done(borrow .s, ty: f.output, value: "0");
     }
@@ -1307,6 +1356,18 @@ fn index64(s: borrow State, node: ir.Node, value: bytes) -> bytes {
         require(borrow .s, at: node.at, cond: ok, message: "index out of bounds");
     }
     return cast(borrow .s, .value, source: node.ty, target: ty);
+}
+
+// Keep aggregate arguments out of the platform's scalar calling convention.
+// The caller owns a distinct snapshot per argument until the call returns.
+fn indirect_argument(ty: ir.Type, asynchronous: bool) -> bool {
+    if asynchronous {
+        return false;
+    }
+    if let _: ir.Name = ir.base(ty) {
+        return true;
+    }
+    return false;
 }
 
 fn initial(table: symbols.Table, external: set.Set) -> State {
@@ -1453,7 +1514,14 @@ fn invoke_raw(s: borrow State, node: ir.Node, op: ir.Invoke, values: [bytes]) ->
     }
     for i, ty in sig.value.params {
         assert(i < len(values));
-        push(params, layout(ty) + " " + values[i]);
+        let arg_type = layout(ty);
+        if indirect_argument(.ty, asynchronous: op.asynchronous) {
+            let cell = temporary_slot(borrow .s, t: arg_type, key: num(i) + "/" + arg_type);
+            store_value(borrow .s, t: arg_type, value: values[i], address: cell);
+            push(params, b"ptr " + cell);
+        } else {
+            push(params, arg_type + " " + values[i]);
+        }
     }
     let call = symbol(name) + "(" + byteops.join(parts: params, separator: ", ") + ")";
     if op.asynchronous {
@@ -1839,8 +1907,9 @@ fn record_visitor(s: borrow State, t: bytes, name: bytes) -> bytes {
                 push(fields, visitor(borrow .s, ty: alt.ty));
             }
         }
+        return aggregate_visitor(borrow .s, .t, .fields, tagged: true);
     }
-    return aggregate_visitor(borrow .s, .t, .fields);
+    return aggregate_visitor(borrow .s, .t, .fields, tagged: false);
 }
 
 fn references(s: borrow State, ty: ir.Type, value: bytes, mode: bytes) -> void {
@@ -1853,7 +1922,7 @@ fn references(s: borrow State, ty: ir.Type, value: bytes, mode: bytes) -> void {
         line(borrow .s, code: b"call void @sl.ref(ptr " + base + ", i8 " + mode + ")");
     } else {
         let t = layout(ty);
-        let address = scratch_slot(borrow .s, .t);
+        let address = temporary_slot(borrow .s, .t, key: t);
         store_value(borrow .s, .t, .value, .address);
         line(borrow .s, code: b"call void " + visit + "(ptr " + address + ", i8 " + mode + ")");
     }
@@ -1957,17 +2026,6 @@ fn scoped_block(s: borrow State, body: ir.Block, params: [ir.Binding]) -> void {
         }
     }
     assert(s.live == body.falls);
-}
-
-// A visitor never escapes this call. Share temporary spill space between
-// visits of the same type to bound stack growth in recursive walkers.
-fn scratch_slot(s: borrow State, t: bytes) -> bytes {
-    if let known: optional.Some<bytes> = map.get<bytes>(m: s.scratch, key: t) {
-        return known.value;
-    }
-    let address = slot(borrow .s, .t);
-    assert(map.put<bytes>(m: borrow s.scratch, key: t, value: address));
-    return address;
 }
 
 fn select_cases(s: borrow State, item: ir.Select) -> void {
@@ -2212,6 +2270,17 @@ fn temp(s: borrow State, rhs: bytes) -> bytes {
     return name;
 }
 
+// A visitor never escapes this call. Share temporary spill space between
+// visits of the same type to bound stack growth in recursive walkers.
+fn temporary_slot(s: borrow State, t: bytes, key: bytes) -> bytes {
+    if let known: optional.Some<bytes> = map.get<bytes>(m: s.scratch, .key) {
+        return known.value;
+    }
+    let address = slot(borrow .s, .t);
+    assert(map.put<bytes>(m: borrow s.scratch, .key, value: address));
+    return address;
+}
+
 // A single binary serves all tests. The client selects one case per
 // process, so failures are isolated and only successful cases get cached.
 // Keep the selector out of args(), just like the normal test invocation.
@@ -2325,7 +2394,7 @@ fn visitor(s: borrow State, ty: ir.Type) -> bytes {
         for part in parts {
             push(fields, visitor(borrow .s, ty: part));
         }
-        return aggregate_visitor(borrow .s, .t, .fields);
+        return aggregate_visitor(borrow .s, .t, .fields, tagged: false);
     }
     return b"null";
 }

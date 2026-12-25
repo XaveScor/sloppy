@@ -1,0 +1,108 @@
+async test edits_invalidate_only_dependent_bodies_and_keep_queries_aligned -> Result<void, fs.FileError> {
+    let p = fixture.project();
+    let caller = b"fn caller()->bool{let x=lib.get();return x==1;}";
+    let stable = b"fn stable()->uint8{let x=uint8(2);return x;}";
+    fixture.put(file: p + "/app.sloppy", data: b"import lib;" + caller + stable);
+    fixture.put(file: p + "/lib.sloppy", data: "module lib;pub fn get()->uint16{return 1;}");
+    let r = new Request { dir: p, file: "app.sloppy" };
+    let child = start(r);
+    let writer = try fs.open_write(path: p + "/request", exclusive: false);
+    await query(.r, borrow .writer, command: "check", part: "[]");
+    await query(.r, borrow .writer, command: "type caller.x", part: "uint16");
+    fixture.put(file: p + "/lib.sloppy", data: "module lib;pub fn get()->uint16{return 2;}");
+    await query(.r, borrow .writer, command: "inspect", part: "caller");
+    await query(.r, borrow .writer, command: "type caller --locals", part: "uint16");
+    fixture.put(file: p + "/lib.sloppy", data: "module lib;pub fn get()->uint32{return 2;}");
+    await query(.r, borrow .writer, command: "type caller.x", part: "uint32");
+    await query(.r, borrow .writer, command: "inspect", part: "caller");
+    fixture.put(file: p + "/app.sloppy", data: b"import lib;\n\n" + stable + caller);
+    await query(.r, borrow .writer, command: "check", part: "[]");
+    await query(.r, borrow .writer, command: "type stable.x", part: "uint8");
+    await query(.r, borrow .writer, command: "type caller.x", part: "uint32");
+    await finish(
+        .r,
+        move .child,
+        move .writer,
+        stats: ["session: analyses 4, hits 5", "checked 6/12 functions"]
+    );
+}
+
+async test identical_bytes_cannot_mask_a_change_of_import_root -> Result<void, fs.FileError> {
+    let p = fixture.project();
+    let file = p + "/ascii.sloppy";
+    let original = fixture.root() + "/std/ascii.sloppy";
+    fixture.put(.file, data: fixture.read(original));
+    fixture.put(
+        file: p + "/app.sloppy",
+        data: "import ascii;fn ok()->bool{return ascii.is_digit('0');}"
+    );
+    let r = new Request { dir: p, file: "app.sloppy" };
+    let child = start(r);
+    let writer = try fs.open_write(path: p + "/request", exclusive: false);
+    await query(.r, borrow .writer, command: "check", part: "[]\n");
+    fixture.remove(file);
+    fixture.run(["ln", "-s", original, file]);
+    await query(.r, borrow .writer, command: "inspect", part: "E0601");
+    fixture.remove(file);
+    fixture.put(.file, data: fixture.read(original));
+    await query(.r, borrow .writer, command: "check", part: "[]\n");
+    await finish(.r, move .child, move .writer, stats: []);
+}
+
+async test session_revalidates_transitive_imports_and_recovers_from_errors -> Result<void, fs.FileError> {
+    let p = fixture.project();
+    fixture.put(file: p + "/app.sloppy", data: "import mid;fn app()->bool{return mid.ok();}");
+    fixture.put(
+        file: p + "/mid.sloppy",
+        data: "module mid;import leaf;pub fn ok()->bool{return leaf.ok();}"
+    );
+    let good = b"module leaf;pub fn ok()->bool{return true;}";
+    let bad = b"module leaf;pub fn ok()->bool{return 1234;}";
+    assert(len(good) == len(bad));
+    let file = p + "/leaf.sloppy";
+    fixture.put(.file, data: good);
+    let r = new Request { dir: p, file: "app.sloppy" };
+    let child = start(r);
+    let writer = try fs.open_write(path: p + "/request", exclusive: false);
+    await query(.r, borrow .writer, command: "type app", part: "bool");
+    await query(.r, borrow .writer, command: "unknown", part: "E0000");
+    fixture.put(.file, data: bad);
+    await query(.r, borrow .writer, command: "inspect", part: "E0100");
+    await query(.r, borrow .writer, command: "type app", part: "E0100");
+    fixture.put(.file, data: b"\n" + bad);
+    await query(.r, borrow .writer, command: "check", part: "E0100");
+    fixture.remove(file);
+    await query(.r, borrow .writer, command: "check", part: "E0601");
+    fixture.put(.file, data: "module leaf;pub fn");
+    await query(.r, borrow .writer, command: "type app", part: "E0001");
+    fixture.put(.file, data: good);
+    await query(.r, borrow .writer, command: "inspect", part: "app");
+    await query(.r, borrow .writer, command: "check", part: "[]\n");
+    await finish(.r, move .child, move .writer, stats: []);
+}
+
+async test suite_session_tracks_both_files_without_leaking_test_bindings -> Result<void, fs.FileError> {
+    let p = fixture.project();
+    fixture.put(file: p + "/app.sloppy", data: "fn value()->bool{return true;}");
+    let file = p + "/app.test.sloppy";
+    fixture.put(
+        .file,
+        data: "fn helper()->bool{return true;}test sample {let ok=value();assert(ok);}"
+    );
+    let r = new Request { dir: p, file: "app.test.sloppy" };
+    let child = start(r);
+    let writer = try fs.open_write(path: p + "/request", exclusive: false);
+    await query(.r, borrow .writer, command: "check", part: "[]");
+    await query(.r, borrow .writer, command: "type sample.ok", part: "bool");
+    fixture.put(
+        .file,
+        data: "fn helper()->bool{return true;}test sample {let yes=value();assert(yes);}"
+    );
+    await query(.r, borrow .writer, command: "type sample.yes", part: "bool");
+    await query(.r, borrow .writer, command: "type sample.ok", part: "E0000");
+    fixture.put(file: p + "/app.sloppy", data: "fn value()->bool{return helper();}");
+    await query(.r, borrow .writer, command: "inspect", part: "helper");
+    fixture.put(file: p + "/app.sloppy", data: "fn value()->bool{return false;}");
+    await query(.r, borrow .writer, command: "type sample --locals", part: "yes");
+    await finish(.r, move .child, move .writer, stats: []);
+}

@@ -44,7 +44,7 @@ if command -v sqlite3 >/dev/null 2>&1; then
 fi
 
 mkdir -p src/compiler src/native
-printf 'fn main() {}\r\n' >src/native/main.rs
+printf 'int main() {}\r\n' >src/native/main.cc
 printf '\000\377\001' >src/image.bin
 printf '#!/bin/sh\nexit 0\n' >src/build
 chmod +x src/build
@@ -64,7 +64,7 @@ echo 'test ok { assert(one() == 1); }' >src/compiler/math.test.sloppy
 first=$(project import src -m initial)
 project export out
 test -x out/build
-cmp src/native/main.rs out/native/main.rs
+cmp src/native/main.cc out/native/main.cc
 cmp src/image.bin out/image.bin
 grep -F '// First' out/compiler/math.sloppy
 grep -F '// Return one' out/compiler/math.sloppy
@@ -105,7 +105,7 @@ project branch edit
 sed 's/return 1/return 2/' out/compiler/math.sloppy >src/compiler/math.sloppy
 project -b edit import src -m body
 sed 's/Return one/Return a number/' out/compiler/math.sloppy >src/compiler/math.sloppy
-mv src/native/main.rs src/native/lib.rs
+mv src/native/main.cc src/native/lib.cc
 project import src -m docs
 project merge edit
 project pack
@@ -125,7 +125,7 @@ export GIT_COMMITTER_NAME=Astik GIT_COMMITTER_EMAIL=test@example.invalid
 git init -q --bare repo
 project git-export repo readable
 git --git-dir=repo show readable:compiler/math.sloppy | cmp - merged/compiler/math.sloppy
-git --git-dir=repo show readable:native/lib.rs | cmp - merged/native/lib.rs
+git --git-dir=repo show readable:native/lib.cc | cmp - merged/native/lib.cc
 git --git-dir=repo show readable:README.md | cmp - merged/README.md
 git --git-dir=repo show readable:image.bin | cmp - merged/image.bin
 test "$(git --git-dir=repo ls-tree -r --name-only readable | wc -l | tr -d ' ')" = 6

@@ -134,7 +134,18 @@ done:
   ret void
 }
 
-define internal void @sl.drain(i64 %mark) noinline {
+define internal void @sl.drain(i64 %mark) alwaysinline {
+  %current = load i64, ptr @sl.depth
+  %empty = icmp eq i64 %current, %mark
+  br i1 %empty, label %done, label %work
+work:
+  call void @sl.drain.slow(i64 %mark)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @sl.drain.slow(i64 %mark) noinline {
   br label %loop
 loop:
   %n = load i64, ptr @sl.depth
@@ -173,7 +184,18 @@ define internal void @sl.bind(ptr %binding, ptr %address, ptr %visit) {
   ret void
 }
 
-define internal void @sl.pop(ptr %mark) noinline {
+define internal void @sl.pop(ptr %mark) alwaysinline {
+  %current = load ptr, ptr @sl.roots
+  %empty = icmp eq ptr %current, %mark
+  br i1 %empty, label %done, label %work
+work:
+  call void @sl.pop.slow(ptr %mark)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @sl.pop.slow(ptr %mark) noinline {
   br label %loop
 loop:
   %node = load ptr, ptr @sl.roots

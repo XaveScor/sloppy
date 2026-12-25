@@ -1,0 +1,153 @@
+import std.fs;
+import std.net;
+
+test astik_library_suites_run_with_the_default_backend -> Result<void, fs.FileError> {
+    let p = fixture.project();
+    fixture.put(file: p + "/byteops.sloppy", data: fixture.read("std/byteops.sloppy"));
+    for lib in [b"sha256", b"sqlite", b"zlib"] {
+        let dir = b"libs/" + lib;
+        for name in try fs.list_dir(dir) {
+            fixture.put(file: p + "/" + name, data: fixture.read(dir + "/" + name));
+        }
+    }
+    let out = fixture.call(
+        fixture.at(.p, vars: [b"SLOPPY_STD=" + p], argv: ["test", ".", "--no-cache"])
+    );
+    fixture.includes(data: out.stdout, parts: [" ... ok"]);
+}
+
+async test async_http_get_preserves_binary_data_and_error_status -> Result<void, net.Error> {
+    let p = fixture.project();
+    build(
+        .p,
+        source: fixture.source(
+            [
+                "import std.http;",
+                "async fn main()->uint8 {",
+                "    let argv:[bytes]=args();",
+                "    assert(len(argv)==1);",
+                "    let url:str=try utf8(argv[0]) match {(e:Utf8Error)=>{panic(e.message);}};",
+                "    let res:http.Response=try await http.get(url) match {(http_error:http.Error)=>{panic(http_error.message);}};",
+                "    assert(res.status==404 && res.body==b\"a\\0\\xff200\");",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    let listener = try net.listen(host: "127.0.0.1", port: 0);
+    let port = try net.local_port(borrow listener);
+    let child = fixture.spawn(
+        [
+            "env",
+            "-i",
+            p + "/app",
+            b"http://127.0.0.1:" + bytes(text(port)) + "/items?x=[1-2]"
+        ]
+    );
+    let stream = try await net.accept_timeout(borrow .listener, timeout_ms: 10000);
+    net.close_listener(move listener);
+    var header = b"";
+    while !fixture.has(data: header, part: "\r\n\r\n") {
+        let chunk = try await net.read_chunk_timeout(borrow .stream, limit: 8192, timeout_ms: 5000);
+        assert(!chunk.eof && len(header) < 65536);
+        header += chunk.data;
+    }
+    assert(fixture.first(header) == "GET /items?x=[1-2] HTTP/1.1");
+    try await net.write_timeout(
+        borrow .stream,
+        data: b"HTTP/1.1 404 Not Found\r\nContent-Length: 6\r\n\r\na\x00\xff200",
+        timeout_ms: 5000
+    );
+    net.close(move stream);
+    await fixture.finish(move child);
+}
+
+test files_are_a_library_and_paths_preserve_byte_order_and_links {
+    let p = fixture.project();
+    let dir = p + "/items";
+    fixture.folder(dir + "/sub");
+    var data = b"\xff";
+    while len(data) < 131073 {
+        data += data;
+    }
+    assert(len(data) >= 131073);
+    fixture.put(file: dir + "/A", data: data[..131073]);
+    fixture.put(file: dir + "/a0", data: "");
+    fixture.run(["ln", "-s", "absent", dir + "/broken"]);
+    fixture.run(["ln", "-s", "A", dir + "/link"]);
+    fixture.put(
+        file: p + "/app.sloppy",
+        data: fixture.source(
+            [
+                "import std.fs;",
+                "fn main()->uint8 {",
+                "    return try run() match {(e:fs.FileError)=>{panic(e.message);}};",
+                "}",
+                "fn broken()->bool {",
+                "    panic(try fs.read(\"items/broken\") match {(e:fs.FileError)=>return e.missing && len(e.message)>0});",
+                "}",
+                "fn not_dir()->bool {",
+                "    panic(text(len(try fs.list_dir(\"items/A\") match {(e:fs.FileError)=>return len(e.message)>0})));",
+                "}",
+                "fn run()->Result<uint8,fs.FileError> {",
+                "        let names:[bytes]=try fs.list_dir(\"items\");",
+                "        assert(len(names)==5);",
+                "        assert(names[0]==\"A\" && names[1]==\"a0\" && names[2]==\"broken\" && names[3]==\"link\" && names[4]==\"sub\");",
+                "        let meta:fs.Info=try fs.info(\"items/broken\");",
+                "        assert(meta.link && !meta.file && !meta.dir);",
+                "        let data:bytes=try fs.read(\"items/link\");",
+                "        assert(len(data)==131073 && data[131072]==255);",
+                "        assert(try fs.read(\"items/a0\")==\"\");",
+                "        assert(broken() && not_dir());",
+                "        let file:fs.Info=try fs.info(\"items/A\");",
+                "        assert(file.file && !file.link && !file.dir);",
+                "        return 0;",
+                "",
+                "}"
+            ]
+        )
+    );
+    assert(fixture.ok(.p, argv: ["run", "app.sloppy"]) == "");
+}
+
+test process_run_inherits_stdio_cwd_and_environment_without_implicit_shell {
+    let p = fixture.project();
+    fixture.put(file: p + "/plain", data: "exit 42\n");
+    fixture.put(
+        file: p + "/command",
+        data: "#!/bin/sh\nread -r line\nprintf '%s' \"$line\"\nprintf '%s' \"$SLOPPY_CHILD\" >&2\nexit 23\n"
+    );
+    fixture.run(["chmod", "755", p + "/plain", p + "/command"]);
+    build(
+        .p,
+        source: fixture.source(
+            [
+                "import std.process;",
+                "fn main()->uint8{",
+                "    assert(run_fails() && output_fails());",
+                "    let done:process.Status=try process.run(program:\"command\",arguments:[]) match {",
+                "        (e:process.ProcessError)=>{panic(e.message);},",
+                "    };",
+                "    assert(done.code==23 && done.signal==0);",
+                "    return 0;",
+                "}",
+                "fn run_fails()->bool {",
+                "    panic(text((try process.run(program:\"./plain\",arguments:[]) match {",
+                "        (e:process.ProcessError)=>return len(e.message)>0,",
+                "    }).code));",
+                "}",
+                "fn output_fails()->bool {",
+                "    panic((try process.output(program:\"plain\",arguments:[]) match {",
+                "        (e:process.ProcessError)=>return len(e.message)>0,",
+                "    }).stdout);",
+                "}"
+            ]
+        )
+    );
+    let out = fixture.execute(
+        argv: ["env", "-C", p, "PATH=missing:.:/usr/bin:/bin", "SLOPPY_CHILD=from env", "./app"],
+        input: "from stdin\n"
+    );
+    fixture.expect(.out, code: 0);
+    assert(out.stdout == "from stdin" && out.stderr == "from env");
+}

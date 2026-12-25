@@ -7,7 +7,7 @@ out=${SLOPPY_OUT:-"$PWD/target/llvm"}
 mkdir -p "$PWD/target"
 stage=$(mktemp -d "$PWD/target/llvm-build.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$out" "$stage/src" "$stage/std" "$stage/replay"
+mkdir -p "$out/generated" "$stage/src" "$stage/std" "$stage/replay"
 export SLOPPY_STD="$stage/std"
 cp std/*.sloppy std/*.c std/*.h bootstrap/compiler_host.* "$SLOPPY_STD/"
 cp compiler/*.sloppy bootstrap/*.sloppy tools/cache_schema.sloppy tools/daemon.sloppy "$stage/src/"
@@ -17,19 +17,18 @@ cp compiler/*.sloppy bootstrap/*.sloppy tools/cache_schema.sloppy tools/daemon.s
     # Namespace disk entries and live daemons by all compiler inputs.
     fingerprint=$(cksum compiler/*.sloppy bootstrap/*.sloppy bootstrap/*.c tools/*.sloppy \
         std/*.sloppy std/*.c std/*.h src/*.ll spec/*.ebnf libs/ebnf-generator/*.sloppy \
-        libs/ebnf-generator/runtime/*.in Cargo.toml bootstrap/llvm.sh | cksum)
+        libs/ebnf-generator/runtime/*.in VERSION bootstrap/llvm.sh | cksum)
     printf 'pub fn identity()->bytes{return b"%s";}\n' "$fingerprint"
     for name in runtime async_runtime; do
         printf 'pub fn %s()->bytes{return b"' "$name"
         LC_ALL=C sed 's/\\/\\\\/g;s/"/\\"/g' "src/$name.ll" | awk '{printf "%s\\n",$0}'
         echo '";}'
     done
-    sed -n 's/^version = "\([^"]*\)"/pub fn version()->bytes{return b"\1";}/p' Cargo.toml
+    printf 'pub fn version()->bytes{return b"%s";}\n' "$(cat VERSION)"
     case $(uname -s) in Darwin) os=macos ;; Linux) os=linux ;; *) echo 'Unsupported bootstrap host' >&2; exit 1 ;; esac
     printf 'pub fn platform()->bytes{return b"%s";}\n' "$os"
 } >"$stage/src/embedded.sloppy"
 
-# This build also works in a clean tree with no Cargo output.
 # The generators run once. Avoid spending time optimizing them.
 generator() {
     "$1" build "$2" --no-cache --emit-llvm -o "$3.ll"
@@ -60,8 +59,7 @@ for file in dfa peg generated codec; do
 done
 compile "$stage/second" third -O1
 if [ ! -e "$out/std" ]; then ln -s "$PWD/std" "$out/std"; fi
-if [ -n "${SLOPPY_OUT:-}" ]; then
-    cp "$stage/replay/"*.sloppy "$stage/replay/ebnf" "$out/"
-fi
+# The Sloppy integration suites replay the grammar and schema generators.
+cp "$stage/replay/"*.sloppy "$stage/replay/ebnf" "$out/generated/"
 mv "$stage/third" "$out/sloppy"
 "$out/sloppy" --version

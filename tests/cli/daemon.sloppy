@@ -1,0 +1,135 @@
+module daemon;
+import fixture;
+import std.lines;
+import std.net;
+import std.process;
+import std.time;
+
+fn compare(p: bytes, argv: [bytes], code: int32) -> void {
+    let out = fixture.compare(.p, .argv, options: ["--socket", "s"]);
+    fixture.expect(.out, .code);
+}
+
+async fn connect(p: bytes) -> net.UnixStream {
+    return try await net.unix_connect_timeout(path: p + "/s", timeout_ms: 10000) match {
+        (e: net.Error) => {
+            panic(e.message);
+        },
+    };
+}
+
+fn counts(p: bytes, file: bytes) -> bytes {
+    let out = fixture.invoke(.p, argv: ["check", file, "--socket", "s", "--cache-stats"]);
+    fixture.expect(.out, code: 0);
+    return out.stderr;
+}
+
+fn output(p: bytes, argv: [bytes], code: int32) -> bytes {
+    let out = fixture.compare(.p, .argv, options: ["--socket", "s"]);
+    fixture.expect(.out, .code);
+    return out.stdout;
+}
+
+fn put(p: bytes, file: bytes, data: bytes) -> void {
+    fixture.put(file: p + "/" + file, .data);
+}
+
+async fn receive(stream: borrow net.UnixStream) -> net.ReadChunk {
+    return try await net.unix_read_chunk_timeout(borrow .stream, limit: 8192, timeout_ms: 10000) match {
+        (e: net.Error) => {
+            panic(e.message);
+        },
+    };
+}
+
+async fn replies(stream: borrow net.UnixStream, count: uint64) -> [bytes] {
+    var data = b"";
+    var result: [bytes] = [];
+    while len(result) < count {
+        let piece = await receive(borrow stream);
+        assert(!piece.eof);
+        data += piece.data;
+        while len(data) > 0 && contains_byte(.data, needle: '\n') {
+            let line = lines.next(.data, start: 0);
+            push(result, line.data + "\n");
+            data = data[line.next..];
+        }
+    }
+    assert(len(result) == count && data == "");
+    return result;
+}
+
+async fn reply(stream: borrow net.UnixStream) -> bytes {
+    let rows = await replies(borrow .stream, count: 1);
+    assert(len(rows) == 1);
+    return rows[0];
+}
+
+async fn send(stream: borrow net.UnixStream, data: bytes) -> void {
+    try await net.unix_write_timeout(borrow .stream, .data, timeout_ms: 10000) match {
+        (e: net.Error) => {
+            panic(e.message);
+        },
+    };
+}
+
+async fn start(p: bytes, entry: bytes) -> process.Child {
+    let child = fixture.spawn(
+        [
+            "env",
+            "-C",
+            p,
+            "SLOPPY_CACHE_DIR=unused",
+            "sh",
+            "-c",
+            "exec \"$@\" 2>stats",
+            "daemon",
+            fixture.exe(),
+            "daemon",
+            "serve",
+            entry,
+            "--socket",
+            "s",
+            "--cache-stats"
+        ]
+    );
+    let began = time.monotonic_ms();
+    while time.monotonic_ms() - began < 10000 {
+        let active = try process.running(borrow child) match {
+            (e: process.ProcessError) => {
+                panic(e.message);
+            },
+        };
+        if !active {
+            panic(fixture.read(p + "/stats"));
+        }
+        let client = try await net.unix_connect_timeout(path: p + "/s", timeout_ms: 1000) match {
+            (_: net.Error) => {
+                await time.sleep(10);
+                continue;
+            },
+        };
+        net.unix_close(move client);
+        return move child;
+    }
+    panic("daemon did not start");
+}
+
+async fn stop(p: bytes, child: process.Child, stats: [bytes]) -> void {
+    assert(fixture.ok(.p, argv: ["daemon", "stop", "--socket", "s"]) == "");
+    await fixture.finish(move child);
+    assert(!fixture.exists(p + "/s") && !fixture.exists(p + "/unused"));
+    fixture.includes(data: fixture.read(p + "/stats"), parts: stats);
+}
+
+fn test_run(p: bytes, file: bytes, cache: bytes, code: int32, stats: [bytes]) -> bytes {
+    let argv = fixture.at(
+        .p,
+        vars: [b"SLOPPY_CACHE_DIR=" + cache],
+        argv: ["test", file, "--socket", "s", "--cache-stats"]
+    );
+    let out = fixture.execute(.argv, input: "");
+    fixture.expect(.out, .code);
+    fixture.includes(data: out.stderr, parts: stats);
+    return out.stdout;
+}

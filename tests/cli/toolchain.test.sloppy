@@ -1,0 +1,189 @@
+import std.fs;
+
+test bootstrap_frontend_suites {
+    let p = fixture.project();
+    fixture.copy_compiler(p);
+    let out = fixture.call(fixture.at(.p, vars: [], argv: ["test", ".", "--no-cache"]));
+    fixture.includes(data: out.stdout, parts: [" ... ok"]);
+}
+
+test changing_ebnf_changes_the_frontend_without_editing_parser_code {
+    let p = fixture.project();
+    for file in [b"lexical.ebnf", b"grammar.ebnf"] {
+        fixture.put(file: p + "/" + file, data: changed(fixture.read(b"spec/" + file)));
+    }
+    for name in [b"ast", b"token", b"lexer", b"syntax", b"actions", b"parser"] {
+        fixture.put(
+            file: p + "/" + name + ".sloppy",
+            data: fixture.read(b"compiler/" + name + ".sloppy")
+        );
+    }
+    fixture.run([fixture.generated() + "/ebnf", p + "/lexical.ebnf", p + "/grammar.ebnf", "-o", p, "--runtime", "libs/ebnf-generator/runtime"]);
+    fixture.put(
+        file: p + "/parser.test.sloppy",
+        data: fixture.source(
+            [
+                "test changed_operator -> Result<void, ParseError> {",
+                "    let parsed: Parsed = try parse(source:\"fn f()->T{return a ?? b && c;}\", tests:false, has_module:false, formatting:false);",
+                "    assert(len(parsed.file.functions)==1);",
+                "    let body:[ast.Stmt]=parsed.file.functions[0].body;",
+                "    assert(len(body)==1);",
+                "    let stmt:ast.Return=body[0].kind else {panic(\"return\");}",
+                "    let value:ast.Expr=stmt.value else {panic(\"value\");}",
+                "    let outer:ast.Binary=value.kind else {panic(\"binary\");}",
+                "    let inner:ast.Binary=outer.right.kind else {panic(\"precedence\");}",
+                "    assert(outer.op==\"??\" && inner.op==\"&&\");",
+                "    let old:Parsed=try parse(source:\"fn f()->T{return a || b;}\", tests:false, has_module:false, formatting:false) match {",
+                "        (failure:ParseError)=>{assert(failure.code==\"E0001\");return;},",
+                "    };",
+                "    panic(text(len(old.file.functions)));",
+                "}"
+            ]
+        )
+    );
+    fixture.includes(
+        data: fixture.ok(.p, argv: ["test", "parser.sloppy"]),
+        parts: ["changed_operator ... ok"]
+    );
+}
+
+test compiler_reproduces_its_bootstrapped_codec_without_toolchain {
+    let p = fixture.project();
+    fixture.copy_compiler(p);
+    fixture.put(
+        file: p + "/cache_schema.sloppy",
+        data: fixture.read("tools/cache_schema.sloppy")
+    );
+    fixture.run(
+        fixture.at(
+            .p,
+            vars: [b"PATH=" + p],
+            argv: ["build", "cache_schema.sloppy", "--no-cache", "--emit-llvm", "-o", "schema.ll"]
+        )
+    );
+    fixture.run(
+        [
+            "clang",
+            "-Wno-override-module",
+            "-O0",
+            p + "/schema.ll",
+            "std/io.unix.c",
+            "std/errno.unix.c",
+            "std/fs.unix.c",
+            "-o",
+            p + "/schema"
+        ]
+    );
+    assert(fixture.call([p + "/schema"]).stdout == fixture.read(fixture.generated() + "/codec.sloppy"));
+}
+
+test independent_ebnf_generator {
+    let out = fixture.ok(p: "libs/ebnf-generator", argv: ["test", "generator.sloppy", "--no-cache"]);
+    fixture.includes(data: out, parts: [" ... ok"]);
+}
+
+test native_search {
+    let p = fixture.project();
+    fixture.run([fixture.exe(), "build", "examples/srg.sloppy", "--no-cache", "-o", p + "/srg"]);
+    let src = p + "/tree/src/";
+    fixture.folder(src + "nested");
+    fixture.put(file: src + "a.txt", data: "first\nNeedle 42\nneedle.\n");
+    fixture.put(file: src + "nested/b.txt", data: "needle 7");
+    fixture.put(file: src + "nested/binary", data: "needle\x00");
+    fixture.put(file: src + ".hidden", data: "needle\n");
+    fixture.put(file: src + ".gitignore", data: "*.log\n");
+    fixture.put(file: src + "drop.log", data: "needle\n");
+    fixture.run(["ln", "-s", "..", src + "nested/loop"]);
+    search(
+        .p,
+        argv: ["-ni", "^needle\\s+\\d+$"],
+        code: 0,
+        expected: "src/a.txt:2:Needle 42\nsrc/nested/b.txt:1:needle 7\n"
+    );
+    search(.p, argv: ["-F", "needle.", "src/a.txt"], code: 0, expected: "needle.\n");
+    search(
+        .p,
+        argv: ["-ic", "needle", "src"],
+        code: 0,
+        expected: "src/a.txt:2\nsrc/nested/b.txt:1\n"
+    );
+    search(
+        .p,
+        argv: ["--hidden", "--no-ignore", "-l", "needle", "src"],
+        code: 0,
+        expected: "src/.hidden\nsrc/a.txt\nsrc/drop.log\nsrc/nested/b.txt\n"
+    );
+    search(.p, argv: ["absent", "src"], code: 1, expected: "");
+    search(.p, argv: ["[", "src"], code: 2, expected: "");
+    search(
+        .p,
+        argv: ["needle", "missing", "src/nested/b.txt"],
+        code: 2,
+        expected: "src/nested/b.txt:needle 7\n"
+    );
+    let out = fixture.execute(argv: [p + "/srg", "-n", "^hit"], input: "skip\r\nhit\r\nhit2");
+    fixture.expect(.out, code: 0);
+    assert(out.stdout == "2:hit\n3:hit2\n");
+}
+
+test repository_sources -> Result<void, fs.FileError> {
+    let p = fixture.project();
+    for root in [
+        b"compiler",
+        b"bootstrap",
+        b"tools",
+        b"std",
+        b"examples",
+        b"tests/check",
+        b"tests/results",
+        b"tests/cli",
+        b"libs/ebnf-generator"
+    ] {
+        for file in try fs.list_dir(root) {
+            let n = len(file);
+            if n >= 7 && file[n - 7..] == ".sloppy" {
+                fixture.put(file: p + "/" + file, data: fixture.read(root + "/" + file));
+                assert(fixture.ok(.p, argv: ["fmt", file]) == "");
+            }
+        }
+    }
+}
+
+test syntax_terminals_have_lexical_witnesses {
+    let p = fixture.project();
+    fixture.copy_compiler(p);
+    let spellings = terminals(fixture.read("spec/grammar.ebnf"));
+    let suite = fixture.read("compiler/lexer.test.sloppy");
+    fixture.put(
+        file: p + "/lexer.test.sloppy",
+        data: suite + fixture.source(
+            [
+                "test terminals {",
+                b"for spelling in [" + spellings + "] {",
+                "var cursor=start();",
+                "let item=scan(source:spelling,borrow .cursor);",
+                "assert(is_kind(.item,expected:\"word\") && cursor.offset==len(spelling));",
+                "}}"
+            ]
+        )
+    );
+    fixture.includes(
+        data: fixture.ok(.p, argv: ["test", "lexer.sloppy", "--no-cache"]),
+        parts: ["test_terminals ... ok"]
+    );
+}
+
+test type_system_and_validation {
+    let cache = fixture.project();
+    let argv: [bytes] = ["env", b"SLOPPY_CACHE_DIR=" + cache, fixture.exe(), "test", "tests/check"];
+    let result = fixture.call(argv);
+    fixture.includes(data: result.stdout, parts: [" ... ok"]);
+}
+
+test version_matches_the_package {
+    let p = fixture.project();
+    assert(
+        fixture.ok(.p, argv: ["--version"]) == b"sloppy " + fixture.read("VERSION")
+    );
+    fixture.expect(out: fixture.invoke(.p, argv: ["--version", "extra"]), code: 2);
+}

@@ -1,0 +1,84 @@
+import fixture;
+
+test group_runs_in_order_and_cleans_up_before_matching {
+    let p = fixture.project();
+    fixture.put(
+        file: p + "/app.sloppy",
+        data: fixture.source(
+            [
+                "import std.io;",
+                "struct Failed {}",
+                "resource Ticket cleanup finish { id:int32 }",
+                "fn log(n:int32)->void {",
+                "    try io.print(bytes(text(n))) match {(e:io.WriteError)=>{panic(e.message);}};",
+                "}",
+                "fn finish(t:borrow Ticket)->void {log(t.id);}",
+                "fn open(n:int32)->Result<Ticket,Failed> {",
+                "    log(n);",
+                "    if n==2 {return err(new Failed{});}",
+                "    return new Ticket{id:n};",
+                "}",
+                "fn main()->uint8 {",
+                "    let (a,b,c)=try (open(1),open(2),open(3)) match {",
+                "        ((_:Success),(_:Failed),(_:Success))=>{log(4);return 0;},",
+                "        _=>return 1,",
+                "    };",
+                "    release(move a);",
+                "    release(move b);",
+                "    release(move c);",
+                "    return 2;",
+                "}"
+            ]
+        )
+    );
+    assert(fixture.ok(.p, argv: ["run", "app.sloppy"]) == "123314");
+}
+
+test result_rules_are_checked_before_codegen {
+    let p = fixture.project();
+    let cases: [[bytes]] = [
+        [b"f();", b"requires try"],
+        [b"try (f(),f());", b"requires match"],
+        [b"try (try f(),f()) match {_=>return};", b"nested try"],
+        [b"try g(try f());", b"nested try"],
+        [b"try (f(),g(try f())) match {_=>return};", b"nested try"],
+        [
+            b"try (f(),g(match true {true=>return, false=>0})) match {_=>return};",
+            b"cannot exit"
+        ],
+        [b"try (f(),g(0)) match {((_:A),_)=>return,(_,(_:A))=>return};", b"expected void"],
+        [b"try (f(),f()) match {((_:A),_)=>return};", b"non-exhaustive"],
+        [
+            b"try (f(),f()) match {((_:Success),(_:Success))=>return,_=>return};",
+            b"unreachable"
+        ],
+        [b"try (f(),f()) match {(_,_)=>return,((_:A),_)=>return};", b"unreachable"],
+        [b"try (f(),f()) match {(_,_,_)=>return};", b"arity"],
+        [b"let (x,y,z)=(1,2);", b"arity"],
+        [b"let a:Result<int32,A>=f();", b"Result"],
+        [b"let n:int32=try f() match {(_:A)=>false};", b"expected"],
+        [b"try {f();} catch {(_:A){return;}}", b"E0001"],
+        [b"match true {(_:A){return;}}", b"E0001"]
+    ];
+    for pair in cases {
+        assert(len(pair) == 2);
+        fixture.put(
+            file: p + "/app.sloppy",
+            data: fixture.source(
+                [
+                    "struct A {}",
+                    "fn f() -> Result<int32, A> { return err(new A {}); }",
+                    "fn g(n: int32) -> Result<void, A> { if n == 0 { return err(new A {}); } }",
+                    b"fn run() -> void { " + pair[0] + " }"
+                ]
+            )
+        );
+        let out = fixture.invoke(.p, argv: ["check", "app.sloppy"]);
+        fixture.expect(.out, code: 2);
+        fixture.includes(data: out.stderr, parts: [pair[1]]);
+    }
+}
+
+test tuple_and_result_suites {
+    assert(fixture.has(data: fixture.call([fixture.exe(), "test", "tests/results", "--no-cache"]).stdout, part: " ... ok"));
+}

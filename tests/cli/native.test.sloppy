@@ -1,0 +1,344 @@
+test aggregate_arguments_keep_distinct_snapshots_and_visit_only_the_active_variant {
+    let p = fixture.project();
+    let ir = emit(
+        .p,
+        source: fixture.source(
+            [
+                "struct Text {value:bytes}",
+                "struct Values {items:[bytes]}",
+                "type Choice=Text|Values;",
+                "fn combine(left:Text,right:Text)->Text{return new Text{value:left.value+right.value};}",
+                "fn replace(saved:Text,target:borrow Text)->Text{target.value=\"new\";return saved;}",
+                "fn unwrap(item:Choice)->bytes {",
+                "    match item {(t:Text)=>return t.value,(v:Values)=>{assert(len(v.items)>0);return v.items[0];}}",
+                "}",
+                "async fn pause(input:Text)->bytes{return input.value;}",
+                "async fn main()->uint8 {",
+                "    var a=new Text{value:bytes(text(12))};",
+                "    let b=new Text{value:bytes(text(34))};",
+                "    let c=combine(right:b,left:a);",
+                "    assert(c.value==\"1234\");",
+                "    let old=replace(saved:c,target:borrow a);",
+                "    assert(old.value==\"1234\" && a.value==\"new\");",
+                "    let items=[old.value,b.value];",
+                "    let choices:[Choice]=[Choice(old),Choice(new Values{items:items[1..]})];",
+                "    assert(len(choices)==2 && unwrap(choices[0])==\"1234\" && unwrap(choices[1])==\"34\");",
+                "    assert(await pause(old)==\"1234\");",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    fixture.includes(
+        data: ir,
+        parts: ["@\"sl.fn.combine\"(ptr %arg0, ptr %arg1)", "switch i32 %tag, label %done"]
+    );
+    fixture.put(file: p + "/app.ll", data: ir);
+    compile(p);
+    fixture.run([p + "/app"]);
+}
+
+test emits_only_concrete_specializations_once {
+    let ir = emit(p: fixture.project(), source: fixture.source(
+        [
+            "struct Box<T> { value: T }",
+            "fn wrap<T>(x: T) -> Box<T> { return new Box<T> { value: x }; }",
+            "fn unused<T>(x: T) -> T { return x; }",
+            "fn one(x: str) -> str { return wrap<str>(wrap<str>(x).value).value; }",
+            "fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }",
+            "fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }",
+            "fn main()->uint8 {assert(one(\"x\")==\"x\");assert(two(\"x\")==three(\"x\"));return 0;}"
+        ]
+    ));
+    assert(!fixture.has(data: ir, part: "sl.fn.unused"));
+    for ty in [b"str", b"[uint8]"] {
+        let record = b"%\"sl.Box<" + ty + ">\"";
+        once(data: ir, pattern: b"define internal " + record + " @\"sl.fn.wrap<" + ty + ">\"(");
+        once(data: ir, pattern: record + " = type");
+    }
+}
+
+test emitted_coroutines_resume_deep_recursion_without_native_stack_growth {
+    let p = fixture.project();
+    let ir = emit(
+        .p,
+        source: fixture.source(
+            [
+                "async fn count(n:uint64)->uint64 {",
+                "    if n==0 {return 0;}",
+                "    return 1+await count(n-1);",
+                "}",
+                "async fn main()->uint8 {",
+                "    assert(await count(100000)==100000);",
+                "    return 37;",
+                "}"
+            ]
+        )
+    );
+    fixture.includes(
+        data: ir,
+        parts: [
+            "presplitcoroutine",
+            "call i8 @llvm.coro.suspend",
+            "call void @llvm.coro.resume",
+            "call ptr @llvm.coro.free"
+        ]
+    );
+    fixture.put(file: p + "/app.ll", data: ir);
+    compile(p);
+    fixture.expect(out: fixture.execute(argv: [p + "/app"], input: ""), code: 37);
+}
+
+test emitted_integer_storage_widths {
+    let p = fixture.project();
+    for width in [b"8", b"16", b"32", b"64", b"128"] {
+        for prefix in [b"int", b"uint"] {
+            let name = prefix + width;
+            let ir = emit(
+                .p,
+                source: b"struct Pair {field:" + name + "} fn identity(n:" + name + ")->" + name + "{return n;}fn main()->uint8{assert(identity(0)==0);return 0;}"
+            );
+            fixture.includes(
+                data: ir,
+                parts: [b"define internal i" + width + " @\"sl.fn.identity\"(i" + width + " "]
+            );
+        }
+    }
+}
+
+test errors_drop_moved_owners_but_preserve_the_callers_other_handles {
+    let p = fixture.project();
+    fixture.put(
+        file: p + "/app.sloppy",
+        data: fixture.source(
+            [
+                "import std.io;",
+                "struct Failed {}",
+                "resource Ticket cleanup finish { id:int32 }",
+                "fn log(n:int32)->void {",
+                "    try io.print(bytes(text(n))) match {(e:io.WriteError)=>{panic(e.message);}};",
+                "}",
+                "fn finish(t:borrow Ticket)->void {log(t.id);}",
+                "fn fail()->Result<void,Failed> {return err(new Failed{});}",
+                "fn pass(t:Ticket)->Result<void,Failed> {",
+                "    let x=new Ticket{id:3};",
+                "    try fail();",
+                "    release(move t);",
+                "    release(move x);",
+                "}",
+                "fn main()->uint8 {",
+                "    let a=new Ticket{id:1};",
+                "    let b=new Ticket{id:2};",
+                "    let c=new Ticket{id:4};",
+                "    if len(args())>0 {panic(\"stop\");}",
+                "    try pass(move b) match {(_:Failed)=>{log(5);}};",
+                "    release(move a);",
+                "    release(move c);",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    assert(
+        fixture.ok(
+            .p,
+            argv: ["build", "app.sloppy", "--backend", "llvm", "--no-cache", "-o", "app"]
+        ) == ""
+    );
+    assert(fixture.call([p + "/app"]).stdout == "32514");
+    let out = fixture.execute(argv: [p + "/app", "panic"], input: "");
+    fixture.expect(.out, code: 101);
+    assert(out.stdout == "421");
+    fixture.includes(data: out.stderr, parts: ["stop"]);
+}
+
+test frontend_and_backend_errors_do_not_emit_a_module {
+    let p = fixture.project();
+    let cases: [[bytes]] = [
+        [b"fn bad()->uint8{return true;} fn main()->uint8{return 0;}", b"E0100"],
+        [b"fn f()->uint8{return 0;}", b"expected fn main"],
+        [
+            b"async fn count()->uint8{return 0;} async fn main()->uint8{return count();}",
+            b"E0301"
+        ],
+        [
+            b"fn count()->uint8{return 0;} async fn main()->uint8{return await count();}",
+            b"E0301"
+        ],
+        [
+            b"async fn task(b:Buffer)->void{release(move b);} async fn main()->uint8{let b=buffer(0);await task(move b);release(move b);return 0;}",
+            b"E0701"
+        ]
+    ];
+    for pair in cases {
+        assert(len(pair) == 2);
+        fixture.put(file: p + "/app.sloppy", data: pair[0]);
+        let out = fixture.invoke(.p, argv: ["build", "app.sloppy", "--emit-llvm"]);
+        fixture.expect(.out, code: 2);
+        fixture.includes(data: out.stderr, parts: [pair[1]]);
+        assert(!fixture.exists(p + "/app.ll"));
+    }
+    fixture.put(file: p + "/app.sloppy", data: recursive());
+    let options: [[bytes]] = [["--backend=invalid"], ["--backend", "other"], ["--backend=other", "--emit-llvm"], ["--backend", "llvm", "--backend=llvm"], ["--emit-llvm", "-o", "app.sloppy"]];
+    for flags in options {
+        fixture.expect(
+            out: fixture.invoke(.p, argv: fixture.append(argv: ["build", "app.sloppy"], extra: flags)),
+            code: 2
+        );
+    }
+    assert(fixture.read(p + "/app.sloppy") == recursive());
+}
+
+test llvm_compiles_its_own_emitter_and_runs_its_tests {
+    let p = fixture.project();
+    fixture.copy_compiler(p);
+    let log = fixture.ok(.p, argv: ["test", "llvm.sloppy", "--backend", "llvm"]);
+    fixture.includes(data: log, parts: ["checked_function_is_an_independent_input ... ok"]);
+}
+
+test llvm_executes_example_and_library_suites {
+    for suite in [b"examples", b"std", b"tests/results", b"tests/check/asynchronous.sloppy"] {
+        let result = fixture.call([fixture.exe(), "test", suite, "--backend", "llvm", "--no-cache"]);
+        fixture.includes(data: result.stdout, parts: [" ... ok"]);
+    }
+}
+
+test native_build_and_run_use_clang {
+    let p = fixture.project();
+    fixture.put(file: p + "/app.sloppy", data: fixture.read("examples/bytes.sloppy"));
+    // Record use of the caller's toolchain, including the async test path.
+    fixture.put(
+        file: p + "/clang",
+        data: "#!/bin/sh\necho clang >>invocations\nPATH=\"$ORIGINAL_PATH\" exec clang \"$@\"\n"
+    );
+    fixture.run(["chmod", "755", p + "/clang"]);
+    let path = fixture.env("PATH");
+    let vars = [b"ORIGINAL_PATH=" + path, b"PATH=" + p + ":" + path];
+    fixture.run(fixture.at(.p, .vars, argv: ["build", "app.sloppy", "-o", "hello"]));
+    assert(fixture.call([p + "/hello"]).stdout == "Hello, world!\n");
+    let run = fixture.call(
+        fixture.at(.p, .vars, argv: ["run", "app.sloppy", "--", "Ada Lovelace", "мир"])
+    );
+    assert(run.stdout == "Hello, Ada!\nHello, мир!\n");
+    fixture.put(
+        file: p + "/sleep.sloppy",
+        data: "import std.time; async fn main()->uint8 {await time.sleep(1);return 19;}"
+    );
+    let waited = fixture.execute(
+        argv: fixture.at(.p, .vars, argv: ["run", "sleep.sloppy", "--backend=llvm"]),
+        input: ""
+    );
+    fixture.expect(out: waited, code: 19);
+    fixture.put(file: p + "/sleep.test.sloppy", data: "async test works {await time.sleep(0);}");
+    let tests = fixture.call(fixture.at(.p, .vars, argv: ["test", "sleep.sloppy", "--cache-stats"]));
+    fixture.includes(data: tests.stdout, parts: ["1 passed"]);
+    assert(fixture.read(p + "/invocations") == "clang\nclang\nclang\nclang\n");
+}
+
+test standalone_module_round_trips_through_clang {
+    let p = fixture.project();
+    let ir = emit(.p, source: recursive());
+    fixture.includes(
+        data: ir,
+        parts: [
+            "define i32 @main(i32 %argc, ptr %argv)",
+            "define internal i8 @\"sl.fn.fib\"(i8 %arg0)",
+            "call {i8,i1} @llvm.uadd.with.overflow.i8"
+        ]
+    );
+    assert(
+        !fixture.has(data: ir, part: "sl.fn.unused") && !fixture.has(data: ir, part: "@llvm.coro.")
+    );
+    assert(fixture.ok(.p, argv: ["build", "--emit-llvm", "app.sloppy"]) == "");
+    assert(fixture.read(p + "/app.ll") == ir);
+    compile(p);
+    fixture.expect(out: fixture.execute(argv: [p + "/app"], input: ""), code: 30);
+}
+
+test test_runner_reports_panics_and_uncaught_results {
+    let p = fixture.project();
+    fixture.put(
+        file: p + "/unit.sloppy",
+        data: "module unit; import std.time; struct Bad{} async fn pause()->void{await time.sleep(0);}"
+    );
+    let cases: [[bytes]] = [
+        [b"test broken {assert(false);}", b"assertion failed"],
+        [b"async test broken {await pause();assert(false);}", b"assertion failed"],
+        [
+            b"async test broken -> Result<void,Bad> {await pause();return err(new Bad{});}",
+            b"uncaught Bad in test broken"
+        ],
+        [
+            b"test broken -> Result<void,Bad> {return err(new Bad{});}",
+            b"uncaught Bad in test broken"
+        ]
+    ];
+    for pair in cases {
+        assert(len(pair) == 2);
+        fixture.put(file: p + "/unit.test.sloppy", data: pair[0]);
+        let out = fixture.invoke(.p, argv: ["test", "unit.sloppy", "--backend=llvm"]);
+        fixture.expect(.out, code: 1);
+        fixture.includes(data: out.stderr, parts: [pair[1]]);
+        if fixture.has(data: pair[1], part: "uncaught") {
+            fixture.includes(data: out.stdout, parts: [pair[1]]);
+        }
+    }
+}
+
+test unwinding_releases_files_before_the_process_exits {
+    let p = fixture.project();
+    let ir = emit(
+        .p,
+        source: fixture.source(
+            [
+                "import std.fs;",
+                "fn crash(f: fs.File) -> void {panic(\"stop\");}",
+                "fn run(early: bool) -> Result<void,fs.FileError> {",
+                "    let file = try fs.open_read(\"app.ll\");",
+                "    if early {panic(\"stop\");}",
+                "    crash(move file);",
+                "}",
+                "fn main()->uint8 {",
+                "    try run(len(args())>0) match {(_:fs.FileError)=>return 1,};",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    fixture.put(file: p + "/app.ll", data: ir);
+    fixture.put(
+        file: p + "/probe.c",
+        data: fixture.source(
+            [
+                "#define sl_close close_file",
+                "#include \"fs.unix.c\"",
+                "#undef sl_close",
+                "int32_t sl_close(int32_t fd) {",
+                "    if (close_file(fd) == 0) write(1, \"closed\", 6);",
+                "    return 0;",
+                "}"
+            ]
+        )
+    );
+    fixture.run(
+        [
+            "clang",
+            "-Wno-override-module",
+            "-Istd",
+            "std/errno.unix.c",
+            p + "/app.ll",
+            p + "/probe.c",
+            "-o",
+            p + "/app"
+        ]
+    );
+    let options: [[bytes]] = [[], ["early"]];
+    for extra in options {
+        let out = fixture.execute(
+            argv: fixture.append(argv: ["env", "-C", p, "./app"], .extra),
+            input: ""
+        );
+        fixture.expect(.out, code: 101);
+        assert(out.stdout == "closed");
+    }
+}

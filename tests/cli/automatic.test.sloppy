@@ -1,0 +1,358 @@
+import std.fs;
+import std.path;
+
+test a_suite_reuses_source_and_test_bodies_but_each_client_owns_test_results {
+    let p = project();
+    put(.p, file: "app.sloppy", data: "fn value()->uint8{return 1;}");
+    put(
+        .p,
+        file: "app.test.sloppy",
+        data: "test one {assert(value()==1);} test one_more {assert(len(args())>0);}"
+    );
+    assert(ok(.p, argv: ["check", "app.sloppy"]) == "");
+    assert(ok(.p, argv: ["check", "app.test.sloppy"]) == "");
+    fixture.includes(data: status(p), parts: ["checked 3/5 functions"]);
+    fixture.includes(data: ok(.p, argv: ["test", "app.sloppy"]), parts: ["2 passed"]);
+    fixture.includes(
+        data: ok(.p, argv: ["test", "app.test.sloppy"]),
+        parts: ["test one ... cached", "test test_one_more ... ok"]
+    );
+    let fresh = fixture.call(fixture.at(.p, vars: ["SLOPPY_CACHE_DIR="], argv: ["test"]));
+    fixture.includes(data: fresh.stdout, parts: ["2 passed"]);
+    fixture.includes(data: status(p), parts: ["analyses 2, hits 3"]);
+    fixture.includes(
+        data: ok(.p, argv: ["test", "--no-daemon"]),
+        parts: ["test one ... cached"]
+    );
+    fixture.includes(data: status(p), parts: ["analyses 2, hits 3"]);
+    put(.p, file: "app.sloppy", data: "fn value()->uint8{return 2;}");
+    let broken = command(.p, argv: ["test", ".", "--cache-stats"], code: 1);
+    fixture.includes(data: broken.stdout, parts: ["test test_one ... FAILED"]);
+    fixture.includes(data: broken.stderr, parts: ["running 2/2 tests"]);
+    put(.p, file: "app.test.sloppy", data: "test one {assert(value()==2);}");
+    fixture.includes(data: ok(.p, argv: ["test"]), parts: ["1 passed"]);
+    fixture.includes(data: ok(.p, argv: ["test"]), parts: ["test one ... cached"]);
+    stop(p);
+}
+
+async test abrupt_exit_recovers_without_explicit_management {
+    let p = project();
+    same(.p, argv: ["type", "app.sloppy", "f.x"], code: 0);
+    let old = status(p);
+    fixture.run(["kill", "-KILL", pid(old)]);
+    await stopped(.p, delay: 10);
+    assert(fixture.exists(socket(old)));
+    same(.p, argv: ["check", "app.sloppy", "--json"], code: 0);
+    let current = status(p);
+    assert(pid(old) != pid(current) && socket(old) == socket(current));
+    fixture.includes(data: current, parts: ["analyses 1, hits 0"]);
+    stop(p);
+}
+
+test build_and_run_share_analysis_and_only_recheck_a_changed_import {
+    let p = project();
+    dependency(.p, value: "7");
+    put(
+        .p,
+        file: "app.sloppy",
+        data: fixture.source(
+            [
+                "import lib;",
+                "fn main()->uint8 {",
+                "    let value=lib.get();",
+                "    for arg in args() {if arg==\"--no-daemon\"{return value;}}",
+                "    return 3;",
+                "}"
+            ]
+        )
+    );
+    assert(ok(.p, argv: ["check", "app.sloppy"]) == "");
+    let before = status(p);
+    let build: [bytes] = ["build", "app.sloppy", "-o", "my app"];
+    assert(ok(.p, argv: build) == "");
+    fixture.expect(out: fixture.execute(argv: [p + "/my app"], input: ""), code: 3);
+    let argv: [bytes] = ["run", "app.sloppy", "--cache-stats", "--", "--no-daemon"];
+    fixture.includes(
+        data: command(.p, .argv, code: 7).stderr,
+        parts: ["analyses 1, hits 2"]
+    );
+    fixture.includes(
+        data: ok(.p, argv: ["type", "app.sloppy", "main.value"]),
+        parts: ["uint8"]
+    );
+    dependency(.p, value: "8");
+    assert(command(.p, .argv, code: 8).stdout == "");
+    let after = status(p);
+    assert(pid(before) == pid(after));
+    fixture.includes(data: after, parts: ["analyses 2, hits 3", "checked 3/4 functions"]);
+    // A rejected edit must never overwrite the last good executable.
+    dependency(.p, value: "true");
+    fixture.includes(data: command(.p, argv: build, code: 2).stderr, parts: ["lib.sloppy:"]);
+    fixture.expect(out: fixture.execute(argv: [p + "/my app"], input: ""), code: 3);
+    same(.p, argv: ["run", "app.sloppy"], code: 2);
+    dependency(.p, value: "9");
+    assert(command(.p, .argv, code: 9).stdout == "");
+    assert(!fixture.exists(p + "/disk"));
+    stop(p);
+}
+
+test build_starts_the_daemon_and_runtime_sites_follow_the_requesting_directory {
+    let p = project();
+    fixture.folder(p + "/sub");
+    let file = b"sub/a file.sloppy";
+    let body = b"async fn main()->uint8{panic(\"a file.sloppy:1:24\");}";
+    put(.p, .file, data: body);
+    assert(ok(.p, argv: ["build", file]) == "");
+    fixture.includes(data: status(p), parts: ["analyses 1, hits 0"]);
+    assert(ok(.p, argv: ["inspect", file]) != "");
+    let nested = command(p: p + "/sub", argv: ["run", "a file.sloppy"], code: 101);
+    fixture.includes(data: nested.stderr, parts: ["a file.sloppy:1:"]);
+    assert(!fixture.has(data: nested.stderr, part: "sub/"));
+    fixture.includes(data: status(p), parts: ["analyses 1, hits 2"]);
+    put(.p, .file, data: b"\n\n" + body);
+    let changed = compare(.p, argv: ["run", file], code: 101);
+    fixture.includes(data: changed.stderr, parts: ["sub/a file.sloppy:3:", "a file.sloppy:1:24"]);
+    stop(p);
+}
+
+test check_type_and_inspect_start_and_share_the_project_automatically {
+    let p = project();
+    assert(status(p) == "stopped\n");
+    assert(ok(.p, argv: ["check", "app.sloppy"]) == "");
+    let initial = status(p);
+    let endpoint = socket(initial);
+    let mode = fixture.call(["ls", "-ld", path.parent(endpoint)]).stdout;
+    assert(len(mode) >= 10 && mode[..10] == "drwx------");
+    same(.p, argv: ["type", "app.sloppy", "f", "--locals", "--json"], code: 0);
+    same(.p, argv: ["inspect", "app.sloppy"], code: 0);
+    fixture.includes(data: status(p), parts: ["analyses 1, hits 2"]);
+    assert(pid(ok(.p, argv: ["deamon", "start"])) == pid(initial));
+    put(.p, file: "app.sloppy", data: "fn f()->bool{return 2;}");
+    same(.p, argv: ["type", "app.sloppy", "f", "--json"], code: 2);
+    same(.p, argv: ["check", "app.sloppy"], code: 2);
+    put(.p, file: "app.sloppy", data: "fn f()->uint8{return 2;}");
+    fixture.includes(data: ok(.p, argv: ["type", "app.sloppy", "f"]), parts: ["uint8"]);
+    assert(pid(ok(.p, argv: ["deamon", "status"])) == pid(initial));
+    assert(!fixture.exists(p + "/disk"));
+    assert(ok(.p, argv: ["deamon", "stop"]) == "");
+    assert(!fixture.exists(endpoint) && status(p) == "stopped\n");
+    stop(p);
+    same(.p, argv: ["inspect", "app.sloppy"], code: 0);
+    assert(pid(status(p)) != pid(initial));
+    stop(p);
+}
+
+test execution_flags_and_a_missing_main_do_not_change_check_semantics {
+    let p = project();
+    put(.p, file: "app.test.sloppy", data: "test valid {assert(f());}");
+    let flags: [[bytes]] = [
+        ["--socket", "absent"],
+        ["--socket", "s", "--no-daemon"],
+        ["--no-cache", "--socket", "s"],
+        ["--cache-stats", "--cache-stats"]
+    ];
+    for cmd in [b"build", b"run", b"test"] {
+        for extra in flags {
+            let argv = fixture.append(argv: [cmd, "app.sloppy"], .extra);
+            assert(command(.p, .argv, code: 2).stderr != "");
+        }
+    }
+    fixture.includes(data: ok(.p, argv: ["test", "--no-cache"]), parts: ["1 passed"]);
+    for op in [b"build", b"run"] {
+        assert(
+            command(.p, argv: [op, "app.sloppy", "--no-daemon"], code: 2).stderr != ""
+        );
+    }
+    assert(!fixture.exists(p + "/disk") && status(p) == "stopped\n");
+    let missing = compare(.p, argv: ["build", "app.sloppy"], code: 2);
+    fixture.includes(data: missing.stderr, parts: ["expected fn main"]);
+    assert(ok(.p, argv: ["check", "app.sloppy"]) == "");
+    fixture.includes(data: status(p), parts: ["analyses 1, hits 1"]);
+    stop(p);
+}
+
+test local_flags_and_explicit_socket_never_create_or_use_a_managed_session {
+    let p = project();
+    assert(ok(.p, argv: ["check", "app.sloppy", "--no-cache"]) == "");
+    assert(ok(.p, argv: ["inspect", "app.sloppy", "--no-cache"]) != "");
+    assert(!fixture.exists(p + "/disk"));
+    assert(ok(.p, argv: ["type", "app.sloppy", "f.x", "--no-daemon"]) != "");
+    assert(fixture.exists(p + "/disk"));
+    let bad: [[bytes]] = [
+        ["check", "app.sloppy", "--socket", "absent"],
+        ["check", "app.sloppy", "--no-daemon", "--socket", "s"],
+        ["check", "app.sloppy", "--no-daemon", "--no-daemon"],
+        ["daemon", "start", "--idle-timeout", "0"],
+        ["daemon", "status", "--socket", "s"],
+        ["daemon", "nope"]
+    ];
+    for argv in bad {
+        assert(command(.p, .argv, code: 2).stderr != "");
+    }
+    assert(status(p) == "stopped\n");
+    assert(ok(.p, argv: ["daemon", "start"]) != "");
+    assert(ok(.p, argv: ["check", "app.sloppy", "--no-daemon"]) == "");
+    assert(ok(.p, argv: ["type", "app.sloppy", "f", "--no-cache"]) != "");
+    fixture.includes(data: status(p), parts: ["analyses 0, hits 0"]);
+    stop(p);
+}
+
+test run_and_test_can_start_cold_and_reuse_another_entrys_specializations {
+    let p = project();
+    put(.p, file: "id.sloppy", data: "module id;pub fn copy<T>(x:T)->T{return x;}");
+    put(
+        .p,
+        file: "app.sloppy",
+        data: "import id;fn main()->uint8{return id.copy<uint8>(0);}"
+    );
+    put(
+        .p,
+        file: "b.sloppy",
+        data: "import id;fn read()->uint8{return id.copy<uint8>(4);}"
+    );
+    put(.p, file: "b.test.sloppy", data: "test t {assert(read()==4);}");
+    assert(ok(.p, argv: ["run", "app.sloppy"]) == "");
+    fixture.includes(data: status(p), parts: ["analyses 1, hits 0"]);
+    assert(ok(.p, argv: ["test", "b.sloppy"]) != "");
+    fixture.includes(data: status(p), parts: ["analyses 2, hits 0", "shared 2 functions"]);
+    stop(p);
+    fixture.includes(data: ok(.p, argv: ["test"]), parts: ["test t ... cached"]);
+    assert(ok(.p, argv: ["check", "b.test.sloppy"]) == "");
+    fixture.includes(data: status(p), parts: ["analyses 1, hits 1"]);
+    stop(p);
+}
+
+async test simultaneous_cold_clients_see_one_analysis {
+    let p = project();
+    await concurrent(.p, index: 0);
+    fixture.includes(data: status(p), parts: ["analyses 1, hits 11"]);
+    stop(p);
+}
+
+test standard_library_selection_is_part_of_the_server_identity {
+    let p = project();
+    let src = p + "/src";
+    fixture.folder(src);
+    put(
+        p: src,
+        file: "main.sloppy",
+        data: "import std.item;fn f()->bool{let x=item.get();return x==1;}"
+    );
+    let libraries: [[bytes]] = [["first", "uint8"], ["second", "uint16"]];
+    var ids: [bytes] = [];
+    for pair in libraries {
+        assert(len(pair) == 2);
+        fixture.folder(src + "/" + pair[0]);
+        put(
+            p: src,
+            file: pair[0] + "/item.sloppy",
+            data: b"module item;pub fn get()->" + pair[1] + "{return 1;}"
+        );
+        let vars = [b"SLOPPY_STD=" + pair[0]];
+        let out = fixture.call(fixture.at(p: src, .vars, argv: ["type", "main.sloppy", "f.x"]));
+        fixture.includes(data: out.stdout, parts: [pair[1]]);
+        push(
+            ids,
+            pid(
+                fixture.call(fixture.at(p: src, .vars, argv: ["daemon", "status"])).stdout
+            )
+        );
+    }
+    assert(len(ids) == 2 && ids[0] != ids[1] && status(p) == "stopped\n");
+    for name in [b"first", b"second"] {
+        fixture.run(
+            fixture.at(.p, vars: [b"SLOPPY_STD=src/" + name], argv: ["daemon", "stop"])
+        );
+    }
+}
+
+async test status_does_not_extend_the_idle_timeout {
+    let p = project();
+    let initial = ok(.p, argv: ["daemon", "start", "--idle-timeout", "1"]);
+    fixture.includes(data: initial, parts: ["analyses 0, hits 0"]);
+    same(.p, argv: ["check", "app.sloppy"], code: 0);
+    await stopped(.p, delay: 80);
+    assert(!fixture.exists(socket(initial)));
+    same(.p, argv: ["inspect", "app.sloppy"], code: 0);
+    assert(pid(initial) != pid(status(p)));
+    stop(p);
+}
+
+test subdirectories_share_a_server_but_projects_do_not {
+    let base = fixture.project();
+    let a = workspace(base + "/a");
+    let b = workspace(base + "/b");
+    fixture.folder(a + "/nested");
+    put(p: a, file: "nested/other.sloppy", data: "fn f()->uint16{return 7;}");
+    assert(ok(p: a, argv: ["check", "nested/other.sloppy"]) == "");
+    let server = pid(status(a));
+    let nested = command(
+        p: a + "/nested",
+        argv: ["type", "other.sloppy", "f", "--cache-stats"],
+        code: 0
+    );
+    fixture.includes(data: nested.stderr, parts: ["analyses 1, hits 1"]);
+    assert(ok(p: b, argv: ["inspect", a + "/app.sloppy"]) != "");
+    fixture.includes(data: status(a), parts: ["entries 2"]);
+    assert(status(b) == "stopped\n");
+    same(p: b, argv: ["check", "app.sloppy"], code: 0);
+    assert(pid(status(b)) != server && pid(status(a)) == server);
+    stop(a);
+    stop(b);
+}
+
+test unavailable_endpoint_falls_back_without_touching_other_files -> Result<void, fs.FileError> {
+    let p = project();
+    let endpoint = socket(ok(.p, argv: ["daemon", "start"]));
+    let replacement = path.parent(endpoint) + "/replacement";
+    fixture.put(file: replacement, data: "keep");
+    try fs.rename_replace(source: replacement, target: endpoint);
+    let out = command(.p, argv: ["check", "app.sloppy", "--cache-stats"], code: 0);
+    fixture.includes(data: out.stderr, parts: ["checking locally"]);
+    put(.p, file: "app.sloppy", data: "fn f()->bool{return 0;}");
+    same(.p, argv: ["check", "app.sloppy", "--json"], code: 2);
+    put(.p, file: "app.sloppy", data: "fn main()->uint8{return 0;}");
+    put(.p, file: "app.test.sloppy", data: "test call {assert(true);}");
+    assert(ok(.p, argv: ["build", "app.sloppy"]) == "");
+    assert(ok(.p, argv: ["run", "app.sloppy"]) == "");
+    fixture.includes(data: ok(.p, argv: ["test"]), parts: ["1 passed"]);
+    assert(fixture.read(endpoint) == "keep");
+    fixture.remove(endpoint);
+}
+
+test warm_translation_reselects_native_adapters_and_uses_the_callers_toolchain {
+    let p = project();
+    fixture.folder(p + "/custom");
+    put(
+        .p,
+        file: "app.sloppy",
+        data: "import std.sample;fn main()->uint8{return sample.read();}"
+    );
+    put(
+        .p,
+        file: "custom/sample.sloppy",
+        data: "module sample;extern \"C\" fn sample_value()->uint8;pub fn read()->uint8{return sample_value();}"
+    );
+    put(.p, file: "custom/sample.c", data: "unsigned char sample_value(void){return 3;}");
+    assert(custom(.p, argv: ["check", "app.sloppy"], code: 0).stdout == "");
+    put(
+        .p,
+        file: "custom/sample.unix.c",
+        data: "unsigned char sample_value(void){return 4;}"
+    );
+    assert(custom(.p, argv: ["run", "app.sloppy"], code: 4).stdout == "");
+    put(
+        .p,
+        file: "custom/sample.unix.c",
+        data: "unsigned char sample_value(void){return 5;}"
+    );
+    let rebuilt = custom(.p, argv: ["run", "app.sloppy", "--cache-stats"], code: 5);
+    fixture.includes(data: rebuilt.stderr, parts: ["analyses 2, hits 1"]);
+    let missing = fixture.execute(
+        argv: fixture.at(.p, vars: ["SLOPPY_STD=custom", "PATH="], argv: ["build", "app.sloppy"]),
+        input: ""
+    );
+    fixture.expect(out: missing, code: 2);
+    fixture.includes(data: missing.stderr, parts: ["cannot start clang"]);
+    assert(custom(.p, argv: ["daemon", "stop"], code: 0).stdout == "");
+}

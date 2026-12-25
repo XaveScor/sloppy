@@ -1,0 +1,70 @@
+module session;
+import fixture;
+import std.byteops;
+import std.fs;
+import std.process;
+
+struct Request {
+    file: bytes,
+    dir: bytes,
+}
+
+// Each response arrives before EOF and agrees with a fresh compiler.
+async fn ask(r: Request, writer: borrow fs.File, command: bytes) -> bytes {
+    let reply = await fixture.exchange(p: r.dir, borrow .writer, request: command + "\n", line: true);
+    if command == "unknown" {
+        return reply;
+    }
+    var argv = [b"check", r.file, "--no-cache", "--json"];
+    if command == "inspect" {
+        let inspect = fixture.invoke(p: r.dir, argv: ["inspect", r.file, "--no-cache"]);
+        if inspect.status.code == 0 {
+            assert(inspect.stdout == reply);
+            return reply;
+        }
+    } else if len(command) > 5 && command[..5] == "type " {
+        argv[0] = "type";
+        let symbol = command[5..];
+        let i = byteops.find(data: symbol, pattern: " --locals", start: 0);
+        if i >= 0 {
+            assert(uint64(i) <= len(symbol));
+            push(argv, symbol[..uint64(i)]);
+            push(argv, "--locals");
+        } else {
+            push(argv, symbol);
+        }
+    } else {
+        assert(command == "check");
+    }
+    let fresh = fixture.invoke(p: r.dir, .argv);
+    if fresh.stdout != reply {
+        panic(command + "\n" + reply + fresh.stderr + fresh.stdout);
+    }
+    return reply;
+}
+
+async fn finish(r: Request, child: process.Child, writer: fs.File, stats: [bytes]) -> void {
+    fs.close(move writer);
+    await fixture.finish(move child);
+    assert(!fixture.exists(r.dir + "/unused-cache"));
+    fixture.includes(data: fixture.read(r.dir + "/log"), parts: stats);
+}
+
+async fn query(r: Request, writer: borrow fs.File, command: bytes, part: bytes) -> void {
+    let data = await ask(.r, borrow .writer, .command);
+    fixture.includes(.data, parts: [part]);
+}
+
+fn start(r: Request) -> process.Child {
+    return fixture.interactive(
+        p: r.dir,
+        argv: [
+            "env",
+            "SLOPPY_CACHE_DIR=unused-cache",
+            fixture.exe(),
+            "session",
+            r.file,
+            "--cache-stats"
+        ]
+    );
+}
