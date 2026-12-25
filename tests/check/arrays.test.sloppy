@@ -1,6 +1,11 @@
 import check;
 import cli;
 import internal.array;
+import std.collections.grow;
+
+fn ticket() -> bytes {
+    return b"struct Ticket{id:uint64,impl Drop{fn drop(self:borrow Self)->void{try io.print(bytes(text(self.id))) match {(_:io.WriteError)=>panic(\"write\")};}}}";
+}
 
 test array_transfer_and_extraction_release_each_element_once {
     check.put(
@@ -8,7 +13,7 @@ test array_transfer_and_extraction_release_each_element_once {
         src: check.source(
             array.of(
                 "import std.io;import internal.array;",
-                "struct Ticket{id:uint64,impl Drop{fn drop(self:borrow Self)->void{try io.print(bytes(text(self.id))) match {(_:io.WriteError)=>panic(\"write\")};}}}",
+                ticket(),
                 "fn main()->uint8{",
                 "var a=array.allocate<Ticket>(3);",
                 "array.initialize_next(borrow a,new Ticket{id:1});",
@@ -79,6 +84,30 @@ test byte_storage_reserves_without_exposing_uninitialized_bytes {
     assert(array.take_last(borrow other) == 'b' && other == b"a");
 }
 
+test dynamic_array_drops_the_live_prefix_in_reverse_order {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            array.of(
+                "import std.io; import std.collections.array;",
+                ticket(),
+                "fn main()->uint8{",
+                "var xs=array.with_capacity<Ticket>(1);",
+                "array.append<Ticket>(xs:borrow xs,value:new Ticket{id:1});",
+                "array.append<Ticket>(xs:borrow xs,value:new Ticket{id:2});",
+                "array.insert<Ticket>(xs:borrow xs,index:1,value:new Ticket{id:3});",
+                "array.reserve_exact<Ticket>(xs:borrow xs,minimum:1000);",
+                "array.shrink_to_fit<Ticket>(borrow xs);",
+                "array.swap<Ticket>(xs:borrow xs,a:2,b:0);",
+                "array.truncate<Ticket>(xs:borrow xs,count:2);",
+                "array.clear<Ticket>(borrow xs);",
+                "return 0;}"
+            )
+        )
+    );
+    assert(cli.success(array.of("run", "app.sloppy", "--no-cache")) == "132");
+}
+
 test empty_and_nested {
     let zero = array.allocate<Buffer>(0);
     assert(array.capacity(zero) == 0 && array.length(zero) == 0);
@@ -108,4 +137,87 @@ test fixed_capacity_and_value_copies {
     assert(array.capacity(dst) == 8 && array.capacity(xs) == 2);
     array.initialize_next(borrow xs, 7);
     assert(array.get(xs, 0) == 7);
+}
+
+test library_growth_preserves_views_and_uses_the_same_policy_for_bytes {
+    var xs = array.allocate<byte>(0);
+    grow.append(borrow xs, 'a');
+    assert(array.capacity(xs) == grow.next_capacity(current: 0, minimum: 1));
+    let snapshot = xs;
+    grow.append(borrow xs, 'b');
+    assert(snapshot == b"a" && xs == b"ab");
+    var tail = array.section(xs, start: 1);
+    grow.append(borrow tail, 'c');
+    assert(tail == b"bc" && xs == b"ab");
+    var words = array.allocate<bytes>(0);
+    grow.append(borrow words, b"first");
+    assert(array.capacity(words) == array.capacity(xs));
+    check.rejects(
+        src: "import internal.array;fn f()->void{var a=array.allocate<int64>(1);array.extend(borrow a,0);}",
+        message: "private or unknown declaration"
+    );
+    check.rejects(src: "fn f()->void{var a=b\"\";push(a,0);}", message: "unknown function");
+}
+
+test public_array_works_through_the_standard_module {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            array.of(
+                "import std.collections.array;",
+                "fn first_or_zero(xs:array.Array<uint64>)->uint64{",
+                "if len(xs.storage)>0{return array.first<uint64>(xs);}return 0;}",
+                "fn main()->uint8 {",
+                "var xs=array.with_capacity<uint64>(1);",
+                "assert(first_or_zero(xs)==0);",
+                "array.append<uint64>(xs:borrow xs,value:12);",
+                "let saved=xs;",
+                "array.append<uint64>(xs:borrow xs,value:34);",
+                "assert(array.length<uint64>(saved)==1 && array.length<uint64>(xs)==2);",
+                "assert(array.capacity<uint64>(xs)>=2);",
+                "assert(first_or_zero(xs)==12);",
+                "return 0;}"
+            )
+        )
+    );
+    assert(cli.success(array.of("run", "app.sloppy", "--no-cache")) == "");
+}
+
+test specialized_append_matches_the_library_across_reallocations {
+    var fast = array.allocate<uint64>(3);
+    var generic = array.allocate<uint64>(3);
+    for i in uint64(0)..65 {
+        grow.append(borrow fast, i);
+        grow.append<uint64>(xs: borrow generic, value: i);
+        assert(array.length(fast) == array.length(generic));
+        assert(array.capacity(fast) == array.capacity(generic));
+    }
+    for j, value in fast {
+        assert(j < len(generic));
+        assert(array.at(generic, j) == value && value == j);
+    }
+}
+
+test storage_has_one_element_type_and_no_writable_metadata {
+    check.rejects(
+        src: "import internal.array;fn f(xs:array.InternalArray<uint64,byte>)->void{assert(len(xs)==0);}",
+        message: "E0901"
+    );
+    check.rejects(src: seed() + "array.initialize_next<int32>(borrow xs,2);}", message: "E0100");
+    check.rejects(src: seed() + "xs.length=1;}", message: "no field");
+    check.rejects(src: seed() + "assert(array.take_last(borrow xs)==0);}", message: "E0101");
+}
+
+test transfers_require_disjoint_storage_and_an_empty_destination {
+    check.rejects(src: seed() + "array.transfer(borrow xs,borrow xs);}", message: "E0704");
+    let pair = seed() + "var dst=array.allocate<uint64>(1);";
+    check.rejects(
+        src: pair + "array.initialize_next(borrow dst,2);array.transfer(borrow xs,borrow dst);}",
+        message: "E0101"
+    );
+    check.rejects(
+        src: pair + "array.initialize_next(borrow xs,1);array.transfer(borrow xs,borrow dst);assert(array.get(xs,0)==1);}",
+        message: "E0101"
+    );
+    check.rejects(src: seed() + "array.initialize_next(borrow xs,2);array.set(borrow xs,0,array.take_last(borrow xs));}", message: "E0704");
 }

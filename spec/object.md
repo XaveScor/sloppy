@@ -15,7 +15,7 @@ Sloppy остаётся процедурным языком. Структуры 
 
 У интерфейса нет собственных значений. Имя интерфейса нельзя использовать
 там, где требуется тип значения. Например, объявления `let value: Serialize = user;`
-и `let items: [Serialize] = [user, order];` запрещены, даже если обе
+и `let items: array.InternalArray<Serialize> = array.of(user, order);` запрещены, даже если обе
 структуры реализуют `Serialize`.
 
 ## Фундаментальные интерфейсы
@@ -374,7 +374,7 @@ test reinitialize_ticket {
 ### Очистка вложенных значений
 
 Структура может владеть списком, кортежем или объединением с некопируемыми
-значениями. Например, поле `files: [File]` очищается на своём месте
+значениями. Например, поле `files: array.InternalArray<File>` очищается на своём месте
 в порядке полей. Внутри списка файлы закрываются от последнего к первому.
 В объединении очищается только активный вариант. Такая структура без
 собственного обработчика по-прежнему не удовлетворяет `T: Drop`.
@@ -545,6 +545,7 @@ fn encode<T: Serialize>(value: T, format: Format) -> bytes {
 отвечает метод, который передал поле.
 
 ```sloppy
+import internal.array;
 import std.list;
 
 interface Reversible {
@@ -552,7 +553,7 @@ interface Reversible {
 }
 
 struct Playlist {
-    private tracks: [str],
+    private tracks: array.InternalArray<str>,
 
     impl Reversible {
         fn reverse(self: borrow Self) -> void {
@@ -892,7 +893,7 @@ struct Playlist {
   `Account`. В свободной функции того же модуля компилятор отклоняет
   такой литерал, чтение `account.balance` и запись `account.balance = 0;`.
 - Для изменяемой переменной `playlist` вызов `(borrow playlist).Reversible.reverse()`
-  меняет порядок треков с `["a", "b"]` на `["b", "a"]`. После вызова
+  меняет порядок треков с `array.of("a", "b")` на `array.of("b", "a")`. После вызова
   `playlist` снова доступна.
 - Для `self: borrow Self` компилятор отклоняет `playlist.Reversible.reverse()`
   и `borrow playlist.Reversible.reverse()`. Для `self: Self` и некопируемого

@@ -4,25 +4,25 @@ import cli;
 test an_exclusive_loan_reserves_the_entire_root {
     let prefix: bytes = check.source(
         array.of(
-            "struct S{xs:[uint64],ys:[uint64]}",
-            "fn pair(a:borrow [uint64], b:borrow [uint64])->void{push(a,1);push(b,2);}",
-            "fn add(a:borrow [uint64], n:uint64)->void{push(a,n);}",
-            "fn length(a:borrow [uint64])->uint64{return len(a);}"
+            "import internal.array; import std.collections.grow; struct S{xs:array.InternalArray<uint64>,ys:array.InternalArray<uint64>}",
+            "fn pair(a:borrow array.InternalArray<uint64>, b:borrow array.InternalArray<uint64>)->void{grow.append(borrow a,1);grow.append(borrow b,2);}",
+            "fn add(a:borrow array.InternalArray<uint64>, n:uint64)->void{grow.append(borrow a,n);}",
+            "fn length(a:borrow array.InternalArray<uint64>)->uint64{return len(a);}"
         )
     );
     let invalid: array.InternalArray<bytes> = array.of(
-        "fn f()->void{var a:[uint64]=[];pair(a:borrow a,b:borrow a);}",
-        "fn f(a:borrow [uint64])->void{pair(b:borrow a,a:borrow a);}",
-        "fn f(a:borrow [uint64])->void{add(a:borrow a,n:len(a));}",
-        "fn f(a:borrow [uint64])->void{add(a:borrow a,n:length(borrow a));}",
+        "fn f()->void{var a:array.InternalArray<uint64>=array.of();pair(a:borrow a,b:borrow a);}",
+        "fn f(a:borrow array.InternalArray<uint64>)->void{pair(b:borrow a,a:borrow a);}",
+        "fn f(a:borrow array.InternalArray<uint64>)->void{add(a:borrow a,n:len(a));}",
+        "fn f(a:borrow array.InternalArray<uint64>)->void{add(a:borrow a,n:length(borrow a));}",
         "fn f(s:borrow S)->void{pair(a:borrow s.xs,b:borrow s.ys);}",
         "fn f(s:borrow S)->void{add(a:borrow s.xs,n:len(s.xs));}",
-        "fn f(rows:borrow [[uint64]])->void {assert(len(rows)>=2);pair(a:borrow rows[0],b:borrow rows[1]);}"
+        "fn f(rows:borrow array.InternalArray<array.InternalArray<uint64>>)->void {assert(len(rows)>=2);pair(a:borrow array.at(rows, 0),b:borrow array.at(rows, 1));}"
     );
     for src in invalid {
         check.rejects(src: prefix + src, message: "E0704");
     }
-    check.accepts(prefix + "fn f()->void{var a:[uint64]=[];var b:[uint64]=a;pair(a:borrow a,b:borrow b);}");
+    check.accepts(prefix + "fn f()->void{var a:array.InternalArray<uint64>=array.of();var b:array.InternalArray<uint64>=a;pair(a:borrow a,b:borrow b);}");
 }
 
 test arguments_evaluate_in_source_order_before_the_loan {
@@ -53,27 +53,27 @@ test borrow_updates_struct_fields_and_nested_lists {
 test borrowed_writes_invalidate_facts_on_all_paths {
     let prefix: bytes = check.source(
         array.of(
-            "struct E{}",
-            "fn grow(xs:borrow [uint64])->bool{push(xs, 7);return true;}",
-            "fn fail(xs:borrow [uint64])->Result<void,E>{xs=[7];return err(new E{});}",
-            "fn read(xs:borrow [uint64])->uint64{if len(xs)>0{return xs[0];}return 0;}"
+            "import internal.array; import std.collections.grow; struct E{}",
+            "fn expand_values(xs:borrow array.InternalArray<uint64>)->bool{grow.append(borrow xs, 7);return true;}",
+            "fn fail(xs:borrow array.InternalArray<uint64>)->Result<void,E>{xs=array.of(7);return err(new E{});}",
+            "fn read(xs:borrow array.InternalArray<uint64>)->uint64{if len(xs)>0{return array.at(xs, 0);}return 0;}"
         )
     );
-    let before: bytes = prefix + "fn f()->uint64{var xs:[uint64]=[];";
+    let before: bytes = prefix + "fn f()->uint64{var xs:array.InternalArray<uint64>=array.of();";
     let after: bytes = "return read(borrow xs);}";
     let valid: array.InternalArray<bytes> = array.of(
-        "assert(grow(borrow xs));",
-        "while grow(borrow xs){if len(xs)>1{break;}}",
-        "while grow(borrow xs) && len(xs)>0 {return xs[0];}"
+        "assert(expand_values(borrow xs));",
+        "while expand_values(borrow xs){if len(xs)>1{break;}}",
+        "while expand_values(borrow xs) && len(xs)>0 {return array.at(xs, 0);}"
     );
     for change in valid {
         check.accepts(before + change + after);
     }
     let invalid: array.InternalArray<bytes> = array.of(
-        "if len(xs)==0 && grow(borrow xs){return xs[0];}",
-        "try fail(borrow xs) match {(_:E)=>return xs[0]};",
-        "for n in 0..2 {if n==1{return xs[0];}assert(grow(borrow xs));}",
-        "if grow(borrow xs) || len(xs)>1 {return xs[0];}"
+        "if len(xs)==0 && expand_values(borrow xs){return array.at(xs, 0);}",
+        "try fail(borrow xs) match {(_:E)=>return array.at(xs, 0)};",
+        "for n in 0..2 {if n==1{return array.at(xs, 0);}assert(expand_values(borrow xs));}",
+        "if expand_values(borrow xs) || len(xs)>1 {return array.at(xs, 0);}"
     );
     for invalid_change in invalid {
         check.rejects(src: before + invalid_change + after, message: "E0103");
@@ -81,28 +81,31 @@ test borrowed_writes_invalidate_facts_on_all_paths {
     check.accepts(
         check.source(
             array.of(
-                "fn old(before:[uint64],out:borrow [uint64])->answer:uint64 satisfies answer==len(before) {out=[];return len(before);}",
-                "fn f()->bool{var xs:[uint64]=[1];let n:uint64=old(before:xs,out:borrow xs);",
+                "import internal.array; fn old(before:array.InternalArray<uint64>,out:borrow array.InternalArray<uint64>)->answer:uint64 satisfies answer==len(before) {out=array.of();return len(before);}",
+                "fn f()->bool{var xs:array.InternalArray<uint64>=array.of(1);let n:uint64=old(before:xs,out:borrow xs);",
                 "if n>len(xs){return true;}return false;}"
             )
         )
     );
-    check.rejects(src: "fn f(xs:borrow [uint64])->void{xs=[];xs=[1];}", message: "unread assignment");
+    check.rejects(
+        src: "import internal.array; fn f(xs:borrow array.InternalArray<uint64>)->void{xs=array.of();xs=array.of(1);}",
+        message: "unread assignment"
+    );
 }
 
 test borrows_require_mutable_aggregate_places {
-    let prefix: bytes = "struct S{xs:[uint64]} fn clear(s:borrow S)->void{s.xs=[];} ";
+    let prefix: bytes = "import internal.array; struct S{xs:array.InternalArray<uint64>} fn clear(s:borrow S)->void{s.xs=array.of();} ";
     let invalid: array.InternalArray<bytes> = array.of(
-        "fn f()->void{let s:S=new S{xs:[]};clear(borrow s);}",
+        "fn f()->void{let s:S=new S{xs:array.of()};clear(borrow s);}",
         "fn f(s:S)->void{clear(borrow s);}",
-        "fn f()->void{clear(borrow new S{xs:[]});}",
+        "fn f()->void{clear(borrow new S{xs:array.of()});}",
         "fn f(s:borrow S)->void{clear(s);}",
         "fn f(s:borrow S)->S{return move s;}",
         "fn f(s:borrow S)->S{return borrow s;}",
         "fn f(s:borrow S)->borrow S{return s;}",
         "fn f(s:borrow S)->void{let other:borrow S=borrow s;}",
         "struct Holder{s:borrow S}",
-        "fn f(t:borrow [borrow S])->void{}",
+        "fn f(t:borrow array.InternalArray<borrow S>)->void{}",
         "fn f(s:borrow uint64)->void{}",
         "type Id=uint32; fn f(n:borrow Id)->void{}",
         "fn f(s:borrow str)->void{}"
@@ -110,10 +113,13 @@ test borrows_require_mutable_aggregate_places {
     for src in invalid {
         check.rejects(src: prefix + src, message: "E0704");
     }
-    check.accepts(prefix + "fn f(xs:borrow [Buffer])->void{push(xs,buffer(0));}");
-    check.rejects(src: prefix + "fn f(xs:borrow [Unknown])->void{}", message: "unknown type");
+    check.accepts("import std.collections.grow; " + prefix + "fn f(xs:borrow array.InternalArray<Buffer>)->void{grow.append(borrow xs,buffer(0));}");
     check.rejects(
-        src: prefix + "fn f(xs:borrow [uint64])->void{clear(borrow xs);}",
+        src: prefix + "fn f(xs:borrow array.InternalArray<Unknown>)->void{}",
+        message: "unknown type"
+    );
+    check.rejects(
+        src: prefix + "fn f(xs:borrow array.InternalArray<uint64>)->void{clear(borrow xs);}",
         message: "expected borrow S"
     );
     check.rejects(src: prefix + "fn f(s:borrow S)->void{}", message: "unused parameter");
@@ -136,21 +142,21 @@ async test changes_survive_failure_and_the_loan_ends_before_match {
 }
 
 test contracts_on_mutable_loans_are_ambiguous {
-    let clear: bytes = "fn clear(xs:borrow [uint64])->void satisfies len(xs)>0 satisfies len(xs)==0 {xs=[];}";
+    let clear: bytes = "import internal.array; fn clear(xs:borrow array.InternalArray<uint64>)->void satisfies len(xs)>0 satisfies len(xs)==0 {xs=array.of();}";
     check.rejects(
-        src: clear + "fn f()->void{var xs:[uint64]=[];clear(borrow xs);}",
+        src: clear + "fn f()->void{var xs:array.InternalArray<uint64>=array.of();clear(borrow xs);}",
         message: "ambiguous constraint"
     );
     check.rejects(
-        src: clear + "fn f()->uint64{var xs:[uint64]=[5];clear(borrow xs);return xs[0];}",
+        src: clear + "fn f()->uint64{var xs:array.InternalArray<uint64>=array.of(5);clear(borrow xs);return array.at(xs, 0);}",
         message: "ambiguous constraint"
     );
     check.rejects(
-        src: "fn f(xs:borrow [uint64])->void satisfies len(xs)>0 {xs=[];}",
+        src: "import internal.array; fn f(xs:borrow array.InternalArray<uint64>)->void satisfies len(xs)>0 {xs=array.of();}",
         message: "ambiguous constraint"
     );
     check.rejects(
-        src: "fn f(xs:borrow [uint64])->void satisfies len(xs)>0 {xs=[];let i:uint64 satisfies i<len(xs) =0;assert(i==0);}",
+        src: "import internal.array; fn f(xs:borrow array.InternalArray<uint64>)->void satisfies len(xs)>0 {xs=array.of();let i:uint64 satisfies i<len(xs) =0;assert(i==0);}",
         message: "ambiguous constraint"
     );
 }
@@ -177,10 +183,10 @@ test public_borrow_signatures_and_private_fields {
         name: "state.sloppy",
         src: check.source(
             array.of(
-                "module state;",
-                "interface Data{fn make()->Self;fn update(s:borrow Self)->uint64;} pub struct S{private xs:[uint64],impl Data{fn make()->Self{return new Self{xs:[]};}fn update(s:borrow Self)->uint64{fill(borrow s.xs);assert(len(s.xs)>0);return s.xs[0];}}}",
+                "module state;import internal.array; import std.collections.grow; ",
+                "interface Data{fn make()->Self;fn update(s:borrow Self)->uint64;} pub struct S{private xs:array.InternalArray<uint64>,impl Data{fn make()->Self{return new Self{xs:array.of()};}fn update(s:borrow Self)->uint64{fill(borrow s.xs);assert(len(s.xs)>0);return array.at(s.xs, 0);}}}",
                 "pub fn make()->S{return S.Data.make();}",
-                "pub fn fill(xs:borrow [uint64])->void {push(xs,42);}",
+                "pub fn fill(xs:borrow array.InternalArray<uint64>)->void {grow.append(borrow xs,42);}",
                 "pub fn update(s:borrow S)->uint64{return S.Data.update(borrow s);}"
             )
         )
@@ -189,11 +195,11 @@ test public_borrow_signatures_and_private_fields {
         name: "app.sloppy",
         src: "import state; fn main()->uint8{var s:state.S=state.make();return uint8(state.update(borrow s)-42);}"
     );
-    cli.includes(data: cli.formatted("state.sloppy"), parts: array.of("xs: borrow [uint64]", "s: borrow S", "fill(borrow s.xs)"));
+    cli.includes(data: cli.formatted("state.sloppy"), parts: array.of("xs: borrow array.InternalArray<uint64>", "s: borrow S", "fill(borrow s.xs)"));
     cli.includes(
         data: cli.success(array.of("inspect", "app.sloppy")),
         parts: array.of(
-            "\"type\":\"[uint64]\",\"mode\":\"borrow\"",
+            "\"type\":\"internal.array.InternalArray<uint64>\",\"mode\":\"borrow\"",
             "\"type\":\"state.S\",\"mode\":\"borrow\""
         )
     );
@@ -207,9 +213,9 @@ test public_borrow_signatures_and_private_fields {
 test stale_indices_are_rejected_after_a_loan {
     let prefix: bytes = check.source(
         array.of(
-            "fn clear(xs:borrow [uint64])->uint64{xs=[];return 0;}",
-            "fn accept(xs:[uint64], i:uint64)->uint64 satisfies i<len(xs) {return i;}",
-            "fn f()->uint64{var data:[uint64]=[3];"
+            "import internal.array; fn clear(xs:borrow array.InternalArray<uint64>)->uint64{xs=array.of();return 0;}",
+            "fn accept(xs:array.InternalArray<uint64>, i:uint64)->uint64 satisfies i<len(xs) {return i;}",
+            "fn f()->uint64{var data:array.InternalArray<uint64>=array.of(3);"
         )
     );
     check.rejects(

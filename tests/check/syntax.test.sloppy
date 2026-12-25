@@ -1,5 +1,6 @@
 import check;
 import cli;
+import std.collections.grow;
 
 fn first(c: borrow Counter) -> answer: uint64
     satisfies answer == 1
@@ -71,7 +72,7 @@ test checked_offsets_and_narrowing {
         message: "unknown variable"
     );
     check.rejects(
-        src: "fn f()->byte{let s:bytes=\"\";let i:uint64 satisfies i<=len(s) =0;return s[i];}",
+        src: "import internal.array; fn f()->byte{let s:bytes=\"\";let i:uint64 satisfies i<=len(s) =0;return array.at(s, i);}",
         message: "index out of bounds"
     );
     check.rejects(
@@ -107,7 +108,7 @@ test compound_updates_evaluate_the_place_once {
 }
 
 test context_reaches_nested_match_list_and_tuple_elements {
-    let prefix = b"fn pick(b:bool)->([uint16],uint8){return ([match b{true=>256,false=>65535}],";
+    let prefix = b"import internal.array; fn pick(b:bool)->(array.InternalArray<uint16>,uint8){return (array.of(match b{true=>256,false=>65535}),";
     check.accepts(prefix + "match b{true=>255,false=>0});}");
     check.rejects(
         src: prefix + "match b{true=>256,false=>0});}",
@@ -151,7 +152,7 @@ test half_open_and_inclusive_ranges {
     assert(a == -1 && b == -2 && c == 255);
     var xs: array.InternalArray<byte> = array.of();
     for i in byte(253)..=255 {
-        array.extend(borrow xs, i);
+        grow.append(borrow xs, i);
     }
     assert(xs == b"\xfd\xfe\xff");
     var sum: int64 = 0;
@@ -280,7 +281,7 @@ test shorthand_does_not_infer_unnamed_parameters_or_loans {
     );
     check.rejects(src: "struct S{x:bool}fn f()->S{return new S{.x};}", message: "unknown variable");
     check.rejects(
-        src: "fn g(xs:borrow bytes)->void{push(xs,1);}fn f(xs:borrow bytes)->void{g(.xs);}",
+        src: "import std.collections.grow; fn g(xs:borrow bytes)->void{grow.append(borrow xs,1);}fn f(xs:borrow bytes)->void{g(.xs);}",
         message: "explicit borrow"
     );
     check.rejects(
@@ -330,15 +331,28 @@ test slice_bounds_order_and_snapshots {
     assert(
         array.at(copy, 0) == 2 && array.at(items, 1) == 7 && array.at(items, 2) == 3 && array.at(copy, 1) == 9
     );
-    let invalid: array.InternalArray<bytes> = array.of("s[3..=3]", "s[4..]", "s[..4]", "s[-1..2]", "s[2..1]", "s[2..=1]");
+    let invalid: array.InternalArray<bytes> = array.of(
+        "array.section(s, start: 3, through: 3)",
+        "array.section(s, start: 4)",
+        "array.section(s, end: 4)",
+        "array.section(s, start: -1, end: 2)",
+        "array.section(s, start: 2, end: 1)",
+        "array.section(s, start: 2, through: 1)"
+    );
     for expr in invalid {
         check.rejects(
-            src: "fn f()->bytes{let s:bytes=\"abc\";return " + expr + ";}",
+            src: "import internal.array; fn f()->bytes{let s:bytes=\"abc\";return " + expr + ";}",
             message: "index out of bounds"
         );
     }
-    check.rejects(src: "fn f(s:bytes)->bytes{return s[..=];}", message: "E0001");
-    check.rejects(src: "fn f(s:str)->str{return s[..];}", message: "expected str");
+    check.rejects(
+        src: "import internal.array; fn f(s:bytes)->bytes{return array.section(s,through:);}",
+        message: "E0001"
+    );
+    check.rejects(
+        src: "import internal.array; fn f(s:str)->str{return array.section(s);}",
+        message: "expected str"
+    );
 }
 
 test typed_calls_and_projections_evaluate_every_operand_once {
@@ -346,16 +360,16 @@ test typed_calls_and_projections_evaluate_every_operand_once {
         name: "app.sloppy",
         src: check.source(
             array.of(
-                "struct State{n:uint64}",
+                "import internal.array; struct State{n:uint64}",
                 "fn next(s:borrow State)->uint64{s.n+=1;return s.n;}",
                 "fn pair(a:uint64,b:uint64)->(uint64,uint64){return (a,b);}",
                 "fn main()->uint8 {",
                 "var s=new State{n:0};",
                 "let (a,b)=pair(b:next(borrow s),a:next(borrow s));",
                 "assert(a==2 && b==1);",
-                "var data:[uint64]=[0,0,0,0];",
-                "data[next(borrow s)%4]+=next(borrow s);",
-                "assert(data[3]==4 && s.n==4);",
+                "var data:array.InternalArray<uint64>=array.of(0,0,0,0);",
+                "array.at(data, next(borrow s)%4)+=next(borrow s);",
+                "assert(array.at(data, 3)==4 && s.n==4);",
                 "return 0;}"
             )
         )
@@ -368,15 +382,15 @@ test updated_syntax_round_trips {
         name: "app.sloppy",
         src: check.source(
             array.of(
-                "fn f(data:bytes,x:uint64)->answer:uint8 satisfies x<=len(data) satisfies answer>=0 && answer<=3 {",
+                "import internal.array; fn f(data:bytes,x:uint64)->answer:uint8 satisfies x<=len(data) satisfies answer>=0 && answer<=3 {",
                 "let i:uint64 satisfies i<len(data) =x else{return 0;}",
-                "var n:uint8=match data[i..=i]{\"a\",\"b\"=>1,else=>0};",
+                "var n:uint8=match array.section(data, start: i, through: i){\"a\",\"b\"=>1,else=>0};",
                 "if contains_byte(.data,needle:'x'){n+=1;}assert(n<=3);return n;}"
             )
         )
     );
     cli.includes(data: cli.formatted("app.sloppy"), parts: array.of(
-        "data[i..=i]",
+        "array.section(data, start: i, through: i)",
         "\"a\", \"b\" => 1,",
         "contains_byte(.data, needle: 'x')",
         "n += 1;",

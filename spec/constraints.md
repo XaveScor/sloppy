@@ -26,11 +26,13 @@ compile error. An operation that mutates part of a refined aggregate is
 rejected. Replace the whole value with a checked value instead.
 
 ```sloppy
+import internal.array;
+
 fn read(xs: bytes, offset: int64) -> byte {
     let i: uint64 satisfies i < len(xs) = offset else {
         return 0;
     }
-    return xs[i];
+    return array.at(xs, i);
 }
 ```
 
@@ -41,13 +43,14 @@ A negated test can exclude the failure path through an early return.
 A write invalidates facts about the affected paths. A write to an element
 preserves the length of its containing list. A join retains shared facts.
 
-An element binder in `[n: uint8 satisfies n < 5]` restricts each element.
+Use a named type such as `type Small = n: uint8 satisfies n < 5;` to restrict
+each element of `array.InternalArray<Small>`.
 A binder in a result, including `Result<port: uint16, Error>` or
 `(lo: int64, hi: int64)`, names a successful result only in contracts.
 All clauses follow the complete signature. A clause referencing an output
 is a postcondition. Other clauses are preconditions. Constraints referencing
 a mutable loan are ambiguous and rejected. Output names share the function's
-namespace with parameters, element binders and local bindings. Each name
+namespace with parameters and local bindings. Each name
 can be declared only once, including in disjoint branches. This rule does
 not extend the lexical scope of a binding. The discard pattern `_` does
 not declare a name.

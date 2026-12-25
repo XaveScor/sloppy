@@ -1,11 +1,23 @@
 import parser;
 import resolve;
 import signatures;
+import std.set;
 import types;
 
 fn fixture(source: bytes) -> Result<Checked, parser.ParseError | generics.Failure | predicate.Problem> {
+    var imports = resolve.imports();
+    assert(
+        resolve.add_import(table: borrow imports, alias: "array", path: "internal.array")
+    );
+    assert(
+        resolve.add_import(table: borrow imports, alias: "grow", path: "std.collections.grow")
+    );
+    var registry_for_test = resolve.empty();
+    assert(
+        set.insert(s: borrow registry_for_test.exports, key: "std.collections.grow.append")
+    );
     let file = try parser.parse(.source, tests: false, has_module: false, formatting: false).file;
-    var registry = resolve.begin(registry: resolve.empty(), prefix: "", table: resolve.imports());
+    var registry = resolve.begin(registry: registry_for_test, prefix: "", table: imports);
     try resolve.collect(s: borrow registry, .file);
     let resolved = try resolve.rewrite(s: borrow registry, .file);
     let expanded = try generics.expand(array.of(resolved));
@@ -32,7 +44,7 @@ fn fixture(source: bytes) -> Result<Checked, parser.ParseError | generics.Failur
 }
 
 test all_collection_writes_and_void_exit_are_distinct -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
-    let checked = try fixture(b"async fn run(n:uint8)->void{var xs:bytes=b\"\"; push(xs,n); xs+=b\"z\"; assert(len(xs)>0); xs[0]=n; assert(len(xs)==2); return;}");
+    let checked = try fixture(b"async fn run(n:uint8)->void{var xs:bytes=b\"\"; grow.append(borrow xs,n); xs+=b\"z\"; assert(len(xs)>0); array.at(xs, 0)=n; assert(len(xs)==2); return;}");
     let stmts = checked.function.body.statements;
     assert(checked.function.asynchronous && !checked.function.body.falls && len(stmts) == 7);
     let push_item: ir.Store = array.at(stmts, 1).kind else {
@@ -176,7 +188,7 @@ test if_let_keeps_all_refinement_predicates -> Result<void, parser.ParseError | 
 }
 
 test loop_edges_and_updates_are_fully_typed -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
-    let checked = try fixture(source: b"fn run(xs:borrow [uint8],limit:uint8)->uint8{var n=uint8(0);" + "for i,x in xs { if x==0 {continue;} xs[i]+=x; n+=x; }" + "while n<limit { n+=1; if n==42 {break;} } return n;}");
+    let checked = try fixture(source: b"fn run(xs:borrow array.InternalArray<uint8>,limit:uint8)->uint8{var n=uint8(0);" + "for i,x in xs { if x==0 {continue;} array.at(xs, i)+=x; n+=x; }" + "while n<limit { n+=1; if n==42 {break;} } return n;}");
     let f = checked.function;
     assert(!f.body.falls && f.name == "run" && f.file == "unit.sloppy");
     assert(len(f.params) == 2 && array.at(f.params, 0).mutable && !array.at(f.params, 0).needs_drop);

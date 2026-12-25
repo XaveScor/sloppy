@@ -1,7 +1,8 @@
 # Sloppy base types
 
-Built-in types are available without imports. Ranges and indices restrict
-the set of values an integer can hold. Lists and tuples combine other types.
+Primitive types are available without imports. Import `internal.array` to
+name the array type. Ranges and indices restrict the values an integer
+can hold. Arrays and tuples combine other types.
 
 | Syntax | Meaning |
 | --- | --- |
@@ -10,8 +11,8 @@ the set of values an integer can hold. Lists and tuples combine other types.
 | `uint8`, `uint16`, `uint32`, `uint64`, `uint128` | Unsigned integers |
 | `byte` | Another name for `uint8` |
 | `type Score = n: uint8 satisfies n >= 1 && n <= 10;` | An integer from 1 through 10 |
-| `[T]` | A list of elements of type `T` |
-| `bytes` | Another name for `[uint8]`, equivalent to `[byte]` |
+| `array.InternalArray<T>` | An array of elements of type `T` |
+| `bytes` | Another name for `array.InternalArray<uint8>` |
 | `str` | UTF-8 text |
 | `(A, B)` | A tuple of two or more values, shown here as a pair |
 | `Buffer` | An owned buffer for accumulating bytes |
@@ -28,8 +29,10 @@ type. Function parameters, return types and struct fields still require
 explicit types.
 
 ```sloppy
+import internal.array;
+
 fn total() -> uint16 {
-    let items = [uint16(10), 20];
+    let items = array.of(uint16(10), 20);
     var sum = uint16(0);
     for item in items {
         sum += item;
@@ -115,29 +118,75 @@ See the tests for [type checking](../tests/check/check.test.sloppy),
 
 ## Lists and tuples
 
-A list `[T]` has variable length and a single element type. Without an
-expected list type, the first element sets the type for the rest.
-For example, `[uint16(1), 2]` has type `[uint16]`. An empty list needs a
-context such as `var xs: [uint16] = [];`. Use `push` to append an element
-to a mutable list. The length `len(xs)` has type `uint64`.
+Import `internal.array` to use `array.InternalArray<T>`. The three logical
+fields are data, length and capacity. Only positions below the length contain
+values of type `T`. Reserving space constructs no elements and requires no
+per-element presence tag. The compiler checks the bounds of each operation.
+
+```sloppy
+import internal.array;
+
+fn summary() -> (uint64, bool) {
+    var xs = array.allocate<int16>(16);
+    array.initialize_next(borrow xs, -1);
+    return (array.length(xs), array.get(xs, 0) < 0);
+}
+```
+
+- `array.allocate<T>(n)` creates an empty array with room for `n` elements.
+  `array.length(xs)` and `array.capacity(xs)` return `uint64` values.
+- `array.initialize_next(borrow xs, value)` requires spare capacity.
+  `array.take_last(borrow xs)` moves the final element out of a nonempty array.
+- `array.get(xs, i)` copies an initialized element. `array.at(xs, i)` also
+  supports borrowing or assigning to that position. `array.set` drops the old
+  value and `array.replace` returns it. All require `i < len(xs)`.
+- `array.transfer(borrow src, borrow dst)` moves the initialized prefix into
+  an empty destination with sufficient capacity. Both capacities are unchanged.
+- `array.of(uint16(1), 2)` infers its element type from the first argument
+  when no expected type is available. An empty call requires a type context.
+- `array.section(xs, start: i, end: j)` copies the range up to but excluding
+  `j`. Use `through` for an inclusive end. Omitting either bound selects
+  the corresponding end of the array.
+
+For dynamic arrays, import `std.collections.array`. Its `Array<T>` wraps one
+`InternalArray<T>`. Growth, reservation, insertion and removal are library
+operations. `pop` returns an optional value for the single result.
+
+```sloppy
+import std.collections.array;
+
+fn build() -> array.Array<uint64> {
+    var items = array.with_capacity<uint64>(16);
+    array.append<uint64>(xs: borrow items, value: 42);
+    return items;
+}
+
+fn first_or_zero(items: array.Array<uint64>) -> uint64 {
+    if len(items.storage) > 0 {
+        return array.first<uint64>(items);
+    }
+    return 0;
+}
+```
+
+The checker uses `len(items.storage)` for bounds proofs. Calling
+`array.length<uint64>(items)` gives the same value at runtime, but the
+checker cannot infer that equality across an ordinary function call.
+
+Code that operates directly on storage can import `std.collections.grow`
+and use `grow.append(borrow xs, value)`. The compiler specializes this call
+and the library selects the new capacity.
 
 A tuple has a fixed number of ordered positions, each with its own type.
 A tuple must contain at least two values.
 
-```sloppy
-fn summary() -> (uint64, bool) {
-    var xs: [int16] = [];
-    push(xs, -1);
-    return (len(xs), xs[0] < 0);
-}
-```
-
-Lists and tuples support copying when all their elements support `Copy`.
-Modifying a copy of a list leaves the original unchanged. A list or tuple
+Arrays and tuples support copying when all their elements support `Copy`.
+Modifying a copy of an array leaves the original unchanged. An array or tuple
 can own buffers and other values with `Drop`. Transfer such a collection
 with `move`. Collection-dependent indices and `void` cannot be stored.
 
-See the tests for [list copying and mutation](../tests/check/aliases.test.sloppy)
+See the tests for [array storage](../tests/check/arrays.test.sloppy),
+[dynamic arrays](../std/collections/array.test.sloppy), [copying and mutation](../tests/check/aliases.test.sloppy)
 and [tuples](../tests/results/tuples.test.sloppy).
 
 ## Bytes and text
@@ -156,11 +205,13 @@ Indexing yields a `byte`. Slicing yields `bytes` because a slice boundary
 can fall inside a multibyte character.
 
 ```sloppy
+import internal.array;
+
 fn first_byte() -> bytes {
     let s: str = "λ";
     assert(len(s) == 2);
-    assert(s[0] == '\xce');
-    return s[..1];
+    assert(array.at(s, 0) == '\xce');
+    return array.section(s, end: 1);
 }
 ```
 
@@ -187,17 +238,19 @@ the program must establish that the index is in bounds, for example
 by checking the length.
 
 ```sloppy
+import internal.array;
+
 fn at_or_zero(xs: bytes, i: uint64) -> byte {
     if i >= len(xs) {
         return 0;
     }
     let j: uint64 satisfies j < len(xs) = i;
-    return xs[j];
+    return array.at(xs, j);
 }
 ```
 
 Replacing the collection can invalidate a previous bounds proof.
-Appending an element with `push` preserves existing indices but changes
+Appending an element with `grow.append` preserves existing indices but changes
 which index is last.
 
 See the [index tests](../tests/check/indices.test.sloppy).

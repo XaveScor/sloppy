@@ -1,11 +1,13 @@
+import std.fs;
+
 test a_different_standard_library_can_bind_c_and_release_resources {
     check.directory("sys/os");
     check.put(
         name: "sys/os/device.sloppy",
         src: check.source(
             array.of(
-                "module device;",
-                "extern \"C\" fn transfer(src:[uint8],dst:borrow Buffer)->int32;",
+                "module device;import internal.array; ",
+                "extern \"C\" fn transfer(src:array.InternalArray<uint8>,dst:borrow Buffer)->int32;",
                 "extern \"C\" fn bump(value:byte)->void;",
                 "extern \"C\" fn echo_size(value:uint64)->uint64;",
                 "extern \"C\" fn count()->uint8;",
@@ -44,7 +46,7 @@ test a_different_standard_library_can_bind_c_and_release_resources {
         name: "app.sloppy",
         src: check.source(
             array.of(
-                "import std.os.device;",
+                "import internal.array; import std.os.device;",
                 "struct Failure{}",
                 "fn fail()->Result<uint8,Failure> {return err(new Failure{});}",
                 "fn relay(d:device.Device)->Result<void,Failure> {",
@@ -73,7 +75,7 @@ test a_different_standard_library_can_bind_c_and_release_resources {
                 "    var buf:Buffer=buffer(3);",
                 "    assert(device.copy(dst:borrow buf,src:\"long\")==-1);",
                 "    let part:bytes=b\"abcdef\";",
-                "    assert(device.copy(dst:borrow buf,src:part[1..4])==3);",
+                "    assert(device.copy(dst:borrow buf,src:array.section(part, start: 1, end: 4))==3);",
                 "    assert(device.copy(src:b\"\\0\\xffx\",dst:borrow buf)==3);",
                 "    assert(freeze(move buf)==b\"\\0\\xffx\");",
                 "    return 0;",
@@ -103,8 +105,13 @@ test a_different_standard_library_can_bind_c_and_release_resources {
 
 // Count only calls from the emitted IR, independently of libc and the test
 // process. Check while main is running so exit-time cleanup cannot hide leaks.
-test llvm_reclaims_private_allocations_on_release_and_error {
+test llvm_reclaims_private_allocations_on_release_and_error -> Result<void, fs.FileError> {
     check.directory("sys");
+    check.directory("sys/collections");
+    check.put(
+        name: "sys/collections/grow.sloppy",
+        src: try fs.read("std/collections/grow.sloppy")
+    );
     check.put(
         name: "sys/meter.sloppy",
         src: check.source(
@@ -136,7 +143,7 @@ test llvm_reclaims_private_allocations_on_release_and_error {
         name: "owners.sloppy",
         src: check.source(
             array.of(
-                "import std.meter;",
+                "import internal.array; import std.collections.grow; import std.meter;",
                 "struct Failed{}",
                 "struct Ticket{id:uint8,impl Drop{fn drop(self:borrow Self)->void{assert(self.id==7);}}}",
                 "fn fail(owner:Buffer)->Result<void,Failed>{var b=move owner;",
@@ -144,7 +151,7 @@ test llvm_reclaims_private_allocations_on_release_and_error {
                 "    buffer_append(output:borrow b,data:\"xyz\");",
                 "    return err(new Failed{});",
                 "}",
-                "fn grow(b:borrow Buffer)->Result<void,Failed>{",
+                "fn expand_buffer(b:borrow Buffer)->Result<void,Failed>{",
                 "    buffer_append(output:borrow b,data:\"abc\");",
                 "    return err(new Failed{});",
                 "}",
@@ -152,31 +159,31 @@ test llvm_reclaims_private_allocations_on_release_and_error {
                 "struct Stopped { fragment: bytes }",
                 "fn view()->bytes {",
                 "    let word=b\"a\"+\"bcd\";",
-                "    assert(len(word)>=3);return word[1..3];",
+                "    assert(len(word)>=3);return array.section(word, start: 1, end: 3);",
                 "}",
                 "fn stop()->Result<void,Stopped> {",
-                "    let parts=[new Part{data:view()},new Part{data:view()}];",
-                "    let piece=parts[1].data;assert(len(piece)>1);return err(new Stopped{fragment:piece[1..]});",
+                "    let parts=array.of(new Part{data:view()},new Part{data:view()});",
+                "    let piece=array.at(parts, 1).data;assert(len(piece)>1);return err(new Stopped{fragment:array.section(piece, start: 1)});",
                 "}",
-                "fn change(items:borrow [Part])->void {",
-                "    assert(len(items)>0);items[0].data=view();",
-                "    push(items,new Part{data:view()});",
+                "fn change(items:borrow array.InternalArray<Part>)->void {",
+                "    assert(len(items)>0);array.at(items, 0).data=view();",
+                "    grow.append(borrow items,new Part{data:view()});",
                 "}",
                 "fn snapshots()->void {",
-                "    var words=[new Part{data:b\"x\"+\"y\"}];",
-                "    let first_word=words[0].data;assert(len(first_word)>1);let first=first_word[1..];",
-                "    let outer=words[..];",
+                "    var words=array.of(new Part{data:b\"x\"+\"y\"});",
+                "    let first_word=array.at(words, 0).data;assert(len(first_word)>1);let first=array.section(first_word, start: 1);",
+                "    let outer=array.section(words);",
                 "    change(items:borrow words);",
-                "    assert(len(words)==2 && len(outer)==1 && first==\"y\" && outer[0].data==\"xy\");",
-                "    var nested=[words,words];",
+                "    assert(len(words)==2 && len(outer)==1 && first==\"y\" && array.at(outer, 0).data==\"xy\");",
+                "    var nested=array.of(words,words);",
                 "    let prior=nested;",
-                "    assert(len(nested[0])==2 && len(prior[0])==2);nested[0][0].data=b\"X\"+\"c\";",
-                "    assert(nested[0][0].data==\"Xc\" && prior[0][0].data==\"bc\");",
+                "    assert(len(array.at(nested, 0))==2 && len(array.at(prior, 0))==2);array.at(array.at(nested, 0), 0).data=b\"X\"+\"c\";",
+                "    assert(array.at(array.at(nested, 0), 0).data==\"Xc\" && array.at(array.at(prior, 0), 0).data==\"bc\");",
                 "    try stop() match {(e:Stopped)=>{assert(e.fragment==\"c\");},};",
                 "}",
                 "async fn part_of(word:bytes)->bytes {",
-                "    let items=[new Part{data:word}];",
-                "    let data=items[0].data;assert(len(data)>=3);return data[1..3];",
+                "    let items=array.of(new Part{data:word});",
+                "    let data=array.at(items, 0).data;assert(len(data)>=3);return array.section(data, start: 1, end: 3);",
                 "}",
                 "async fn interrupted(word:bytes)->Result<void,Stopped> {",
                 "    let part=await part_of(word);return err(new Stopped{fragment:part});",
@@ -199,26 +206,26 @@ test llvm_reclaims_private_allocations_on_release_and_error {
                 "    }",
                 "    let origin=b\"abc\"+\"def\";",
                 "    assert(len(origin)==6);",
-                "    let view_one=origin[1..5];",
+                "    let view_one=array.section(origin, start: 1, end: 5);",
                 "    assert(meter.live()==base+1 && len(view_one)==4);",
-                "    let view_two=view_one[1..3];",
+                "    let view_two=array.section(view_one, start: 1, end: 3);",
                 "    assert(meter.live()==base+1 && view_two==\"cd\");",
                 "    assert(meter.live()==base);",
-                "    var values:[bytes]=[];",
+                "    var values:array.InternalArray<bytes>=array.of();",
                 "    let floor=meter.live();",
                 "    for n in uint64(0)..100 {",
                 "        snapshots();",
                 "        assert(meter.live()==floor);",
                 "        let current=view();",
                 "        if n<80 {continue;}",
-                "        push(values,current);",
+                "        grow.append(borrow values,current);",
                 "        break;",
                 "    }",
-                "    assert(len(values)==1 && values[0]==\"bc\");",
-                "    values=[];",
+                "    assert(len(values)==1 && array.at(values, 0)==\"bc\");",
+                "    values=array.of();",
                 "    assert(len(values)==0 && meter.live()==floor);",
                 "    var caller=buffer(0);",
-                "    try grow(borrow caller) match {(_:Failed)=>{},};",
+                "    try expand_buffer(borrow caller) match {(_:Failed)=>{},};",
                 "    assert(buffer_len(borrow caller)==3);",
                 "    let frozen=freeze(move caller);",
                 "    assert(frozen==b\"abc\" && meter.live()==floor+1);",
@@ -274,7 +281,7 @@ test native_declarations_are_restricted_and_checked_before_linking {
         "extern \"C\" fn raw(x:Buffer)->void;",
         "extern \"C\" fn raw(x:bytes)->bytes;",
         "extern \"C\" fn raw(x:uint32)->void satisfies x>=1 && x<=3 ;",
-        "extern \"C\" fn raw(x:[uint16])->void;",
+        "import internal.array; extern \"C\" fn raw(x:array.InternalArray<uint16>)->void;",
         "extern \"C\" fn raw(x:int32)->void satisfies x>0 ;"
     );
     for decl in declarations {
@@ -289,11 +296,11 @@ test native_signatures_use_unqualified_symbols_and_exact_byte_lists {
     check.directory("sys");
     check.put(
         name: "sys/a.sloppy",
-        src: "module a; pub struct A{} extern \"C\" fn copy(x:[uint8])->byte;"
+        src: "module a; import internal.array; pub struct A{} extern \"C\" fn copy(x:array.InternalArray<uint8>)->byte;"
     );
     check.put(
         name: "sys/b.sloppy",
-        src: "module b; pub struct B{} extern \"C\" fn copy(x:[byte])->uint8;"
+        src: "module b; import internal.array; pub struct B{} extern \"C\" fn copy(x:array.InternalArray<byte>)->uint8;"
     );
     assert(system(argv: array.of("check", "sys/a.sloppy"), code: 0) == "");
     check.put(name: "app.sloppy", src: "import std.a; import std.b; struct Both{x:a.A,y:b.B}");
@@ -303,7 +310,7 @@ test native_signatures_use_unqualified_symbols_and_exact_byte_lists {
     );
     check.put(
         name: "sys/a.sloppy",
-        src: "extern \"C\" fn copy(x:[elem:byte satisfies elem>=0 && elem<=1])->void;"
+        src: "import internal.array; type Element1=elem:byte satisfies elem>=0 && elem<=1;extern \"C\" fn copy(x:array.InternalArray<Element1>)->void;"
     );
     invalid(name: "sys/a.sloppy", parts: array.of("E0801", "C parameters require"));
     check.put(
@@ -319,7 +326,7 @@ test native_wait_and_unwinding_stay_on_the_calling_thread {
         name: "sys/probe.sloppy",
         src: check.source(
             array.of(
-                "module probe;",
+                "module probe;import internal.array; ",
                 "extern \"C\" fn mark(n:uint8)->void;",
                 "extern \"C\" fn count_marks()->uint8;",
                 "extern \"C\" async fn observe(data:bytes)->uint8;",
@@ -331,7 +338,7 @@ test native_wait_and_unwinding_stay_on_the_calling_thread {
                 "    let t:Token=new Token{value:4};",
                 "    assert(await observe(\"abc\")==2);",
                 "    let data:bytes=b\"abc!\";",
-                "    assert(await observe(data[..3])==3);",
+                "    assert(await observe(array.section(data, end: 3))==3);",
                 "    return err(new Error{});",
                 "}",
                 "pub fn count()->uint8{return count_marks();}"

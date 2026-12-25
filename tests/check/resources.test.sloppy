@@ -1,5 +1,7 @@
 import cli;
 import internal.array;
+import std.byteops;
+import std.collections.grow;
 
 test argument_evaluation_uses_source_order_including_nested_calls {
     let funcs: bytes = check.source(
@@ -134,7 +136,10 @@ test file_signatures_and_errors {
     accepts("fn f(x:borrow fs.File)->Result<bytes,fs.FileError> {return try fs.read_all(borrow x);}");
     accepts("fn f(x:borrow fs.File,n:uint64)->Result<fs.ReadChunk,fs.FileError> {return try fs.read_chunk(file:borrow x,limit:n);}");
     accepts("fn f(x:fs.File)->void{fs.close(move x);}");
-    rejects(src: "fn f()->fs.File{return fs.open_read(4);}", message: "expected [uint8]");
+    rejects(
+        src: "fn f()->fs.File{return fs.open_read(4);}",
+        message: "expected internal.array.InternalArray<uint8>"
+    );
     rejects(src: "fn f()->fs.File{return fs.open_read();}", message: "takes 1");
     rejects(
         src: "fn f()->fs.File{return fs.open_read(bad:\"a\");}",
@@ -188,7 +193,7 @@ test loops_check_normal_back_edges_break_continue_and_return {
     accepts(
         check.source(
             array.of(
-                "fn loop_files(xs:[bytes])->void{",
+                "import internal.array; fn loop_files(xs:array.InternalArray<bytes>)->void{",
                 "    for path in xs {",
                 "var file=try fs.open_read(path) match {(_:fs.FileError)=>{continue;}};",
                 "let data=try fs.read_all(borrow file) match {(_:fs.FileError)=>{fs.close(move file);continue;}};",
@@ -234,15 +239,22 @@ test nested_consumption_obeys_evaluation_order {
     );
     let bodies: array.InternalArray<bytes> = array.of(
         "let a:Pair=new Pair{b:consume(move x),a:probe(borrow x)};return a.a;",
-        "let a:[int64]=[consume(move x),consume(move x)];return a[0];",
-        "var a:[int64]=[0];a[consume(move x)]=probe(borrow x);return a[0];",
-        "var a:[int64]=[];push(a,consume(move x));return probe(borrow x);",
+        "let a:array.InternalArray<int64>=array.of(consume(move x),consume(move x));return array.at(a, 0);",
+        "var a:array.InternalArray<int64>=array.of(0);array.at(a, consume(move x))=probe(borrow x);return array.at(a, 0);",
+        "var a:array.InternalArray<int64>=array.of();grow.append(borrow a,consume(move x));return probe(borrow x);",
         "for i in consume(move x)..probe(borrow x) {return i;}return 0;",
         "let a:int64=consume(move x);return consume(move x);"
     );
     for body in bodies {
+        var imports = b"";
+        if byteops.contains(data: body, pattern: "array.") {
+            imports += "import internal.array; ";
+        }
+        if byteops.contains(data: body, pattern: "grow.append") {
+            imports += "import std.collections.grow; ";
+        }
         rejects(
-            src: prelude + " fn f(owner:fs.File)->int64{var x=move owner;" + body + "}",
+            src: imports + prelude + " fn f(owner:fs.File)->int64{var x=move owner;" + body + "}",
             message: "E0701"
         );
     }
@@ -360,11 +372,11 @@ test resources_cannot_be_fabricated_or_stored_in_copyable_types {
     rejects(src: "fn f(move:fs.File)->void{}", message: "E0001 expected identifier");
     let stored: array.InternalArray<bytes> = array.of(
         "struct S { file:fs.File }",
-        "struct S { files:[[fs.File]] }",
-        "fn f(x:[fs.File])->void{}",
-        "fn f()->[fs.File]{return [];}",
+        "import internal.array; struct S { files:array.InternalArray<array.InternalArray<fs.File>> }",
+        "import internal.array; fn f(x:array.InternalArray<fs.File>)->void{}",
+        "import internal.array; fn f()->array.InternalArray<fs.File>{return array.of();}",
         "fn f(x:fs.File)->void{var y:fs.File=move x;}",
-        "fn f()->void{let a:[fs.File]=[];}"
+        "import internal.array; fn f()->void{let a:array.InternalArray<fs.File>=array.of();}"
     );
     for src in stored {
         accepts(src);
@@ -376,7 +388,7 @@ test resources_cannot_be_fabricated_or_stored_in_copyable_types {
 test stream_with_multiple_files_short_final_chunk_and_io_errors {
     var data: bytes = array.of();
     while len(data) < 32771 {
-        array.extend(borrow data, byte(len(data) % 256));
+        grow.append(borrow data, byte(len(data) % 256));
     }
     assert(len(data) == 32771);
     check.put(name: "blob", src: data);
@@ -385,7 +397,7 @@ test stream_with_multiple_files_short_final_chunk_and_io_errors {
         name: "app.sloppy",
         src: check.source(
             array.of(
-                "import std.fs; import std.io;",
+                "import internal.array; import std.fs; import std.io;",
                 "fn print_file(path:bytes)->Result<void,fs.FileError|io.WriteError>{",
                 "        var f:fs.File=try fs.open_read(path);",
                 "        while true {",
@@ -398,7 +410,7 @@ test stream_with_multiple_files_short_final_chunk_and_io_errors {
                 "            try io.print(part.data);",
                 "}",
                 "        fs.close(move f);",
-                "} fn main()->uint8{let paths:[bytes]=[\"missing\",\"blob\",\"exact\",\"bad\\0path\"];for path in paths {try print_file(path) match {(e:fs.FileError)=>{",
+                "} fn main()->uint8{let paths:array.InternalArray<bytes>=array.of(\"missing\",\"blob\",\"exact\",\"bad\\0path\");for path in paths {try print_file(path) match {(e:fs.FileError)=>{",
                 "            assert(len(e.message)>0 && (path==\"missing\" || path==\"bad\\0path\"));",
                 "},(write_error:io.WriteError)=>panic(write_error.message)};",
                 "    }",

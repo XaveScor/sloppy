@@ -1,4 +1,5 @@
 import parser;
+import resolve;
 
 fn body_of(source: bytes) -> array.InternalArray<ast.Stmt> {
     let parsed = try parser.parse(
@@ -9,8 +10,16 @@ fn body_of(source: bytes) -> array.InternalArray<ast.Stmt> {
     ) match {
         (e: parser.ParseError) => panic(e.message),
     };
-    assert(len(parsed.file.functions) == 1);
-    return array.at(parsed.file.functions, 0).body;
+    var imports = resolve.imports();
+    assert(
+        resolve.add_import(table: borrow imports, alias: "array", path: "internal.array")
+    );
+    var scope_for_test = resolve.begin(registry: resolve.empty(), prefix: "", table: imports);
+    let resolved = try resolve.rewrite(s: borrow scope_for_test, file: parsed.file) match {
+        (failure: parser.ParseError) => panic(failure.message),
+    };
+    assert(len(resolved.functions) == 1);
+    return array.at(resolved.functions, 0).body;
 }
 
 fn expression(source: bytes) -> ast.Expr {
@@ -33,15 +42,24 @@ fn undecided(s: State, source: bytes) -> void {
 
 test append_and_index_writes_preserve_independent_projections {
     var s = empty();
-    bind(borrow .s, name: "xs", value: expression("[[1],[2,3]]"), aggregate: true);
+    bind(
+        borrow .s,
+        name: "xs",
+        value: expression("array.of(array.of(1),array.of(2,3))"),
+        aggregate: true
+    );
     bind(borrow .s, name: "copy", value: expression("xs"), aggregate: true);
-    write(borrow .s, target: expression("xs[0]"));
-    undecided(.s, source: "len(xs[0]) == 1");
-    assert(known(.s, item: expression("len(xs[1]) == 2"), value: true));
-    write(borrow .s, target: expression("xs[i]"));
-    undecided(.s, source: "len(xs[1]) == 2");
+    write(borrow .s, target: expression("array.at(xs, 0)"));
+    undecided(.s, source: "len(array.at(xs, 0)) == 1");
+    assert(known(.s, item: expression("len(array.at(xs, 1)) == 2"), value: true));
+    write(borrow .s, target: expression("array.at(xs, i)"));
+    undecided(.s, source: "len(array.at(xs, 1)) == 2");
     assert(
-        known(.s, item: expression("len(copy[0]) == 1 && len(copy[1]) == 2"), value: true)
+        known(
+            .s,
+            item: expression("len(array.at(copy, 0)) == 1 && len(array.at(copy, 1)) == 2"),
+            value: true
+        )
     );
     assert(known(.s, item: expression("len(xs) == 2"), value: true));
     assume(borrow .s, item: expression("i == len(xs) - 1"), value: true);

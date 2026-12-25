@@ -1,3 +1,5 @@
+import std.collections.grow;
+
 fn canonical(name: bytes) -> bytes {
     if name == "byte" {
         return "uint8";
@@ -68,11 +70,11 @@ test guards_narrow_only_while_their_evidence_holds {
     check.accepts(
         check.source(
             array.of(
-                "fn both(s: bytes, i: int64) -> bool {",
-                "    return i >= 0 && uint64(i) < len(s) && s[i] == 0;",
+                "import internal.array; fn both(s: bytes, i: int64) -> bool {",
+                "    return i >= 0 && uint64(i) < len(s) && array.at(s, i) == 0;",
                 "}",
                 "fn either(s: bytes, i: int64) -> bool {",
-                "    return i < 0 || uint64(i) >= len(s) || s[i] == 0;",
+                "    return i < 0 || uint64(i) >= len(s) || array.at(s, i) == 0;",
                 "}",
                 "fn narrow(n: int16) -> answer:uint8 satisfies answer>=1 && answer<=3  {",
                 "    if n < 1 || n > 3 { return 1; }",
@@ -147,29 +149,35 @@ test inclusive_bounds_apply_at_every_destination {
         body: "var v: Item = new Item { level: 2 }; if x != v.level { v.level = x; } return move v;"
     );
     destination(computed: "Result<void, Invalid>", body: "return err(new Invalid { code: x });");
-    destination(computed: "[Level]", body: "return [1, x, 3];");
-    destination(computed: "[Level]", body: "var xs: [Level] = [1]; xs[0] = x; return xs;");
-    destination(computed: "[Level]", body: "var xs: [Level] = []; push(xs, x); return xs;");
+    destination(computed: "array.InternalArray<Level>", body: "return array.of(1, x, 3);");
+    destination(
+        computed: "array.InternalArray<Level>",
+        body: "var xs: array.InternalArray<Level> = array.of(1); array.at(xs, 0) = x; return xs;"
+    );
+    destination(
+        computed: "array.InternalArray<Level>",
+        body: "var xs: array.InternalArray<Level> = array.of(); grow.append(borrow xs, x); return xs;"
+    );
 }
 
 test indices_exclude_the_end_but_slices_and_search_allow_it {
     check.accepts(
         check.source(
             array.of(
-                "fn last(i:uint8) -> byte satisfies i>=0 && i<=2  { return \"abc\"[i]; }",
+                "import internal.array; fn last(i:uint8) -> byte satisfies i>=0 && i<=2  { return array.at(\"abc\", i); }",
                 "fn empty() -> bytes { return slice(data: \"abc\", start: 3, end: 3); }",
                 "fn part(a:uint64, b:uint64) -> bytes satisfies a>=0 && a<=2 satisfies b>=2 && b<=3  { return slice(data: \"abc\", start: a, end: b); }",
                 "fn search(i:int16) -> int64 satisfies i>=0 && i<=3  { return find_byte(data: \"abc\", needle: 'a', start: i); }",
                 "fn consecutive(s: bytes) -> bool {",
-                "    for i in 1..len(s) { if s[i - 1] == s[i] { return true; } }",
+                "    for i in 1..len(s) { if array.at(s, i - 1) == array.at(s, i) { return true; } }",
                 "    return false;",
                 "}"
             )
         )
     );
     let cases: array.InternalArray<bytes> = array.of(
-        "fn f(i:int8) -> byte satisfies i>=-1 && i<=0  { return \"abc\"[i]; }",
-        "fn f(i:int8) -> byte satisfies i>=2 && i<=3  { return \"abc\"[i]; }",
+        "import internal.array; fn f(i:int8) -> byte satisfies i>=-1 && i<=0  { return array.at(\"abc\", i); }",
+        "import internal.array; fn f(i:int8) -> byte satisfies i>=2 && i<=3  { return array.at(\"abc\", i); }",
         "fn f(i:int8) -> bytes satisfies i>=2 && i<=3  { return slice(data: \"abc\", start: i, end: 2); }",
         "fn f(i:uint64) -> bytes satisfies i>=3 && i<=4  { return slice(data: \"abc\", start: 0, end: i); }",
         "fn f(i:uint64) -> int64 satisfies i>=3 && i<=4  { return find_byte(data: \"abc\", needle: 'a', start: i); }"
@@ -177,9 +185,9 @@ test indices_exclude_the_end_but_slices_and_search_allow_it {
     for src in cases {
         check.rejects(.src, message: "E0103");
     }
-    invalid_index(ty: "byte", expr: "\"abc\"[3]");
-    invalid_index(ty: "byte", expr: "\"abc\"[-1]");
-    invalid_index(ty: "byte", expr: "\"abc\"[uint64(18446744073709551615)]");
+    invalid_index(ty: "byte", expr: "array.at(\"abc\", 3)");
+    invalid_index(ty: "byte", expr: "array.at(\"abc\", -1)");
+    invalid_index(ty: "byte", expr: "array.at(\"abc\", uint64(18446744073709551615))");
     invalid_index(ty: "bytes", expr: "slice(data: \"abc\", start: 2, end: 1)");
     invalid_index(ty: "bytes", expr: "slice(data: \"abc\", start: 0, end: 4)");
     invalid_index(ty: "int64", expr: "find_byte(data: \"abc\", needle: 'a', start: 4)");
@@ -219,8 +227,8 @@ test integer_widths_control_storage_literals_and_overflow {
         check.accepts(
             check.source(
                 array.of(
-                    "type Field=x:" + t.name + " satisfies x>=" + lo + " && x<=" + hi + ";struct Pair { field:Field }",
-                    "fn limits() -> [" + t.name + "] { return [" + lo + ", " + hi + "]; }",
+                    "import internal.array; type Field=x:" + t.name + " satisfies x>=" + lo + " && x<=" + hi + ";struct Pair { field:Field }",
+                    "fn limits() -> array.InternalArray<" + t.name + "> { return array.of(" + lo + ", " + hi + "); }",
                     "fn identity(n: " + t.name + ") -> " + t.name + " { return n; }"
                 )
             )
@@ -235,8 +243,8 @@ test integer_widths_control_storage_literals_and_overflow {
         }
         var overflow: array.InternalArray<bytes> = array.of(lo + " - 1", hi + " + 1", hi + " * " + hi);
         if t.lo < 0 {
-            array.extend(borrow overflow, lo + " / -1");
-            array.extend(borrow overflow, lo + " % -1");
+            grow.append(borrow overflow, lo + " / -1");
+            grow.append(borrow overflow, lo + " % -1");
         }
         for expr in overflow {
             check.rejects(
@@ -249,8 +257,8 @@ test integer_widths_control_storage_literals_and_overflow {
 
 test range_checks_do_not_convert_list_or_nominal_types {
     check.diagnostics(
-        src: "fn f(xs: [int8]) -> [elem:int8 satisfies elem>=1 && elem<=3] { return xs; }",
-        expected: array.of("E0100 expected [<element>], got [int8]")
+        src: "import internal.array; type Element1=elem:int8 satisfies elem>=1 && elem<=3;fn f(xs: array.InternalArray<int8>) -> array.InternalArray<Element1> { return xs; }",
+        expected: array.of("E0100 expected internal.array.InternalArray<Element1>, got internal.array.InternalArray<int8>")
     );
     check.accepts("type A = value:int8 satisfies value>=1 && value<=3; type B = value:int8 satisfies value>=1 && value<=3; fn f(x:A)->B{return x;}");
     check.accepts("type A = value:int8 satisfies value>=1 && value<=3;fn f(x:A)->int16{return int16(x);}");

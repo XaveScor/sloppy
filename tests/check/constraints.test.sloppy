@@ -88,7 +88,10 @@ test cross_module_refinements_and_format {
 }
 
 test declarations_are_checked_without_callers {
-    check.rejects(src: "struct Bad{xs:[x:int64 satisfies missing(x)]}", message: "pure");
+    check.rejects(
+        src: "import internal.array; type Element1=x:int64 satisfies missing(x);struct Bad{xs:array.InternalArray<Element1>}",
+        message: "pure"
+    );
     check.rejects(src: "type Bad=n:int64 satisfies n;", message: "expected bool");
     check.rejects(
         src: "fn odd(n:int64)->bool{return n%2!=0;}type Odd=n:int64 satisfies odd(n);",
@@ -103,7 +106,7 @@ test declarations_are_checked_without_callers {
 test explicit_checks_and_guards_execute {
     check.put(
         name: "app.sloppy",
-        src: predicates() + "fn pick(n:int64)->PositiveEven{if n satisfies PositiveEven{return n;}return 2;}fn at(xs:bytes,n:int64)->byte{let i:uint64 satisfies i<len(xs)=n else{return 0;}return xs[i];}fn main()->uint8{assert(pick(4)==4 && pick(3)==2 && pick(-4)==2);assert(at(xs:b\"a\",n:0)==97 && at(xs:b\"a\",n:-1)==0 && at(xs:b\"a\",n:1)==0);return 0;}"
+        src: "import internal.array; " + predicates() + "fn pick(n:int64)->PositiveEven{if n satisfies PositiveEven{return n;}return 2;}fn at(xs:bytes,n:int64)->byte{let i:uint64 satisfies i<len(xs)=n else{return 0;}return array.at(xs, i);}fn main()->uint8{assert(pick(4)==4 && pick(3)==2 && pick(-4)==2);assert(at(xs:b\"a\",n:0)==97 && at(xs:b\"a\",n:-1)==0 && at(xs:b\"a\",n:1)==0);return 0;}"
     );
     assert(cli.success(array.of("run", "app.sloppy")) == "");
     cli.includes(
@@ -141,9 +144,9 @@ test inferred_types_preserve_refinements_and_proofs {
     );
     check.accepts("pure fn small(x:int64)->bool{let hi=4;return x<=hi;}type Small=x:int64 satisfies small(x);fn f()->Small{return 2;}");
     check.accepts("pure fn one(x:int64)->bool{var k=0;k+=1;return k==x;}type One=x:int64 satisfies one(x);fn f()->One{return 1;}");
-    check.accepts("fn first(s:bytes)->i:uint64 satisfies i<len(s) satisfies len(s)>0{return 0;}fn read(s:bytes)->byte satisfies len(s)>0{let index=first(s);return s[index];}");
+    check.accepts("import internal.array; fn first(s:bytes)->i:uint64 satisfies i<len(s) satisfies len(s)>0{return 0;}fn read(s:bytes)->byte satisfies len(s)>0{let index=first(s);return array.at(s, index);}");
     check.rejects(
-        src: "fn f()->int64{let xs=[1,2];let i=2;return xs[i];}",
+        src: "import internal.array; fn f()->int64{let xs=array.of(1,2);let i=2;return array.at(xs, i);}",
         message: "index out of bounds"
     );
 }
@@ -199,10 +202,10 @@ test inlining_reports_definition_location_and_contract_call_site {
 
 test local_and_element_refinements {
     check.accepts("fn f(n:int64)->int64{let x:int64 satisfies x>0=n else{return 1;}return x;}");
-    check.accepts("fn f(xs:bytes,i:uint64)->byte{let j:uint64 satisfies j<len(xs)=i else{return 0;}return xs[j];}");
-    check.accepts("fn f()->[n:uint8 satisfies n<5]{return [1,2,3];}");
+    check.accepts("import internal.array; fn f(xs:bytes,i:uint64)->byte{let j:uint64 satisfies j<len(xs)=i else{return 0;}return array.at(xs, j);}");
+    check.accepts("import internal.array; type Element1=n:uint8 satisfies n<5;fn f()->array.InternalArray<Element1>{return array.of(1,2,3);}");
     check.rejects(
-        src: "fn f()->[n:uint8 satisfies n<5]{return [1,5];}",
+        src: "import internal.array; type Element1=n:uint8 satisfies n<5;fn f()->array.InternalArray<Element1>{return array.of(1,5);}",
         message: "cannot prove refinement"
     );
     check.rejects(
@@ -293,12 +296,15 @@ test pure_functions_reject_effects {
     check.accepts("pure fn twice(n:int64)->int64{var x:int64=n;x+=n;return x;}");
     check.rejects(src: "fn g()->bool{return true;} pure fn f()->bool{return g();}", message: "pure");
     check.rejects(src: "pure fn f()->void{panic(\"no\");}", message: "pure");
-    check.rejects(src: "pure fn f(xs:borrow [byte])->void{push(xs,0);}", message: "pure");
+    check.rejects(
+        src: "import internal.array; import std.collections.grow; pure fn f(xs:borrow array.InternalArray<byte>)->void{grow.append(borrow xs,0);}",
+        message: "pure"
+    );
     check.rejects(src: "struct Bad{} pure fn f()->Result<bool,Bad>{return true;}", message: "pure");
 }
 
 test refined_facts_follow_control_flow {
-    check.accepts("fn at<T:Copy>(xs:[T],i:uint64)->T satisfies i<len(xs){return xs[i];}");
+    check.accepts("import internal.array; fn at<T:Copy>(xs:array.InternalArray<T>,i:uint64)->T satisfies i<len(xs){return array.at(xs, i);}");
     check.accepts(predicates() + "fn g()->PositiveEven{return 4;}fn f()->Positive{return g();}");
     check.rejects(src: predicates() + "fn f(x:int64)->Positive{var y:int64=x;if y satisfies Positive{y=0;return y;}return 1;}", message: "cannot prove refinement");
     check.rejects(
@@ -309,8 +315,8 @@ test refined_facts_follow_control_flow {
 
 test refinement_dependencies_and_named_tuple_results {
     check.accepts("type Small=n:Positive satisfies n<10;type Positive=n:int64 satisfies n>0;fn f()->Small{return 2;}");
-    check.accepts("type Pos=x:int64 satisfies x>0;fn f(xs:[Pos],i:uint64)->Pos satisfies i<len(xs){return xs[i];}");
-    check.accepts("type NonEmpty<T>=xs:[T] satisfies len(xs)>0;fn first(xs:NonEmpty<int64>)->int64{return xs[0];}");
+    check.accepts("import internal.array; type Pos=x:int64 satisfies x>0;fn f(xs:array.InternalArray<Pos>,i:uint64)->Pos satisfies i<len(xs){return array.at(xs, i);}");
+    check.accepts("import internal.array; type NonEmpty<T>=xs:array.InternalArray<T> satisfies len(xs)>0;fn first(xs:NonEmpty<int64>)->int64{return array.at(xs, 0);}");
     check.accepts("fn pair(a:int64,b:int64)->(lo:int64,hi:int64) satisfies lo<=hi{if a<=b{return (a,b);}return (b,a);}fn g(a:int64,b:int64)->(x:int64,y:int64) satisfies x<=y{let (lo,hi)=pair(.a,.b);return (lo,hi);}");
     check.accepts("fn last(xs:bytes)->n:uint64 satisfies len(xs)>0 satisfies n==len(xs)-1{return len(xs)-1;}");
 }
@@ -336,7 +342,10 @@ test strict_contracts_require_proof_at_both_boundaries {
         src: "fn f(n:int64)->m:int64 satisfies m>0{return n;}",
         message: "cannot prove postcondition"
     );
-    check.rejects(src: "fn f(xs:borrow [byte])->void satisfies len(xs)>0{}", message: "ambiguous");
+    check.rejects(
+        src: "import internal.array; fn f(xs:borrow array.InternalArray<byte>)->void satisfies len(xs)>0{}",
+        message: "ambiguous"
+    );
     check.rejects(src: "fn f(n:int64)->n:int64 satisfies n>0{return n;}", message: "conflicts");
     check.accepts("struct Bad{} fn f(n:int64)->Result<m:int64,Bad> satisfies m>0{if n>0{return n;}return err(new Bad{});}");
 }

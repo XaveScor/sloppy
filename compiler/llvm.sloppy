@@ -9,6 +9,7 @@ import lexer;
 import lifetime;
 import resolve;
 import std.byteops;
+import std.collections.grow;
 import std.map;
 import std.optional;
 import std.set;
@@ -404,7 +405,7 @@ fn attempt(
             panic("expected call");
         }
         let out = expr(borrow .s, node: part);
-        array.extend(borrow values, out);
+        grow.append(borrow values, out);
         let result = result_type(output: part.ty, failures: call.failures);
         if len(choice.missing) > 0 {
             propagate(
@@ -529,7 +530,7 @@ fn binary(
 
 fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
     if let loan: ir.Loan = ty {
-        array.extend(
+        grow.append(
             borrow s.locals,
             new Local {
                 token: active_region(s),
@@ -561,7 +562,7 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
             code: b"call void @sl.bind(ptr " + entry + ", ptr " + address + ", ptr " + visit + ")"
         );
     }
-    array.extend(
+    grow.append(
         borrow s.locals,
         new Local {
             token: active_region(s),
@@ -861,7 +862,7 @@ fn declarations(table: symbols.Table) -> bytes {
         }
         var fields: array.InternalArray<bytes> = array.of();
         for field in rec.value.fields {
-            array.extend(borrow fields, layout(field.ty));
+            grow.append(borrow fields, layout(field.ty));
         }
         var t = named(key);
         if rec.value.drop_fn != "" {
@@ -880,9 +881,9 @@ fn declarations(table: symbols.Table) -> bytes {
         var items = array.of(b"i32");
         for alt in sum.value.variants {
             if alt.indirect {
-                array.extend(borrow items, "ptr");
+                grow.append(borrow items, "ptr");
             } else {
-                array.extend(borrow items, layout(alt.ty));
+                grow.append(borrow items, layout(alt.ty));
             }
         }
         out += named(name) + " = type " + aggregate(items) + "\n";
@@ -1024,7 +1025,7 @@ fn end_iteration(s: borrow State) -> void {
 
 fn enter_region(s: borrow State) -> void {
     let token = slot(borrow .s, t: "i8");
-    array.extend(borrow s.regions, token);
+    grow.append(borrow s.regions, token);
 }
 
 // Both main and each test are roots. A child writes through a result
@@ -1056,14 +1057,14 @@ fn escaped(data: bytes) -> bytes {
     var out = b"";
     for c in data {
         if c >= 32 && c < 127 && c != '"' && c != '\\' {
-            array.extend(borrow out, c);
+            grow.append(borrow out, c);
         } else {
             let hi = uint64(c / 16);
             let lo = uint64(c % 16);
             assert(hi < len(digits) && lo < len(digits));
-            array.extend(borrow out, '\\');
-            array.extend(borrow out, array.at(digits, hi));
-            array.extend(borrow out, array.at(digits, lo));
+            grow.append(borrow out, '\\');
+            grow.append(borrow out, array.at(digits, hi));
+            grow.append(borrow out, array.at(digits, lo));
         }
     }
     return out;
@@ -1113,7 +1114,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     let pending = len(s.pending_calls);
     for operand_index, child in inputs {
         let argument = evaluate(borrow .s, node: child, immediate: inspect && operand_index == 0);
-        array.extend(borrow values, argument);
+        grow.append(borrow values, argument);
         if operand_index + 1 < len(inputs) {
             if let _: ir.Invoke = node.op {
                 if symbols.drops(table: s.table, ty: child.ty) {
@@ -1123,7 +1124,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                     let arg_slot = slot(borrow .s, t: arg_layout);
                     store_value(borrow .s, t: arg_layout, value: argument, address: arg_slot);
                     adopt(borrow .s, ty: child.ty, address: arg_slot, region: arg_slot);
-                    array.extend(borrow s.pending_calls, arg_slot);
+                    grow.append(borrow s.pending_calls, arg_slot);
                 }
             }
         }
@@ -1368,7 +1369,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
 fn evaluate_inputs(s: borrow State, items: array.InternalArray<ir.Node>) -> array.InternalArray<bytes> {
     var values: array.InternalArray<bytes> = array.of();
     for node in items {
-        array.extend(borrow values, expr(borrow .s, .node));
+        grow.append(borrow values, expr(borrow .s, .node));
     }
     return values;
 }
@@ -1521,8 +1522,8 @@ fn foreign(
         assert(i < len(values));
         if ir.numeric(ty) {
             let t = layout(ty) + " " + c_attr(ty);
-            array.extend(borrow types, t);
-            array.extend(borrow params, t + array.at(values, i));
+            grow.append(borrow types, t);
+            grow.append(borrow params, t + array.at(values, i));
         } else {
             var data = array.at(values, i);
             if ir.raw(ty) {
@@ -1534,11 +1535,11 @@ fn foreign(
             }
             let p = extract(borrow .s, t: "%seq", value: data, index: 0);
             if ir.raw(ty) {
-                array.extend(borrow copies, p);
+                grow.append(borrow copies, p);
             }
             let n = extract(borrow .s, t: "%seq", value: data, index: 1);
-            array.extend(borrow types, "ptr, i64");
-            array.extend(borrow params, b"ptr " + p + ", i64 " + n);
+            grow.append(borrow types, "ptr, i64");
+            grow.append(borrow params, b"ptr " + p + ", i64 " + n);
         }
     }
     let unit = ir.is(ty: sig.output, name: "void");
@@ -1602,8 +1603,8 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     if f.asynchronous {
         output = "void";
         attributes = " presplitcoroutine";
-        array.extend(borrow params, "ptr %driver");
-        array.extend(borrow params, "ptr %out");
+        grow.append(borrow params, "ptr %driver");
+        grow.append(borrow params, "ptr %out");
         begin_coroutine(borrow s);
     }
     line(borrow .s, code: "%roots = load ptr, ptr @sl.roots");
@@ -1633,9 +1634,9 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
                 panic("loan");
             }
             let token = b"%scope" + num(i);
-            array.extend(borrow params, b"ptr " + value);
-            array.extend(borrow params, b"ptr " + token);
-            array.extend(
+            grow.append(borrow params, b"ptr " + value);
+            grow.append(borrow params, b"ptr " + token);
+            grow.append(
                 borrow s.locals,
                 new Local {
                     name: p.name,
@@ -1648,9 +1649,9 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             continue;
         }
         if indirect_argument(ty: p.ty, asynchronous: f.asynchronous) {
-            array.extend(borrow params, b"ptr " + value);
+            grow.append(borrow params, b"ptr " + value);
             if shared {
-                array.extend(
+                grow.append(
                     borrow s.locals,
                     new Local {
                         token: active_region(s),
@@ -1663,15 +1664,15 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             } else {
                 let copy = load(borrow .s, .t, address: value);
                 bind(borrow .s, name: p.name, ty: p.ty, value: copy);
-                array.extend(borrow owned, p);
+                grow.append(borrow owned, p);
             }
             continue;
         }
-        array.extend(borrow params, t + " " + value);
+        grow.append(borrow params, t + " " + value);
         if shared {
             let address = slot(borrow .s, .t);
             store_value(borrow .s, .t, .value, .address);
-            array.extend(
+            grow.append(
                 borrow s.locals,
                 new Local {
                     token: active_region(s),
@@ -1683,7 +1684,7 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             );
         } else {
             bind(borrow .s, name: p.name, ty: p.ty, .value);
-            array.extend(borrow owned, p);
+            grow.append(borrow owned, p);
         }
     }
     scoped_block(borrow .s, body: f.body, params: owned);
@@ -1799,7 +1800,7 @@ fn invoke_call(
     var values: array.InternalArray<bytes> = array.of();
     for i in op.order {
         assert(i < len(inputs));
-        array.extend(borrow values, array.at(inputs, i));
+        grow.append(borrow values, array.at(inputs, i));
     }
     let value = invoke_raw(borrow .s, .node, .op, .values);
     if !op.propagate {
@@ -1808,7 +1809,7 @@ fn invoke_call(
     let t = result_type(output: node.ty, failures: op.failures);
     var tags: array.InternalArray<uint64> = array.of();
     for j in uint64(0)..len(op.failures) {
-        array.extend(borrow tags, j);
+        grow.append(borrow tags, j);
     }
     propagate(borrow .s, .t, .value, failures: op.failures, .tags);
     return extract(borrow .s, .t, .value, index: 1);
@@ -1911,8 +1912,8 @@ fn invoke_raw(
     var destination = b"";
     if op.asynchronous {
         destination = slot(borrow .s, .t);
-        array.extend(borrow params, "ptr %driver");
-        array.extend(borrow params, b"ptr " + destination);
+        grow.append(borrow params, "ptr %driver");
+        grow.append(borrow params, b"ptr " + destination);
     }
     for i, ty in sig.value.params {
         assert(i < len(values));
@@ -1925,16 +1926,16 @@ fn invoke_raw(
                 panic("borrowed argument");
             }
             let owner = local(items: s.locals, name: path.root);
-            array.extend(borrow params, b"ptr " + array.at(values, i));
-            array.extend(borrow params, b"ptr " + owner.token);
+            grow.append(borrow params, b"ptr " + array.at(values, i));
+            grow.append(borrow params, b"ptr " + owner.token);
             continue;
         }
         if indirect_argument(.ty, asynchronous: op.asynchronous) {
             let cell = temporary_slot(borrow .s, t: arg_type, key: num(i) + "/" + arg_type);
             store_value(borrow .s, t: arg_type, value: array.at(values, i), address: cell);
-            array.extend(borrow params, b"ptr " + cell);
+            grow.append(borrow params, b"ptr " + cell);
         } else {
-            array.extend(borrow params, arg_type + " " + array.at(values, i));
+            grow.append(borrow params, arg_type + " " + array.at(values, i));
         }
     }
     let call = symbol(name) + "(" + byteops.join(parts: params, separator: ", ") + ")";
@@ -1985,7 +1986,7 @@ fn layout(ty: ir.Type) -> bytes {
         (items: array.InternalArray<ir.Type>) => {
             var fields: array.InternalArray<bytes> = array.of();
             for part in items {
-                array.extend(borrow fields, layout(part));
+                grow.append(borrow fields, layout(part));
             }
             return aggregate(fields);
         },
@@ -2188,7 +2189,7 @@ fn owner_visitor(s: borrow State, ty: ir.Type) -> bytes {
     } else if let n: ir.Name = base {
         if let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: s.table.records, key: n.name) {
             for member in rec.value.fields {
-                array.extend(borrow fields, member.ty);
+                grow.append(borrow fields, member.ty);
             }
         } else if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: n.name) {
             var arms = b"";
@@ -2427,15 +2428,15 @@ fn record_visitor(s: borrow State, t: bytes, name: bytes) -> bytes {
     var fields: array.InternalArray<bytes> = array.of();
     if let record: optional.Some<symbols.Record> = map.get<symbols.Record>(m: s.table.records, key: name) {
         for member in record.value.fields {
-            array.extend(borrow fields, visitor(borrow .s, ty: member.ty));
+            grow.append(borrow fields, visitor(borrow .s, ty: member.ty));
         }
     } else if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: name) {
-        array.extend(borrow fields, "null");
+        grow.append(borrow fields, "null");
         for alt in sum.value.variants {
             if alt.indirect {
-                array.extend(borrow fields, "@sl.box.ref");
+                grow.append(borrow fields, "@sl.box.ref");
             } else {
-                array.extend(borrow fields, visitor(borrow .s, ty: alt.ty));
+                grow.append(borrow fields, visitor(borrow .s, ty: alt.ty));
             }
         }
         return aggregate_visitor(borrow .s, .t, .fields, tagged: true);
@@ -2518,7 +2519,7 @@ fn result_type(output: ir.Type, failures: array.InternalArray<bytes>) -> bytes {
     }
     var fields = array.of(b"i32", layout(output));
     for name in failures {
-        array.extend(borrow fields, named(name));
+        grow.append(borrow fields, named(name));
     }
     return aggregate(fields);
 }
@@ -2537,7 +2538,7 @@ fn roots_added(s: borrow State, offset: uint64) -> bool {
 
 fn schedule(s: borrow State, name: bytes) -> void {
     if set.insert(s: borrow s.queued, key: name) {
-        array.extend(borrow s.queue, name);
+        grow.append(borrow s.queue, name);
     }
 }
 
@@ -3002,7 +3003,7 @@ fn visitor(s: borrow State, ty: ir.Type) -> bytes {
         }
         var fields: array.InternalArray<bytes> = array.of();
         for part in parts {
-            array.extend(borrow fields, visitor(borrow .s, ty: part));
+            grow.append(borrow fields, visitor(borrow .s, ty: part));
         }
         return aggregate_visitor(borrow .s, .t, .fields, tagged: false);
     }
@@ -3055,40 +3056,32 @@ fn write(s: borrow State, item: ir.Store) -> void {
     if let _: ir.Push = item.write {
         let visit = visitor(borrow .s, ty: item.value.ty);
         let element_ty = layout(item.value.ty);
-        if t == "%fixed" {
-            let current = load(borrow .s, .t, .address);
-            let n = extract(borrow .s, .t, value: current, index: 1);
-            let next = temp(borrow .s, rhs: b"add i64 " + n + ", 1");
-            let policy = b"std.collections.grow.next_capacity";
-            var callback = b"null";
-            if map.contains<symbols.Signature>(m: s.table.functions, key: policy) {
-                schedule(borrow .s, name: policy);
-                callback = symbol(policy);
-            }
-            let data = temp(
-                borrow .s,
-                rhs: b"call ptr @sl.fixed.spare(ptr " + address + ", i64 " + stride(element_ty) + ", ptr " + visit + ", ptr " + callback + ")"
-            );
-            let dest = pointer(borrow .s, t: element_ty, .data, index: n);
-            store_value(borrow .s, t: element_ty, .value, address: dest);
-            references(borrow .s, ty: item.value.ty, .value, mode: "1");
-            line(
-                borrow .s,
-                code: b"call void @sl.fixed.length(ptr " + address + ", i64 " + next + ")"
-            );
-            if symbols.drops(table: s.table, ty: target.ty) {
-                array_owner(borrow .s, node: target);
-            }
-            return;
+        if t == "%seq" {
+            line(borrow .s, code: b"call void @sl.bytes.prepare(ptr " + address + ")");
         }
-        let cell = slot(borrow .s, t: element_ty);
-        store_value(borrow .s, t: element_ty, .value, address: cell);
-        let suffix = sequence(borrow .s, data: cell, count: "1");
-        let list = load(borrow .s, .t, .address);
-        value = temp(
+        let current = load(borrow .s, t: "%fixed", .address);
+        let n = extract(borrow .s, t: "%fixed", value: current, index: 1);
+        let next = temp(borrow .s, rhs: b"add i64 " + n + ", 1");
+        let policy = b"std.collections.grow.next_capacity";
+        schedule(borrow .s, name: policy);
+        let callback = symbol(policy);
+        let data = temp(
             borrow .s,
-            rhs: b"call %seq @sl.extend(%seq " + list + ", %seq " + suffix + ", i64 " + stride(element_ty) + ", i1 false, ptr " + visit + ")"
+            rhs: b"call ptr @sl.fixed.spare(ptr " + address + ", i64 " + stride(element_ty) + ", ptr " + visit + ", ptr " + callback + ")"
         );
+        let dest = pointer(borrow .s, t: element_ty, .data, index: n);
+        store_value(borrow .s, t: element_ty, .value, address: dest);
+        references(borrow .s, ty: item.value.ty, .value, mode: "1");
+        line(
+            borrow .s,
+            code: b"call void @sl.fixed.length(ptr " + address + ", i64 " + next + ")"
+        );
+        if t == "%seq" {
+            line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + address + ")");
+        } else if symbols.drops(table: s.table, ty: target.ty) {
+            array_owner(borrow .s, node: target);
+        }
+        return;
     } else if let _: ir.Append = item.write {
         let prefix = load(borrow .s, .t, .address);
         value = temp(
@@ -3098,12 +3091,9 @@ fn write(s: borrow State, item: ir.Store) -> void {
     }
     let dropping = symbols.drops(table: s.table, ty: target.ty);
     if dropping {
-        if let _: ir.Push = item.write {
-        } else {
-            let tmp = slot(borrow .s, t: "i8");
-            adopt(borrow .s, ty: target.ty, .address, region: tmp);
-            line(borrow .s, code: b"call void @sl.leave(ptr " + tmp + ")");
-        }
+        let tmp = slot(borrow .s, t: "i8");
+        adopt(borrow .s, ty: target.ty, .address, region: tmp);
+        line(borrow .s, code: b"call void @sl.leave(ptr " + tmp + ")");
     }
     let update = visitor(borrow .s, ty: target.ty);
     if update != "null" {

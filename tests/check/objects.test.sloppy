@@ -32,7 +32,7 @@ test automatic_cleanup_can_own_a_previous_bootstrap_file {
 
 test callback_results_and_accumulator_moves_preserve_ownership {
     expect(
-        body: "fn map<T:Copy,U,op:fn(T)->U>(xs:[T])->[U]{var out:[U]=[];for x in xs{push(out,op(x));}return move out;}fn main()->int32{let xs=map<uint64,Ticket,issue>([uint64(1),uint64(2),uint64(3)]);return 0;}",
+        body: "fn map<T:Copy,U,op:fn(T)->U>(xs:array.InternalArray<T>)->array.InternalArray<U>{var out:array.InternalArray<U>=array.of();for x in xs{grow.append(borrow out,op(x));}return move out;}fn main()->int32{let xs=map<uint64,Ticket,issue>(array.of(uint64(1),uint64(2),uint64(3)));return 0;}",
         output: "321"
     );
     expect(
@@ -239,16 +239,19 @@ test lists_and_buffers_preserve_unique_owners {
         message: "E0704"
     );
     check.rejects(
-        src: src + "fn f(xs:[Ticket])->Ticket{assert(len(xs)>0);return xs[0];}",
+        src: "import internal.array; " + src + "fn f(xs:array.InternalArray<Ticket>)->Ticket{assert(len(xs)>0);return array.at(xs, 0);}",
         message: "E0703"
     );
     check.rejects(
-        src: src + "fn f(xs:[Ticket])->Ticket{assert(len(xs)>0);return move xs[0];}",
+        src: "import internal.array; " + src + "fn f(xs:array.InternalArray<Ticket>)->Ticket{assert(len(xs)>0);return move array.at(xs, 0);}",
         message: "E0703"
     );
-    check.rejects(src: src + "fn f(xs:[Ticket])->[Ticket]{return xs[..];}", message: "E0703");
     check.rejects(
-        src: src + "fn f(xs:[Ticket])->void{for x in xs{assert(x.id>0);}}",
+        src: "import internal.array; " + src + "fn f(xs:array.InternalArray<Ticket>)->array.InternalArray<Ticket>{return array.section(xs);}",
+        message: "E0703"
+    );
+    check.rejects(
+        src: "import internal.array; " + src + "fn f(xs:array.InternalArray<Ticket>)->void{for x in xs{assert(x.id>0);}}",
         message: "E0703"
     );
     check.rejects(src: src + "fn f(x:Ticket)->void{let a=move x;let b=move x;}", message: "E0701");
@@ -333,7 +336,7 @@ test nested_cleanup_and_destructuring_have_distinct_outer_hooks {
         output: "21"
     );
     expect(
-        body: "fn main()->int32{var xs=[issue(1),issue(2)];xs[0]=issue(3);return 0;}",
+        body: "fn main()->int32{var xs=array.of(issue(1),issue(2));array.at(xs, 0)=issue(3);return 0;}",
         output: "123"
     );
 }
@@ -406,14 +409,14 @@ test pure_functions_may_forward_owners_but_must_not_drop_them {
 test recursive_copy_and_indexed_loans {
     check.put(
         name: "app.sloppy",
-        src: "struct Leaf<T>{value:T,impl Copy{}} type Tree<T>=Leaf<T>|[Tree<T>];fn same<T:Copy>(x:Tree<T>)->Tree<T>{return x;}fn main()->int32{let t=Tree<uint64>(new Leaf<uint64>{value:1});let u=same<uint64>(t);if let leaf:Leaf<uint64>=u{assert(leaf.value==1);}return 0;}"
+        src: "import internal.array; struct Leaf<T>{value:T,impl Copy{}} type Tree<T>=Leaf<T>|array.InternalArray<Tree<T>>;fn same<T:Copy>(x:Tree<T>)->Tree<T>{return x;}fn main()->int32{let t=Tree<uint64>(new Leaf<uint64>{value:1});let u=same<uint64>(t);if let leaf:Leaf<uint64>=u{assert(leaf.value==1);}return 0;}"
     );
     assert(cli.success(array.of("run", "app.sloppy", "--no-cache")) == "");
     expect(
-        body: "fn f(t:borrow Ticket)->void{t.id=2;}fn main()->int32{var xs=[issue(1)];f(borrow xs[0]);return 0;}",
+        body: "fn f(t:borrow Ticket)->void{t.id=2;}fn main()->int32{var xs=array.of(issue(1));f(borrow array.at(xs, 0));return 0;}",
         output: "2"
     );
-    check.rejects(src: tickets() + "fn f(t:borrow Ticket)->void{t.id=2;}fn g(xs:borrow [Ticket],i:uint64)->void{f(borrow xs[i]);}", message: "E0103");
+    check.rejects(src: "import internal.array; " + tickets() + "fn f(t:borrow Ticket)->void{t.id=2;}fn g(xs:borrow array.InternalArray<Ticket>,i:uint64)->void{f(borrow array.at(xs, i));}", message: "E0103");
     check.rejects(src: tickets() + "struct Loop{next:Loop}", message: "Loop");
 }
 
@@ -428,11 +431,11 @@ test recursive_sums_and_selected_payloads_drop_exactly_once {
         output: "12"
     );
     expect(
-        body: "type Tree=Ticket|[Tree];fn main()->int32{let t=Tree([Tree(issue(1)),Tree(issue(2)),Tree(issue(3))]);return 0;}",
+        body: "type Tree=Ticket|array.InternalArray<Tree>;fn main()->int32{let t=Tree(array.of(Tree(issue(1)),Tree(issue(2)),Tree(issue(3))));return 0;}",
         output: "321"
     );
     check.rejects(src: tickets() + sum + "fn f(c:Choice)->Choice{if let t:Ticket=move c{assert(t.id>0);}return move c;}", message: "E0701");
-    check.rejects(src: tickets() + "type Tree=Ticket|[Tree];fn f(t:Tree)->Tree{return t;}", message: "E0703");
+    check.rejects(src: "import internal.array; " + tickets() + "type Tree=Ticket|array.InternalArray<Tree>;fn f(t:Tree)->Tree{return t;}", message: "E0703");
 }
 
 test refinements_transfer_without_copying_the_owner {

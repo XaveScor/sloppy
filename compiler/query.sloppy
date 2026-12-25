@@ -6,6 +6,7 @@ import lexer;
 import parser;
 import printer;
 import std.byteops;
+import std.collections.grow;
 import std.json;
 import std.set;
 import types;
@@ -59,11 +60,10 @@ struct State {
 fn bindings(input: Input, f: ast.Function) -> Result<array.InternalArray<Entry>, Problem> {
     var s = new State { .input, start: f.at.offset, entries: array.of() };
     for p in f.params {
-        array.extend(
+        grow.append(
             borrow s.entries,
             declared(registry: input.registry, name: p.name, kind: "param", item: p.ty)
         );
-        elements(borrow .s, item: p.ty);
     }
     for i, output in f.outputs {
         var item = f.output;
@@ -74,12 +74,11 @@ fn bindings(input: Input, f: ast.Function) -> Result<array.InternalArray<Entry>,
             assert(i < len(tuple.arguments_list));
             item = array.at(tuple.arguments_list, i);
         }
-        array.extend(
+        grow.append(
             borrow s.entries,
             declared(registry: input.registry, name: output, kind: "output", .item)
         );
     }
-    elements(borrow .s, item: f.output);
     let body = try walk.block<State, keep_type, keep_expr, collect>(borrow .s, items: f.body) match {
         (problem: parser.ParseError) => {
             return err(new Problem { message: problem.message });
@@ -95,7 +94,7 @@ fn collect(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void,
             return err(new parser.ParseError { .at, code: "E0100", message: e.message });
         },
     };
-    array.extend(borrow s.entries, entry);
+    grow.append(borrow s.entries, entry);
 }
 
 fn declared(registry: types.Registry, name: bytes, kind: bytes, item: ast.Type) -> Entry {
@@ -141,28 +140,6 @@ fn describe(input: Input, local: walk.Local) -> Result<Entry, Problem> {
         (_: ast.Variable) => {
             return try inferred(.input, .name, kind: "pattern");
         },
-    }
-}
-
-fn elements(s: borrow State, item: ast.Type) -> void {
-    if let l: ast.List = item {
-        if len(l.binder) > 0 {
-            var entry = declared(
-                registry: s.input.registry,
-                name: l.binder,
-                kind: "element",
-                item: l.item
-            );
-            entry.ty += printer.restrictions(l.conditions);
-            array.extend(borrow s.entries, entry);
-        }
-        elements(borrow .s, item: l.item);
-    } else if let loan: ast.Loan = item {
-        elements(borrow .s, item: loan.target);
-    } else if let n: ast.Named = item {
-        for arg in n.arguments_list {
-            elements(borrow .s, item: arg);
-        }
     }
 }
 
@@ -240,12 +217,12 @@ fn function(
     for value in entries {
         if input.machine {
             if value.kind == "param" {
-                array.extend(borrow params, encode(value));
+                grow.append(borrow params, encode(value));
             } else {
-                array.extend(borrow locals, encode(value));
+                grow.append(borrow locals, encode(value));
             }
         } else {
-            array.extend(borrow lines, line(value));
+            grow.append(borrow lines, line(value));
         }
     }
     if !input.machine {
@@ -264,7 +241,7 @@ fn function(
         )
     );
     if input.locals {
-        array.extend(
+        grow.append(
             borrow members,
             json.member(key: "locals", value: json.array_value(locals))
         );
@@ -306,7 +283,6 @@ fn keep_expr(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<
 
 fn keep_type(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {
     try position(borrow .s, .at);
-    elements(borrow .s, .item);
     return item;
 }
 
@@ -326,13 +302,13 @@ fn parts(symbol: bytes) -> array.InternalArray<bytes> {
     var part = b"";
     for b in symbol {
         if b == '.' {
-            array.extend(borrow out, part);
+            grow.append(borrow out, part);
             part = "";
         } else {
-            array.extend(borrow part, b);
+            grow.append(borrow part, b);
         }
     }
-    array.extend(borrow out, part);
+    grow.append(borrow out, part);
     return out;
 }
 
@@ -410,13 +386,7 @@ pub fn render(input: Input) -> Result<bytes, Problem> {
 // also the keys used by the checker, including opaque template parameters.
 fn spelling(item: ast.Type) -> bytes {
     if let l: ast.List = item {
-        if len(l.binder) > 0 {
-            return printer.ty(item);
-        }
-        if l.fixed {
-            return b"internal.array.InternalArray<" + spelling(l.item) + ">";
-        }
-        return b"[" + spelling(l.item) + "]";
+        return b"internal.array.InternalArray<" + spelling(l.item) + ">";
     }
     if let loan: ast.Loan = item {
         return b"borrow " + spelling(loan.target);
