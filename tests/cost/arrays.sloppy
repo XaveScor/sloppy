@@ -1,0 +1,269 @@
+module arrays;
+import internal.array;
+import std.ascii;
+import std.collections.grow;
+import std.fs;
+import std.lines;
+import std.process;
+
+struct Reader {
+    data: bytes,
+    pos: uint64,
+}
+
+struct Sample {
+    name: bytes,
+    n: uint64,
+    allocs: uint64,
+    allocated: uint64,
+    copies: uint64,
+    copied: uint64,
+    cow: uint64,
+    unique: uint64,
+    spare: uint64,
+    deferred: uint64,
+    drains: uint64,
+    pops: uint64,
+    reallocations: uint64,
+    impl Copy {
+    }
+}
+
+fn build(name: bytes) -> void {
+    for s in samples(name) {
+        one_buffer(.s, size: 8 * s.n);
+    }
+}
+
+// A whole loop on a fresh destination or a single borrowed buffer should
+// need at most one uniqueness check, independent of its element count.
+fn bulk(name: bytes) -> void {
+    for s in samples(name) {
+        limit(.s, event: "fixed.unique", actual: s.unique, maximum: 1);
+    }
+}
+
+fn checks(s: Sample, unique: uint64, spare: uint64) -> void {
+    limit(.s, event: "fixed.unique", actual: s.unique, maximum: unique);
+    limit(.s, event: "fixed.spare", actual: s.spare, maximum: spare);
+}
+
+// Includes the worker's result and scope exits. Only capacity changes may
+// add cleanup work. Each growth can retire a buffer and a temporary.
+fn cleanup(s: Sample, growths: uint64) -> void {
+    limit(.s, event: "drain_slow", actual: s.drains, maximum: 8 + 2 * growths);
+    limit(.s, event: "pop_slow", actual: s.pops, maximum: 3 + growths);
+    limit(.s, event: "defer", actual: s.deferred, maximum: 10 + 3 * growths);
+}
+
+// Sloppy gives tests in one suite separate processes and a shared scratch
+// directory. Compile both workers once. No measurements survive the test run.
+fn directory() -> bytes {
+    let dir = try process.env("SLOPPY_TEST_DIR") match {
+        (e: process.ProcessError) => panic(e.message),
+    };
+    let file = dir + "/events";
+    let ready = try fs.info(file) match {
+        (error: fs.FileError) => {
+            if !error.missing {
+                panic(error.message);
+            }
+            let out = try process.output(program: "python3", arguments: array.of("-B", "tests/cost/measure.py")) match {
+                (failed: process.ProcessError) => panic(failed.message),
+            };
+            if out.status.signal != 0 || out.status.code != 0 {
+                let message = b"array measurement failed\n" + out.stderr + out.stdout;
+                try fs.write(path: file, data: message) match {
+                    (_: fs.FileError) => panic(message),
+                };
+                panic(message);
+            }
+            return dir;
+        },
+    };
+    assert(ready.file);
+    return dir;
+}
+
+// Reference bound for geometric growth from eight slots, independent of
+// grow.next_capacity. Every smaller buffer contributes one prefix copy.
+fn geometric(s: Sample, count: uint64) -> void {
+    var capacity: uint64 = 8;
+    var buffers: uint64 = 1;
+    while capacity < count {
+        capacity = capacity * 2;
+        buffers += 1;
+    }
+    memory(
+        .s,
+        allocations: buffers,
+        payload: 8 * (2 * capacity - 8),
+        copies: buffers - 1,
+        volume: 8 * (capacity - 8),
+        cow: 0
+    );
+    cleanup(.s, growths: buffers - 1);
+}
+
+// A growing destination has no other live owners. Allow a check for
+// each new buffer and for both operands of every prefix transfer.
+fn growing_writes(name: bytes) -> void {
+    for s in samples(name) {
+        let transfers = match s.allocs {
+            0 => uint64(0),
+            else => s.allocs - 1,
+        };
+        limit(
+            .s,
+            event: "fixed.unique",
+            actual: s.unique,
+            maximum: s.allocs + 2 * transfers
+        );
+    }
+}
+
+fn in_place(name: bytes) -> void {
+    for s in samples(name) {
+        no_buffer(s);
+    }
+}
+
+fn known_capacity(name: bytes) -> void {
+    for s in samples(name) {
+        limit(.s, event: "fixed.spare", actual: s.spare, maximum: 0);
+    }
+}
+
+fn limit(s: Sample, event: bytes, actual: uint64, maximum: uint64) -> void {
+    if actual > maximum {
+        panic(s.name + " N=" + bytes(text(s.n)) + " " + event + " expected <= " + bytes(text(maximum)) + ", got " + bytes(text(actual)));
+    }
+}
+
+// Allow one cache line of bookkeeping per allocation. Track byte volumes
+// separately so a single oversized allocation or prefix copy also fails.
+fn memory(
+    s: Sample,
+    allocations: uint64,
+    payload: uint64,
+    copies: uint64,
+    volume: uint64,
+    cow: uint64
+) -> void {
+    limit(.s, event: "allocs", actual: s.allocs, maximum: allocations);
+    limit(
+        .s,
+        event: "alloc_bytes",
+        actual: s.allocated,
+        maximum: payload + 64 * s.allocs
+    );
+    limit(.s, event: "copies", actual: s.copies, maximum: copies);
+    limit(.s, event: "copy_bytes", actual: s.copied, maximum: volume);
+    limit(.s, event: "cow", actual: s.cow, maximum: cow);
+    limit(.s, event: "realloc", actual: s.reallocations, maximum: 0);
+}
+
+fn no_buffer(s: Sample) -> void {
+    memory(.s, allocations: 0, payload: 0, copies: 0, volume: 0, cow: 0);
+    cleanup(.s, growths: 0);
+}
+
+fn number(r: borrow Reader) -> uint64 {
+    assert(r.pos < len(r.data));
+    let line = lines.next(data: r.data, start: r.pos);
+    r.pos = line.next;
+    assert(len(line.data) > 0);
+    var result: uint64 = 0;
+    for digit in line.data {
+        assert(ascii.is_digit(digit));
+        result = result * 10 + uint64(digit - '0');
+    }
+    return result;
+}
+
+fn one_buffer(s: Sample, size: uint64) -> void {
+    memory(.s, allocations: 1, payload: size, copies: 0, volume: 0, cow: 0);
+    cleanup(.s, growths: 0);
+}
+
+fn one_copy(s: Sample, size: uint64, volume: uint64, cow: uint64) -> void {
+    memory(.s, allocations: 1, payload: size, copies: 1, .volume, .cow);
+    cleanup(.s, growths: 0);
+}
+
+fn read(path: bytes) -> bytes {
+    return try fs.read(path) match {
+        (e: fs.FileError) => panic(path + ": " + bytes(e.message)),
+    };
+}
+
+fn read_only(name: bytes) -> void {
+    let rows = samples(name);
+    assert(len(rows) > 0);
+    let first = array.at(rows, 0);
+    for s in rows {
+        no_buffer(s);
+        checks(.s, unique: 0, spare: 0);
+        limit(.s, event: "drain_slow vs N=64", actual: s.drains, maximum: first.drains);
+        limit(.s, event: "pop_slow vs N=64", actual: s.pops, maximum: first.pops);
+        limit(.s, event: "defer vs N=64", actual: s.deferred, maximum: first.deferred);
+    }
+}
+
+fn samples(name: bytes) -> array.InternalArray<Sample> {
+    let dir = directory();
+    let events = read(dir + "/events");
+    if events != "allocs alloc_bytes copies copy_bytes cow unique spare defer drain_slow pop_slow realloc" {
+        panic(b"unexpected counters\n" + events);
+    }
+    let data = read(dir + "/" + name + ".cost");
+    if len(data) > 0 && array.at(data, 0) == 'e' {
+        panic(data);
+    }
+    var out: array.InternalArray<Sample> = array.of();
+    var r = new Reader { .data, pos: 0 };
+    for n in array.of(uint64(64), 65, 4096, 65536) {
+        assert(number(borrow r) == n);
+        let sample = new Sample {
+            .name,
+            .n,
+            allocs: number(borrow r),
+            allocated: number(borrow r),
+            copies: number(borrow r),
+            copied: number(borrow r),
+            cow: number(borrow r),
+            unique: number(borrow r),
+            spare: number(borrow r),
+            deferred: number(borrow r),
+            drains: number(borrow r),
+            pops: number(borrow r),
+            reallocations: number(borrow r),
+        };
+        grow.append(borrow out, sample);
+    }
+    assert(r.pos == len(data));
+    return out;
+}
+
+// A middle insertion or removal can shift the suffix with one memmove.
+fn shift(name: bytes, shifts: uint64) -> void {
+    for s in samples(name) {
+        let suffix = s.n - s.n / 2;
+        memory(
+            .s,
+            allocations: 0,
+            payload: 0,
+            copies: shifts,
+            volume: 8 * suffix * shifts,
+            cow: 0
+        );
+        cleanup(.s, growths: 0);
+    }
+}
+
+fn single_write(name: bytes) -> void {
+    for s in samples(name) {
+        no_buffer(s);
+        checks(.s, unique: 1, spare: 0);
+    }
+}

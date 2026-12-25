@@ -27,7 +27,7 @@ REPEATS = 9
 CLANG = ["clang", "-Wno-override-module", "-O2"]
 
 
-def instrument(text):
+def instrument(text, required=EVENTS):
     # Probe the surviving sites *after* -O2. Never use this binary for timing.
     out = []
     seen = set()
@@ -54,7 +54,7 @@ def instrument(text):
                     raise ValueError(line)
                 hit("allocs")
                 hit("alloc_bytes", size[1])
-            if "@llvm.memcpy." in line:
+            if "@llvm.memcpy." in line or "@llvm.memmove." in line:
                 size = re.search(r", i64 ([%\w.]+), i1 false\)", line)
                 if not size:
                     raise ValueError(line)
@@ -63,34 +63,49 @@ def instrument(text):
                 if fn == "sl.fixed.unique":
                     hit("cow")
         out.append(line)
-    if seen != set(EVENTS):
-        raise ValueError(f"missing probes: {set(EVENTS) - seen}")
+    if set(required) - seen:
+        raise ValueError(f"missing probes: {set(required) - seen}")
     return "\n".join(out) + "\ndeclare void @bench_event(i64, i64)\n"
 
 
-def build(compare):
+def prepare():
     shutil.copytree(ROOT / "std", "std")
     for file in HERE.glob("meter.*"):
         shutil.copy(file, "std")
     for name in ("worker.sloppy", "standard.sloppy"):
         shutil.copy(HERE / name, name)
+
+
+def optimized(compiler, source, mode):
+    subprocess.run([compiler, "build", source, "--emit-llvm", "--no-cache",
+                    "-o", mode + ".ll"], check=True, env=dict(os.environ, SLOPPY_STD=str(Path.cwd() / "std")))
+    cmd = CLANG + [mode + ".ll"]
+    subprocess.run(cmd + ["-S", "-emit-llvm", "-o", mode + ".opt.ll"], check=True)
+    return cmd
+
+
+def build_counts(mode, output="counts", required=EVENTS):
+    probe = output + ".ll"
+    Path(probe).write_text(instrument(Path(mode + ".opt.ll").read_text(), required))
+    subprocess.run(["clang", "-Wno-override-module", "-O0", probe,
+                    "std/meter.unix.c", "-o", output], check=True)
+
+
+def build(compare):
+    prepare()
     adapter = "std/meter.unix.c"
     for mode, compiler in (("base", COMPILER), ("previous", compare)):
         if compiler is None:
             continue
-        subprocess.run([compiler, "build", "worker.sloppy", "--emit-llvm", "--no-cache",
-                        "-o", mode + ".ll"], check=True, env=dict(os.environ, SLOPPY_STD=str(Path.cwd() / "std")))
-        cmd = CLANG + [mode + ".ll"]
+        cmd = optimized(compiler, "worker.sloppy", mode)
         subprocess.run(cmd + [adapter, "-o", mode], check=True)
-        subprocess.run(cmd + ["-S", "-emit-llvm", "-o", mode + ".opt.ll"], check=True)
         subprocess.run(cmd + ["-S", "-o", mode + ".s"], check=True)
-    Path("counts.ll").write_text(instrument(Path("base.opt.ll").read_text()))
-    subprocess.run(["clang", "-Wno-override-module", "-O0", "counts.ll", adapter, "-o", "counts"], check=True)
+    build_counts("base")
     subprocess.run(CLANG + ["-DREFERENCE", adapter, "-o", "reference"], check=True)
 
 
-def measure(mode, op, n, loops):
-    data = subprocess.check_output(["./" + mode], text=True,
+def measure(mode, op, n, loops, *arguments):
+    data = subprocess.check_output(["./" + mode, *arguments], text=True,
                                    env=dict(os.environ, SIZE=str(n), LOOPS=str(loops), OP=str(op)))
     elapsed, value, *counts = map(int, data.split())
     if len(counts) != len(EVENTS):
