@@ -5,6 +5,7 @@ import ir;
 import std.collections.grow;
 import std.map;
 import std.optional;
+import std.set;
 
 pub struct Plan {
     // Stored in the order of the backwards last-use walk.
@@ -28,6 +29,7 @@ pub struct Step {
 // A use in a nested statement keeps its outer binding live through that
 // entire statement, including all iterations and all handler exits.
 struct Uses {
+    balanced_calls: set.Set,
     at: uint64,
     last: map.Map<uint64>,
     may_defer: bool,
@@ -45,7 +47,7 @@ fn block(s: borrow Uses, body: ir.Block) -> void {
 
 // The last-use walk checks operands separately, including those of
 // immediate reads. A scalar result alone never proves a clean expression.
-fn clean_operation(value: ir.Node, immediate: bool) -> bool {
+fn clean_operation(value: ir.Node, immediate: bool, balanced: bool) -> bool {
     if immediate {
         if let _: ir.Read = value.op {
             return true;
@@ -78,7 +80,7 @@ fn clean_operation(value: ir.Node, immediate: bool) -> bool {
         (_: ir.Inject) => false,
         (_: ir.Extract) => false,
         (_: ir.Remap) => false,
-        (_: ir.Invoke) => false,
+        (_: ir.Invoke) => balanced,
         (b: ir.Builtin) => metadata(b.name),
         (_: ir.Data) => false,
         (_: ir.Test) => false,
@@ -87,10 +89,22 @@ fn clean_operation(value: ir.Node, immediate: bool) -> bool {
     };
 }
 
+pub fn direct_read(value: ir.Node) -> bool {
+    if let _: ir.Read = value.op {
+        return true;
+    }
+    return false;
+}
+
 // Only schedule bindings introduced in this block. A loan uses its
 // caller's lifetime. Drop follows ownership transfers and scope exits.
-pub fn endings(body: ir.Block, params: array.InternalArray<ir.Binding>) -> Plan {
+pub fn endings(
+    body: ir.Block,
+    params: array.InternalArray<ir.Binding>,
+    balanced_calls: set.Set
+) -> Plan {
     var s = new Uses {
+        .balanced_calls,
         at: 0,
         last: map.empty<uint64>(),
         may_defer: false,
@@ -168,8 +182,12 @@ fn node(s: borrow Uses, value: ir.Node) -> void {
 }
 
 fn operand(s: borrow Uses, value: ir.Node, immediate: bool) -> void {
-    if !s.may_defer && !clean_operation(.value, .immediate) {
-        s.may_defer = true;
+    var balanced = false;
+    if !s.may_defer {
+        if let call: ir.Invoke = value.op {
+            balanced = set.contains(s: s.balanced_calls, key: call.name);
+        }
+        s.may_defer = !clean_operation(.value, .immediate, .balanced);
     }
     if let r: ir.Read = value.op {
         touch(borrow .s, name: r.name);
@@ -183,8 +201,12 @@ fn operand(s: borrow Uses, value: ir.Node, immediate: bool) -> void {
         block(borrow .s, .body);
     }
     let inspect = !s.may_defer && inspect_first(value);
+    // The callee balances its own stack. The caller still owns any
+    // temporaries and argument snapshots created before the call.
+    let share_reads = balanced && stable_inputs(value.inputs);
     for i, child in value.inputs {
-        operand(borrow .s, value: child, immediate: inspect && i == 0);
+        let direct = inspect && i == 0 || share_reads && direct_read(child);
+        operand(borrow .s, value: child, immediate: direct);
     }
 }
 
@@ -208,7 +230,7 @@ fn schedule(out: borrow array.InternalArray<Step>, s: Uses, binding: ir.Binding)
 }
 
 // No call or write can invalidate an earlier descriptor during evaluation.
-pub fn stable_input(value: ir.Node) -> bool {
+fn stable_input(value: ir.Node) -> bool {
     if let _: ast.Literal = value.op {
         return true;
     }
@@ -216,14 +238,19 @@ pub fn stable_input(value: ir.Node) -> bool {
         return true;
     }
     if let _: ir.Binary = value.op {
-        for child in value.inputs {
-            if !stable_input(child) {
-                return false;
-            }
-        }
-        return true;
+        return stable_inputs(value.inputs);
     }
     return false;
+}
+
+// A later argument might mutate an earlier one before the call.
+pub fn stable_inputs(inputs: array.InternalArray<ir.Node>) -> bool {
+    for input in inputs {
+        if !stable_input(input) {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn statement(s: borrow Uses, value: ir.Statement) -> void {

@@ -1,12 +1,58 @@
 import internal.array;
 import std.byteops;
 
+test a_foreign_call_keeps_its_local_cleanup {
+    let ir = codegen.compile("import std.time;\nfn main()->uint8{return uint8(time.monotonic_ms() & 1);}");
+    let body = codegen.function(.ir, name: "std.time.monotonic_ms");
+    codegen.present(.body, pattern: "sl_time_monotonic_ms");
+    codegen.present(.body, pattern: "@sl.drain(");
+}
+
+test a_later_borrowed_write_keeps_the_snapshot_cleanup {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn old(xs:array.InternalArray<uint64>,n:uint64)->uint64{return len(xs)+n;}",
+            "fn clear(xs:borrow array.InternalArray<uint64>)->uint64{xs=array.of();return 0;}",
+            "fn probe(xs:borrow array.InternalArray<uint64>)->uint64{let n=old(.xs,n:clear(borrow xs));return n;}",
+            "fn main()->uint8{var xs=array.of(uint64(1));assert(probe(borrow xs)==1 && len(xs)==0);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "@sl.box.ref(");
+    codegen.present(.body, pattern: "@sl.drain(i64 %v");
+}
+
+test a_temporary_argument_is_cleaned_by_the_caller {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn size(xs:array.InternalArray<uint64>)->uint64{return array.capacity(xs);}",
+            "fn probe(n:uint64)->uint64{let k=size(array.allocate<uint64>(n));return k;}",
+            "fn main()->uint8{assert(probe(3)==3);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let ir = codegen.compile(source);
+    codegen.absent(body: codegen.function(.ir, name: "size"), pattern: "@sl.drain(");
+    let body = codegen.function(.ir, name: "probe");
+    codegen.present(.body, pattern: "@sl.fixed.new(");
+    codegen.present(.body, pattern: "@sl.drain(i64 %v");
+}
+
 test allocated_temporary_is_cleaned_up {
     let source = b"import internal.array;\nfn probe(n:uint64)->uint64{let xs=array.allocate<uint64>(n);return array.capacity(xs);}\nfn main()->uint8{assert(probe(3)==3);return 0;}";
     let body = codegen.probe(source);
     codegen.present(.body, pattern: "@sl.fixed.new(");
     codegen.present(.body, pattern: "@sl.drain(");
     codegen.runs(source);
+}
+
+test awaited_scalar_call_keeps_its_statement_mark {
+    let source = b"async fn value()->uint8{return 3;}\nasync fn probe()->uint8{let x=await value();return x;}\nasync fn main()->uint8{assert(await probe()==3);return 0;}";
+    codegen.runs(source);
+    codegen.present(body: codegen.probe(source), pattern: "@sl.drain(i64 %v");
 }
 
 test cleanup_inlines_only_the_empty_stack_checks {
@@ -20,6 +66,19 @@ test cleanup_inlines_only_the_empty_stack_checks {
         let slow = codegen.definition(.ir, symbol: name + ".slow");
         codegen.present(body: slow, pattern: "noinline");
     }
+}
+
+test fallible_scalar_call_keeps_cleanup_on_success_and_failure {
+    let source = codegen.program(
+        array.of(
+            "struct Failed{reason:bytes,impl Copy{}}",
+            "fn value(ok:bool)->Result<uint64,Failed>{if ok{return 1;}return err(new Failed{reason:bytes(text(uint64(7)))});}",
+            "fn probe(ok:bool)->uint64{let x=try value(ok) match {(e:Failed)=>return len(e.reason)};return x+1;}",
+            "fn main()->uint8{assert(probe(true)==2 && probe(false)==1);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    codegen.present(body: codegen.probe(source), pattern: "@sl.drain(i64 %v");
 }
 
 test indexed_reads_of_shared_storage_need_no_cleanup {
@@ -97,6 +156,31 @@ test managed_elements_are_popped_on_continue_and_break {
     codegen.present(.body, pattern: "@sl.drain(");
 }
 
+test managed_result_transfers_a_release_to_the_caller {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn make(n:uint64)->array.InternalArray<uint64>{return array.allocate<uint64>(n);}",
+            "fn probe(n:uint64)->uint64{let k=array.capacity(make(n));return k;}",
+            "fn main()->uint8{assert(probe(3)==3);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    codegen.present(body: codegen.probe(source), pattern: "@sl.drain(i64 %v");
+}
+
+test scalar_call_in_a_branch_drains_only_inside_the_callee {
+    let source = b"import internal.array;\nfn size(n:uint64)->uint64{return array.capacity(array.allocate<uint64>(n));}\nfn probe(n:uint64)->uint64{if n>0{return size(n);}return 0;}\nfn main()->uint8{assert(probe(3)==3 && probe(0)==0);return 0;}";
+    let ir = codegen.compile(source);
+    let callee = codegen.function(.ir, name: "size");
+    codegen.present(body: callee, pattern: "@sl.fixed.new(");
+    codegen.present(body: callee, pattern: "@sl.drain(");
+    let body = codegen.function(.ir, name: "probe");
+    codegen.absent(.body, pattern: "@sl.depth");
+    codegen.absent(.body, pattern: "@sl.drain(");
+    codegen.runs(source);
+}
+
 test scalar_loop_exits_need_no_cleanup {
     scalar_only(
         statements: "var i:uint64=0;while i<n{i+=1;if i==1{continue;}if i==3{break;}}if i<n{return i;}return n;",
@@ -111,16 +195,26 @@ test scalar_loop_needs_no_drain {
     );
 }
 
-test scalar_return_does_not_hide_a_call_in_a_branch {
-    let source = b"import internal.array;\nfn size(n:uint64)->uint64{return array.capacity(array.allocate<uint64>(n));}\nfn probe(n:uint64)->uint64{if n>0{return size(n);}return 0;}\nfn main()->uint8{assert(probe(3)==3 && probe(0)==0);return 0;}";
-    let body = codegen.probe(source);
-    codegen.present(.body, pattern: "@sl.depth");
-    codegen.present(.body, pattern: "@sl.drain(");
-    codegen.runs(source);
-}
-
 test scalar_statement_needs_no_drain {
     scalar_only(statements: "let next=number_overflow(n+1);return next;", expected: "5");
+}
+
+test shared_get_in_a_loop_leaves_no_cleanup_in_the_caller {
+    let source = codegen.program(
+        array.of(
+            "import std.collections.array;",
+            "fn probe(xs:array.Array<uint64>)->uint64{",
+            "    var total:uint64=0;",
+            "    for index in uint64(0)..len(xs.storage){total+=array.get<uint64>(.xs,.index);}",
+            "    return total;",
+            "}",
+            "fn main()->uint8{assert(probe(array.filled<uint64>(count:3,value:2))==6);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.absent(.body, pattern: "@sl.drain(");
+    codegen.absent(.body, pattern: "@sl.depth");
 }
 
 test while_condition_is_cleaned_even_with_a_scalar_body {
@@ -141,4 +235,19 @@ test while_condition_is_cleaned_even_with_a_scalar_body {
     let drained = byteops.find(data: body, pattern: "@sl.drain(i64 %v", start: 0);
     let branch = byteops.find(data: body, pattern: "br i1 ", start: 0);
     assert(allocated >= 0 && allocated < drained && drained < branch);
+}
+
+test zero_argument_scalar_calls_balance_their_own_temporaries {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn size()->uint64{return array.capacity(array.allocate<uint64>(7));}",
+            "fn probe()->uint64{return size();}",
+            "fn main()->uint8{assert(probe()==7);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let ir = codegen.compile(source);
+    codegen.present(body: codegen.function(.ir, name: "size"), pattern: "@sl.drain(");
+    codegen.absent(body: codegen.function(.ir, name: "probe"), pattern: "@sl.depth");
 }

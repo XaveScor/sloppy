@@ -32,7 +32,7 @@ struct State {
     pending_calls: array.InternalArray<bytes>,
     table: symbols.Table,
     external: set.Set,
-    shared_calls: set.Set,
+    balanced_calls: set.Set,
     queued: set.Set,
     queue: array.InternalArray<bytes>,
     declared: set.Set,
@@ -652,21 +652,6 @@ fn c_attr(ty: ir.Type) -> bytes {
     };
 }
 
-// A synchronous callee with shared parameters and a scalar result
-// cannot keep the argument. Require stable inputs in source order:
-// even a read-only callee can receive f(xs, edit(borrow xs)).
-fn can_share_reads(calls: set.Set, name: bytes, inputs: array.InternalArray<ir.Node>) -> bool {
-    if !set.contains(s: calls, key: name) {
-        return false;
-    }
-    for input in inputs {
-        if !lifetime.stable_input(input) {
-            return false;
-        }
-    }
-    return true;
-}
-
 fn cancel_calls(s: borrow State) -> void {
     var i = len(s.pending_calls);
     while i > 0 {
@@ -1002,8 +987,11 @@ pub fn emit(
     var index = map.empty<uint64>();
     for i, f in functions {
         assert(map.put<uint64>(m: borrow index, key: f.name, value: i));
-        if !f.asynchronous && len(f.failures) == 0 && len(f.params) > 0 && lifetime.scalar_type(f.output) && shared_parameters(f.params) {
-            assert(set.insert(s: borrow s.shared_calls, key: f.name));
+        // On every normal return transfer restores the callee's entry
+        // depth before handing the result to its caller. Scalar results
+        // enqueue no release. Restrict this to internal, shared signatures.
+        if !f.asynchronous && len(f.failures) == 0 && lifetime.scalar_type(f.output) && shared_parameters(f.params) {
+            assert(set.insert(s: borrow s.balanced_calls, key: f.name));
         }
     }
     // Resolve diagnostic filenames before escaping literals and computing
@@ -1155,17 +1143,12 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
     let inspect = lifetime.inspect_first(node);
     var share_reads = false;
     if let callee: ir.Invoke = node.op {
-        share_reads = can_share_reads(calls: s.shared_calls, name: callee.name, .inputs);
+        share_reads = set.contains(s: s.balanced_calls, key: callee.name) && lifetime.stable_inputs(inputs);
     }
     var values: array.InternalArray<bytes> = array.of();
     let pending = len(s.pending_calls);
     for operand_index, child in inputs {
-        var direct = inspect && operand_index == 0;
-        if share_reads {
-            if let _: ir.Read = child.op {
-                direct = true;
-            }
-        }
+        let direct = inspect && operand_index == 0 || share_reads && lifetime.direct_read(child);
         let argument = evaluate(borrow .s, node: child, immediate: direct);
         grow.append(borrow values, argument);
         if operand_index + 1 < len(inputs) {
@@ -1648,7 +1631,7 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     if !shared {
         owned = f.params;
     }
-    let plan = lifetime.endings(body: f.body, params: owned);
+    let plan = lifetime.endings(body: f.body, params: owned, balanced_calls: s.balanced_calls);
     s.cleanup = plan.may_defer || f.asynchronous || len(f.failures) > 0 || !lifetime.scalar_type(f.output);
     enter_region(borrow s);
     s.scratch = map.empty<bytes>();
@@ -1798,7 +1781,7 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         pending_calls: array.of(),
         .table,
         .external,
-        shared_calls: set.empty(),
+        balanced_calls: set.empty(),
         queued: set.empty(),
         queue: array.of(),
         declared: set.empty(),
@@ -2595,7 +2578,7 @@ fn schedule(s: borrow State, name: bytes) -> void {
 }
 
 fn scoped_block(s: borrow State, body: ir.Block) -> void {
-    let plan = lifetime.endings(.body, params: array.of());
+    let plan = lifetime.endings(.body, params: array.of(), balanced_calls: s.balanced_calls);
     statements(borrow .s, .body, reversed: plan.reversed);
 }
 
