@@ -39,11 +39,9 @@ fn main()->uint8 {
 }
 "#,
     );
-    for backend in ["rust", "llvm"] {
-        let out = p.cmd(&["run", "app.sloppy", "--backend", backend]);
-        assert!(out.status.success(), "{backend} {out:?}");
-        assert_eq!(out.stdout, b"123314");
-    }
+    let out = p.cmd(&["run", "app.sloppy"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"123314");
 }
 
 #[test]

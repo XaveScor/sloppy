@@ -1,3 +1,4 @@
+module daemon;
 import std.fs;
 import std.net;
 import std.time;
@@ -10,35 +11,35 @@ struct Frame {
 
 // Socket I/O for the host. A zero budget consumes only bytes already
 // available, so an unfinished request cannot block another client.
-const IO_MS: uint64 = 2000;
+pub const IO_MS: uint64 = 2000;
 
-const MAX_LINE: uint64 = 65536;
+pub const MAX_LINE: uint64 = 65536;
 
 const MAX_REPLY: uint64 = 67108864;
 
-// An open directory lock is released by the OS even on an abrupt exit.
-fn daemon_lock(directory: bytes) -> Result<fs.Lock, fs.FileError> {
-    return try fs.lock(directory);
-}
-
-// CLI replies carry a status byte and may contain multiple lines. The NUL
-// terminator distinguishes a complete reply from a disconnected server.
-async fn exchange(socket: bytes, request: bytes) -> Result<bytes, net.Error> {
+async fn connect(socket: bytes, request: bytes) -> Result<net.UnixStream, net.Error> {
     if len(request) > MAX_LINE || contains_byte(data: request, needle: '\n') {
         return err(failure("invalid daemon request"));
     }
     let stream = try await net.unix_connect_timeout(path: socket, timeout_ms: IO_MS);
     try await net.unix_write_timeout(borrow .stream, data: request + "\n", timeout_ms: IO_MS);
-    var wait: uint64 = 60000;
-    if request == "status\x00" || request == "stop\x00" {
-        wait = IO_MS;
-    }
+    return move stream;
+}
+
+// An open directory lock is released by the OS even on an abrupt exit.
+pub fn daemon_lock(directory: bytes) -> Result<fs.Lock, fs.FileError> {
+    return try fs.lock(directory);
+}
+
+// The NUL terminator distinguishes a complete control reply from a disconnect.
+pub async fn exchange(socket: bytes, request: bytes) -> Result<bytes, net.Error> {
+    let stream = try await connect(.socket, .request);
     let reply = try await receive(
         borrow .stream,
         pending: "",
         delimiter: 0,
         limit: MAX_REPLY,
-        timeout_ms: wait
+        timeout_ms: IO_MS
     );
     net.unix_close(move stream);
     return reply.data;
@@ -46,10 +47,6 @@ async fn exchange(socket: bytes, request: bytes) -> Result<bytes, net.Error> {
 
 fn failure(message: str) -> net.Error {
     return new net.Error { timed_out: false, .message };
-}
-
-fn main() -> uint8 {
-    return 0;
 }
 
 async fn read_line(stream: borrow net.UnixStream, pending: bytes) -> Result<Frame, net.Error> {
@@ -109,6 +106,26 @@ async fn receive(
     return err(failure("frame too large"));
 }
 
-async fn write_reply(stream: borrow net.UnixStream, data: bytes) -> Result<void, net.Error> {
-    try await net.unix_write_timeout(borrow .stream, .data, timeout_ms: IO_MS);
+// Unlike the text control protocol, a compiler response carries binary
+// test graphs and byte paths. The decoder checks every length and EOF.
+pub async fn transfer(socket: bytes, request: bytes) -> Result<bytes, net.Error> {
+    let stream = try await connect(.socket, .request);
+    let start = time.monotonic_ms();
+    let buf = buffer(0);
+    while true {
+        let elapsed = time.monotonic_ms() - start;
+        if elapsed >= 60000 {
+            return err(failure("daemon timed out"));
+        }
+        let piece = try await net.unix_read_chunk_timeout(borrow .stream, limit: 65536, timeout_ms: 60000 - elapsed);
+        if piece.eof {
+            break;
+        }
+        if buffer_len(borrow buf) + len(piece.data) > MAX_REPLY {
+            return err(failure("frame too large"));
+        }
+        buffer_append(output: borrow buf, data: piece.data);
+    }
+    net.unix_close(move stream);
+    return freeze(move buf);
 }

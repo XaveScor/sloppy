@@ -15,7 +15,6 @@ import llvm;
 import ownership;
 import predicate;
 import query;
-import rust;
 import signatures;
 import std.set;
 import symbols;
@@ -75,8 +74,6 @@ pub struct Unit {
     externals: [bytes],
     tests: [Entry],
     has_main: bool,
-    main_async: bool,
-    has_async: bool,
 }
 
 // Fresh and reused functions go through the same global effects check.
@@ -96,8 +93,6 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
         externals: [],
         tests: [],
         has_main: false,
-        main_async: false,
-        has_async: false,
     };
     var facts: [Fact] = [];
     var summaries: [effects.Summary] = [];
@@ -107,12 +102,8 @@ pub fn analyze(input: Input, prior: [Fact], cached: bool, previous: bytes, keep:
     var cursor: uint64 = 0;
     for index, def in input.program.functions {
         let f = def.item;
-        if f.asynchronous {
-            unit.has_async = true;
-        }
         if !f.testing && f.name == "main" {
             unit.has_main = true;
-            unit.main_async = f.asynchronous;
         }
         if f.external {
             push(unit.externals, f.name);
@@ -256,12 +247,9 @@ fn diagnostics(input: Input, errors: [Finding]) -> [Finding] {
     return out;
 }
 
-// Both backends consume the same validated declarations and test indices.
 pub fn generate(
     unit: Unit,
-    backend: bytes,
     suite: bool,
-    library: bool,
     runtime: bytes,
     async_runtime: bytes,
     shown: [bytes]
@@ -269,61 +257,24 @@ pub fn generate(
     if suite && len(unit.tests) == 0 {
         return err(new llvm.Unsupported { message: "no tests found" });
     }
-    if !suite && !library && !unit.has_main {
+    if !suite && !unit.has_main {
         return err(new llvm.Unsupported { message: "expected fn main() with an integer result" });
     }
-    if backend == "llvm" {
-        var names: [bytes] = [];
-        for test_entry in unit.tests {
-            push(names, test_entry.name);
-        }
-        let module_text = try llvm.emit(
-            table: unit.table,
-            functions: unit.functions,
-            externals: unit.externals,
-            tests: names,
-            .runtime,
-            .async_runtime,
-            sources: unit.paths,
-            .shown
-        );
-        return new Generated { code: module_text, entries: unit.tests };
+    var names: [bytes] = [];
+    for test_entry in unit.tests {
+        push(names, test_entry.name);
     }
-    assert(backend == "rust");
-    var code = b"#![allow(warnings)]\n" + runtime;
-    if unit.has_async {
-        code += async_runtime;
-    }
-    code += rust.declarations(unit.table);
-    for name in unit.externals {
-        code += rust.foreign(table: unit.table, .name);
-    }
-    var entries: [Entry] = [];
-    var next: uint64 = 0;
-    for function in unit.functions {
-        if next < len(unit.tests) && unit.tests[next].name == function.name {
-            code += rust.outcome(
-                name: function.name,
-                output: ir.primitive("void"),
-                failures: function.failures
-            );
-            let call = rust.test_call(
-                name: function.name,
-                asynchronous: function.asynchronous,
-                failures: function.failures
-            );
-            push(entries, new Entry { index: unit.tests[next].index, name: call });
-            next += 1;
-        }
-    }
-    assert(next == len(unit.tests));
-    for body in unit.functions {
-        code += rust.emit(body);
-    }
-    if !library && !suite {
-        code += rust.executable(unit.main_async);
-    }
-    return new Generated { .code, .entries };
+    let module_text = try llvm.emit(
+        table: unit.table,
+        functions: unit.functions,
+        externals: unit.externals,
+        tests: names,
+        .runtime,
+        .async_runtime,
+        sources: unit.paths,
+        .shown
+    );
+    return new Generated { code: module_text, entries: unit.tests };
 }
 
 fn hit(prior: [Fact], cursor: uint64, index: uint64) -> bool {

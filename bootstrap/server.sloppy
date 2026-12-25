@@ -1,0 +1,177 @@
+module server;
+import daemon;
+import engine;
+import service;
+import std.compiler_host;
+import std.fs;
+import std.io;
+import std.lines;
+import std.net;
+import std.process;
+import std.time;
+import storage;
+import wire;
+
+struct Client {
+    open: bool,
+    pending: bytes,
+    since: uint64,
+}
+
+// One line per ready client per round. Buffered lines don't need another
+// readiness notification. A partial frame has a fixed deadline.
+async fn run(
+    pool: borrow net.UnixPool,
+    p: borrow service.Project,
+    socket: bytes,
+    id: bytes,
+    idle: uint64
+) -> Result<void, net.Error> {
+    let root_id = compiler_host.identity(p.root);
+    let empty = new Client { open: false, pending: "", since: 0 };
+    var clients: [Client] = [];
+    var last = time.monotonic_ms();
+    var wait: int32 = 100;
+    while !compiler_host.stopped() {
+        if idle > 0 && ((time.monotonic_ms() - last) / 1000 >= idle || compiler_host.identity(p.root) != root_id || compiler_host.identity(socket) != id) {
+            break;
+        }
+        assert(wait >= 0);
+        let flags = try net.unix_poll(borrow .pool, timeout_ms: wait);
+        wait = 100;
+        while len(clients) < len(flags) {
+            push(clients, empty);
+        }
+        for slot, ready in flags {
+            if slot == 0 {
+                continue;
+            }
+            assert(slot < len(clients));
+            var c = clients[slot];
+            if !c.open {
+                continue;
+            }
+            if time.monotonic_ms() - c.since >= daemon.IO_MS {
+                c.open = false;
+            } else if ready != 0 && !contains_byte(data: c.pending, needle: '\n') {
+                let piece = try await net.unix_receive(borrow .pool, .slot, limit: 8192) match {
+                    (e: net.Error) => {
+                        if !e.timed_out {
+                            try net.unix_remove(borrow .pool, .slot);
+                            clients[slot] = empty;
+                        }
+                        continue;
+                    },
+                };
+                if piece.eof {
+                    c.open = false;
+                }
+                c.pending += piece.data;
+            }
+            if c.open && len(c.pending) > 0 && contains_byte(data: c.pending, needle: '\n') {
+                let line = lines.next(data: c.pending, start: 0);
+                if len(line.data) > daemon.MAX_LINE {
+                    c.open = false;
+                } else if line.data == "stop\x00" {
+                    unlink(.socket, .id);
+                    try await net.unix_send(borrow .pool, .slot, data: "0\n\x00", timeout_ms: daemon.IO_MS);
+                    return;
+                } else if line.data == "status\x00" {
+                    let status = b"running pid " + bytes(text(process.current_pid())) + "\n" + service.stats(p) + "\x00";
+                    try await net.unix_send(borrow .pool, .slot, data: status, timeout_ms: daemon.IO_MS) match {
+                        (_: net.Error) => {
+                        },
+                    };
+                    c.open = false;
+                } else {
+                    let binary = contains_byte(data: line.data, needle: 0);
+                    let response = match binary {
+                        true => wire.exchange(borrow .p, data: line.data),
+                        false => wire.answer(borrow .p, line: line.data),
+                    };
+                    c.open = await send(borrow .pool, .slot, data: response) && !binary;
+                    last = time.monotonic_ms();
+                    if c.open {
+                        c.since = last;
+                        c.pending = c.pending[line.next..];
+                        if contains_byte(data: c.pending, needle: '\n') {
+                            wait = 0;
+                        }
+                    }
+                }
+            }
+            if !c.open || len(c.pending) > daemon.MAX_LINE {
+                try net.unix_remove(borrow .pool, .slot);
+                c = empty;
+            }
+            clients[slot] = c;
+        }
+        if len(flags) > 0 && flags[0] != 0 {
+            let index = try net.unix_add(borrow .pool) match {
+                (why: net.Error) => {
+                    if why.timed_out {
+                        continue;
+                    }
+                    return err(why);
+                },
+            };
+            assert(index < len(clients));
+            clients[index] = new Client { open: true, pending: "", since: time.monotonic_ms() };
+        }
+    }
+}
+
+async fn send(pool: borrow net.UnixPool, slot: uint64, data: bytes) -> bool {
+    try await net.unix_send(borrow .pool, .slot, .data, timeout_ms: daemon.IO_MS) match {
+        (_: net.Error) => {
+            return false;
+        },
+    };
+    return true;
+}
+
+pub async fn serve(entry: bytes, socket: bytes, verbose: bool, idle: uint64) -> Result<void, engine.Failure | fs.FileError | io.WriteError> {
+    var root = b"";
+    var file = b"";
+    let info = try fs.info(entry);
+    if info.dir {
+        root = try compiler_host.canonical(entry);
+    } else {
+        let pair = try engine.pair(entry);
+        file = match entry == pair.suite {
+            true => pair.suite,
+            false => pair.source,
+        };
+    }
+    var project = service.new_project(.root, .file, emit: true, memory: true, dir: "");
+    try compiler_host.setup();
+    let listener = try net.unix_pool(socket) match {
+        (e: net.Error) => {
+            return err(engine.failed(bytes(e.message)));
+        },
+    };
+    let id = compiler_host.identity(socket);
+    try await run(pool: borrow listener, p: borrow project, .socket, .id, .idle) match {
+        (failure: net.Error) => {
+            unlink(.socket, .id);
+            return err(engine.failed(bytes(failure.message)));
+        },
+    };
+    net.unix_close_pool(move listener);
+    unlink(.socket, .id);
+    if verbose {
+        try io.eprintln(service.stats(project));
+        if root == "" {
+            try io.eprintln(storage.report(project.counts));
+        }
+    }
+}
+
+fn unlink(socket: bytes, id: bytes) -> void {
+    if id != "" && compiler_host.identity(socket) == id {
+        try fs.remove(socket) match {
+            (_: fs.FileError) => {
+            },
+        };
+    }
+}

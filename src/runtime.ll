@@ -63,15 +63,25 @@ done:
   ret void
 }
 
-; 0 releases, 1 retains, 2 protects a snapshot until expression evaluation ends.
+; 0 defers a release, 1 retains, 2 pins a snapshot for an expression.
+; 3 retires a dead binding or child. No expression borrows that reference
+; any more, so shared owners need no pending entry. Defer the last owner
+; even here to keep destruction iterative for recursive values.
 define internal void @sl.ref(ptr %base, i8 %mode) {
   %static = icmp eq ptr %base, null
   br i1 %static, label %done, label %check
 check:
-  %release = icmp eq i8 %mode, 0
-  br i1 %release, label %later, label %keep
-keep:
   %h = getelementptr %storage, ptr %base, i64 -1
+  switch i8 %mode, label %keep [ i8 0, label %later i8 3, label %retire ]
+retire:
+  %owners = load i64, ptr %h
+  %last = icmp eq i64 %owners, 1
+  br i1 %last, label %later, label %shared
+shared:
+  %remaining = sub i64 %owners, 1
+  store i64 %remaining, ptr %h
+  br label %done
+keep:
   %refs = load i64, ptr %h
   %next = add i64 %refs, 1
   store i64 %next, ptr %h
@@ -143,7 +153,7 @@ pop:
   %last = icmp eq i64 %left, 0
   br i1 %last, label %destroy, label %loop
 destroy:
-  call void @sl.visit(ptr %base, i64 0, i8 0)
+  call void @sl.visit(ptr %base, i64 0, i8 3)
   call void @free(ptr %h)
   br label %loop
 done:
@@ -176,7 +186,10 @@ release:
   %fn = getelementptr %binding, ptr %node, i32 0, i32 2
   %address = load ptr, ptr %slot
   %visit = load ptr, ptr %fn
-  call void %visit(ptr %address, i8 0)
+  %retired = icmp eq ptr %visit, null
+  br i1 %retired, label %loop, label %active
+active:
+  call void %visit(ptr %address, i8 3)
   br label %loop
 done:
   ret void

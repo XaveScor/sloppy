@@ -26,6 +26,16 @@ async fn cannot_connect(path: bytes) -> void {
     panic("unexpected connection");
 }
 
+fn removed_slot(pool: borrow UnixPool, slot: uint64) -> void {
+    try unix_remove(borrow .pool, .slot) match {
+        (e: Error) => {
+            assert(!e.timed_out);
+            return;
+        },
+    };
+    panic("removed an invalid slot");
+}
+
 async test invalid_addresses_and_refused_connections -> Result<void, Error> {
     let hosts = ["", "127.0.0.1\x00suffix"];
     for host in hosts {
@@ -240,6 +250,36 @@ async test unix_paths_are_never_truncated_or_replaced -> Result<void, Error | fs
     try fs.write(.path, data: "replacement");
     unix_close_listener(move replacement);
     assert(try fs.read(path) == "replacement");
+    try fs.remove(path);
+}
+
+async test unix_pool_owns_and_reuses_only_client_slots -> Result<void, Error | fs.FileError | process.ProcessError> {
+    let path = try process.env("SLOPPY_TEST_DIR") + "/pool";
+    let pool = try unix_pool(path);
+    removed_slot(borrow .pool, slot: 0);
+    removed_slot(borrow .pool, slot: 64);
+    for round in uint64(0)..2 {
+        let client = try await unix_connect(path);
+        let ready = try unix_poll(borrow .pool, timeout_ms: 2000);
+        assert(len(ready) > 0 && ready[0] != 0);
+        let slot = try unix_add(borrow pool);
+        assert(slot == 1);
+        let value = bytes(text(round));
+        try await unix_write(stream: borrow client, data: value);
+        let readable = try unix_poll(borrow .pool, timeout_ms: 2000);
+        assert(slot < len(readable) && readable[slot] != 0);
+        let request = try await unix_receive(borrow .pool, .slot, limit: 16);
+        assert(!request.eof && request.data == value);
+        try await unix_send(borrow .pool, .slot, data: "ok", timeout_ms: 2000);
+        assert(try await unix_read_chunk(stream: borrow client, limit: 16).data == "ok");
+        unix_close(move client);
+        let closed = try unix_poll(borrow .pool, timeout_ms: 2000);
+        assert(slot < len(closed) && closed[slot] != 0);
+        assert(try await unix_receive(borrow .pool, .slot, limit: 16).eof);
+        try unix_remove(borrow .pool, .slot);
+        removed_slot(borrow .pool, .slot);
+    }
+    unix_close_pool(move pool);
     try fs.remove(path);
 }
 

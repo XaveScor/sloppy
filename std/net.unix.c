@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -185,5 +186,67 @@ int32_t sl_net_write(int32_t fd, const uint8_t *data, size_t length, uint64_t un
         data += n;
         length -= (size_t)n;
     }
+    return 0;
+}
+
+// A linear UnixPool owns the non-copyable descriptors, including the
+// listener at slot zero. Only occupied client slots are exposed to I/O.
+enum { SLOTS = 64 };
+struct pool { int fd[SLOTS]; };
+static struct pool *pool_of(int64_t handle) { return (struct pool *)(intptr_t)handle; }
+
+int64_t sl_pool_new(int32_t fd) {
+    struct pool *pool = malloc(sizeof *pool);
+    if (!pool) return 0;
+    pool->fd[0] = fd;
+    for (int i = 1; i < SLOTS; ++i) pool->fd[i] = -1;
+    return (int64_t)(intptr_t)pool;
+}
+
+void sl_pool_dispose(int64_t handle) {
+    struct pool *pool = pool_of(handle);
+    for (int i = 0; i < SLOTS; ++i) if (pool->fd[i] >= 0) close(pool->fd[i]);
+    free(pool);
+}
+
+int32_t sl_pool_get(int64_t handle, uint64_t slot) {
+    if (!slot || slot >= SLOTS || pool_of(handle)->fd[slot] < 0) return -EBADF;
+    return pool_of(handle)->fd[slot];
+}
+
+int32_t sl_pool_remove(int64_t handle, uint64_t slot) {
+    int fd = sl_pool_get(handle, slot);
+    if (fd < 0) return fd;
+    pool_of(handle)->fd[slot] = -1;
+    close(fd);
+    return 0;
+}
+
+int32_t sl_pool_add(int64_t handle) {
+    struct pool *pool = pool_of(handle);
+    for (int i = 1; i < SLOTS; ++i) {
+        if (pool->fd[i] >= 0) continue;
+        int fd = sl_net_accept(pool->fd[0], 0);
+        if (fd < 0) return fd;
+        pool->fd[i] = fd;
+        return i;
+    }
+    return -ENOSPC;
+}
+
+int32_t sl_pool_poll(int64_t handle, int32_t timeout_ms, uint8_t *ready_bits, size_t count) {
+    struct pollfd items[SLOTS];
+    if (count != SLOTS || timeout_ms < 0) return -EINVAL;
+    int full = 1;
+    for (int i = 0; i < SLOTS; ++i) {
+        int fd = pool_of(handle)->fd[i];
+        if (fd < 0) full = 0;
+        items[i] = (struct pollfd){fd, POLLIN, 0};
+    }
+    if (full) items[0].fd = -1;
+    int rc = poll(items, SLOTS, timeout_ms);
+    if (rc < 0 && errno != EINTR) return -errno;
+    for (int i = 0; i < SLOTS; ++i)
+        ready_bits[i] = rc > 0 && items[i].revents != 0;
     return 0;
 }

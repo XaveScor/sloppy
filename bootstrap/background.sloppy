@@ -1,0 +1,233 @@
+module background;
+import cache;
+import cli;
+import daemon;
+import embedded;
+import engine;
+import packet;
+import server;
+import service;
+import std.compiler_host;
+import std.fs;
+import std.io;
+import std.net;
+import std.path;
+import std.process;
+import std.time;
+import storage;
+import wire;
+
+struct Endpoint {
+    root: bytes,
+    standard: bytes,
+    base: bytes,
+    dir: bytes,
+    socket: bytes,
+}
+
+pub async fn admin(command: cli.Command) -> Result<void, engine.Failure | fs.FileError | io.WriteError> {
+    let action = command.action;
+    if action == "serve" {
+        try await server.serve(
+            entry: command.input,
+            socket: command.socket,
+            verbose: command.stats,
+            idle: 0
+        );
+        return;
+    }
+    if command.socket != "" {
+        try await stop(command.socket);
+        return;
+    }
+    let ep = try endpoint(directory: command.input, source: false);
+    if action == "__run" {
+        // The startup gate belongs to the parent. The child's lease is
+        // independent, so only its owner can retire a stale socket.
+        let stale = try exists(ep);
+        let lease = try daemon.daemon_lock(ep.dir);
+        if stale && try exists(ep) {
+            try fs.remove(ep.socket);
+        }
+        try await server.serve(entry: ep.root, socket: ep.socket, verbose: false, idle: command.idle);
+        fs.unlock(move lease);
+        return;
+    }
+    if action == "stop" {
+        if try await status(ep) != "" {
+            try await stop(ep.socket);
+        }
+        return;
+    }
+    let report = match action == "start" {
+        true => try await start(.ep, idle: command.idle),
+        false => try await status(ep),
+    };
+    if report == "" {
+        try io.println("stopped");
+    } else {
+        try io.println(report + "\nsocket " + ep.socket);
+    }
+}
+
+fn discover(directory: bytes, source: bool) -> Result<bytes, fs.FileError | engine.Failure> {
+    let cwd = try compiler_host.canonical(".");
+    let dir = try compiler_host.canonical(directory);
+    if !try fs.info(dir).dir {
+        return err(engine.failed("expected a project directory"));
+    }
+    var root = dir;
+    var inside = false;
+    while true {
+        if marker(file: path.join(base: root, name: ".astik"), folder: true) || marker(file: path.join(base: root, name: ".git"), folder: false) {
+            return root;
+        }
+        if root == cwd {
+            inside = true;
+        }
+        if root == "/" {
+            break;
+        }
+        root = path.parent(root);
+    }
+    if source && inside {
+        return cwd;
+    }
+    return dir;
+}
+
+fn endpoint(directory: bytes, source: bool) -> Result<Endpoint, fs.FileError | engine.Failure> {
+    let root = try discover(.directory, .source);
+    var standard = try process.env("SLOPPY_STD") match {
+        (_: process.ProcessError) => engine.installed_standard(),
+    };
+    if standard != "" {
+        standard = storage.absolute(standard);
+    }
+    let key = storage.hash(root + "\x00" + standard + "\x00" + embedded.identity());
+    let base = b"/tmp/sloppy-" + bytes(text(compiler_host.uid()));
+    let dir = base + "/" + bytes(text(key));
+    return new Endpoint { .root, .standard, .base, .dir, socket: dir + "/socket" };
+}
+
+fn exists(ep: Endpoint) -> Result<bool, fs.FileError> {
+    if !try compiler_host.safe(name: ep.base, folder: true, create: false) {
+        return false;
+    }
+    if !try compiler_host.safe(name: ep.dir, folder: true, create: false) {
+        return false;
+    }
+    return try compiler_host.safe(name: ep.socket, folder: false, create: false);
+}
+
+async fn gate(base: bytes) -> Result<fs.Lock, fs.FileError> {
+    let since = time.monotonic_ms();
+    while time.monotonic_ms() - since < 5000 {
+        return try daemon.daemon_lock(base) match {
+            (_: fs.FileError) => {
+                await time.sleep(10);
+                continue;
+            },
+        };
+    }
+    return try daemon.daemon_lock(base);
+}
+
+fn marker(file: bytes, folder: bool) -> bool {
+    let info = try fs.info(file) match {
+        (_: fs.FileError) => {
+            return false;
+        },
+    };
+    return !folder || info.dir;
+}
+
+pub async fn remote(file: bytes, req: service.Request, socket: bytes) -> Result<packet.Packet, engine.Failure | fs.FileError> {
+    let data = try wire.encode_request(.file, .req);
+    if socket != "" {
+        return try await send(.socket, .data, operation: req.operation);
+    }
+    let ep = try endpoint(directory: path.parent(storage.absolute(file)), source: true);
+    if try exists(ep) {
+        return try await send(socket: ep.socket, .data, operation: req.operation) match {
+            (_: engine.Failure) => {
+                return try await retry(.ep, .data, operation: req.operation);
+            },
+        };
+    }
+    return try await retry(.ep, .data, operation: req.operation);
+}
+
+async fn retry(ep: Endpoint, data: bytes, operation: bytes) -> Result<packet.Packet, engine.Failure | fs.FileError> {
+    let report = try await start(.ep, idle: 900);
+    if report == "" {
+        return err(engine.failed("daemon unavailable"));
+    }
+    return try await send(socket: ep.socket, .data, .operation);
+}
+
+async fn send(socket: bytes, data: bytes, operation: bytes) -> Result<packet.Packet, engine.Failure> {
+    let response = try await daemon.transfer(.socket, request: data) match {
+        (e: net.Error) => {
+            return err(engine.failed(bytes(e.message)));
+        },
+    };
+    return try packet.decode(data: response, .operation) match {
+        (_: cache.Invalid) => {
+            return err(engine.failed("invalid daemon response"));
+        },
+    };
+}
+
+async fn start(ep: Endpoint, idle: uint64) -> Result<bytes, fs.FileError | engine.Failure> {
+    if !try compiler_host.safe(name: ep.base, folder: true, create: true) {
+        return err(engine.failed("missing daemon directory"));
+    }
+    let guard = try await gate(ep.base);
+    let running = try await status(ep);
+    if running != "" {
+        fs.unlock(move guard);
+        return running;
+    }
+    if !try compiler_host.safe(name: ep.dir, folder: true, create: true) {
+        return err(engine.failed("missing project directory"));
+    }
+    let seconds = match idle == 0 {
+        true => uint64(900),
+        false => idle,
+    };
+    let pid = try compiler_host.background(root: ep.root, standard: ep.standard, idle: seconds);
+    let since = time.monotonic_ms();
+    while time.monotonic_ms() - since < 5000 {
+        if compiler_host.exited(pid) {
+            break;
+        }
+        let report = try await status(ep);
+        if report != "" {
+            fs.unlock(move guard);
+            return report;
+        }
+        await time.sleep(10);
+    }
+    return err(engine.failed("could not start daemon"));
+}
+
+async fn status(ep: Endpoint) -> Result<bytes, fs.FileError> {
+    if !try exists(ep) {
+        return "";
+    }
+    return try await daemon.exchange(socket: ep.socket, request: "status\x00") match {
+        (_: net.Error) => b"",
+    };
+}
+
+async fn stop(socket: bytes) -> Result<void, engine.Failure> {
+    let reply = try await daemon.exchange(.socket, request: "stop\x00") match {
+        (e: net.Error) => {
+            return err(engine.failed(bytes(e.message)));
+        },
+    };
+    if reply != "0\n" {
+        return err(engine.failed("unexpected stop response"));
+    }
+}

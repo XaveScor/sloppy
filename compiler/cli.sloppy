@@ -9,7 +9,6 @@ pub struct Command {
     output: bytes,
     symbol: bytes,
     arguments: [bytes],
-    backend: bytes,
     socket: bytes,
     local: bool,
     uncached: bool,
@@ -24,7 +23,7 @@ pub struct Command {
 
 pub struct Native {
     source: bytes,
-    steps: [Tool],
+    arguments: [bytes],
 }
 
 pub struct Pair {
@@ -35,12 +34,6 @@ pub struct Pair {
 pub struct Problem {
     message: bytes,
     machine: bool,
-}
-
-pub struct Tool {
-    program: bytes,
-    arguments: [bytes],
-    failure: bytes,
 }
 
 fn daemon(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
@@ -143,12 +136,12 @@ pub fn help() -> bytes {
             "  sloppy check FILE.sloppy [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
             "  sloppy inspect FILE.sloppy [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
             "  sloppy type FILE.sloppy SYMBOL [--locals] [--json] [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
-            "  sloppy build FILE.sloppy [-o OUTPUT] [--backend llvm|rust] [--emit-llvm] [OPTIONS]",
-            "  sloppy run FILE.sloppy [--backend llvm|rust] [OPTIONS] [-- ARGS...]",
-            "  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--backend llvm|rust] [OPTIONS]",
+            "  sloppy build FILE.sloppy [-o OUTPUT] [--emit-llvm] [OPTIONS]",
+            "  sloppy run FILE.sloppy [OPTIONS] [-- ARGS...]",
+            "  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [OPTIONS]",
             "    OPTIONS = [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
-            "    LLVM is the default and uses clang. --emit-llvm writes a .ll file.",
-            "    On Unix the default backend will start and reuse a project daemon automatically.",
+            "    Sloppy emits LLVM IR and links with clang. --emit-llvm writes a .ll file.",
+            "    Sloppy will start and reuse a project daemon automatically.",
             "    --no-daemon runs locally. --no-cache also bypasses disk caches.",
             "    Use --socket only with a trusted daemon. Build tools and programs run locally.",
             "  sloppy daemon [start | status | stop] [DIRECTORY]",
@@ -156,82 +149,30 @@ pub fn help() -> bytes {
             "  sloppy session FILE.sloppy [--cache-stats]",
             "    One JSON reply per input line (check | type SYMBOL [--locals] | inspect)",
             "  sloppy explain CODE",
-            "  sloppy fmt FILE.sloppy [--check]",
-            "  sloppy build FILE.sloppy [-o OUTPUT]",
-            "  sloppy run FILE.sloppy [-- ARGS...]",
-            "  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [--no-cache] [--cache-stats]"
+            "  sloppy fmt FILE.sloppy [--check]"
         ],
         separator: "\n"
     );
 }
 
-// Build a sequence of direct exec calls. No argument is parsed by a shell.
-pub fn native(
-    backend: bytes,
-    tests: bool,
-    scratch: bytes,
-    output: bytes,
-    adapters: [bytes]
-) -> Native {
-    if backend == "llvm" {
-        let source = path.join(base: scratch, name: "program.ll");
-        // Suites are short lived. Optimizing the entire compiler for each
-        // adjacent suite costs much more than executing the tests.
-        let opt = match tests {
-            true => b"-O0",
-            false => b"-O2",
-        };
-        var clang_args: [bytes] = [opt, "-Wno-override-module", source];
-        for file in adapters {
-            push(clang_args, file);
-        }
-        push(clang_args, "-o");
-        push(clang_args, output);
-        let clang = new Tool {
-            program: "clang",
-            arguments: clang_args,
-            failure: "LLVM compilation failed",
-        };
-        return new Native { .source, steps: [clang] };
+// Only persistent builds pay for full optimization. Both run and test
+// produce temporary executables, often for just a single invocation.
+pub fn native(operation: bytes, scratch: bytes, output: bytes, adapters: [bytes]) -> Native {
+    let source = path.join(base: scratch, name: "program.ll");
+    let opt = match operation == "build" {
+        true => b"-O2",
+        false => b"-O0",
+    };
+    var clang_args: [bytes] = [opt, "-Wno-override-module", source];
+    for file in adapters {
+        push(clang_args, file);
     }
-    assert(backend == "rust");
-    let input = path.join(base: scratch, name: "program.rs");
-    var steps: [Tool] = [];
-    var flags: [bytes] = [];
-    for i, adapter in adapters {
-        let object = path.join(base: scratch, name: b"adapter" + bytes(text(i)) + ".o");
-        push(
-            steps,
-            new Tool {
-                program: "cc",
-                arguments: ["-std=c11", "-O2", "-c", adapter, "-o", object],
-                failure: b"cannot compile adapter " + adapter,
-            }
-        );
-        push(flags, "-C");
-        push(flags, b"link-arg=" + object);
-    }
-    for flag in [b"--edition=2021", b"-C", b"overflow-checks=yes", b"-C", b"opt-level=2"] {
-        push(flags, flag);
-    }
-    if tests {
-        push(flags, "--test");
-    }
-    push(flags, input);
-    push(flags, "-o");
-    push(flags, output);
-    push(
-        steps,
-        new Tool {
-            program: "rustc",
-            arguments: flags,
-            failure: "native compilation failed",
-        }
-    );
-    return new Native { source: input, .steps };
+    push(clang_args, "-o");
+    push(clang_args, output);
+    return new Native { .source, arguments: clang_args };
 }
 
-fn options(command: borrow Command, argv: [bytes], sockets: bool) -> Result<void, Problem> {
+fn options(command: borrow Command, argv: [bytes]) -> Result<void, Problem> {
     let op = command.operation;
     let build = op == "build";
     let execute = build || op == "run" || op == "test";
@@ -239,6 +180,7 @@ fn options(command: borrow Command, argv: [bytes], sockets: bool) -> Result<void
     if !execute && !analysis && op != "session" && op != "inspect" && op != "fmt" {
         return err(usage());
     }
+    var backend = b"";
     var i: uint64 = 1;
     while i < len(argv) {
         let arg = argv[i];
@@ -255,19 +197,19 @@ fn options(command: borrow Command, argv: [bytes], sockets: bool) -> Result<void
             }
         } else if build && arg == "--emit-llvm" && !command.emit {
             command.emit = true;
-        } else if execute && command.backend == "" && (arg == "--backend" || len(arg) >= 10 && arg[..10] == "--backend=") {
+        } else if execute && backend == "" && (arg == "--backend" || len(arg) >= 10 && arg[..10] == "--backend=") {
             if arg == "--backend" {
                 if i >= len(argv) {
                     return err(usage());
                 }
-                command.backend = argv[i];
+                backend = argv[i];
                 i += 1;
             } else {
                 assert(len(arg) >= 10);
-                command.backend = arg[10..];
+                backend = arg[10..];
             }
-            if command.backend != "llvm" && command.backend != "rust" {
-                return err(problem(b"unknown backend '" + command.backend + "', expected rust or llvm"));
+            if backend != "llvm" {
+                return err(problem(b"unknown backend '" + backend + "', expected llvm"));
             }
         } else if arg == "--locals" && op == "type" && !command.locals {
             command.locals = true;
@@ -281,7 +223,7 @@ fn options(command: borrow Command, argv: [bytes], sockets: bool) -> Result<void
             command.uncached = true;
         } else if (execute || analysis || op == "inspect") && arg == "--no-daemon" && !command.local && command.socket == "" {
             command.local = true;
-        } else if (execute || analysis || op == "inspect") && sockets && arg == "--socket" && command.socket == "" && !command.local && !command.uncached && i < len(argv) {
+        } else if (execute || analysis || op == "inspect") && arg == "--socket" && command.socket == "" && !command.local && !command.uncached && i < len(argv) {
             command.socket = argv[i];
             i += 1;
             if command.socket == "" {
@@ -296,12 +238,6 @@ fn options(command: borrow Command, argv: [bytes], sockets: bool) -> Result<void
         } else {
             return err(usage());
         }
-    }
-    if command.backend == "" {
-        command.backend = "llvm";
-    }
-    if command.emit && command.backend != "llvm" {
-        return err(problem("--emit-llvm requires the LLVM backend"));
     }
     if op == "test" {
         if command.input == "" {
@@ -350,7 +286,7 @@ pub fn pair(value: bytes) -> Result<Pair, Problem> {
     return new Pair { source: stem + ".sloppy", suite: stem + ".test.sloppy" };
 }
 
-pub fn parse(argv: [bytes], version: bytes, sockets: bool) -> Result<Command, Problem> {
+pub fn parse(argv: [bytes], version: bytes) -> Result<Command, Problem> {
     if len(argv) == 0 {
         return err(usage());
     }
@@ -361,7 +297,6 @@ pub fn parse(argv: [bytes], version: bytes, sockets: bool) -> Result<Command, Pr
         output: "",
         symbol: "",
         arguments: [],
-        backend: "",
         socket: "",
         local: false,
         uncached: false,
@@ -381,11 +316,11 @@ pub fn parse(argv: [bytes], version: bytes, sockets: bool) -> Result<Command, Pr
         command.output = b"sloppy " + version;
     } else if op == "explain" && len(argv) == 2 {
         command.symbol = argv[1];
-    } else if sockets && (op == "daemon" || op == "deamon") {
+    } else if op == "daemon" || op == "deamon" {
         command.operation = "daemon";
         try daemon(borrow .command, .argv);
     } else {
-        try options(borrow .command, .argv, .sockets) match {
+        try options(borrow .command, .argv) match {
             (e: Problem) => {
                 if op == "check" || op == "type" {
                     for arg in argv {

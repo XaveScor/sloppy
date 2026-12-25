@@ -45,6 +45,14 @@ SLOPPY
 # This working directory cannot supply a trusted std.io.
 echo 'broken' >std/io.sloppy
 test "$("$compiler" check app.sloppy --json)" = '[]'
+"$compiler" daemon status | grep -q '^running pid '
+test "$(printf 'check\r\ncheck' | "$compiler" session app.sloppy --cache-stats 2>stats)" = '[]
+[]'
+grep -q 'analyses 1, hits 1' stats
+export SLOPPY_CACHE_DIR="$tmp/disk"
+"$compiler" check app.sloppy --no-daemon
+"$compiler" check app.sloppy --no-daemon --cache-stats 2>stats
+grep -q 'cache: parsed 0/' stats
 "$compiler" inspect app.sloppy | grep -q '"name":"pkg.value.answer"'
 "$compiler" type app.sloppy main --json | grep -q '"return":"uint8"'
 "$compiler" build app.sloppy --emit-llvm -o - >stdout.ll
@@ -73,5 +81,7 @@ echo 'import std.escape; fn main()->uint8{return escape.value();}' >link.sloppy
 code=0
 SLOPPY_STD="$tmp/std" "$compiler" check link.sloppy 2>link.error || code=$?
 test "$code" = 2 && grep -q E0601 link.error || exit 1
+"$compiler" daemon stop
+test "$("$compiler" daemon status)" = stopped
 test ! -e "$FORBIDDEN_LOG"
 echo 'Standalone LLVM compiler checks passed'

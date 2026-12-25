@@ -16,6 +16,7 @@ struct Local {
     name: bytes,
     ty: ir.Type,
     address: bytes,
+    root: bytes,
 }
 
 struct State {
@@ -328,7 +329,7 @@ fn binary(
 
 fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
     if let loan: ir.Loan = ty {
-        push(s.locals, new Local { .name, ty: loan.target, address: value });
+        push(s.locals, new Local { .name, ty: loan.target, address: value, root: "" });
         return;
     }
     let t = layout(ty);
@@ -341,14 +342,15 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
     let address = slot(borrow .s, .t);
     store_value(borrow .s, .t, .value, .address);
     let visit = visitor(borrow .s, .ty);
+    var entry = b"";
     if visit != "null" {
-        let entry = slot(borrow .s, t: "%binding");
+        entry = slot(borrow .s, t: "%binding");
         line(
             borrow .s,
             code: b"call void @sl.bind(ptr " + entry + ", ptr " + address + ", ptr " + visit + ")"
         );
     }
-    push(s.locals, new Local { .name, .ty, .address });
+    push(s.locals, new Local { .name, .ty, .address, root: entry });
 }
 
 fn bit(v: bool) -> bytes {
@@ -1940,14 +1942,15 @@ fn scoped_block(s: borrow State, body: ir.Block, params: [ir.Binding]) -> void {
                 let binding = local(items: s.locals, .name);
                 let visit = visitor(borrow .s, ty: binding.ty);
                 if visit != "null" {
-                    // The scope exit may still visit this slot on any branch.
-                    line(borrow .s, code: b"call void " + visit + "(ptr " + binding.address + ", i8 0)");
-                    store_value(
+                    // Preserve root-stack marks on every branch. Clearing just the
+                    // visitor avoids zeroing and revisiting large aggregates at pop.
+                    assert(binding.root != "");
+                    let fn_slot = temp(
                         borrow .s,
-                        t: layout(binding.ty),
-                        value: "zeroinitializer",
-                        address: binding.address
+                        rhs: b"getelementptr %binding, ptr " + binding.root + ", i32 0, i32 2"
                     );
+                    store_value(borrow .s, t: "ptr", value: "null", address: fn_slot);
+                    line(borrow .s, code: b"call void " + visit + "(ptr " + binding.address + ", i8 3)");
                 }
             }
             drain(borrow .s, .depth);

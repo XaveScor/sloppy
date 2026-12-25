@@ -1,0 +1,103 @@
+module packet;
+import cache;
+import pipeline;
+import std.ascii;
+
+pub struct Packet {
+    response: Reply,
+    stats: bytes,
+}
+
+pub struct Reply {
+    data: bytes,
+    units: [Translation],
+    failed: bool,
+}
+
+pub struct Translation {
+    code: bytes,
+    adapters: [bytes],
+    graph: bytes,
+    entries: [pipeline.Entry],
+}
+
+pub fn decode(data: bytes, operation: bytes) -> Result<Packet, cache.Invalid> {
+    var r = cache.reader(data);
+    let failed = try cache.read_bool(borrow r);
+    let stats = try cache.read_bytes(borrow r);
+    var response = plain(try cache.read_bytes(borrow r));
+    response.failed = failed;
+    if !failed && (operation == "build" || operation == "test") {
+        let tests = operation == "test";
+        let graph = try cache.read_bytes(borrow r);
+        if tests != len(graph) > 0 {
+            return err(new cache.Invalid {});
+        }
+        let adapters = try cache.read_list<bytes, cache.read_bytes>(borrow r);
+        for file in adapters {
+            if len(file) == 0 || file[0] != '/' || contains_byte(data: file, needle: 0) {
+                return err(new cache.Invalid {});
+            }
+        }
+        let n = try cache.read_number(borrow r);
+        if tests != n > 0 {
+            return err(new cache.Invalid {});
+        }
+        var entries: [pipeline.Entry] = [];
+        while len(entries) < n {
+            let index = try cache.read_number(borrow r);
+            let name = try cache.read_bytes(borrow r);
+            if len(entries) > 0 && entries[len(entries) - 1].index >= index || !test_name(name) {
+                return err(new cache.Invalid {});
+            }
+            push(entries, new pipeline.Entry { .index, .name });
+        }
+        let code = try cache.read_bytes(borrow r);
+        if code == "" || contains_byte(data: code, needle: 0) {
+            return err(new cache.Invalid {});
+        }
+        response.units = [new Translation { .code, .adapters, .graph, .entries }];
+    }
+    if r.pos != len(data) {
+        return err(new cache.Invalid {});
+    }
+    return new Packet { .response, .stats };
+}
+
+pub fn encode(reply: Reply, stats: bytes) -> bytes {
+    var w = cache.writer(false);
+    cache.write_bool(borrow .w, v: reply.failed);
+    cache.write_bytes(borrow .w, v: stats);
+    cache.write_bytes(borrow .w, v: reply.data);
+    if len(reply.units) > 0 {
+        let unit = reply.units[0];
+        cache.write_bytes(borrow .w, v: unit.graph);
+        cache.write_number(borrow .w, v: len(unit.adapters));
+        for name in unit.adapters {
+            cache.write_bytes(borrow .w, v: name);
+        }
+        cache.write_number(borrow .w, v: len(unit.entries));
+        for item in unit.entries {
+            cache.write_number(borrow .w, v: item.index);
+            cache.write_bytes(borrow .w, v: item.name);
+        }
+        cache.write_bytes(borrow .w, v: unit.code);
+    }
+    return w.data;
+}
+
+pub fn plain(data: bytes) -> Reply {
+    return new Reply { .data, units: [], failed: false };
+}
+
+fn test_name(value: bytes) -> bool {
+    if len(value) == 0 || ascii.is_digit(value[0]) {
+        return false;
+    }
+    for c in value {
+        if c != '_' && !ascii.is_alnum(c) {
+            return false;
+        }
+    }
+    return true;
+}

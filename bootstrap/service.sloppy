@@ -1,0 +1,399 @@
+module service;
+import cache;
+import compiler;
+import diagnostic;
+import embedded;
+import engine;
+import llvm;
+import loader;
+import packet;
+import pipeline;
+import query;
+import std.ascii;
+import std.compiler_host;
+import std.fs;
+import std.io;
+import std.lines;
+import std.path;
+import storage;
+
+struct Entry {
+    file: bytes,
+    tracked: engine.Inputs,
+    saved: storage.Snapshot,
+    products: [engine.Product],
+    errors: [diagnostic.Error],
+    shown: bytes,
+    units: [packet.Translation],
+}
+
+pub struct Project {
+    root: bytes,
+    file: bytes,
+    emit: bool,
+    memory: bool,
+    dir: bytes,
+    private entries: [Entry],
+    private next: uint64,
+    counts: storage.Counts,
+    analyses: uint64,
+    hits: uint64,
+}
+
+pub struct Request {
+    operation: bytes,
+    symbol: bytes,
+    locals: bool,
+    machine: bool,
+}
+
+fn answer(entry: borrow Entry, req: Request, shown: bytes) -> Result<packet.Reply, engine.Failure | cache.Invalid> {
+    let base = path.parent(entry.file);
+    let display = path.parent(shown);
+    if len(entry.errors) > 0 {
+        return err(located(errors: entry.errors, .base, shown: display));
+    }
+    assert(len(entry.products) == 1);
+    if req.operation == "check" {
+        return packet.plain("[]");
+    }
+    if req.operation == "inspect" {
+        return packet.plain(compiler.interface(borrow entry.products[0].session));
+    }
+    if req.operation == "type" {
+        let data = try compiler.query_type(s: borrow entry.products[0].session, symbol: req.symbol, locals: req.locals, machine: req.machine) match {
+            (issue: query.Problem) => {
+                return err(engine.failed(issue.message));
+            },
+        };
+        return packet.plain(data);
+    }
+    return try translate(borrow .entry, shown: display, tests: req.operation == "test");
+}
+
+// Keep the final symlink spelling for module identity, and canonicalize
+// the parent before comparing either the project root or another entry.
+fn canonical(p: Project, input: bytes) -> Result<bytes, engine.Failure> {
+    if p.root == "" {
+        if input != "" && input != storage.absolute(p.file) {
+            return err(engine.failed("daemon is serving a different file"));
+        }
+        return p.file;
+    }
+    let parent = path.parent(path.join(base: p.root, name: input));
+    let base = try compiler_host.canonical(parent) match {
+        (e: fs.FileError) => {
+            return err(engine.failed(input + ": " + bytes(e.message)));
+        },
+    };
+    if !loader.inside(base: p.root, file: base) {
+        return err(engine.failed("source outside the project"));
+    }
+    return path.join(.base, name: path.filename(input));
+}
+
+pub fn failure(e: engine.Failure, machine: bool) -> packet.Reply {
+    let data = match machine {
+        true => diagnostic.encode(e.errors),
+        false => diagnostic.display(e.errors),
+    };
+    return new packet.Reply { .data, units: [], failed: true };
+}
+
+fn located(errors: [diagnostic.Error], base: bytes, shown: bytes) -> engine.Failure {
+    var out: [diagnostic.Error] = [];
+    for item in errors {
+        var e = item;
+        if let site: diagnostic.Site = e.site {
+            var point = site;
+            point.file = engine.string(rebase(file: bytes(site.file), .base, .shown));
+            e.site = diagnostic.Location(point);
+        }
+        var notes: [diagnostic.Related] = [];
+        for note in item.related {
+            var value = note;
+            value.site.file = engine.string(rebase(file: bytes(note.site.file), .base, .shown));
+            if value.label == "contract" {
+                e.message = e.message + " (" + value.site.file + ":" + text(value.site.line) + ":" + text(value.site.column) + ")";
+            } else {
+                push(notes, value);
+            }
+        }
+        e.related = notes;
+        if e.code == "E0000" || e.code == "E0601" {
+            let msg = bytes(e.message);
+            if base != "" && len(msg) > len(base) && msg[..len(base)] == base && msg[len(base)] == '/' {
+                e.message = engine.string(rebase(file: msg, .base, .shown));
+            }
+        }
+        push(out, e);
+    }
+    return new engine.Failure { errors: out };
+}
+
+pub fn new_project(root: bytes, file: bytes, emit: bool, memory: bool, dir: bytes) -> Project {
+    return new Project {
+        .root,
+        .file,
+        .emit,
+        .memory,
+        .dir,
+        entries: [],
+        next: 0,
+        counts: storage.zero(),
+        analyses: 0,
+        hits: 0,
+    };
+}
+
+fn process_entry(
+    p: borrow Project,
+    entry: borrow Entry,
+    peers: [storage.Snapshot],
+    req: Request,
+    shown: bytes,
+    retry: bool
+) -> Result<packet.Reply, engine.Failure | cache.Invalid> {
+    if !retry && engine.current(entry.tracked) {
+        p.hits += 1;
+    } else {
+        let keep = p.emit || req.operation == "build" || req.operation == "test";
+        try refresh(borrow .p, borrow .entry, .peers, .keep, .retry);
+    }
+    return try answer(borrow .entry, .req, .shown);
+}
+
+pub fn query_request(command: bytes, machine: bool) -> Result<Request, engine.Failure> {
+    let parts = words(command);
+    if len(parts) == 1 && (parts[0] == "check" || parts[0] == "inspect" || !machine && (parts[0] == "build" || parts[0] == "test")) {
+        return new Request { operation: parts[0], symbol: "", locals: false, .machine };
+    }
+    if len(parts) >= 2 && (len(parts) == 2 || len(parts) == 3 && parts[2] == "--locals") && parts[0] == "type" {
+        return new Request {
+            operation: "type",
+            symbol: parts[1],
+            locals: len(parts) == 3,
+            .machine,
+        };
+    }
+    return err(engine.failed("expected check, type SYMBOL [--locals] or inspect"));
+}
+
+fn rebase(file: bytes, base: bytes, shown: bytes) -> bytes {
+    if base != "" && base != shown && loader.inside(.base, .file) && len(file) > len(base) {
+        var start = len(base);
+        if base != "/" {
+            start += 1;
+        }
+        assert(start <= len(file));
+        return path.join(base: shown, name: file[start..]);
+    }
+    return file;
+}
+
+fn refresh(
+    p: borrow Project,
+    entry: borrow Entry,
+    peers: [storage.Snapshot],
+    keep: bool,
+    retry: bool
+) -> Result<void, cache.Invalid> {
+    p.analyses += 1;
+    entry.tracked = engine.tracking(p.root);
+    entry.errors = [];
+    entry.products = [];
+    entry.units = [];
+    var dir = p.dir;
+    if retry {
+        dir = "";
+        entry.saved = storage.empty();
+    }
+    var s = storage.begin(root: storage.absolute(entry.file), .dir, memory: p.memory, emit: p.emit, saved: entry.saved, .peers, next: p.next, counts: p.counts);
+    let file = entry.file;
+    let result = try engine.check(borrow .s, tracked: borrow entry.tracked, .file, .keep) match {
+        (e: engine.Failure) => {
+            entry.errors = e.errors;
+            p.counts = s.counts;
+            entry.saved = storage.finish(borrow .s, success: false);
+            return;
+        },
+        (io_error: fs.FileError) => {
+            entry.errors = engine.failed(bytes(io_error.message)).errors;
+            p.counts = s.counts;
+            entry.saved = storage.finish(borrow .s, success: false);
+            return;
+        },
+    };
+    p.counts = s.counts;
+    p.next = s.next;
+    entry.saved = storage.finish(borrow .s, success: true);
+    entry.products = [result];
+}
+
+pub fn request(p: borrow Project, input: bytes, shown: bytes, req: Request) -> Result<packet.Reply, engine.Failure> {
+    let file = try canonical(.p, .input);
+    let pair = try engine.pair(file);
+    if req.operation == "test" && file != pair.suite || req.operation == "build" && file != pair.source {
+        return err(engine.failed("wrong source for translation"));
+    }
+    var entry = new Entry {
+        .file,
+        tracked: engine.tracking(p.root),
+        saved: storage.empty(),
+        products: [],
+        errors: [],
+        shown: "",
+        units: [],
+    };
+    var others: [Entry] = [];
+    var peers: [storage.Snapshot] = [];
+    var previous = false;
+    for item in p.entries {
+        if item.file == file {
+            entry = item;
+            previous = true;
+        } else {
+            push(others, item);
+            push(peers, item.saved);
+        }
+    }
+    p.entries = [];
+    let response = try process_entry(borrow .p, borrow .entry, .peers, .req, .shown, retry: false) match {
+        (err_value: engine.Failure) => failure(e: err_value, machine: req.machine),
+        (_: cache.Invalid) => {
+            let fresh = try process_entry(borrow .p, borrow .entry, peers: [], .req, .shown, retry: true) match {
+                (second: engine.Failure) => failure(e: second, machine: req.machine),
+                (_: cache.Invalid) => {
+                    return err(engine.failed("invalid cached tree"));
+                },
+            };
+            if p.memory {
+                push(p.entries, entry);
+            }
+            for old in others {
+                if len(p.entries) < 16 {
+                    push(p.entries, old);
+                }
+            }
+            return fresh;
+        },
+    };
+    if p.memory && (entry.tracked.loaded || previous) {
+        push(p.entries, entry);
+    }
+    for other in others {
+        if len(p.entries) < 16 {
+            push(p.entries, other);
+        }
+    }
+    return response;
+}
+
+pub fn respond(p: borrow Project, command: bytes) -> packet.Reply {
+    let req = try query_request(.command, machine: true) match {
+        (e: engine.Failure) => {
+            return failure(.e, machine: true);
+        },
+    };
+    let shown = p.file;
+    return try request(borrow .p, input: "", .shown, .req) match {
+        (invalid: engine.Failure) => failure(e: invalid, machine: true),
+    };
+}
+
+pub fn session(file: bytes, verbose: bool) -> Result<void, io.WriteError | engine.Failure> {
+    let names = try engine.pair(file);
+    assert(names.source != "");
+    var p = new_project(root: "", .file, emit: false, memory: true, dir: "");
+    var pending = b"";
+    while true {
+        let part = try io.read_chunk(8192) match {
+            (read_error: io.ReadError) => {
+                return err(engine.failed(bytes(read_error.message)));
+            },
+        };
+        let data = pending + part.data;
+        var start: uint64 = 0;
+        while start < len(data) {
+            let row = lines.next(.data, .start);
+            if !part.eof && row.next == len(data) && data[len(data) - 1] != '\n' {
+                break;
+            }
+            try io.println(respond(borrow .p, command: row.data).data);
+            start = row.next;
+        }
+        if part.eof {
+            break;
+        }
+        assert(start <= len(data));
+        pending = data[start..];
+    }
+    if verbose {
+        try io.eprintln(stats(p) + "\n" + storage.report(p.counts));
+    }
+}
+
+pub fn stats(p: Project) -> bytes {
+    let uses = b"analyses " + bytes(text(p.analyses)) + ", hits " + bytes(text(p.hits));
+    if p.root == "" {
+        return b"session: " + uses;
+    }
+    return b"project: entries " + bytes(text(len(p.entries))) + ", " + uses + ", shared " + bytes(text(p.counts.shared)) + " functions, " + storage.report(p.counts);
+}
+
+fn translate(entry: borrow Entry, shown: bytes, tests: bool) -> Result<packet.Reply, engine.Failure> {
+    if len(entry.units) > 0 && entry.shown == shown {
+        return new packet.Reply { data: "", units: entry.units, failed: false };
+    }
+    assert(len(entry.products) > 0);
+    let unit = entry.products[0].unit;
+    var paths: [bytes] = [];
+    for file in unit.paths {
+        push(paths, rebase(.file, base: path.parent(entry.file), .shown));
+    }
+    let generated = try pipeline.generate(
+        .unit,
+        suite: tests,
+        runtime: embedded.runtime(),
+        async_runtime: embedded.async_runtime(),
+        shown: paths
+    ) match {
+        (unsupported: llvm.Unsupported) => {
+            return err(engine.failed(unsupported.message));
+        },
+    };
+    var graph = b"";
+    if tests {
+        assert(len(entry.products) > 0);
+        graph = compiler.test_inputs(borrow entry.products[0].session);
+    }
+    assert(len(entry.products) > 0);
+    entry.units = [
+        new packet.Translation {
+            code: generated.code,
+            entries: generated.entries,
+            .graph,
+            adapters: entry.products[0].adapters,
+        }
+    ];
+    entry.shown = shown;
+    return new packet.Reply { data: "", units: entry.units, failed: false };
+}
+
+pub fn words(line: bytes) -> [bytes] {
+    var result: [bytes] = [];
+    var i: uint64 = 0;
+    while i < len(line) {
+        if ascii.is_space(line[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < len(line) && !ascii.is_space(line[i]) {
+            i += 1;
+        }
+        assert(start <= i && i <= len(line));
+        push(result, line[start..i]);
+    }
+    return result;
+}

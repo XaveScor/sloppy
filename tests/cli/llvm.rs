@@ -122,7 +122,8 @@ fn frontend_and_backend_errors_do_not_emit_a_module() {
     p.put("app.sloppy", RECURSIVE);
     for flags in [
         &["--backend=invalid"][..],
-        &["--backend", "rust", "--emit-llvm"],
+        &["--backend", "rust"],
+        &["--backend=rust", "--emit-llvm"],
         &["--backend", "llvm", "--backend=rust"],
         &["--emit-llvm", "-o", "app.sloppy"],
     ] {
@@ -224,26 +225,24 @@ fn main()->uint8 {
 }
 "#,
     );
-    for backend in ["rust", "llvm"] {
-        let build = p.cmd(&[
-            "build",
-            "app.sloppy",
-            "--backend",
-            backend,
-            "--no-cache",
-            "-o",
-            "app",
-        ]);
-        assert!(build.status.success(), "{backend} {build:?}");
-        let exe = p.0.join("app");
-        let normal = Command::new(&exe).output().unwrap();
-        assert!(normal.status.success(), "{backend} {normal:?}");
-        assert_eq!(normal.stdout, b"32514");
-        let panic = Command::new(&exe).arg("panic").output().unwrap();
-        assert_eq!(panic.status.code(), Some(101), "{backend} {panic:?}");
-        assert_eq!(panic.stdout, b"421");
-        assert!(String::from_utf8_lossy(&panic.stderr).contains("stop"));
-    }
+    let build = p.cmd(&[
+        "build",
+        "app.sloppy",
+        "--backend",
+        "llvm",
+        "--no-cache",
+        "-o",
+        "app",
+    ]);
+    assert!(build.status.success(), "{build:?}");
+    let exe = p.0.join("app");
+    let normal = Command::new(&exe).output().unwrap();
+    assert!(normal.status.success(), "{normal:?}");
+    assert_eq!(normal.stdout, b"32514");
+    let panic = Command::new(&exe).arg("panic").output().unwrap();
+    assert_eq!(panic.status.code(), Some(101), "{panic:?}");
+    assert_eq!(panic.stdout, b"421");
+    assert!(String::from_utf8_lossy(&panic.stderr).contains("stop"));
 }
 
 #[test]
@@ -291,4 +290,109 @@ async fn main()->uint8 {
     assert!(clang.status.success(), "{clang:?}");
     let run = Command::new(p.0.join("app")).output().unwrap();
     assert_eq!(run.status.code(), Some(37), "{run:?}");
+}
+
+fn emit(source: &str) -> String {
+    let p = Project::new();
+    p.put("app.sloppy", source);
+    let result = p.cmd(&[
+        "build",
+        "app.sloppy",
+        "--no-cache",
+        "--emit-llvm",
+        "-o",
+        "-",
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
+
+#[test]
+fn emits_only_concrete_specializations_once() {
+    let llvm = emit(
+        r#"
+struct Box<T> { value: T }
+fn wrap<T>(x: T) -> Box<T> { return new Box<T> { value: x }; }
+fn unused<T>(x: T) -> T { return x; }
+fn one(x: str) -> str { return wrap<str>(wrap<str>(x).value).value; }
+fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }
+fn three(x: [byte]) -> [uint8] { return wrap<[uint8]>(x).value; }
+fn main()->uint8 {assert(one("x")=="x");assert(two("x")==three("x"));return 0;}
+"#,
+    );
+    assert!(!llvm.contains("sl.fn.unused"));
+    // str and bytes share storage but have distinct Sloppy identities.
+    for ty in ["str", "[uint8]"] {
+        let record = format!("%\"sl.Box<{ty}>\"");
+        let function = format!("define internal {record} @\"sl.fn.wrap<{ty}>\"(");
+        assert_eq!(llvm.matches(&function).count(), 1);
+        assert_eq!(llvm.matches(&format!("{record} = type")).count(), 1);
+    }
+}
+
+#[test]
+fn emitted_integer_storage_widths() {
+    for width in [8, 16, 32, 64, 128] {
+        for prefix in ["int", "uint"] {
+            let name = format!("{prefix}{width}");
+            let llvm = emit(&format!(
+                "struct Pair {{ field: {name} }}
+                 fn identity(n: {name}) -> {name} {{ return n; }}
+                 fn main()->uint8 {{assert(identity(0)==0);return 0;}}"
+            ));
+            assert!(llvm.contains(&format!(
+                "define internal i{width} @\"sl.fn.identity\"(i{width} "
+            )));
+        }
+    }
+}
+
+#[test]
+fn unwinding_releases_files_before_the_process_exits() {
+    let p = Project::new();
+    let module = emit(
+        r#"import std.fs;
+fn crash(f: fs.File) -> void {panic("stop");}
+fn run(early: bool) -> Result<void,fs.FileError> {
+    let file = try fs.open_read("app.ll");
+    if early {panic("stop");}
+    crash(move file);
+}
+fn main()->uint8 {
+    try run(len(args())>0) match {(_:fs.FileError)=>return 1,};
+    return 0;
+}"#,
+    );
+    // Observe the close performed by Sloppy before the OS reclaims descriptors.
+    p.put("app.ll", &module);
+    p.put(
+        "probe.c",
+        r#"#define sl_close close_file
+#include "fs.unix.c"
+#undef sl_close
+int32_t sl_close(int32_t fd) {
+    if (close_file(fd) == 0) write(1, "closed", 6);
+    return 0;
+}
+"#,
+    );
+    let binary = p.0.join("app");
+    let clang = Command::new("clang")
+        .args(["-Wno-override-module", "-Istd", "std/errno.unix.c"])
+        .arg(p.0.join("app.ll"))
+        .arg(p.0.join("probe.c"))
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(clang.status.success(), "{clang:?}");
+    for args in [&[][..], &["early"][..]] {
+        let run = Command::new(&binary)
+            .current_dir(&p.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(101), "{run:?}");
+        assert_eq!(run.stdout, b"closed");
+    }
 }

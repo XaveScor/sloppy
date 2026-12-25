@@ -1,5 +1,14 @@
 import std.byteops;
 
+fn accepts(source: bytes, tests: bool, fragment: bool) -> bool {
+    let unit = try parse(.source, .tests, has_module: fragment, formatting: false) match {
+        (_: ParseError) => {
+            return false;
+        },
+    };
+    return len(unit.file.functions) <= len(source);
+}
+
 fn expression(source: bytes) -> Result<ast.Expr, ParseError> {
     let unit = try read(b"fn f()->T{return " + source + ";}").file;
     assert(len(unit.functions) == 1);
@@ -12,6 +21,12 @@ fn expression(source: bytes) -> Result<ast.Expr, ParseError> {
         panic("value");
     }
     return value;
+}
+
+fn modes(source: bytes, file: bool, fragment: bool, suite: bool) -> void {
+    assert(accepts(.source, tests: false, fragment: false) == file);
+    assert(accepts(.source, tests: false, fragment: true) == fragment);
+    assert(accepts(.source, tests: true, fragment: false) == suite);
 }
 
 fn pair(e: ast.Expr) -> ast.Binary {
@@ -159,6 +174,67 @@ test declarations_and_contracts -> Result<void, ParseError> {
     }
 }
 
+test declarations_and_lexical_boundaries {
+    for source in [
+        b"pub const min:int8=-128; const max:uint64=18446744073709551615;",
+        b"type T<A,B,>=m.Pair<A,B,>|[x:byte satisfies x<255]|int8;",
+        b"resource File cleanup close {private fd:int32,} struct Box<T,>{x:T,}",
+        b"fn f<T,op:fn(borrow T,)->Result<T,E>,cb:fn(a:A,b:B)->B,>(x:borrow T,)->T satisfies true satisfies false satisfies true{}",
+        b"pure fn f(x:bytes,a:uint64)->n:uint64 satisfies a<len(x) satisfies n==a{}",
+        b"fn f()->void{let x:A<B<C>>=id<A<B<C>>>(a); let y:A<B>=x;}",
+        b"fn\x0c_0\t()// λ\r\n->void{}",
+        b"fn f()->void{\"λ\\xC2\\xA2\"; b\"\\xff\"; '\\xFF'; '\\''; \"\\n\\r\\t\\0\\\"\\\\\";}"
+    ] {
+        assert(accepts(.source, tests: false, fragment: false));
+    }
+    for bad in [
+        b"fn main<T>()->void{}",
+        b"resource R<T>{}",
+        b"struct S<F:fn()->T>{}",
+        b"type X<> = T;",
+        b"type X = A<>;",
+        b"type X = $Index<m.x>;",
+        b"fn f(a:$Index<x>,b:$Offset<x>,c:$LastIndex<x>)->void{}",
+        b"fn f()->void requires(true){}",
+        b"fn f()->int64 ensures(result>0){}",
+        b"fn f(x:int8) satisfies x>0 ->int8{}",
+        b"type T=byte(0..=1);",
+        b"fn f<F:fn(T,T)->T>()->T{}",
+        b"fn f()->borrow T{}",
+        b"struct S{x:borrow T}",
+        b"struct S{x}",
+        b"fn f(x)->T{return x;}",
+        b"fn f(x:T){return x;}",
+        b"fn f(x:T,,)->T{}",
+        b"fn f()->T throws E{}",
+        b"fn f()->Result<T,E|>{}",
+        b"fn f()->Result<T,>{}",
+        b"fn f()->T requires true {}",
+        b"const x:int8=128;",
+        b"const x:byte=-1;",
+        b"const x:bool=true;",
+        b"type T=byte(2..2);",
+        b"type T=int8(-129..0);",
+        b"type T=byte(0..=256);",
+        b"fn 0x()->T{}",
+        b"fn λ()->T{}",
+        b"fn $foo()->T{}",
+        b"fn bool()->T{}",
+        b"fn push()->T{}",
+        b"fn\x0bfoo()->T{}",
+        b"/* comment */",
+        b"fn f()->T{340282366920938463463374607431768211457;}",
+        b"fn f()->T{\"\\xff\";}",
+        b"fn f()->T{b\"\\x0\";}",
+        b"fn f()->T{\"\\q\";}",
+        b"fn f()->T{'λ';}",
+        b"fn f()->T{'';}",
+        b"fn f()->T{\"a\nb\";}"
+    ] {
+        assert(!accepts(source: bad, tests: false, fragment: false));
+    }
+}
+
 test decoded_strings_must_be_utf8_but_bytes_may_be_arbitrary -> Result<void, ParseError> {
     let prefix = b"fn f()->str{return \"";
     let bad: [bytes] = [
@@ -194,6 +270,46 @@ test documentation_ownership -> Result<void, ParseError> {
     assert(r.fields[0].documentation[0] == "X" && len(r.fields[1].documentation) == 0);
     assert(len(file.functions[0].documentation) == 0);
     assert(len(file.functions[1].documentation) == 1 && file.functions[1].documentation[0] == "G");
+}
+
+test grammar_file_modes {
+    modes(source: "", file: true, fragment: true, suite: true);
+    modes(source: "module m; import a.b.c;", file: true, fragment: false, suite: false);
+    modes(
+        source: "extern \"C\" async fn f()->void;",
+        file: true,
+        fragment: true,
+        suite: false
+    );
+    modes(
+        source: "extern \"\\x43\" fn f()->void;",
+        file: true,
+        fragment: true,
+        suite: false
+    );
+    modes(
+        source: "async test t -> Result<void,E | m.F> {}",
+        file: false,
+        fragment: false,
+        suite: true
+    );
+    modes(source: "pub fn cleanup()->void{}", file: true, fragment: true, suite: true);
+    modes(source: "pub test t {}", file: false, fragment: false, suite: false);
+    modes(source: "test t() {}", file: false, fragment: false, suite: false);
+    modes(source: "test t requires(true) {}", file: false, fragment: false, suite: false);
+    modes(source: "fn f()->void{} import m;", file: false, fragment: false, suite: false);
+    modes(
+        source: "pub extern \"C\" fn f()->void;",
+        file: false,
+        fragment: false,
+        suite: false
+    );
+    modes(
+        source: "extern \"Rust\" fn f()->void;",
+        file: false,
+        fragment: false,
+        suite: false
+    );
 }
 
 test literal_variants_keep_text_bytes_and_single_bytes_distinct -> Result<void, ParseError> {
@@ -245,17 +361,58 @@ test precedence_and_left_associativity -> Result<void, ParseError> {
     assert(root.op == "-" && tree.at.column == 4 + len("fn f()->T{return "));
     assert(pair(root.left).op == "-" && root.left.at.column == 2 + len("fn f()->T{return "));
     assert(pair(root.right).op == "*" && root.right.at.column == 6 + len("fn f()->T{return "));
-    let ops: [bytes] = ["||", "&&", "==", "<", "|", "^", "&", ">>", "+", "%"];
-    for i in 1..len(ops) {
-        let low = ops[i - 1];
-        let high = ops[i];
-        let first = pair(try expression(b"a " + low + " b " + high + " c"));
-        let second = pair(try expression(b"a " + high + " b " + low + " c"));
-        assert(first.op == low && pair(first.right).op == high);
-        assert(second.op == low && pair(second.left).op == high);
+    let levels: [[bytes]] = [["||"], ["&&"], ["==", "!="], ["<", ">", "<=", ">="], ["|"], ["^"], ["&"], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]];
+    for i, first in levels {
+        for j, second in levels {
+            for a in first {
+                for b in second {
+                    let expr = pair(try expression(b"x " + a + " y " + b + " z"));
+                    if i < j {
+                        assert(expr.op == a && pair(expr.right).op == b);
+                    } else {
+                        assert(expr.op == b && pair(expr.left).op == a);
+                    }
+                }
+            }
+        }
     }
     let grouped = pair(try expression("(a + b) * -c"));
     assert(grouped.op == "*" && pair(grouped.left).op == "+");
+}
+
+test reject_invalid_statements_and_expressions {
+    for body in [
+        b"let x;",
+        b"var x;",
+        b"let x=;",
+        b"var x=;",
+        b"let x=y else{}",
+        b"var x:T=y else{}",
+        b"let x:T=y else{};",
+        b"push(a,b,);",
+        b"try{}",
+        b"throw new E{};",
+        b"try{f();}catch{(_:E){return;}}",
+        b"match x{(_:E){return;}}",
+        b"try{}catch{(_:E){}}",
+        b"match x{}",
+        b"match x{()=>{}}",
+        b"match x{a,=>{}}",
+        b"a.b.c();",
+        b"f().g();",
+        b"a[];",
+        b"a[..=];",
+        b"-1.x;",
+        b"await try f();",
+        b"try x;",
+        b"a<>() ;",
+        b"f(,);",
+        b"new S{x};",
+        b"a*=1;",
+        b"return 1"
+    ] {
+        assert(!accepts(source: b"fn f()->T{" + body + "}", tests: false, fragment: false));
+    }
 }
 
 test signed_magnitudes_preserve_integer_extremes -> Result<void, ParseError> {

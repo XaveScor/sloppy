@@ -1,0 +1,139 @@
+module wire;
+import engine;
+import packet;
+import service;
+import std.ascii;
+import std.byteops;
+import storage;
+
+pub fn answer(p: borrow service.Project, line: bytes) -> bytes {
+    let response = try raw(borrow .p, .line) match {
+        (e: engine.Failure) => service.failure(.e, machine: true),
+    };
+    return response.data + "\n";
+}
+
+fn cli(p: borrow service.Project, parts: [bytes], machine: bool) -> Result<packet.Reply, engine.Failure> {
+    if len(parts) != 4 || !(parts[0] == "text" || machine) {
+        return err(engine.failed("invalid daemon request"));
+    }
+    let req = try service.query_request(command: parts[2], .machine);
+    return try service.request(borrow .p, input: parts[1], shown: parts[3], .req);
+}
+
+pub fn encode_request(file: bytes, req: service.Request) -> Result<bytes, engine.Failure> {
+    var verb = req.operation;
+    if verb == "type" {
+        for c in req.symbol {
+            if ascii.is_space(c) {
+                return err(engine.failed("expected a single symbol"));
+            }
+        }
+        verb += b" " + req.symbol;
+        if req.locals {
+            verb += " --locals";
+        }
+    }
+    let mode = match req.machine {
+        true => b"json",
+        false => b"text",
+    };
+    return byteops.join(parts: [mode, storage.absolute(file), verb, file], separator: "\x00");
+}
+
+pub fn exchange(p: borrow service.Project, data: bytes) -> bytes {
+    let parts = fields(data);
+    let machine = len(parts) > 0 && parts[0] == "json";
+    let reply = try cli(borrow .p, .parts, .machine) match {
+        (e: engine.Failure) => service.failure(.e, .machine),
+    };
+    return packet.encode(.reply, stats: service.stats(p));
+}
+
+fn fields(data: bytes) -> [bytes] {
+    var result: [bytes] = [];
+    var start: uint64 = 0;
+    for i, c in data {
+        if c == 0 {
+            assert(start <= i && i < len(data));
+            push(result, data[start..i]);
+            start = i + 1;
+            if len(result) > 4 {
+                return [];
+            }
+        }
+    }
+    assert(start <= len(data));
+    push(result, data[start..]);
+    return result;
+}
+
+fn raw(p: borrow service.Project, line: bytes) -> Result<packet.Reply, engine.Failure> {
+    let valid = try utf8(line) match {
+        (_: Utf8Error) => {
+            return err(engine.failed("expected a UTF-8 command"));
+        },
+    };
+    let data = trim(bytes(valid));
+    if p.root == "" {
+        return service.respond(borrow .p, command: data);
+    }
+    let parts = service.words(data);
+    if len(parts) < 2 {
+        return err(engine.failed("expected check FILE, type FILE SYMBOL [--locals] or inspect FILE"));
+    }
+    let verb = parts[0];
+    let offset = len(verb);
+    assert(offset <= len(data));
+    var file = trim(data[offset..]);
+    var command = verb;
+    if verb == "type" {
+        var last = len(parts) - 1;
+        assert(last < len(parts));
+        let locals = parts[last] == "--locals";
+        if locals {
+            last -= 1;
+        }
+        if last < 2 {
+            return err(engine.failed("expected type FILE SYMBOL [--locals]"));
+        }
+        var i = len(parts);
+        while i > last {
+            i -= 1;
+            assert(i < len(parts));
+            let n = len(parts[i]);
+            assert(n <= len(file));
+            let end = len(file) - n;
+            assert(end <= len(file));
+            file = trim(file[..end]);
+        }
+        assert(last < len(parts));
+        command += b" " + parts[last];
+        if locals {
+            command += " --locals";
+        }
+    }
+    let req = try service.query_request(.command, machine: true);
+    return try service.request(borrow .p, input: file, shown: file, .req);
+}
+
+fn trim(value: bytes) -> bytes {
+    var start: uint64 = 0;
+    var end = len(value);
+    while start < end {
+        assert(start < len(value));
+        if !ascii.is_space(value[start]) {
+            break;
+        }
+        start += 1;
+    }
+    while end > start {
+        assert(end <= len(value));
+        if !ascii.is_space(value[end - 1]) {
+            break;
+        }
+        end -= 1;
+    }
+    assert(start <= end && end <= len(value));
+    return value[start..end];
+}

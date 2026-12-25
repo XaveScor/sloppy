@@ -1,0 +1,369 @@
+module storage;
+import cache;
+import compiler;
+import embedded;
+import generics;
+import incremental;
+import ir;
+import pipeline;
+import std.compiler_host;
+import std.fs;
+import std.map;
+import std.optional;
+import std.path;
+import std.process;
+
+pub struct Counts {
+    files: uint64,
+    parsed: uint64,
+    functions: uint64,
+    checked: uint64,
+    shared: uint64,
+    scopes: uint64,
+    resolved: uint64,
+    expanded: uint64,
+    units: uint64,
+    graphs: uint64,
+    validated: uint64,
+}
+
+pub struct Plan {
+    key: bytes,
+    state: incremental.Plan,
+    prior: [pipeline.Fact],
+    graph: bytes,
+    changed: bool,
+}
+
+pub struct Snapshot {
+    slots: cache.Memory,
+    bodies: map.Map<ir.Function>,
+}
+
+pub struct State {
+    enabled: bool,
+    memory: bool,
+    emit: bool,
+    dir: bytes,
+    root: bytes,
+    saved: Snapshot,
+    pending: map.Map<ir.Function>,
+    peers: [Snapshot],
+    modules: [cache.Memory],
+    next: uint64,
+    counts: Counts,
+}
+
+pub fn absolute(file: bytes) -> bytes {
+    let cwd = try compiler_host.canonical(".") match {
+        (_: fs.FileError) => b"",
+    };
+    return path.join(base: cwd, name: file);
+}
+
+pub fn begin(
+    root: bytes,
+    dir: bytes,
+    memory: bool,
+    emit: bool,
+    saved: Snapshot,
+    peers: [Snapshot],
+    next: uint64,
+    counts: Counts
+) -> State {
+    var modules: [cache.Memory] = [];
+    for peer in peers {
+        push(modules, peer.slots);
+    }
+    return new State {
+        enabled: memory || dir != "",
+        .memory,
+        .emit,
+        .dir,
+        .root,
+        .saved,
+        pending: map.empty<ir.Function>(),
+        .peers,
+        .modules,
+        .next,
+        .counts,
+    };
+}
+
+fn body(s: State, key: bytes) -> optional.Optional<ir.Function> {
+    if let found: optional.Some<ir.Function> = map.get<ir.Function>(m: s.pending, .key) {
+        return optional.some<ir.Function>(found.value);
+    }
+    if let saved: optional.Some<ir.Function> = map.get<ir.Function>(m: s.saved.bodies, .key) {
+        return optional.some<ir.Function>(saved.value);
+    }
+    for peer in s.peers {
+        if let loaned: optional.Some<ir.Function> = map.get<ir.Function>(m: peer.bodies, .key) {
+            return optional.some<ir.Function>(loaned.value);
+        }
+    }
+    return optional.none<ir.Function>();
+}
+
+fn cache_dir(root: bytes, tests: bool) -> bytes {
+    let chosen = try process.env("SLOPPY_CACHE_DIR") match {
+        (_: process.ProcessError) => {
+            var parent = path.parent(root);
+            while parent != "" {
+                let local = path.join(base: parent, name: ".astik/local");
+                let is_dir = try fs.info(local) match {
+                    (_: fs.FileError) => new fs.Info { file: false, link: false, dir: false },
+                };
+                if is_dir.dir {
+                    return local + "/cache/sloppy";
+                }
+                if parent == "/" {
+                    break;
+                }
+                parent = path.parent(parent);
+            }
+            if tests {
+                return "";
+            }
+            let home = try process.env("XDG_CACHE_HOME") match {
+                (_: process.ProcessError) => {
+                    let user = try process.env("HOME") match {
+                        (_: process.ProcessError) => {
+                            return "";
+                        },
+                    };
+                    return user + "/.cache/sloppy";
+                },
+            };
+            return path.join(base: home, name: "sloppy");
+        },
+    };
+    return chosen;
+}
+
+pub fn directory(root: bytes, tests: bool) -> bytes {
+    let dir = cache_dir(.root, .tests);
+    if dir != "" {
+        try fs.mkdir_all(dir) match {
+            (_: fs.FileError) => {
+                return "";
+            },
+        };
+    }
+    return dir;
+}
+
+pub fn disk(dir: bytes, key: bytes, input: bytes) -> bytes {
+    if dir == "" {
+        return "";
+    }
+    let data = try fs.read(path.join(base: dir, name: bytes(text(hash(key))))) match {
+        (_: fs.FileError) => {
+            return "";
+        },
+    };
+    return try unpack(.data, .key, .input) match {
+        (_: cache.Invalid) => b"",
+    };
+}
+
+pub fn empty() -> Snapshot {
+    return new Snapshot {
+        slots: cache.memory(),
+        bodies: map.empty<ir.Function>(),
+    };
+}
+
+// Each revision either publishes all its proofs and checked bodies or none.
+pub fn finish(s: borrow State, success: bool) -> Snapshot {
+    cache.finish(m: borrow s.saved.slots, .success);
+    if success {
+        s.saved.bodies = s.pending;
+    }
+    s.peers = [];
+    s.modules = [];
+    return s.saved;
+}
+
+pub fn get(s: borrow State, key: bytes, input: bytes, shared: bool) -> bytes {
+    if s.memory {
+        if shared {
+            let peers = s.modules;
+            return try cache.lookup_shared(m: borrow s.saved.slots, .peers, .key, .input) match {
+                (_: cache.Invalid) => b"",
+            };
+        }
+        return try cache.lookup(m: borrow s.saved.slots, .key, .input) match {
+            (_: cache.Invalid) => b"",
+        };
+    }
+    return disk(dir: s.dir, key: s.root + b"\x00" + key, .input);
+}
+
+// A digest picks a slot and detects torn or corrupted files. A hit also
+// requires the full identity, path, and exact input bytes to match.
+pub fn hash(data: bytes) -> uint64 {
+    var n: uint64 = 14695981039346656037;
+    for c in data {
+        n = number_overflow((n ^ uint64(c)) * 1099511628211);
+    }
+    return n;
+}
+
+pub fn prepare(s: borrow State, input: borrow pipeline.Input, tests: bool) -> Result<Plan, cache.Invalid> {
+    var key = b"check";
+    var paired = b"";
+    if tests {
+        if s.emit {
+            paired = get(borrow .s, .key, input: "", shared: false);
+        }
+        key = "suite";
+    }
+    let data = get(borrow .s, .key, input: "", shared: false);
+    var paths: [bytes] = [];
+    if s.emit {
+        paths = input.paths;
+    }
+    let state = incremental.plan(
+        program: input.program,
+        bodies: input.bodies,
+        .data,
+        .paths,
+        .paired,
+        peers: s.modules
+    );
+    s.counts.shared += state.shared;
+    var changed = state.shared > 0 || tests && s.emit;
+    var prior: [pipeline.Fact] = [];
+    for index, def in input.program.functions {
+        if def.item.external {
+            continue;
+        }
+        s.counts.functions += 1;
+        assert(index < len(state.reuse));
+        let summary = state.reuse[index];
+        if summary != "" {
+            var hit = try pipeline.restore(.input, .index, data: summary);
+            if !s.emit || generics.symbolic(def.item.name) {
+                push(prior, hit);
+                continue;
+            }
+            let id = bytes(text(hit.handle));
+            if let existing: optional.Some<ir.Function> = body(.s, key: id) {
+                hit.body = [existing.value];
+                if map.put<ir.Function>(m: borrow s.pending, key: id, value: existing.value) {
+                    assert(hit.handle != 0);
+                }
+                push(prior, hit);
+                continue;
+            }
+        }
+        s.counts.checked += 1;
+        changed = true;
+    }
+    try pipeline.materialize(borrow .input, .prior);
+    let graph = get(borrow .s, key: b"effects/" + key, input: "", shared: false);
+    return new Plan { .key, .state, .prior, .graph, .changed };
+}
+
+pub fn publish(dir: bytes, key: bytes, input: bytes, value: bytes) -> void {
+    if dir == "" || len(value) == 0 {
+        return;
+    }
+    var w = cache.writer(false);
+    for item in [embedded.identity(), key, input, value] {
+        cache.write_bytes(borrow .w, v: item);
+    }
+    var header = cache.writer(false);
+    cache.write_number(w: borrow header, v: hash(w.data));
+    try fs.write_atomic(
+        path: path.join(base: dir, name: bytes(text(hash(key)))),
+        data: header.data + w.data
+    ) match {
+        (_: fs.FileError) => {
+        },
+    };
+}
+
+pub fn put(s: borrow State, key: bytes, input: bytes, value: bytes) -> void {
+    if s.memory {
+        cache.store(m: borrow s.saved.slots, .key, .input, data: value);
+    } else {
+        publish(dir: s.dir, key: s.root + b"\x00" + key, .input, .value);
+    }
+}
+
+pub fn report(c: Counts) -> bytes {
+    return b"cache: parsed " + bytes(text(c.parsed)) + "/" + bytes(text(c.files)) + " files, checked " + bytes(text(c.checked)) + "/" + bytes(text(c.functions)) + " functions, resolved " + bytes(text(c.resolved)) + "/" + bytes(text(c.scopes)) + " modules, expanded " + bytes(text(c.expanded)) + "/" + bytes(text(c.units)) + " files, validated " + bytes(text(c.validated)) + "/" + bytes(text(c.graphs)) + " effect graphs";
+}
+
+pub fn save(s: borrow State, plan: Plan, analysis: pipeline.Analysis) -> void {
+    if len(analysis.graph) > 0 {
+        s.counts.graphs += 1;
+        if analysis.validated {
+            s.counts.validated += 1;
+        }
+    }
+    if len(analysis.errors) > 0 {
+        return;
+    }
+    if analysis.validated {
+        put(borrow .s, key: b"effects/" + plan.key, input: "", value: analysis.graph);
+    }
+    if !plan.changed {
+        return;
+    }
+    var summaries = plan.state.reuse;
+    for fact in analysis.facts {
+        if !fact.fresh {
+            continue;
+        }
+        var handle: uint64 = 0;
+        if len(fact.body) > 0 {
+            s.next += 1;
+            handle = s.next;
+            assert(
+                map.put<ir.Function>(m: borrow s.pending, key: bytes(text(handle)), value: fact.body[0])
+            );
+        }
+        assert(fact.index < len(summaries));
+        summaries[fact.index] = compiler.save_summary(summary: fact.summary, inferred: fact.inferred, .handle);
+    }
+    put(
+        borrow .s,
+        key: plan.key,
+        input: "",
+        value: incremental.save(state: plan.state, .summaries)
+    );
+}
+
+fn unpack(data: bytes, key: bytes, input: bytes) -> Result<bytes, cache.Invalid> {
+    var r = cache.reader(data);
+    let tag = try cache.read_number(borrow r);
+    let start = r.pos;
+    assert(start <= len(data));
+    if hash(data[start..]) != tag || try cache.read_bytes(borrow r) != embedded.identity() || try cache.read_bytes(borrow r) != key || try cache.read_bytes(borrow r) != input {
+        return err(new cache.Invalid {});
+    }
+    let payload = try cache.read_bytes(borrow r);
+    if r.pos != len(data) {
+        return err(new cache.Invalid {});
+    }
+    return payload;
+}
+
+pub fn zero() -> Counts {
+    return new Counts {
+        files: 0,
+        parsed: 0,
+        functions: 0,
+        checked: 0,
+        shared: 0,
+        scopes: 0,
+        resolved: 0,
+        expanded: 0,
+        units: 0,
+        graphs: 0,
+        validated: 0,
+    };
+}

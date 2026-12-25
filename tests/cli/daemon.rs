@@ -763,7 +763,7 @@ fn edited_suite_reuses_the_new_source_check_and_refreshes_test_indices() {
 }
 
 #[test]
-fn llvm_and_rust_share_checked_bodies_and_keep_their_own_translations() {
+fn llvm_reuses_checked_bodies_and_invalidates_translations_on_edit() {
     let p = Project::new();
     p.put("dep.sloppy", "module dep;pub fn value()->uint8{return 7;}");
     p.put(
@@ -777,19 +777,17 @@ async fn main()->uint8{assert(dep.value()>0);return dep.value();}"#,
     let first = ir();
     assert!(first.status.success(), "{first:?}");
     assert!(String::from_utf8_lossy(&first.stdout).contains("@llvm.coro.suspend"));
-    for backend in ["rust", "llvm"] {
-        let out = p.cmd(&[
-            "run",
-            "app.sloppy",
-            "--backend",
-            backend,
-            "--socket",
-            "s",
-            "--cache-stats",
-        ]);
-        assert_eq!(out.status.code(), Some(7), "{out:?}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("analyses 1, hits"));
-    }
+    let out = p.cmd(&[
+        "run",
+        "app.sloppy",
+        "--backend",
+        "llvm",
+        "--socket",
+        "s",
+        "--cache-stats",
+    ]);
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("analyses 1, hits"));
     assert_eq!(ir().stdout, first.stdout);
     p.put("dep.sloppy", "module dep;pub fn value()->uint8{return 9;}");
     let next = ir();
@@ -805,7 +803,7 @@ async fn main()->uint8{assert(dep.value()>0);return dep.value();}"#,
 }
 
 #[test]
-fn llvm_test_cache_is_per_client_per_backend_and_survives_a_sibling_failure() {
+fn llvm_test_cache_is_per_client_and_survives_a_sibling_failure() {
     let p = Project::new();
     p.put("a.sloppy", "module a;");
     p.put(
@@ -815,19 +813,11 @@ async test bad {panic("bad");}
 test later {assert(true);}"#,
     );
     let server = start(&p, ".");
-    let run = |backend: &str, dir: &str, expected: &str| {
+    let run = |dir: &str, expected: &str| {
         let result = Command::new(SLOPPY)
             .current_dir(&p.0)
             .env("SLOPPY_CACHE_DIR", dir)
-            .args([
-                "test",
-                "a.sloppy",
-                "--socket",
-                "s",
-                "--backend",
-                backend,
-                "--cache-stats",
-            ])
+            .args(["test", "a.sloppy", "--socket", "s", "--cache-stats"])
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
@@ -837,10 +827,9 @@ test later {assert(true);}"#,
         );
         assert!(String::from_utf8_lossy(&result.stdout).contains("test test_bad ... FAILED"));
     };
-    run("llvm", "client1", "running 3/3");
-    run("llvm", "client1", "running 1/3");
-    run("rust", "client1", "running 3/3");
-    run("llvm", "client2", "running 3/3");
-    run("llvm", "client1", "running 1/3");
-    assert!(server.stop().contains("analyses 1, hits 4"));
+    run("client1", "running 3/3");
+    run("client1", "running 1/3");
+    run("client2", "running 3/3");
+    run("client1", "running 1/3");
+    assert!(server.stop().contains("analyses 1, hits 3"));
 }

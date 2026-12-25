@@ -28,6 +28,12 @@ pub resource UnixListener cleanup dispose_unix_listener {
     private fd: int32,
 }
 
+// One owner for a listener and all its accepted descriptors. Slot zero is
+// the listener. A slot cannot be read or written after removal.
+pub resource UnixPool cleanup dispose_pool {
+    private handle: int64,
+}
+
 pub resource UnixStream cleanup dispose_unix_stream {
     private fd: int32,
 }
@@ -93,8 +99,18 @@ fn deadline(timeout_ms: uint64) -> uint64 {
     return now + timeout_ms;
 }
 
+fn descriptor(pool: borrow UnixPool, slot: uint64) -> Result<int32, Error> {
+    let fd = sl_pool_get(handle: pool.handle, .slot);
+    try check(fd);
+    return fd;
+}
+
 fn dispose_listener(listener: borrow TcpListener) -> void {
     sl_net_close(listener.fd);
+}
+
+fn dispose_pool(pool: borrow UnixPool) -> void {
+    sl_pool_dispose(pool.handle);
 }
 
 fn dispose_stream(stream: borrow TcpStream) -> void {
@@ -189,6 +205,18 @@ extern "C" fn sl_net_unix_listen(path: bytes) -> int32;
 
 extern "C" async fn sl_net_write(fd: int32, data: bytes, until: uint64) -> int32;
 
+extern "C" fn sl_pool_add(handle: int64) -> int32;
+
+extern "C" fn sl_pool_dispose(handle: int64) -> void;
+
+extern "C" fn sl_pool_get(handle: int64, slot: uint64) -> int32;
+
+extern "C" fn sl_pool_new(fd: int32) -> int64;
+
+extern "C" fn sl_pool_poll(handle: int64, timeout_ms: int32, ready: borrow Buffer) -> int32;
+
+extern "C" fn sl_pool_remove(handle: int64, slot: uint64) -> int32;
+
 fn tcp_stream(fd: int32) -> Result<TcpStream, Error> {
     try check(fd);
     return new TcpStream { .fd };
@@ -202,12 +230,22 @@ pub async fn unix_accept_timeout(listener: borrow UnixListener, timeout_ms: uint
     return try unix_stream(await sl_net_accept(fd: listener.fd, until: deadline(timeout_ms)));
 }
 
+pub fn unix_add(pool: borrow UnixPool) -> Result<uint64, Error> {
+    let index = sl_pool_add(pool.handle);
+    try check(index);
+    return uint64(index);
+}
+
 pub fn unix_close(stream: UnixStream) -> void {
     release(move stream);
 }
 
 pub fn unix_close_listener(listener: UnixListener) -> void {
     release(move listener);
+}
+
+pub fn unix_close_pool(pool: UnixPool) -> void {
+    release(move pool);
 }
 
 pub async fn unix_connect(path: bytes) -> Result<UnixStream, Error> {
@@ -226,12 +264,46 @@ pub fn unix_listen(path: bytes) -> Result<UnixListener, Error> {
     return new UnixListener { .fd };
 }
 
+// One byte per slot for this round. A read may still report a timeout.
+pub fn unix_poll(pool: borrow UnixPool, timeout_ms: int32) -> Result<bytes, Error>
+    satisfies timeout_ms >= 0
+{
+    let buf = buffer(64);
+    try check(sl_pool_poll(handle: pool.handle, .timeout_ms, ready: borrow buf));
+    return freeze(move buf);
+}
+
+pub fn unix_pool(path: bytes) -> Result<UnixPool, Error> {
+    let fd = sl_net_unix_listen(path);
+    try check(fd);
+    let handle = sl_pool_new(fd);
+    if handle == 0 {
+        sl_net_close(fd);
+        return err(new Error { timed_out: false, message: "cannot allocate Unix pool" });
+    }
+    return new UnixPool { .handle };
+}
+
 pub async fn unix_read_chunk(stream: borrow UnixStream, limit: uint64) -> Result<ReadChunk, Error> {
     return try await read_from(fd: stream.fd, .limit, until: FOREVER);
 }
 
 pub async fn unix_read_chunk_timeout(stream: borrow UnixStream, limit: uint64, timeout_ms: uint64) -> Result<ReadChunk, Error> {
     return try await read_from(fd: stream.fd, .limit, until: deadline(timeout_ms));
+}
+
+pub async fn unix_receive(pool: borrow UnixPool, slot: uint64, limit: uint64) -> Result<ReadChunk, Error> {
+    let fd = try descriptor(borrow .pool, .slot);
+    return try await read_from(.fd, .limit, until: 0);
+}
+
+pub fn unix_remove(pool: borrow UnixPool, slot: uint64) -> Result<void, Error> {
+    try check(sl_pool_remove(handle: pool.handle, .slot));
+}
+
+pub async fn unix_send(pool: borrow UnixPool, slot: uint64, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
+    let fd = try descriptor(borrow .pool, .slot);
+    try check(await sl_net_write(.fd, .data, until: deadline(timeout_ms)));
 }
 
 fn unix_stream(fd: int32) -> Result<UnixStream, Error> {

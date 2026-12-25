@@ -57,32 +57,46 @@ fn type_system_and_validation() {
 }
 
 #[test]
-fn compiler_reproduces_its_bootstrapped_frontend() {
+fn compiler_reproduces_its_bootstrapped_codec_without_toolchain() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env!("OUT_DIR"));
-    let project = Project::new();
-    let rebuilt = project.0.join("rebuilt.rs");
-    let result = Command::new(env!("CARGO_BIN_EXE_sloppy"))
-        .current_dir(&out)
+    let project = compiler_project();
+    fs::copy(
+        "tools/cache_schema.sloppy",
+        project.0.join("cache_schema.sloppy"),
+    )
+    .unwrap();
+    let ir = project.0.join("schema.ll");
+    let generate = Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .current_dir(&project.0)
         .env("SLOPPY_STD", root.join("std"))
-        .env("PATH", root.join("bootstrap"))
+        .env("PATH", &project.0)
         .args([
             "build",
-            "frontend.sloppy",
-            "--backend",
-            "rust",
+            "cache_schema.sloppy",
             "--no-cache",
+            "--emit-llvm",
             "-o",
         ])
-        .arg(&rebuilt)
+        .arg(&ir)
         .output()
         .unwrap();
+    assert!(generate.status.success(), "{generate:?}");
+    let schema = project.0.join("schema");
+    assert!(Command::new("clang")
+        .args(["-Wno-override-module", "-O0"])
+        .arg(ir)
+        .args(["std/io.unix.c", "std/errno.unix.c", "std/fs.unix.c", "-o"])
+        .arg(&schema)
+        .status()
+        .unwrap()
+        .success());
+    let result = Command::new(schema).output().unwrap();
     assert!(result.status.success(), "{result:?}");
-    assert!(
-        fs::read(rebuilt).unwrap() == fs::read(out.join("unit.rs")).unwrap(),
-        "the seed and final compilers generated different frontends"
-    );
+    assert!(result.stdout == fs::read(out.join("codec.sloppy")).unwrap());
 }
+
+mod grammar;
 
 #[cfg(unix)]
 #[path = "cli/automatic.rs"]
@@ -200,3 +214,80 @@ fn bootstrap_frontend_suites() {
 
 #[path = "cli/results.rs"]
 mod results;
+
+#[test]
+fn native_search() {
+    use std::{io::Write, process::Stdio};
+    let scratch = Project::new();
+    let tool = scratch.0.join("srg");
+    assert!(Command::new(env!("CARGO_BIN_EXE_sloppy"))
+        .args(["build", "examples/srg.sloppy", "--no-cache", "-o"])
+        .arg(&tool)
+        .status()
+        .unwrap()
+        .success());
+    let root = scratch.0.join("tree");
+    fs::create_dir_all(root.join("src/nested")).unwrap();
+    fs::write(root.join("src/a.txt"), b"first\nNeedle 42\nneedle.\n").unwrap();
+    fs::write(root.join("src/nested/b.txt"), b"needle 7").unwrap();
+    fs::write(root.join("src/nested/binary"), b"needle\0").unwrap();
+    fs::write(root.join("src/.hidden"), b"needle\n").unwrap();
+    fs::write(root.join("src/.gitignore"), b"*.log\n").unwrap();
+    fs::write(root.join("src/drop.log"), b"needle\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("..", root.join("src/nested/loop")).unwrap();
+
+    let run = |args: &[&str], status, stdout: &str| {
+        let output = Command::new(&tool)
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, stdout.as_bytes(), "{args:?}: {output:?}");
+        assert_eq!(
+            !output.stderr.is_empty(),
+            status == 2,
+            "{args:?}: {output:?}"
+        );
+    };
+    run(
+        &["-ni", r"^needle\s+\d+$"],
+        0,
+        "src/a.txt:2:Needle 42\nsrc/nested/b.txt:1:needle 7\n",
+    );
+    run(&["-F", "needle.", "src/a.txt"], 0, "needle.\n");
+    run(
+        &["-ic", "needle", "src"],
+        0,
+        "src/a.txt:2\nsrc/nested/b.txt:1\n",
+    );
+    run(
+        &["--hidden", "--no-ignore", "-l", "needle", "src"],
+        0,
+        "src/.hidden\nsrc/a.txt\nsrc/drop.log\nsrc/nested/b.txt\n",
+    );
+    run(&["absent", "src"], 1, "");
+    run(&["[", "src"], 2, "");
+    run(
+        &["needle", "missing", "src/nested/b.txt"],
+        2,
+        "src/nested/b.txt:needle 7\n",
+    );
+    let mut child = Command::new(&tool)
+        .current_dir(&root)
+        .args(["-n", "^hit"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"skip\r\nhit\r\nhit2")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"2:hit\n3:hit2\n");
+}
