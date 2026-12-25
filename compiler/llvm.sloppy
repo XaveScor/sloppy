@@ -1980,6 +1980,18 @@ fn result_type(output: ir.Type, failures: [bytes]) -> bytes {
     return aggregate(fields);
 }
 
+// Only bind can add a root in this frame. Callees restore their own
+// marks, so statements without new managed locals need no pop at all.
+fn roots_added(s: borrow State, offset: uint64) -> bool {
+    for index in offset..len(s.locals) {
+        assert(index < len(s.locals));
+        if s.locals[index].root != "" {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn schedule(s: borrow State, name: bytes) -> void {
     if set.insert(s: borrow s.queued, key: name) {
         push(s.queue, name);
@@ -1991,6 +2003,7 @@ fn scoped_block(s: borrow State, body: ir.Block, params: [ir.Binding]) -> void {
     for index, stmt in body.statements {
         let depth = load(borrow .s, t: "i64", address: "@sl.depth");
         let roots = load(borrow .s, t: "ptr", address: "@sl.roots");
+        let before = len(s.locals);
         statement(borrow .s, item: stmt.kind);
         if s.live {
             var keep = false;
@@ -2003,7 +2016,7 @@ fn scoped_block(s: borrow State, body: ir.Block, params: [ir.Binding]) -> void {
             if let _: ir.Guard = stmt.kind {
                 keep = true;
             }
-            if !keep {
+            if !keep && roots_added(borrow .s, offset: before) {
                 pop(borrow .s, .roots);
             }
             assert(index < len(retire));
@@ -2346,7 +2359,9 @@ fn test_runner(
 // expression. Error payloads use this same transfer, including early try.
 fn transfer(s: borrow State, ty: ir.Type, value: bytes) -> void {
     references(borrow .s, .ty, .value, mode: "1");
-    pop(borrow .s, roots: "%roots");
+    if roots_added(borrow .s, offset: 0) {
+        pop(borrow .s, roots: "%roots");
+    }
     drain(borrow .s, depth: "%depth");
     references(borrow .s, .ty, .value, mode: "0");
 }
