@@ -234,11 +234,16 @@ bad:
   unreachable
 }
 
-define internal void @sl.publish(ptr %data, ptr %visit) {
+define internal void @sl.init.owner(ptr %data, ptr %visit) {
   %head = getelementptr %storage, ptr %data, i64 -1
   %field = getelementptr %storage, ptr %head, i32 0, i32 3
   store ptr %visit, ptr %field
   store i64 1, ptr %head
+  ret void
+}
+
+define internal void @sl.publish(ptr %data, ptr %visit) {
+  call void @sl.init.owner(ptr %data, ptr %visit)
   call void @sl.defer(ptr %data)
   ret void
 }
@@ -743,17 +748,35 @@ bad:
 
 ; An InternalArray owns a complete allocation. The initialized prefix is
 ; mirrored in the refcount header so cleanup never visits the spare tail.
-define internal %fixed @sl.fixed.new(i64 %cap, i64 %stride, ptr %visit) {
+define internal %fixed @sl.fixed.owned(i64 %cap, i64 %stride, ptr %visit) {
   %empty = icmp eq i64 %cap, 0
   br i1 %empty, label %none, label %check
 none:
   ret %fixed zeroinitializer
 check:
   %data = call ptr @sl.reserve(i64 %cap, i64 %stride, i1 false)
-  call void @sl.publish(ptr %data, ptr %visit)
+  call void @sl.init.owner(ptr %data, ptr %visit)
   %out = insertvalue %fixed zeroinitializer, ptr %data, 0
   %result = insertvalue %fixed %out, i64 %cap, 2
   ret %fixed %result
+}
+
+; Expression results belong to the pending stack until bound or discarded.
+define internal void @sl.fixed.temporary(%fixed %f) {
+  %data = extractvalue %fixed %f, 0
+  %empty = icmp eq ptr %data, null
+  br i1 %empty, label %done, label %track
+track:
+  call void @sl.defer(ptr %data)
+  br label %done
+done:
+  ret void
+}
+
+define internal %fixed @sl.fixed.new(i64 %cap, i64 %stride, ptr %visit) {
+  %f = call %fixed @sl.fixed.owned(i64 %cap, i64 %stride, ptr %visit)
+  call void @sl.fixed.temporary(%fixed %f)
+  ret %fixed %f
 }
 
 define internal void @sl.fixed.length(ptr %slot, i64 %len) {
@@ -840,8 +863,8 @@ define internal %seq @sl.bytes.view(%fixed %f) {
   ret %seq %r
 }
 
-define internal %fixed @sl.fixed.copy(ptr %p, i64 %n, i64 %cap, i64 %stride, ptr %visit) {
-  %f = call %fixed @sl.fixed.new(i64 %cap, i64 %stride, ptr %visit)
+define internal %fixed @sl.fixed.copy.owned(ptr %p, i64 %n, i64 %cap, i64 %stride, ptr %visit) {
+  %f = call %fixed @sl.fixed.owned(i64 %cap, i64 %stride, ptr %visit)
   %empty = icmp eq i64 %n, 0
   br i1 %empty, label %done, label %copy
 copy:
@@ -857,6 +880,12 @@ done:
   ret %fixed %out
 }
 
+define internal %fixed @sl.fixed.copy(ptr %p, i64 %n, i64 %cap, i64 %stride, ptr %visit) {
+  %f = call %fixed @sl.fixed.copy.owned(ptr %p, i64 %n, i64 %cap, i64 %stride, ptr %visit)
+  call void @sl.fixed.temporary(%fixed %f)
+  ret %fixed %f
+}
+
 define internal void @sl.bytes.prepare(ptr %slot) {
   %s = load %seq, ptr %slot
   %base = extractvalue %seq %s, 2
@@ -868,9 +897,9 @@ define internal void @sl.bytes.prepare(ptr %slot) {
   %ok = and i1 %managed, %whole
   br i1 %ok, label %ready, label %materialize
 materialize:
-  %f = call %fixed @sl.fixed.copy(ptr %p, i64 %n, i64 %cap, i64 1, ptr null)
-  %data = extractvalue %fixed %f, 0
-  call void @sl.ref(ptr %data, i8 1)
+  ; The slot takes the sole reference. A temporary owner would force
+  ; fixed.unique to copy these bytes again on the very first write.
+  %f = call %fixed @sl.fixed.copy.owned(ptr %p, i64 %n, i64 %cap, i64 1, ptr null)
   call void @sl.ref(ptr %base, i8 0)
   store %fixed %f, ptr %slot
   ret void

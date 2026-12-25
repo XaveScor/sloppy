@@ -212,6 +212,10 @@ def run():
             for op, case in enumerate(CASES):
                 oracle = checksum(op, xs)
                 _, counts = checked("counts", op, n, 1, oracle)
+                # A write to a view may materialize its bytes once. Copying the
+                # fresh allocation again for COW would double the work.
+                if case == "byte_edit_view" and (counts["allocs"] > 1 or counts["copy_bytes"] > n - 1):
+                    raise ValueError((case, n, counts))
                 modes = ["base", "guard"] + (["reference"] if op == 0 else [])
                 if n == SIZES[0]:
                     # A non-whole pass also checks order for sort and reverse.
