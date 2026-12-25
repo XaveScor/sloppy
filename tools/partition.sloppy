@@ -1,0 +1,131 @@
+// Split only the LLVM dialect emitted by Sloppy. The runtime owns the
+// mutable globals and helpers. Other modules call them through declarations.
+import std.byteops;
+import std.fs;
+import std.lines;
+
+fn distribute(parts: borrow [bytes], shared: bytes, owner: uint64, definition: bytes, declaration: bytes) -> void {
+    for i in uint64(0)..len(parts) {
+        assert(i < len(parts));
+        parts[i] += shared;
+        if i == owner {
+            parts[i] += definition;
+        } else {
+            parts[i] += declaration;
+        }
+    }
+}
+
+fn function(line: bytes, body: bytes) -> (bytes, bytes) {
+    let prefix = b"define internal ";
+    if !starts(.line, .prefix) {
+        assert(starts(.line, prefix: "define i32 @main("));
+        return (body, b"");
+    }
+    // Attributes such as presplitcoroutine belong to the definition only.
+    var close = len(line);
+    while close > 0 {
+        assert(close <= len(line));
+        if line[close - 1] == ')' {
+            break;
+        }
+        close -= 1;
+    }
+    assert(len(prefix) <= len(body) && len(prefix) <= close && close <= len(line));
+    return (b"define hidden " + body[len(prefix)..], b"declare hidden " + line[len(prefix)..close] + "\n");
+}
+
+fn global(line: bytes) -> (bytes, bytes) {
+    let marker = b" = internal global ";
+    let pos: uint64 satisfies pos < len(line) = byteops.find(data: line, pattern: marker, start: 0) else {
+        panic("expected a runtime global");
+    }
+    let from = pos + len(marker);
+    assert(from <= len(line));
+    let name = line[..pos];
+    let value = line[from..];
+    let end: uint64 satisfies end < len(value) = find_byte(data: value, needle: ' ', start: 0) else {
+        panic("missing global initializer");
+    }
+    return (
+        name + " = hidden global " + value + "\n",
+        name + " = external hidden global " + value[..end] + "\n"
+    );
+}
+
+fn main() -> uint8 {
+    let argv = args();
+    assert(len(argv) >= 3);
+    let data = try fs.read(argv[0]) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    for i, part in partition(.data, count: len(argv) - 1) {
+        assert(i + 1 < len(argv));
+        try fs.write(path: argv[i + 1], data: part) match {
+            (failure: fs.FileError) => panic(failure.message),
+        };
+    }
+    return 0;
+}
+
+fn partition(data: bytes, count: uint64) -> [bytes] {
+    assert(count >= 2);
+    var parts: [bytes] = [];
+    while len(parts) < count {
+        push(parts, b"");
+    }
+    var pos: uint64 = 0;
+    var shared: uint64 = 0;
+    while pos < len(data) {
+        let start = pos;
+        assert(start < len(data));
+        let row = lines.next(.data, .start);
+        pos = row.next;
+        let line = row.data;
+        assert(shared <= start && start <= len(data));
+        let common = data[shared..start];
+        var owner: uint64 = 0;
+        if starts(.line, prefix: "define ") {
+            assert(pos <= len(data));
+            let end: uint64 satisfies end < len(data) = byteops.find(.data, pattern: "\n}\n", start: pos) else {
+                panic("unterminated LLVM function");
+            }
+            pos = end + 3;
+            assert(start <= pos && pos <= len(data));
+            let (definition, declaration) = function(.line, body: data[start..pos]);
+            if byteops.contains(data: line, pattern: "@\"sl.fn.") {
+                owner = 1;
+                for candidate in uint64(2)..len(parts) {
+                    assert(candidate < len(parts) && owner < len(parts));
+                    if len(parts[candidate]) < len(parts[owner]) {
+                        owner = candidate;
+                    }
+                }
+            }
+            distribute(borrow .parts, shared: common, .owner, .definition, .declaration);
+        } else if starts(.line, prefix: "@sl.") && byteops.contains(data: line, pattern: " = internal global ") {
+            let (variable, reference) = global(line);
+            distribute(
+                borrow .parts,
+                shared: common,
+                owner: 0,
+                definition: variable,
+                declaration: reference
+            );
+        } else {
+            // Types, external declarations and private literals can be shared.
+            continue;
+        }
+        shared = pos;
+    }
+    assert(shared <= len(data));
+    for tail in uint64(0)..len(parts) {
+        assert(tail < len(parts));
+        parts[tail] += data[shared..];
+    }
+    return parts;
+}
+
+fn starts(line: bytes, prefix: bytes) -> bool {
+    return len(line) >= len(prefix) && line[..len(prefix)] == prefix;
+}
