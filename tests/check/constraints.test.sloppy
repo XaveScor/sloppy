@@ -2,6 +2,31 @@ import check;
 import cli;
 import internal.array;
 
+test aliases_connect_postconditions_guards_and_refinements {
+    check.accepts(
+        check.source(
+            array.of(
+                "import internal.array;",
+                "fn size(xs:bytes)->n:uint64 satisfies n==len(xs){return len(xs);}",
+                "fn at(xs:bytes,i:uint64)->byte satisfies len(xs)>i{return array.at(xs,i);}",
+                "fn read(xs:bytes,i:uint64)->byte{",
+                "    let limit=size(xs);let end=limit;if i>=end{return 0;}",
+                "    let j:uint64 satisfies j<len(xs)=i;",
+                "    return at(.xs,i:j);",
+                "}",
+                "fn relay(a:uint64,b:uint64,c:uint64)->n:uint64",
+                "    satisfies a==b satisfies b==c satisfies n==c{return a;}",
+                "fn ordered(a:uint64,b:uint64,c:uint64)->n:uint64",
+                "    satisfies a<b satisfies b<=c satisfies n!=c satisfies n<=c{return a;}"
+            )
+        )
+    );
+    check.rejects(
+        src: "fn f(a:uint64,b:uint64,c:uint64)->n:uint64 satisfies a<=b satisfies b<=c satisfies n<c{return a;}",
+        message: "cannot prove postcondition"
+    );
+}
+
 test bounded_predicates_reject_unsupported_bodies_without_rejecting_ordinary_calls {
     let prefix = b"pure fn rule(x:int64)->bool{var n:int64=0;for i in 0..=2{n=n+i;}return n==x;}";
     check.accepts(prefix + "type Good=n:int64 satisfies rule(n);fn ok()->Good{return 3;}");
@@ -115,6 +140,56 @@ test explicit_checks_and_guards_execute {
     );
 }
 
+test extracting_a_slice_preserves_checked_offsets {
+    let prefix = b"import internal.array;fn prefix(xs:bytes,end:uint64)->bytes satisfies end<=len(xs){return array.section(xs,.end);}";
+    for slice_call in array.of(b"array.section(xs,end:i+1)", b"prefix(.xs,end:i+1)") {
+        check.accepts(prefix + "fn f(xs:bytes,i:uint64)->bytes{let n=len(xs);if i<n{return " + slice_call + ";}return xs;}");
+    }
+    check.rejects(
+        src: prefix + "fn f(xs:bytes,i:uint64)->bytes{let n=len(xs);if i<=n{return prefix(.xs,end:i+1);}return xs;}",
+        message: "E0501"
+    );
+    check.rejects(
+        src: "import internal.array;fn f(xs:bytes,i:uint64)->byte{let n=len(xs);if i<n{return array.at(xs,i+1);}return 0;}",
+        message: "E0103"
+    );
+}
+
+test extracting_an_index_read_preserves_the_proof {
+    let prefix = b"import internal.array; fn read(xs:bytes,i:uint64)->byte satisfies i<len(xs){return array.at(xs,i);}";
+    for read in array.of(b"array.at(xs,i)", b"read(.xs,.i)") {
+        check.accepts(src: prefix + "fn f(xs:bytes,i:uint64)->byte{let n=len(xs);if i<n{return " + read + ";}return 0;}");
+        check.accepts(src: prefix + "fn f(xs:bytes,i:uint64,j:uint64)->byte{if i<=j && j<len(xs){return " + read + ";}return 0;}");
+        let failure = match read == "read(.xs,.i)" {
+            true => b"E0501",
+            false => b"E0103",
+        };
+        check.rejects(
+            src: prefix + "fn f(xs:bytes,i:uint64,j:uint64)->byte{if i<=j && j<=len(xs){return " + read + ";}return 0;}",
+            message: failure
+        );
+        check.rejects(
+            src: prefix + "fn f(data:bytes,other:bytes,i:uint64)->byte{var xs=data;let n=len(xs);if i<n{xs=other;return " + read + ";}return 0;}",
+            message: failure
+        );
+    }
+}
+
+test false_and_unknown_bounds_have_distinct_diagnostics {
+    check.rejects(
+        src: "import internal.array;fn f(xs:bytes,i:uint64,n:uint64)->byte{if i>=n && n>=len(xs){return array.at(xs,i);}return 0;}",
+        message: "E0101 index out of bounds"
+    );
+    check.rejects(
+        src: "import internal.array;fn f(xs:bytes,i:uint64,n:uint64)->byte{if i<=n && n<=len(xs){return array.at(xs,i);}return 0;}",
+        message: "E0103 cannot prove index bounds"
+    );
+    check.rejects(
+        src: "fn f(xs:bytes,n:uint64,i:uint64)->bool satisfies i<n satisfies n<=len(xs) satisfies i>=len(xs){return true;}",
+        message: "E0501 precondition is false"
+    );
+}
+
 test guard_clauses_use_only_preceding_successes {
     let predicate = b"pure fn small(x:int64)->bool satisfies x>0{return x<10;}";
     let valid = b"type Valid=x:int64 satisfies x>0 satisfies small(x);";
@@ -211,6 +286,28 @@ test local_and_element_refinements {
     check.rejects(
         src: "fn f()->int64{var n:int64 satisfies n>0=1;n=-1;return n;}",
         message: "cannot prove refinement"
+    );
+}
+
+test lower_bounds_follow_aliases_and_still_require_a_guard {
+    let prefix = b"import internal.array;fn last(xs:bytes)->byte satisfies len(xs)>0{return array.at(xs,len(xs)-1);}";
+    for read in array.of(b"array.at(xs,len(xs)-1)", b"last(xs)") {
+        check.accepts(prefix + "fn f(xs:bytes)->byte{let n=len(xs);if n>0{return " + read + ";}return 0;}");
+        check.accepts(prefix + "fn f(xs:bytes)->byte{let n=len(xs);if n==0{return 0;}return " + read + ";}");
+        let failure = match read == "last(xs)" {
+            true => b"E0501",
+            false => b"E0103",
+        };
+        check.rejects(
+            src: prefix + "fn f(xs:bytes)->byte{let n=len(xs);if n>=0{return " + read + ";}return 0;}",
+            message: failure
+        );
+    }
+    let signed = b"import internal.array;fn f(xs:bytes,i:int64)->byte{let j=i;if j>=0 && i<int64(len(xs)){return array.at(xs,i);}return 0;}";
+    check.accepts(signed);
+    check.rejects(
+        src: check.replace(src: signed, old: "j>=0", value: "j>=-1"),
+        message: "E0103 cannot prove index is nonnegative"
     );
 }
 

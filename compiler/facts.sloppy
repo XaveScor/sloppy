@@ -260,30 +260,22 @@ pub fn compare(s: State, a: keys.Key, op: bytes, b: keys.Key) -> Truth {
     if let _: keys.Unknown = b {
         return unknown();
     }
-    if proves(.s, .a, .op, .b) {
+    if proves(.s, .a, .op, .b, paths: true) {
         return Truth(true);
     }
-    if proves(.s, .a, op: negate(op), .b) {
+    if proves(.s, .a, op: negate(op), .b, paths: true) {
         return Truth(false);
     }
     return unknown();
 }
 
 pub fn compare_bounds(s: State, a: Bound, op: bytes, b: Bound) -> Truth {
-    if fits(a: a.range.hi, .op, b: b.range.lo) {
+    // An unstable expression still has a range at its point of evaluation.
+    if intervals(a: a.range, .op, b: b.range) {
         return Truth(true);
     }
-    if !fits(a: a.range.lo, .op, b: b.range.hi) {
+    if intervals(a: a.range, op: negate(op), b: b.range) {
         return Truth(false);
-    }
-    if let _: keys.Unknown = a.key {
-        return unknown();
-    }
-    if let _: keys.Unknown = b.key {
-        return unknown();
-    }
-    if ordered(.s, a: a.key, .op, b: b.key) {
-        return Truth(true);
     }
     return compare(.s, a: a.key, .op, b: b.key);
 }
@@ -303,13 +295,6 @@ fn contains(edges: array.InternalArray<Edge>, op: bytes, b: keys.Key) -> bool {
 
 pub fn empty() -> State {
     return new State { rows: array.of() };
-}
-
-fn fits(a: integer.Int, op: bytes, b: integer.Int) -> bool {
-    if op == "<" {
-        return integer.less(.a, .b);
-    }
-    return !integer.less(a: b, b: a);
 }
 
 pub fn forget(s: borrow State, name: bytes) -> void {
@@ -385,6 +370,18 @@ pub fn intersect(s: borrow State, other: State) -> void {
     s.rows = kept;
 }
 
+fn intervals(a: integer.Interval, op: bytes, b: integer.Interval) -> bool {
+    return match op {
+        "<" => integer.less(a: a.hi, b: b.lo),
+        "<=" => !integer.less(a: b.lo, b: a.hi),
+        ">" => integer.less(a: b.hi, b: a.lo),
+        ">=" => !integer.less(a: a.lo, b: b.hi),
+        "==" => integer.same(a: a.lo, b: a.hi) && integer.same(a: b.lo, b: b.hi) && integer.same(a: a.lo, b: b.lo),
+        "!=" => integer.less(a: a.hi, b: b.lo) || integer.less(a: b.hi, b: a.lo),
+        else => false,
+    };
+}
+
 fn invalidate(s: borrow State, effects: places.Effects) -> void {
     for target in effects.writes {
         write(borrow .s, .target);
@@ -456,46 +453,26 @@ fn next(n: integer.Int) -> integer.Int {
     return integer.offset(a: n, delta: integer.natural(1));
 }
 
+pub fn nonnegative(s: State, b: Bound) -> bool {
+    if !b.range.lo.negative {
+        // Unsigned arithmetic can clamp the result interval at zero.
+        // For subtraction, prove the mathematical offset is safe as well.
+        let shift: keys.Offset = b.key else {
+            return true;
+        }
+        if !shift.delta.negative {
+            return true;
+        }
+    }
+    let ok: bool = compare(.s, a: keys.Key(integer.natural(0)), op: "<=", b: b.key) else {
+        return false;
+    }
+    return ok;
+}
+
 pub fn numeric(k: keys.Key) -> bool {
     if let _: integer.Int = k {
         return true;
-    }
-    return false;
-}
-
-// At least one strict edge is needed to establish a strict goal. Reaching
-// the same node with a stronger path must still enqueue it.
-pub fn ordered(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
-    if proves(.s, .a, .op, .b) {
-        return true;
-    }
-    var work = array.of(new Step { from: a, enough: op == "<=" });
-    var i: uint64 = 0;
-    while i < len(work) {
-        let current = array.at(work, i);
-        i += 1;
-        for edge in outgoing(.s, k: current.from) {
-            if edge.op != "<" && edge.op != "<=" && edge.op != "==" {
-                continue;
-            }
-            let enough = current.enough || edge.op == "<";
-            if enough && keys.same(a: edge.right, .b) {
-                return true;
-            }
-            if let _: keys.Offset = edge.right {
-                let relation = match enough {
-                    true => b"<=",
-                    false => b"<",
-                };
-                if proves(.s, a: edge.right, op: relation, .b) {
-                    return true;
-                }
-            }
-            let step = new Step { from: edge.right, .enough };
-            if !numeric(edge.right) && !seen(.work, .step) {
-                grow.append(borrow work, step);
-            }
-        }
     }
     return false;
 }
@@ -517,40 +494,144 @@ fn prev(n: integer.Int) -> integer.Int {
     return integer.offset(a: n, delta: integer.opposite(integer.natural(1)));
 }
 
-fn proves(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
+fn proves(s: State, a: keys.Key, op: bytes, b: keys.Key, paths: bool) -> bool {
     if op == ">" || op == ">=" {
-        return proves(.s, a: b, op: reverse(op), b: a);
+        return proves(.s, a: b, op: reverse(op), b: a, .paths);
     }
     if op == "<" || op == "<=" {
         if let left: keys.Offset = a {
-            if left.delta.negative && proves(.s, a: left.base, op: "<=", .b) {
+            if left.delta.negative && proves(.s, a: left.base, op: "<=", .b, .paths) {
                 return true;
             }
-            if op == "<=" && integer.same(a: left.delta, b: integer.natural(1)) && proves(.s, a: left.base, op: "<", .b) {
+            if op == "<=" && integer.same(a: left.delta, b: integer.natural(1)) && proves(.s, a: left.base, op: "<", .b, .paths) {
                 return true;
             }
         }
         if let right: keys.Offset = b {
-            if !right.delta.negative && right.delta.magnitude > 0 && proves(.s, .a, op: "<=", b: right.base) {
+            if !right.delta.negative && right.delta.magnitude > 0 && proves(.s, .a, op: "<=", b: right.base, .paths) {
                 return true;
             }
-            if op == "<=" && right.delta.negative && right.delta.magnitude == 1 && proves(.s, .a, op: "<", b: right.base) {
+            if op == "<=" && right.delta.negative && right.delta.magnitude == 1 && proves(.s, .a, op: "<", b: right.base, .paths) {
                 return true;
             }
         }
     }
-    if has(.s, .a, .op, .b) {
+    let edges = outgoing(.s, k: a);
+    if contains(.edges, .op, .b) {
         return true;
     }
-    let x = bounds(.s, k: a);
-    let y = bounds(.s, k: b);
-    return match op {
-        "<" => integer.less(a: x.hi, b: y.lo) || has(.s, .a, op: "<=", .b) && has(.s, .a, op: "!=", .b),
-        "<=" => !integer.less(a: y.lo, b: x.hi) || keys.same(.a, .b) || has(.s, .a, op: "<", .b) || has(.s, .a, op: "==", .b),
-        "==" => keys.same(.a, .b) || integer.same(a: x.lo, b: x.hi) && integer.same(a: y.lo, b: y.hi) && integer.same(a: x.lo, b: y.lo),
-        "!=" => integer.less(a: x.hi, b: y.lo) || integer.less(a: y.hi, b: x.lo) || has(.s, .a, op: "<", .b) || has(.s, .a, op: ">", .b),
+    if intervals(a: bounds(.s, k: a), .op, b: bounds(.s, k: b)) {
+        return true;
+    }
+    let direct = match op {
+        "<" => contains(.edges, op: "<=", .b) && contains(.edges, op: "!=", .b),
+        "<=" => keys.same(.a, .b) || contains(.edges, op: "<", .b) || contains(.edges, op: "==", .b),
+        "==" => keys.same(.a, .b),
+        "!=" => contains(.edges, op: "<", .b) || contains(.edges, op: ">", .b),
         else => false,
     };
+    if direct || !paths {
+        return direct;
+    }
+    // Constants such as zero are bounds of many unrelated variables.
+    // Walk towards a constant, never out of it or through it.
+    if numeric(a) {
+        return !numeric(b) && reachable(.s, a: b, op: reverse(op), b: a);
+    }
+    // For a variable with only numeric bounds, the interval and direct
+    // checks above have already considered all available evidence.
+    for edge in edges {
+        if !numeric(edge.right) {
+            return reachable(.s, .a, .op, .b);
+        }
+    }
+    return false;
+}
+
+// For order, follow <= and == and remember whether a strict edge was
+// crossed. For disequality, at most one != can occur between aliases.
+// Each key is visited at most once per strength, even in equality cycles.
+fn reachable(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
+    // With an integer endpoint, x <= 2 is x < 3. Keep the strict
+    // requirement so a chain such as x < y <= 3 can discharge it.
+    if let endpoint: integer.Int = b {
+        if op == "<=" {
+            return reachable(.s, .a, op: "<", b: keys.Key(next(endpoint)));
+        }
+        if op == ">=" {
+            return reachable(.s, .a, op: ">", b: keys.Key(prev(endpoint)));
+        }
+    }
+    if op == "!=" && (reachable(.s, .a, op: "<", .b) || reachable(.s, .a, op: ">", .b)) {
+        return true;
+    }
+    let order = op != "==" && op != "!=";
+    let descending = op == ">" || op == ">=";
+    let strict = match descending {
+        true => b">",
+        false => b"<",
+    };
+    let weak = match descending {
+        true => b">=",
+        false => b"<=",
+    };
+    var work = array.of(new Step { from: a, enough: op == weak || op == "==" });
+    var i: uint64 = 0;
+    while i < len(work) {
+        let current = array.at(work, i);
+        i += 1;
+        // An alias may have a tighter interval, e.g. n != 0 for a
+        // uint64 value implies n > 0 without an explicit > edge.
+        if let target: integer.Int = b {
+            if i > 1 {
+                var needed = op;
+                if current.enough {
+                    needed = match order {
+                        true => weak,
+                        false => b"==",
+                    };
+                }
+                if intervals(
+                    a: bounds(.s, k: current.from),
+                    op: needed,
+                    b: integer.point(target)
+                ) {
+                    return true;
+                }
+            }
+        }
+        for edge in outgoing(.s, k: current.from) {
+            var enough = current.enough;
+            if edge.op != "==" {
+                if order && (edge.op == weak || edge.op == strict) {
+                    enough = enough || edge.op == strict;
+                } else if op == "!=" && edge.op == "!=" && !enough {
+                    enough = true;
+                } else {
+                    continue;
+                }
+            }
+            if enough && keys.same(a: edge.right, .b) {
+                return true;
+            }
+            if let _: keys.Offset = edge.right {
+                // A graph edge may point back to the same offset. Only use
+                // direct evidence to finish a path at such a node.
+                let relation = match enough {
+                    true => weak,
+                    false => op,
+                };
+                if order && proves(.s, a: edge.right, op: relation, .b, paths: false) {
+                    return true;
+                }
+            }
+            let step = new Step { from: edge.right, .enough };
+            if !numeric(edge.right) && !seen(.work, .step) {
+                grow.append(borrow work, step);
+            }
+        }
+    }
+    return false;
 }
 
 pub fn read(s: borrow State, item: ast.Expr, declared: integer.Interval) -> integer.Interval {
@@ -722,14 +803,6 @@ pub fn truth(s: State, item: ast.Expr) -> Truth {
         }
     }
     return compare(.s, a: keys.key(item), op: "==", b: keys.boolean(true));
-}
-
-pub fn underflow(s: State, item: ast.Expr) -> bool {
-    let k = keys.key(item);
-    let shift: keys.Offset = k else {
-        return false;
-    }
-    return shift.delta.negative && bounds(.s, .k).lo.negative;
 }
 
 fn unknown() -> Truth {

@@ -66,6 +66,20 @@ Direct constraints support comparisons, conjunction, negation, fields,
 variables. The checker uses integer intervals and facts about stable
 expressions. It does not enumerate alternatives to prove a disjunction.
 
+Contracts, refinements and index or slice bounds use the same comparison
+rules. For example, after `let n = len(xs);` the guard `i < n` establishes
+both `i < len(xs)` and `i + 1 <= len(xs)` for a `uint64` index. This also
+works when the bound is a precondition of a helper function.
+The guard `n > 0` or an early return on `n == 0` also establishes the
+lower bound for the index `len(xs) - 1`. Its unsigned type alone is
+insufficient to justify the subtraction.
+
+Equality links can be followed in either direction. A chain of `<=` and
+`==` links alone does not prove `<`. A strict link makes the order strict.
+An inequality `a != b` transfers across equalities. Two consecutive `!=`
+links establish no relation between their endpoints. A write that invalidates
+a link also prevents subsequent proofs through that link.
+
 The checker allows 256 units of symbolic expansion across a signature or
 a composed refinement. Each expression node costs one unit. Calls charge
 their arguments and expanded bodies, including copied argument trees.
