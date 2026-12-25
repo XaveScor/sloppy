@@ -48,6 +48,13 @@ pub fn add_import(table: borrow Imports, alias: bytes, path: bytes) -> bool {
     return map.put<bytes>(m: borrow table.paths, key: alias, value: path);
 }
 
+pub fn array_op(name: bytes) -> bool {
+    return match name {
+        "internal.array.allocate", "internal.array.capacity", "internal.array.length", "internal.array.get", "internal.array.set", "internal.array.replace", "internal.array.take_last", "internal.array.initialize_next", "internal.array.transfer" => true,
+        else => false,
+    };
+}
+
 pub fn begin(registry: Registry, prefix: bytes, table: Imports) -> Scope {
     return new Scope {
         .registry,
@@ -334,6 +341,9 @@ fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
             call.name = try qualify(borrow .s, .at, name: call.name, public: false);
         }
         call.types = try types(borrow .s, .at, items: call.types, public: false);
+        if call.name == "internal.array.of" || call.name == "internal.array.at" || call.name == "internal.array.section" {
+            return try projection(.at, .call);
+        }
         return ast.Expression(call);
     }
     return kind;
@@ -412,6 +422,53 @@ fn named(s: borrow Scope, at: lexer.Cursor, item: ast.Named, public: bool) -> Re
     return new ast.Named { parameter: false, .name, arguments_list: args_list };
 }
 
+// These operations use ordinary call syntax. Normalize place projections
+// before ownership checking, so a loan of at(xs,i) reserves the root xs.
+fn projection(at: lexer.Cursor, call: ast.Call) -> Result<ast.Expression, parser.ParseError> {
+    let name = call.name;
+    let items = call.arguments_list;
+    if len(call.types) != 0 || call.propagate || call.awaited {
+        return err(issue(.at, message: "unexpected modifiers on array projection"));
+    }
+    if name == "internal.array.of" {
+        var elements: [ast.Expr] = [];
+        for arg in items {
+            if arg.label != "" {
+                return err(issue(.at, message: "unexpected element label"));
+            }
+            push(elements, arg.value);
+        }
+        return ast.Expression(elements);
+    }
+    if name == "internal.array.at" {
+        if len(items) != 2 || items[0].label != "" || items[1].label != "" {
+            return err(issue(.at, message: "at expects an array and an index"));
+        }
+        return ast.Expression(new ast.Subscript { base: items[0].value, index: items[1].value });
+    }
+    if len(items) < 1 || len(items) > 3 || items[0].label != "" {
+        return err(issue(.at, message: "invalid array section"));
+    }
+    var section = new ast.Slice {
+        base: items[0].value,
+        start: ast.OptionalExpr(new ast.Absent {}),
+        end: ast.OptionalExpr(new ast.Absent {}),
+        inclusive: false,
+    };
+    for i in 1..len(items) {
+        let boundary = items[i];
+        if i == 1 && boundary.label == "start" {
+            section.start = ast.OptionalExpr(boundary.value);
+        } else if i + 1 == len(items) && (boundary.label == "end" || boundary.label == "through") {
+            section.end = ast.OptionalExpr(boundary.value);
+            section.inclusive = boundary.label == "through";
+        } else {
+            return err(issue(.at, message: "expected start, end or through"));
+        }
+    }
+    return ast.Expression(section);
+}
+
 fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<bytes, parser.ParseError> {
     let split = find_byte(data: name, needle: '.', start: 0);
     if split >= 0 {
@@ -422,7 +479,7 @@ fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Resu
             return err(issue(.at, message: b"unknown module '" + alias + "'"));
         }
         let qualified = path.value + name[dot..];
-        if !set.contains(s: s.registry.exports, key: qualified) {
+        if qualified != "internal.array.of" && qualified != "internal.array.at" && qualified != "internal.array.section" && qualified != "internal.array.extend" && !array_op(qualified) && qualified != "internal.array.InternalArray" && !set.contains(s: s.registry.exports, key: qualified) {
             return err(issue(.at, message: b"private or unknown declaration '" + name + "'"));
         }
         if !used(.s, .alias) {
@@ -681,7 +738,21 @@ pub fn surface(file: ast.File) -> bytes {
 
 fn ty(s: borrow Scope, at: lexer.Cursor, item: ast.Type, public: bool) -> Result<ast.Type, parser.ParseError> {
     if let n: ast.Named = item {
-        return ast.Type(try named(borrow .s, .at, item: n, .public));
+        let resolved = try named(borrow .s, .at, item: n, .public);
+        if resolved.name == "internal.array.InternalArray" {
+            if len(resolved.arguments_list) != 1 {
+                return err(generic_error(.at, message: "InternalArray takes 1 generic argument"));
+            }
+            return ast.Type(
+                new ast.List {
+                    fixed: true,
+                    binder: "",
+                    conditions: [],
+                    item: resolved.arguments_list[0],
+                }
+            );
+        }
+        return ast.Type(resolved);
     }
     if let l: ast.List = item {
         var list = l;

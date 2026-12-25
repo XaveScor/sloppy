@@ -14,13 +14,14 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$out/generated" "$stage/src" "$stage/std" "$stage/replay"
 export SLOPPY_STD="$stage/std"
 cp std/*.sloppy std/*.c std/*.h bootstrap/compiler_host.* "$SLOPPY_STD/"
+cp -R std/collections "$SLOPPY_STD/"
 cp compiler/*.sloppy bootstrap/*.sloppy tools/cache_schema.sloppy tools/daemon.sloppy "$stage/src/"
 # Preserve runtime bytes exactly. No dependency on a checkout at execution.
 {
     echo 'module embedded;'
     # Namespace disk entries and live daemons by all compiler inputs.
     fingerprint=$(cksum compiler/*.sloppy bootstrap/*.sloppy bootstrap/*.c tools/*.sloppy \
-        std/*.sloppy std/*.c std/*.h src/*.ll spec/*.ebnf libs/ebnf-generator/*.sloppy \
+        std/*.sloppy std/collections/*.sloppy std/*.c std/*.h src/*.ll spec/*.ebnf libs/ebnf-generator/*.sloppy \
         libs/ebnf-generator/runtime/*.in VERSION bootstrap/llvm.sh | cksum)
     printf 'pub fn identity()->bytes{return b"%s";}\n' "$fingerprint"
     for name in runtime async_runtime; do

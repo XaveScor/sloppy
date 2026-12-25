@@ -1,0 +1,111 @@
+import check;
+import cli;
+import internal.array;
+
+test array_transfer_and_extraction_release_each_element_once {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            [
+                "import std.io;import internal.array;",
+                "struct Ticket{id:uint64,impl Drop{fn drop(self:borrow Self)->void{try io.print(bytes(text(self.id))) match {(_:io.WriteError)=>panic(\"write\")};}}}",
+                "fn main()->uint8{",
+                "var a=array.allocate<Ticket>(3);",
+                "array.initialize_next(borrow a,new Ticket{id:1});",
+                "array.initialize_next(borrow a,new Ticket{id:2});",
+                "array.set(borrow a,0,new Ticket{id:3});",
+                "var b=array.allocate<Ticket>(9);",
+                "array.transfer(borrow a,borrow b);",
+                "let last=array.take_last(borrow b);",
+                "assert(last.id==2 && array.length(a)==0 && array.length(b)==1);",
+                "return 0;}"
+            ]
+        )
+    );
+    assert(cli.success(["run", "app.sloppy", "--no-cache"]) == "123");
+}
+
+test bounds_and_ownership_are_checked {
+    let full = seed() + "array.initialize_next(borrow xs, 7);";
+    check.rejects(src: seed() + "assert(array.get(xs,0)==0);}", message: "E0101");
+    check.rejects(src: full + "array.initialize_next(borrow xs, 1);}", message: "E0101");
+    check.rejects(
+        src: full + "let n = array.take_last(borrow xs);assert(array.get(xs,0)==n);}",
+        message: "E0101"
+    );
+    check.rejects(src: seed() + "array.initialize_next(borrow xs, false);}", message: "expected uint64");
+    check.rejects(
+        src: "import internal.array; fn f(xs: borrow array.InternalArray<uint64>)->void {array.initialize_next(borrow xs,1);}",
+        message: "E0103"
+    );
+    check.rejects(
+        src: "import internal.array; fn f()->Buffer {var xs=array.allocate<Buffer>(1);array.initialize_next(borrow xs,buffer(1));return array.get(xs,0);}",
+        message: "E0703"
+    );
+    check.rejects(
+        src: full + "var dst=array.allocate<uint64>(0);array.transfer(borrow xs,borrow dst);}",
+        message: "E0101"
+    );
+    check.rejects(
+        src: "import internal.array; fn f()->void{let x=array.allocate<void>(1);assert(array.length(x)==0);}",
+        message: "void"
+    );
+    check.accepts("import internal.array;fn f(xs:borrow array.InternalArray<byte>)->void{if array.length(xs)<array.capacity(xs){array.initialize_next(borrow xs,1);}}");
+}
+
+test builtin_module_identity_and_cache {
+    check.directory("internal");
+    check.put(name: "internal/array.sloppy", src: "broken");
+    check.put(
+        name: "app.sloppy",
+        src: seed() + "array.initialize_next(borrow xs,42);assert(array.length(xs)==1);}"
+    );
+    assert(cli.success(["check", "app.sloppy"]) == "");
+    assert(cli.success(["check", "app.sloppy"]) == "");
+    cli.includes(
+        data: cli.success(["type", "app.sloppy", "f", "--locals"]),
+        parts: ["internal.array.InternalArray<uint64>"]
+    );
+}
+
+test byte_storage_reserves_without_exposing_uninitialized_bytes {
+    var data = array.allocate<byte>(64);
+    array.initialize_next(borrow data, 'a');
+    let before = data;
+    array.initialize_next(borrow data, 'b');
+    var other = array.allocate<byte>(128);
+    array.transfer(borrow data, borrow other);
+    assert(other == b"ab" && before == b"a" && array.capacity(other) == 128);
+    assert(array.take_last(borrow other) == 'b' && other == b"a");
+}
+
+test empty_and_nested {
+    let zero = array.allocate<Buffer>(0);
+    assert(array.capacity(zero) == 0 && array.length(zero) == 0);
+    var row = array.allocate<bytes>(1000000);
+    array.initialize_next(borrow row, b"ok");
+    var rows = array.allocate<array.InternalArray<bytes>>(1);
+    array.initialize_next(borrow rows, row);
+    let old = rows;
+    array.set(borrow row, 0, b"new");
+    let first = array.get(old, 0);
+    assert(array.length(first) == 1 && array.get(first, 0) == "ok");
+}
+
+test fixed_capacity_and_value_copies {
+    var xs: array.InternalArray<uint64> = array.allocate<uint64>(2);
+    array.initialize_next(borrow .xs, value: 10);
+    array.initialize_next(borrow xs, 20);
+    let old = xs;
+    array.set(borrow xs, 0, 30);
+    assert(array.get(old, 0) == 10);
+    assert(array.replace(borrow xs, 1, 21) == 20);
+    let x = array.take_last(borrow xs);
+    assert(x == 21 && array.capacity(xs) == 2 && array.length(xs) == 1);
+    var dst = array.allocate<uint64>(8);
+    array.transfer(borrow xs, borrow dst);
+    assert(array.length(xs) == 0 && array.get(dst, 0) == 30);
+    assert(array.capacity(dst) == 8 && array.capacity(xs) == 2);
+    array.initialize_next(borrow xs, 7);
+    assert(array.get(xs, 0) == 7);
+}

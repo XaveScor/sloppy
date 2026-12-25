@@ -159,6 +159,16 @@ pub fn bind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) -> v
 }
 
 fn bind_lengths(s: borrow State, name: bytes, value: ast.Expr) -> void {
+    if let call: ast.Call = value.kind {
+        if call.name == "internal.array.allocate" && len(call.arguments_list) == 1 {
+            add(
+                borrow .s,
+                a: keys.size(name + ".#capacity"),
+                op: "==",
+                b: keys.key(call.arguments_list[0].value)
+            );
+        }
+    }
     add(borrow .s, a: keys.size(name), op: "==", b: keys.length(value));
     // A later initializer may have changed a previously copied local.
     if places.has_borrow(value) {
@@ -558,6 +568,12 @@ pub fn read(s: borrow State, item: ast.Expr, declared: integer.Interval) -> inte
 }
 
 pub fn rebind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) -> void {
+    if let call: ast.Call = value.kind {
+        if call.name == "internal.array.allocate" {
+            bind_lengths(borrow .s, .name, .value);
+            return;
+        }
+    }
     if numeric(keys.key(value)) || literal_collection(value) {
         bind(borrow .s, .name, .value, .aggregate);
     }
@@ -614,6 +630,21 @@ fn seen(work: [Step], step: Step) -> bool {
     return false;
 }
 
+// Shrinking invalidates the old last index and the facts about its value.
+pub fn shrink(s: borrow State, target: ast.Expr) -> void {
+    let name = keys.path(target);
+    if name == "" {
+        write(borrow .s, .target);
+        return;
+    }
+    let size = keys.size(name);
+    let old = bounds(.s, k: size);
+    remove(borrow .s, .name, length_only: true);
+    forget(borrow .s, name: name + "[");
+    add(borrow .s, a: size, op: ">=", b: keys.Key(prev(old.lo)));
+    add(borrow .s, a: size, op: "<=", b: keys.Key(prev(old.hi)));
+}
+
 fn string(item: ast.Expr) -> StringValue {
     if let lit: ast.Literal = item.kind {
         if let word: str = lit {
@@ -624,6 +655,29 @@ fn string(item: ast.Expr) -> StringValue {
         }
     }
     return StringValue(new keys.Unknown {});
+}
+
+pub fn transferred(s: borrow State, source: ast.Expr, destination: ast.Expr) -> void {
+    let a = keys.path(source);
+    let b = keys.path(destination);
+    if a == "" || b == "" {
+        write(borrow .s, target: source);
+        write(borrow .s, target: destination);
+        return;
+    }
+    let old = bounds(.s, k: keys.size(a));
+    remove(borrow .s, name: a, length_only: true);
+    remove(borrow .s, name: b, length_only: true);
+    forget(borrow .s, name: a + "[");
+    forget(borrow .s, name: b + "[");
+    add(
+        borrow .s,
+        a: keys.size(a),
+        op: "==",
+        b: keys.Key(integer.natural(0))
+    );
+    add(borrow .s, a: keys.size(b), op: ">=", b: keys.Key(old.lo));
+    add(borrow .s, a: keys.size(b), op: "<=", b: keys.Key(old.hi));
 }
 
 pub fn truth(s: State, item: ast.Expr) -> Truth {

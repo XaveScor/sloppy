@@ -15,6 +15,7 @@ import patterns;
 import places;
 import predicate;
 import query;
+import resolve;
 import std.byteops;
 import std.map;
 import std.optional;
@@ -135,6 +136,141 @@ fn array(
     let ty = ir.sequence(element);
     try symbols.validate(table: scope.table, .at, .ty);
     return ir.node(.at, .ty, op: ir.Operation(new ir.Array {}), .inputs);
+}
+
+fn array_bound(
+    s: facts.State,
+    at: lexer.Cursor,
+    a: keys.Key,
+    op: bytes,
+    b: keys.Key
+) -> Result<void, predicate.Problem> {
+    let left = new facts.Bound { key: a, range: facts.bounds(.s, k: a) };
+    let right = new facts.Bound { key: b, range: facts.bounds(.s, k: b) };
+    try require_bound(.s, .at, a: left, .op, b: right);
+}
+
+// Array intrinsics are resolved by module identity before specialization.
+// The first argument fixes T except for allocate, which needs an explicit T.
+fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ir.Node, predicate.Problem> {
+    let name = call.name;
+    let args_list = call.arguments_list;
+    let op = ir.Operation(new ir.Builtin { .name });
+    var declared = ir.absent();
+    if len(call.types) == 1 {
+        declared = symbols.resolve(table: scope.table, item: call.types[0], file: scope.file);
+        try symbols.validate(table: scope.table, .at, ty: declared);
+    }
+    let size = ir.primitive("uint64");
+    if name == "internal.array.allocate" {
+        let count = try one(.at, .call, label: "capacity");
+        let n = try typed(.scope, borrow .s, item: count, ty: size);
+        return ir.node(.at, ty: ir.fixed_array(declared), .op, inputs: [n]);
+    }
+    let labels = match name {
+        "internal.array.get" => [b"xs", "index"],
+        "internal.array.set", "internal.array.replace" => [b"xs", "index", "value"],
+        "internal.array.initialize_next" => [b"xs", "value"],
+        "internal.array.transfer" => [b"source", "destination"],
+        else => [b"xs"],
+    };
+    if len(args_list) != len(labels) {
+        return err(
+            symbols.issue(.at, code: "E0102", message: b"wrong argument count for " + name)
+        );
+    }
+    for i, arg in args_list {
+        assert(i < len(labels));
+        if arg.label != "" && arg.label != labels[i] {
+            return err(
+                symbols.issue(.at, code: "E0102", message: b"expected argument '" + labels[i] + "'")
+            );
+        }
+    }
+    assert(len(args_list) > 0);
+    let first = args_list[0].value;
+    let reading = name == "internal.array.length" || name == "internal.array.capacity" || name == "internal.array.get";
+    var target = first;
+    if !reading {
+        let loan: ast.Borrow = first.kind else {
+            return err(
+                symbols.issue(.at, code: "E0704", message: "expected an explicit borrow argument")
+            );
+        }
+        target = loan.value;
+    }
+    let base = try view(.scope, borrow .s, item: target);
+    let list: ir.List = base.ty else {
+        return err(symbols.error(.at, message: "expected InternalArray"));
+    }
+    if len(call.types) > 0 && !ir.same(a: list.item, b: declared) {
+        return err(symbols.error(.at, message: "expected matching InternalArray element type"));
+    }
+    if reading {
+        if name == "internal.array.get" {
+            assert(len(args_list) == 2);
+            let idx = new ast.Subscript { base: target, index: args_list[1].value };
+            let pos = try subscript(.scope, borrow .s, .at, .idx);
+            return ir.node(
+                .at,
+                ty: list.item,
+                op: ir.Operation(new ir.Index {}),
+                inputs: [base, pos]
+            );
+        }
+        return ir.node(.at, ty: size, .op, inputs: [base]);
+    }
+    let ref = ir.Type(new ir.Loan { target: base.ty });
+    let location = try parameter(.scope, borrow .s, item: first, target: ref);
+    let count_key = keys.length(target);
+    let zero = keys.Key(integer.natural(0));
+    var inputs = [location];
+    var result = ir.primitive("void");
+    if name == "internal.array.initialize_next" {
+        assert(len(args_list) == 2);
+        try array_bound(s: s.proof, .at, a: count_key, op: "<", b: keys.capacity(target));
+        push(
+            inputs,
+            try typed(.scope, borrow .s, item: args_list[1].value, ty: list.item)
+        );
+        facts.append(s: borrow s.proof, .target);
+    } else if name == "internal.array.take_last" {
+        try array_bound(s: s.proof, .at, a: zero, op: "<", b: count_key);
+        result = list.item;
+        facts.shrink(s: borrow s.proof, .target);
+    } else if name == "internal.array.transfer" {
+        assert(len(args_list) == 2);
+        let dest = args_list[1].value;
+        push(inputs, try parameter(.scope, borrow .s, item: dest, target: ref));
+        let other: ast.Borrow = dest.kind else {
+            panic("expected borrow");
+        }
+        try array_bound(s: s.proof, .at, a: keys.length(other.value), op: "<=", b: zero);
+        try array_bound(
+            s: s.proof,
+            .at,
+            a: count_key,
+            op: "<=",
+            b: keys.capacity(other.value)
+        );
+        facts.transferred(s: borrow s.proof, source: target, destination: other.value);
+    } else {
+        assert(len(args_list) == 3);
+        let key = new ast.Subscript { base: target, index: args_list[1].value };
+        push(inputs, try subscript(.scope, borrow .s, .at, idx: key));
+        push(
+            inputs,
+            try typed(.scope, borrow .s, item: args_list[2].value, ty: list.item)
+        );
+        facts.write(
+            s: borrow s.proof,
+            target: new ast.Expr { .at, kind: ast.Expression(key) }
+        );
+        if name == "internal.array.replace" {
+            result = list.item;
+        }
+    }
+    return ir.node(.at, ty: result, .op, .inputs);
 }
 
 fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr) -> Result<ir.Statement, predicate.Problem> {
@@ -539,6 +675,9 @@ fn builtin(
 ) -> Result<ir.Node, predicate.Problem> {
     let name = call.name;
     let items = call.arguments_list;
+    if resolve.array_op(name) {
+        return try array_builtin(.scope, borrow .s, .at, .call);
+    }
     if name == "number_overflow" {
         return try overflow(.scope, borrow .s, .at, .call, .hint);
     }
@@ -2344,6 +2483,9 @@ fn visible(ty: ir.Type) -> ir.Type {
         }
     }
     if let l: ir.List = ty {
+        if l.fixed {
+            return ir.fixed_array(visible(l.item));
+        }
         return ir.sequence(visible(l.item));
     }
     if let parts: [ir.Type] = ty {

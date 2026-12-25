@@ -762,3 +762,208 @@ end:
 bad:
   ret i1 false
 }
+
+; An InternalArray owns a complete allocation. The initialized prefix is
+; mirrored in the refcount header so cleanup never visits the spare tail.
+%fixed = type { ptr, i64, i64 }
+declare ptr @malloc(i64)
+
+define internal %fixed @sl.fixed.new(i64 %cap, i64 %stride, ptr %visit) {
+  %empty = icmp eq i64 %cap, 0
+  br i1 %empty, label %none, label %check
+none:
+  ret %fixed zeroinitializer
+check:
+  %product = call {i64,i1} @llvm.umul.with.overflow.i64(i64 %cap, i64 %stride)
+  %bytes = extractvalue {i64,i1} %product, 0
+  %overflow = extractvalue {i64,i1} %product, 1
+  %large = icmp ugt i64 %bytes, 9223372036854775758
+  %badsize = or i1 %overflow, %large
+  br i1 %badsize, label %bad, label %allocate
+allocate:
+  %total = add i64 %bytes, 49
+  %head = call ptr @malloc(i64 %total)
+  %null = icmp eq ptr %head, null
+  br i1 %null, label %bad, label %done
+bad:
+  call void @sl.oom()
+  unreachable
+done:
+  %n = getelementptr %storage, ptr %head, i32 0, i32 1
+  %size = getelementptr %storage, ptr %head, i32 0, i32 2
+  %capacity = getelementptr %storage, ptr %head, i32 0, i32 4
+  store i64 0, ptr %n
+  store i64 %stride, ptr %size
+  store i64 %cap, ptr %capacity
+  %data = getelementptr %storage, ptr %head, i64 1
+  call void @sl.publish(ptr %data, ptr %visit)
+  %out = insertvalue %fixed zeroinitializer, ptr %data, 0
+  %result = insertvalue %fixed %out, i64 %cap, 2
+  ret %fixed %result
+}
+
+define internal void @sl.fixed.length(ptr %slot, i64 %len) {
+  %size = getelementptr %fixed, ptr %slot, i32 0, i32 1
+  store i64 %len, ptr %size
+  %data = load ptr, ptr %slot
+  %used = getelementptr %storage, ptr %data, i64 -1, i32 1
+  store i64 %len, ptr %used
+  ret void
+}
+
+; Only called for a non-empty allocation. Preserve capacity on COW.
+define internal ptr @sl.fixed.unique(ptr %slot) {
+  %array = load %fixed, ptr %slot
+  %data = extractvalue %fixed %array, 0
+  %head = getelementptr %storage, ptr %data, i64 -1
+  %owners = load i64, ptr %head
+  %single = icmp eq i64 %owners, 1
+  br i1 %single, label %keep, label %copy
+keep:
+  ret ptr %data
+copy:
+  %cap = extractvalue %fixed %array, 2
+  %len = extractvalue %fixed %array, 1
+  %at = getelementptr %storage, ptr %head, i32 0, i32 2
+  %stride = load i64, ptr %at
+  %visitor = getelementptr %storage, ptr %head, i32 0, i32 3
+  %visit = load ptr, ptr %visitor
+  %new = call %fixed @sl.fixed.new(i64 %cap, i64 %stride, ptr %visit)
+  %fresh = extractvalue %fixed %new, 0
+  %bytes = mul i64 %len, %stride
+  call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %data, i64 %bytes, i1 false)
+  store ptr %fresh, ptr %slot
+  call void @sl.fixed.length(ptr %slot, i64 %len)
+  call void @sl.visit(ptr %fresh, i64 0, i8 1)
+  call void @sl.ref(ptr %fresh, i8 1)
+  call void @sl.defer(ptr %data)
+  ret ptr %fresh
+}
+
+define internal void @sl.fixed.transfer(ptr %source, ptr %target, i64 %stride) {
+  %src = load %fixed, ptr %source
+  %dst = load %fixed, ptr %target
+  %n = extractvalue %fixed %src, 1
+  %used = extractvalue %fixed %dst, 1
+  %cap = extractvalue %fixed %dst, 2
+  %fits = icmp ule i64 %n, %cap
+  %free = icmp eq i64 %used, 0
+  %valid = and i1 %fits, %free
+  br i1 %valid, label %check, label %bad
+bad:
+  call void @sl.oom()
+  unreachable
+check:
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %done, label %move
+move:
+  %p = call ptr @sl.fixed.unique(ptr %source)
+  %q = call ptr @sl.fixed.unique(ptr %target)
+  %bytes = mul i64 %n, %stride
+  call void @llvm.memcpy.p0.p0.i64(ptr %q, ptr %p, i64 %bytes, i1 false)
+  call void @sl.fixed.length(ptr %source, i64 0)
+  call void @sl.fixed.length(ptr %target, i64 %n)
+  br label %done
+done:
+  ret void
+}
+
+; Byte buffers retain the C-compatible view representation. Mutating a
+; view first materializes it into private, contiguous storage.
+define internal i64 @sl.bytes.capacity(%seq %a) {
+  %base = extractvalue %seq %a, 2
+  %data = extractvalue %seq %a, 0
+  %n = extractvalue %seq %a, 1
+  %managed = icmp ne ptr %base, null
+  %whole = icmp eq ptr %base, %data
+  %ok = and i1 %managed, %whole
+  br i1 %ok, label %full, label %view
+full:
+  %at = getelementptr %storage, ptr %base, i64 -1, i32 4
+  %cap = load i64, ptr %at
+  ret i64 %cap
+view:
+  ret i64 %n
+}
+
+define internal %seq @sl.bytes.view(%fixed %f) {
+  %data = extractvalue %fixed %f, 0
+  %n = extractvalue %fixed %f, 1
+  %v = insertvalue %seq zeroinitializer, ptr %data, 0
+  %w = insertvalue %seq %v, i64 %n, 1
+  %r = insertvalue %seq %w, ptr %data, 2
+  ret %seq %r
+}
+
+define internal %fixed @sl.fixed.copy(ptr %p, i64 %n, i64 %cap, i64 %stride, ptr %visit) {
+  %f = call %fixed @sl.fixed.new(i64 %cap, i64 %stride, ptr %visit)
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %data = extractvalue %fixed %f, 0
+  %bytes = mul i64 %n, %stride
+  call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %p, i64 %bytes, i1 false)
+  %used = getelementptr %storage, ptr %data, i64 -1, i32 1
+  store i64 %n, ptr %used
+  call void @sl.visit(ptr %data, i64 0, i8 1)
+  br label %done
+done:
+  %out = insertvalue %fixed %f, i64 %n, 1
+  ret %fixed %out
+}
+
+define internal void @sl.bytes.prepare(ptr %slot) {
+  %s = load %seq, ptr %slot
+  %base = extractvalue %seq %s, 2
+  %p = extractvalue %seq %s, 0
+  %n = extractvalue %seq %s, 1
+  %cap = call i64 @sl.bytes.capacity(%seq %s)
+  %managed = icmp ne ptr %base, null
+  %whole = icmp eq ptr %base, %p
+  %ok = and i1 %managed, %whole
+  br i1 %ok, label %ready, label %materialize
+materialize:
+  %f = call %fixed @sl.fixed.copy(ptr %p, i64 %n, i64 %cap, i64 1, ptr null)
+  %data = extractvalue %fixed %f, 0
+  call void @sl.ref(ptr %data, i8 1)
+  call void @sl.ref(ptr %base, i8 0)
+  store %fixed %f, ptr %slot
+  ret void
+ready:
+  %at = getelementptr %fixed, ptr %slot, i32 0, i32 2
+  store i64 %cap, ptr %at
+  ret void
+}
+
+define internal void @sl.bytes.finish(ptr %slot) {
+  %f = load %fixed, ptr %slot
+  %s = call %seq @sl.bytes.view(%fixed %f)
+  store %seq %s, ptr %slot
+  ret void
+}
+
+; Move to a larger block selected by the caller, or detach a snapshot.
+define internal ptr @sl.fixed.spare(ptr %slot, i64 %stride, ptr %visit, i64 %next) {
+  %a = load %fixed, ptr %slot
+  %n = extractvalue %fixed %a, 1
+  %cap = extractvalue %fixed %a, 2
+  %fits = icmp ult i64 %n, %cap
+  br i1 %fits, label %use, label %check
+use:
+  %same = call ptr @sl.fixed.unique(ptr %slot)
+  ret ptr %same
+check:
+  %valid = icmp ult i64 %n, %next
+  br i1 %valid, label %grow, label %bad
+bad:
+  call void @sl.oom()
+  unreachable
+grow:
+  %old = extractvalue %fixed %a, 0
+  %new = call %fixed @sl.fixed.copy(ptr %old, i64 %n, i64 %next, i64 %stride, ptr %visit)
+  %fresh = extractvalue %fixed %new, 0
+  call void @sl.ref(ptr %fresh, i8 1)
+  call void @sl.ref(ptr %old, i8 0)
+  store %fixed %new, ptr %slot
+  ret ptr %fresh
+}

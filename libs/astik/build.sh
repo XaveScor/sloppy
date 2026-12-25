@@ -5,6 +5,7 @@ out="$PWD/target/astik"
 sloppy=${SLOPPY:-"$PWD/target/llvm/sloppy"}
 mkdir -p "$out/std"
 cp std/*.sloppy std/*.c std/*.h libs/sqlite/* libs/zlib/* "$out/std/"
+cp -R std/collections "$out/std/"
 export SLOPPY_STD="$out/std"
 "$sloppy" build libs/ebnf-generator/main.sloppy -o "$out/ebnf"
 "$out/ebnf" spec/lexical.ebnf spec/grammar.ebnf -o "$out" --runtime libs/ebnf-generator/runtime
