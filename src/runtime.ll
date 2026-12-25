@@ -136,13 +136,23 @@ done:
   ret void
 }
 
-define internal void @sl.drain(i64 %mark) noinline {
-  br label %loop
-loop:
+; Expose the empty-stack test at each call site so LLVM can fold it
+; when no operation has changed the depth since the mark.
+define internal void @sl.drain(i64 %mark) alwaysinline {
   %n = load i64, ptr @sl.depth
   %end = icmp eq i64 %n, %mark
-  br i1 %end, label %done, label %pop
+  br i1 %end, label %done, label %slow
+slow:
+  call void @sl.drain.slow(i64 %mark)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @sl.drain.slow(i64 %mark) noinline {
+  br label %pop
 pop:
+  %n = load i64, ptr @sl.depth
   %i = sub i64 %n, 1
   store i64 %i, ptr @sl.depth
   %items = load ptr, ptr @sl.pending
@@ -158,6 +168,11 @@ destroy:
   call void @sl.visit(ptr %base, i64 0, i8 3)
   call void @free(ptr %h)
   br label %loop
+loop:
+  ; Destruction may itself have deferred the last references to children.
+  %now = load i64, ptr @sl.depth
+  %end = icmp eq i64 %now, %mark
+  br i1 %end, label %done, label %pop
 done:
   ret void
 }
@@ -175,13 +190,21 @@ define internal void @sl.bind(ptr %binding, ptr %address, ptr %visit) {
   ret void
 }
 
-define internal void @sl.pop(ptr %mark) noinline {
-  br label %loop
-loop:
+define internal void @sl.pop(ptr %mark) alwaysinline {
   %node = load ptr, ptr @sl.roots
   %end = icmp eq ptr %node, %mark
-  br i1 %end, label %done, label %release
+  br i1 %end, label %done, label %slow
+slow:
+  call void @sl.pop.slow(ptr %mark)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @sl.pop.slow(ptr %mark) noinline {
+  br label %release
 release:
+  %node = load ptr, ptr @sl.roots
   %prev = load ptr, ptr %node
   store ptr %prev, ptr @sl.roots
   %slot = getelementptr %binding, ptr %node, i32 0, i32 1
@@ -193,6 +216,10 @@ release:
 active:
   call void %visit(ptr %address, i8 3)
   br label %loop
+loop:
+  %now = load ptr, ptr @sl.roots
+  %end = icmp eq ptr %now, %mark
+  br i1 %end, label %done, label %release
 done:
   ret void
 }

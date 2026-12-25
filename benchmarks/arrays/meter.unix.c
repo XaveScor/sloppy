@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <time.h>
 
-static uint64_t start, counters[13];
+static uint64_t start, counters[11];
 
 static uint64_t now(void) {
     struct timespec t;

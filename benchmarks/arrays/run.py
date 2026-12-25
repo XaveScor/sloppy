@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare ordinary -O2 code with an experimental cleanup guard on a copy of its LLVM IR.
+"""Measure ordinary -O2 code and optionally compare it to a second Sloppy compiler.
 The compiler defaults to target/llvm/sloppy and can be overridden with SLOPPY.
 LLVM IR, assembly, timing samples and allocation counters stay under target/."""
 import argparse
@@ -21,34 +21,10 @@ CASES = ("for", "at", "get", "fold", "initialize", "grow", "grow_reserved",
          "section", "set", "snapshot", "insert_remove", "sort", "reverse",
          "checked_sum", "byte_view", "byte_snapshot", "byte_edit_view", "byte_generate")
 EVENTS = ("allocs", "alloc_bytes", "copies", "copy_bytes", "cow", "unique", "spare",
-          "defer", "drain", "empty_drain", "pop", "empty_pop", "realloc")
+          "defer", "drain_slow", "pop_slow", "realloc")
 SIZES = (64, 4096, 65536)
 REPEATS = 9
 CLANG = ["clang", "-Wno-override-module", "-O2"]
-
-
-def guarded(text, guard):
-    # What if only non-empty cleanup needs an out-of-line call?
-    # The original slow paths (including destruction order) are unchanged.
-    for name, ty, state in (("drain", "i64", "depth"), ("pop", "ptr", "roots")):
-        if guard not in ("both", name):
-            continue
-        signature = f"define internal void @sl.{name}({ty} %mark)"
-        if text.count(signature + " noinline {") != 1:
-            raise ValueError("unexpected cleanup definition: " + name)
-        text = text.replace(signature, signature + f""" alwaysinline {{
-  %now = load {ty}, ptr @sl.{state}
-  %empty = icmp eq {ty} %now, %mark
-  br i1 %empty, label %done, label %slow
-slow:
-  call void @sl.{name}.slow({ty} %mark)
-  br label %done
-done:
-  ret void
-}}
-
-define internal void @sl.{name}.slow({ty} %mark)""")
-    return text
 
 
 def instrument(text):
@@ -64,16 +40,10 @@ def instrument(text):
     for line in text.splitlines():
         if line.startswith("define "):
             fn = line.split("@", 1)[1].split("(", 1)[0]
-        if fn in ("sl.drain", "sl.pop") and "icmp eq" in line and "%mark" in line:
-            key = "empty_" + fn[3:]
-            if key not in seen:
-                out.append(line)
-                out.append(f"  %is_empty = zext i1 {line.split()[0]} to i64")
-                hit(key, "%is_empty")
-                continue
         if "call " in line:
-            for name in ("unique", "spare", "defer", "drain", "pop"):
-                callee = "fixed." + name if name in ("unique", "spare") else name
+            for name in ("unique", "spare", "defer", "drain_slow", "pop_slow"):
+                # Empty checks are inlined. Count only actual slow-path calls.
+                callee = "fixed." + name if name in ("unique", "spare") else name.replace("_", ".")
                 if "@sl." + callee + "(" in line:
                     hit(name)
             if "@realloc(" in line:
@@ -98,17 +68,18 @@ def instrument(text):
     return "\n".join(out) + "\ndeclare void @bench_event(i64, i64)\n"
 
 
-def build(guard):
+def build(compare):
     shutil.copytree(ROOT / "std", "std")
     for file in HERE.glob("meter.*"):
         shutil.copy(file, "std")
     for name in ("worker.sloppy", "standard.sloppy"):
         shutil.copy(HERE / name, name)
-    subprocess.run([COMPILER, "build", "worker.sloppy", "--emit-llvm", "--no-cache",
-                    "-o", "base.ll"], check=True, env=dict(os.environ, SLOPPY_STD=str(Path.cwd() / "std")))
-    Path("guard.ll").write_text(guarded(Path("base.ll").read_text(), guard))
     adapter = "std/meter.unix.c"
-    for mode in ("base", "guard"):
+    for mode, compiler in (("base", COMPILER), ("previous", compare)):
+        if compiler is None:
+            continue
+        subprocess.run([compiler, "build", "worker.sloppy", "--emit-llvm", "--no-cache",
+                        "-o", mode + ".ll"], check=True, env=dict(os.environ, SLOPPY_STD=str(Path.cwd() / "std")))
         cmd = CLANG + [mode + ".ll"]
         subprocess.run(cmd + [adapter, "-o", mode], check=True)
         subprocess.run(cmd + ["-S", "-emit-llvm", "-o", mode + ".opt.ll"], check=True)
@@ -189,24 +160,27 @@ def calibrate(mode, op, n, oracle):
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--guard", choices=("drain", "pop", "both"), default="drain",
-                        help="inline an empty check for the selected cleanup in the experimental binary")
-    guard = parser.parse_args().guard
+    parser.add_argument("--compare", type=Path, help="previous compiler for paired timings")
+    previous = parser.parse_args().compare
+    compare = previous.resolve() if previous else None
     (ROOT / "target").mkdir(exist_ok=True)
     os.chdir(tempfile.mkdtemp(prefix="array-benchmark.", dir=ROOT / "target"))
     print(Path.cwd(), flush=True)
     with open("environment.txt", "w") as env:
         for cmd in ([COMPILER, "--version"], ["uname", "-sm"], ["clang", "--version"]):
             subprocess.run(cmd, check=True, stdout=env)
-        print("Experiment:", guard, file=env)
-    build(guard)
+        print("Compiler:", COMPILER, file=env)
+        if compare:
+            print("Previous:", compare, file=env)
+            subprocess.run([compare, "--version"], check=True, stdout=env)
+    build(compare)
     rng = random.Random(15)
     with open("samples.csv", "w", newline="") as samples, open("results.csv", "w", newline="") as results:
         raw, summary = csv.writer(samples), csv.writer(results)
         raw.writerow(["n", "case", "mode", "round", "loops", "elapsed_ns"])
-        summary.writerow(["n", "case", "base_ns", "guard_ns", "speedup",
-                          "base_p25", "base_p75", "guard_p25", "guard_p75", "c_sum_ns", *EVENTS])
-        print("size case base_ns guard_ns speedup allocs copied_bytes drains empty_drains")
+        summary.writerow(["n", "case", "base_ns", "previous_ns", "speedup",
+                          "base_p25", "base_p75", "previous_p25", "previous_p75", "c_sum_ns", *EVENTS])
+        print("size case base_ns previous_ns speedup allocs copied_bytes drain_slow pop_slow")
         for n in SIZES:
             xs = [(40503 * i + 17) & 65535 for i in range(n)]
             for op, case in enumerate(CASES):
@@ -216,7 +190,7 @@ def run():
                 # fresh allocation again for COW would double the work.
                 if case == "byte_edit_view" and (counts["allocs"] > 1 or counts["copy_bytes"] > n - 1):
                     raise ValueError((case, n, counts))
-                modes = ["base", "guard"] + (["reference"] if op == 0 else [])
+                modes = ["base"] + (["previous"] if compare else []) + (["reference"] if op == 0 else [])
                 if n == SIZES[0]:
                     # A non-whole pass also checks order for sort and reverse.
                     for mode in modes:
@@ -230,16 +204,19 @@ def run():
                         elapsed, _ = checked(mode, op, n, k, oracle)
                         raw.writerow([n, case, mode, r, k, elapsed])
                         times[mode].append(elapsed / k)
-                base, guard = median(times["base"]), median(times["guard"])
-                ratio = base / guard
-                quartiles = [v for m in ("base", "guard")
-                             for v in quantiles(times[m], n=4, method="inclusive")[::2]]
+                base = median(times["base"])
+                prior = median(times["previous"]) if compare else None
+                ratio = prior / base if compare else None
+                quartiles = [v for m in ("base", "previous")
+                             for v in (quantiles(times[m], n=4, method="inclusive")[::2]
+                                       if m in times else (None, None))]
                 reference = median(times["reference"]) if op == 0 else ""
-                summary.writerow([n, case, base, guard, ratio, *quartiles, reference, *counts.values()])
+                summary.writerow([n, case, base, prior, ratio, *quartiles, reference, *counts.values()])
                 if op == 0:
                     print(n, "C_sum", round(reference, 2))
-                print(n, case, round(base, 2), round(guard, 2), round(ratio, 2),
-                      counts["allocs"], counts["copy_bytes"], counts["drain"], counts["empty_drain"], flush=True)
+                print(n, case, round(base, 2), round(prior, 2) if compare else "-",
+                      round(ratio, 2) if compare else "-", counts["allocs"], counts["copy_bytes"],
+                      counts["drain_slow"], counts["pop_slow"], flush=True)
                 results.flush()
                 samples.flush()
 
