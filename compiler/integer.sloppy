@@ -1,6 +1,16 @@
 module integer;
 import internal.array;
 
+// Bounds describe successful results. Guards describe the operands that
+// could fail before producing one of those results.
+pub struct Arithmetic {
+    bounds: Interval,
+    guard_zero: bool,
+    guard_overflow: bool,
+    impl Copy {
+    }
+}
+
 // A saturated endpoint retains the distinction between MAX and MAX + 1.
 struct Endpoint {
     value: Int,
@@ -47,8 +57,10 @@ pub fn arithmetic(
     limits: Interval,
     wrapping: bool,
     strict: bool
-) -> Result<Interval, Problem> {
-    if may_divide_by_zero(.op, .y) {
+) -> Result<Arithmetic, Problem> {
+    let dividing = op == '/' || op == '%';
+    let guard_zero = dividing && contains(r: y, n: natural(0));
+    if guard_zero {
         if strict {
             return err(new Problem { code: "E0501", message: "possible division by zero in satisfies" });
         }
@@ -57,14 +69,18 @@ pub fn arithmetic(
         }
     }
     if wrapping {
+        var bounds = limits;
         if single(x) && single(y) {
-            return point(wrap(a: x.lo, .op, b: y.lo, .limits));
+            bounds = point(wrap(a: x.lo, .op, b: y.lo, .limits));
         }
-        return limits;
+        return new Arithmetic { .bounds, .guard_zero, guard_overflow: false };
     }
     var result = empty();
-    if op == '/' || op == '%' {
-        result = try division(.x, .op, .y, .limits, .strict);
+    var guard_overflow = false;
+    if dividing {
+        // MIN % -1 also traps, even though the remainder would fit.
+        guard_overflow = limits.lo.negative && same(a: x.lo, b: limits.lo) && contains(r: y, n: opposite(natural(1)));
+        result = try division(.x, .op, .y, .guard_overflow);
     } else if single(x) && single(y) {
         let fixed = polynomial(a: x.lo, .op, b: y.lo);
         if fixed.overflow {
@@ -81,9 +97,8 @@ pub fn arithmetic(
                 let end = polynomial(.a, .op, .b);
                 below = below && end.overflow && end.value.negative;
                 above = above && end.overflow && !end.value.negative;
-                if strict && end.overflow {
-                    return err(invalid("integer overflow"));
-                }
+                // Saturation to MAX can hide an overflow even before clipping.
+                guard_overflow = guard_overflow || end.overflow;
                 include(r: borrow result, n: end.value);
             }
         }
@@ -94,18 +109,18 @@ pub fn arithmetic(
     if less(a: result.hi, b: limits.lo) || less(a: limits.hi, b: result.lo) {
         return err(invalid("integer overflow"));
     }
-    if strict && (
-        !contains(r: limits, n: result.lo) || !contains(r: limits, n: result.hi)
-    ) {
-        return err(invalid("integer overflow"));
-    }
     if less(a: result.lo, b: limits.lo) {
+        guard_overflow = true;
         result.lo = limits.lo;
     }
     if less(a: limits.hi, b: result.hi) {
+        guard_overflow = true;
         result.hi = limits.hi;
     }
-    return result;
+    if strict && guard_overflow {
+        return err(invalid("integer overflow"));
+    }
+    return new Arithmetic { bounds: result, .guard_zero, .guard_overflow };
 }
 
 fn bits(n: Int) -> uint128 {
@@ -142,14 +157,10 @@ fn divide(a: Int, op: byte, b: Int) -> Int {
     return number(negative: a.negative != b.negative, magnitude: a.magnitude / b.magnitude);
 }
 
-fn division(x: Interval, op: byte, y: Interval, limits: Interval, strict: bool) -> Result<Interval, Problem> {
+fn division(x: Interval, op: byte, y: Interval, guard_overflow: bool) -> Result<Interval, Problem> {
     let zero = natural(0);
     let minus_one = opposite(natural(1));
-    // Both division and remainder trap for signed MIN and -1.
-    if limits.lo.negative && same(a: x.lo, b: limits.lo) && contains(r: y, n: minus_one) {
-        if strict {
-            return err(invalid("integer overflow"));
-        }
+    if guard_overflow {
         if single(x) && same(a: y.lo, b: minus_one) && !less(a: zero, b: y.hi) {
             if y.hi.magnitude == 0 {
                 return err(invalid("division by zero or integer overflow"));
@@ -231,10 +242,6 @@ pub fn less(a: Int, b: Int) -> bool {
         return a.magnitude > b.magnitude;
     }
     return a.magnitude < b.magnitude;
-}
-
-pub fn may_divide_by_zero(op: byte, y: Interval) -> bool {
-    return (op == '/' || op == '%') && contains(r: y, n: natural(0));
 }
 
 pub fn natural(magnitude: uint128) -> Int {

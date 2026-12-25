@@ -17,6 +17,21 @@ test nonzero_signed_modulus_still_checks_for_minimum_and_minus_one {
     codegen.count(.body, pattern: "@sl.fail(", expected: 1);
 }
 
+test outer_wrap_does_not_suppress_inner_overflow {
+    let source = arithmetic_source(expression: "number_overflow((x+1)*2)", contract: "", input: "255");
+    codegen.traps(.source, message: "integer overflow");
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "@llvm.uadd.with.overflow.i8(");
+    codegen.present(.body, pattern: " = mul ");
+    codegen.count(.body, pattern: ".with.overflow.", expected: 1);
+}
+
+test partial_signed_range_still_checks_the_lower_bound {
+    let source = b"fn probe(x:int8)->int8 satisfies x>=-65 && x<=63 {return x*2;}\nfn main()->uint8{assert(probe(-65)==0);return 0;}";
+    codegen.traps(.source, message: "integer overflow");
+    codegen.present(body: codegen.probe(source), pattern: "@llvm.smul.with.overflow.i8(");
+}
+
 test positive_divisor_eliminates_zero_guard {
     division(op: "/", instruction: "udiv i8", proved: true);
 }
@@ -47,8 +62,22 @@ test proved_shift_count_needs_no_range_guard {
     codegen.absent(.body, pattern: "@sl.fail(");
 }
 
+test proved_signed_product_includes_both_extremes {
+    let source = b"fn probe(x:int8)->int8 satisfies x>=-64 && x<=63 {return x*2;}\nfn main()->uint8{assert(probe(-64)==-128 && probe(63)==126);return 0;}";
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.absent(.body, pattern: ".with.overflow.");
+    codegen.present(.body, pattern: " = mul ");
+}
+
 test proved_sum_needs_no_overflow_guard {
     guarded_math(expression: "x+1", contract: "satisfies x < 255", operation: "add");
+}
+
+test saturated_uint128_endpoint_preserves_the_overflow_guard {
+    let source = b"fn probe(x:uint128)->uint128{return x+1;}\nfn main()->uint8{assert(probe(340282366920938463463374607431768211455)==0);return 0;}";
+    codegen.traps(.source, message: "integer overflow");
+    codegen.present(body: codegen.probe(source), pattern: "@llvm.uadd.with.overflow.i128(");
 }
 
 test short_circuit_proves_the_divisor_on_the_right {
@@ -56,6 +85,14 @@ test short_circuit_proves_the_divisor_on_the_right {
     codegen.runs(source);
     let body = codegen.probe(source);
     codegen.present(.body, pattern: "udiv i8");
+    codegen.absent(.body, pattern: "@sl.fail(");
+}
+
+test signed_division_can_prove_both_guards_unnecessary {
+    let source = b"fn probe(n:int8,d:int8)->int8 satisfies d>0 {return n/d;}\nfn main()->uint8{assert(probe(n:-128,d:1)==-128);return 0;}";
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.present(.body, pattern: "sdiv i8");
     codegen.absent(.body, pattern: "@sl.fail(");
 }
 
