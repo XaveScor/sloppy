@@ -141,24 +141,78 @@ async test changes_survive_failure_and_the_loan_ends_before_match {
     assert(s.count == 0);
 }
 
-test contracts_on_mutable_loans_are_ambiguous {
-    let clear: bytes = "import internal.array; fn clear(xs:borrow array.InternalArray<uint64>)->void satisfies len(xs)>0 satisfies len(xs)==0 {xs=array.of();}";
+test loan_contracts_are_the_only_cross_call_state_proof {
+    let prefix = b"import internal.array;fn touch(xs:borrow bytes)->void satisfies len(xs)>0";
+    let caller = b"{array.at(xs,0)='a';}fn read(xs:borrow bytes)->byte satisfies len(xs)>0{touch(borrow xs);return array.at(xs,0);}";
+    check.accepts(prefix + " satisfies len(xs')==len(xs)" + caller);
+    check.rejects(src: prefix + caller, message: "E0103");
+    check.accepts("import internal.array;fn pop(xs:borrow bytes)->byte satisfies len(xs)>0 satisfies len(xs')==len(xs)-1{return array.take_last(borrow xs);}");
     check.rejects(
-        src: clear + "fn f()->void{var xs:array.InternalArray<uint64>=array.of();clear(borrow xs);}",
-        message: "ambiguous constraint"
+        src: "fn clear(xs:borrow bytes)->void satisfies len(xs')==len(xs){xs=b\"\";}",
+        message: "cannot prove postcondition"
     );
-    check.rejects(
-        src: clear + "fn f()->uint64{var xs:array.InternalArray<uint64>=array.of(5);clear(borrow xs);return array.at(xs, 0);}",
-        message: "ambiguous constraint"
+}
+
+test loan_growth_requires_a_safe_offset_and_preserves_the_old_end {
+    let prefix = b"import internal.array;import std.collections.grow;fn push(xs:borrow bytes)->void ";
+    let body = b"satisfies len(xs')==len(xs)+1{grow.append(borrow xs,'q');}";
+    let caller = b"fn read(xs:borrow bytes)->byte{let i=len(xs);push(borrow xs);return array.at(xs,i);}";
+    check.accepts(prefix + "satisfies len(xs')>len(xs) " + body + caller);
+    check.rejects(src: prefix + body + caller, message: "integer overflow");
+}
+
+test loan_guarantees_reach_handlers_and_projected_arguments {
+    check.accepts(
+        check.source(
+            array.of(
+                "struct Data{xs:bytes,n:uint64,}struct Bad{}",
+                "fn clear(xs:borrow bytes)->Result<void,Bad> satisfies len(xs')==0{xs=b\"\";return err(new Bad{});}",
+                "fn forward(d:borrow Data)->Result<void,Bad> satisfies len(d'.xs)==0 satisfies d'.n==d.n{try clear(borrow d.xs);}",
+                "fn caught(xs:borrow bytes)->void satisfies len(xs')==0{try clear(borrow xs) match {(_:Bad)=>return,};}"
+            )
+        )
     );
-    check.rejects(
-        src: "import internal.array; fn f(xs:borrow array.InternalArray<uint64>)->void satisfies len(xs)>0 {xs=array.of();}",
-        message: "ambiguous constraint"
+    check.accepts(
+        check.source(
+            array.of(
+                "import internal.array;",
+                "fn set<T>(xs:borrow array.InternalArray<T>,i:uint64,v:T)->void satisfies i<len(xs) satisfies len(xs')==len(xs){array.set(borrow xs,i,move v);}",
+                "fn use(xs:borrow bytes)->byte satisfies len(xs)>0{set<byte>(borrow .xs,i:0,v:'a');return array.at(xs,0);}"
+            )
+        )
     );
-    check.rejects(
-        src: "import internal.array; fn f(xs:borrow array.InternalArray<uint64>)->void satisfies len(xs)>0 {xs=array.of();let i:uint64 satisfies i<len(xs) =0;assert(i==0);}",
-        message: "ambiguous constraint"
-    );
+}
+
+test loan_states_are_checked_at_entry_and_every_exit {
+    let prefix = b"struct C{n:uint64,}struct Bad{}";
+    check.accepts(prefix + "fn advance(c:borrow C)->void satisfies c.n<100 satisfies c'.n==c.n+1{c.n+=1;}fn forward(y:borrow C)->void satisfies y.n<100 satisfies y'.n==y.n+1{advance(borrow y);}");
+    check.accepts(prefix + "fn swap(x:borrow C,y:borrow C)->void satisfies x'.n==y.n satisfies y'.n==x.n{let saved=x.n;x.n=y.n;y.n=saved;}");
+    check.accepts(prefix + "fn reset(c:borrow C)->old:uint64 satisfies old==c.n satisfies c'.n==0{let prior=c.n;c.n=0;return prior;}");
+    check.accepts(prefix + "fn reset(c:borrow C)->Result<out:uint64,Bad> satisfies out>0 satisfies c'.n==0{c.n=0;return err(new Bad{});}");
+    check.accepts(prefix + "fn reset(c:borrow C)->void satisfies c'.n==0{c.n=0;return;}");
+    for body in array.of(
+        b"c.n=1;",
+        b"c.n=1;return;",
+        b"c.n=1;return err(new Bad{});",
+        b"c.n=1;try fail();c.n=0;"
+    ) {
+        check.rejects(
+            src: prefix + "fn fail()->Result<void,Bad>{return err(new Bad{});}fn f(c:borrow C)->Result<void,Bad> satisfies c'.n==0{" + body + "}",
+            message: "cannot prove postcondition"
+        );
+    }
+}
+
+test prime_requires_a_mutable_parameter_in_a_contract {
+    let prefix = b"struct C{n:uint64,}";
+    for invalid in array.of(
+        b"fn f(x:C)->uint64 satisfies x'.n==0{return x.n;}",
+        b"fn f(x:borrow C)->uint64{return x'.n;}",
+        b"fn f(x:C)->r:uint64 satisfies r'==0{return x.n;}"
+    ) {
+        check.rejects(src: prefix + invalid, message: "prime requires");
+    }
+    check.rejects(src: prefix + "fn f(x:borrow C)->void satisfies x.n'==0{x.n=0;}", message: "E0001");
 }
 
 test projected_loan_evaluates_the_index_once {

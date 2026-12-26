@@ -12,7 +12,6 @@ import predicate;
 import std.collections.grow;
 import std.map;
 import std.optional;
-import trees;
 
 // Only the original expression is emitted. The checker validates both
 // trees, with strict arithmetic on the expanded one.
@@ -31,7 +30,6 @@ pub struct Comparison {
 
 #[derive(Copy)]
 pub struct Context {
-    lengths: map.Map<array.InternalArray<uint64>>,
     templates: map.Map<predicate.Template>,
     comparisons: map.Map<Comparison>,
     signatures: map.Map<Signature>,
@@ -55,6 +53,8 @@ pub struct Range {
 #[derive(Copy)]
 pub struct Signature {
     labels: array.InternalArray<bytes>,
+    loans: array.InternalArray<bytes>,
+    unconditional: array.InternalArray<Check>,
     outputs: array.InternalArray<bytes>,
     pre: array.InternalArray<Check>,
     post: array.InternalArray<Check>,
@@ -82,11 +82,14 @@ pub fn after(
     }
     let sig = hit.value;
     let items = call.arguments_list;
-    if len(sig.post) == 0 || len(outputs) != len(sig.outputs) || places.nested(items) || places.snapshot(items) {
+    if len(outputs) == 0 || len(sig.post) == 0 || len(outputs) != len(sig.outputs) || places.nested(items) || places.snapshot(items) {
         return;
     }
     let indices = try predicate.order(at: item.at, name: call.name, .items, labels: sig.labels);
     var bindings = arguments(labels: sig.labels, .items, .indices);
+    if len(sig.loans) > 0 {
+        bindings = versions(.sig, at: item.at, actual: bindings, prefix: call_site(at: item.at));
+    }
     for i, name in outputs {
         if name == "_" {
             return;
@@ -223,26 +226,54 @@ pub fn before(
                 }
             }
         }
-    }
-    // A loan can be written even on an error return.
-    for actual_index, arg in items {
-        if let loan: ast.Borrow = arg.value.kind {
-            var stable = false;
-            if let saved: optional.Some<array.InternalArray<uint64>> = map.get<array.InternalArray<uint64>>(m: ctx.lengths, key: name) {
-                for pos in saved.value {
-                    if pos < len(indices) && array.at(indices, pos) == actual_index {
-                        stable = true;
-                        break;
-                    }
-                }
+        if len(sig.loans) > 0 && !places.nested(items) && !places.snapshot(items) {
+            let current = arguments(labels: sig.labels, .items, .indices);
+            let snapshot = try capture(borrow .s, .sig, .at, actual: current, prefix: call_site(.at));
+            invalidate(borrow .s, .items);
+            for rule in sig.unconditional {
+                facts.assume(
+                    borrow .s,
+                    item: try predicate.replace(item: rule.expanded, bindings: snapshot),
+                    value: true
+                );
             }
-            if stable {
-                facts.keep_length(borrow .s, target: loan.value);
-            } else {
-                facts.write(borrow .s, target: loan.value);
-            }
+            return;
         }
     }
+    invalidate(borrow .s, .items);
+}
+
+// Input values live only in the proof graph. Each call site has its own
+// namespace, distinct from source names and the enclosing function entry.
+fn call_site(at: lexer.Cursor) -> bytes {
+    return b"$call" + bytes(text(at.offset)) + ".";
+}
+
+fn capture(
+    s: borrow facts.State,
+    sig: Signature,
+    at: lexer.Cursor,
+    actual: map.Map<ast.Expr>,
+    prefix: bytes
+) -> Result<map.Map<ast.Expr>, predicate.Problem> {
+    let bindings = versions(.sig, .at, .actual, .prefix);
+    var current = actual;
+    for label in sig.loans {
+        let key = label + "'";
+        let hit: optional.Some<ast.Expr> = map.get<ast.Expr>(m: bindings, .key) else {
+            panic("missing output state");
+        }
+        assert(map.put<ast.Expr>(m: borrow current, .key, value: hit.value));
+        facts.forget(borrow .s, name: prefix + label);
+    }
+    for rule in sig.post {
+        observe(
+            borrow .s,
+            original: try predicate.replace(item: rule.expanded, bindings: current),
+            saved: try predicate.replace(item: rule.expanded, .bindings)
+        );
+    }
+    return bindings;
 }
 
 pub fn clauses(ctx: Context, name: bytes, post: bool) -> array.InternalArray<Check> {
@@ -290,6 +321,43 @@ fn conditions(layers: array.InternalArray<Layer>, actual: ast.Expr) -> Result<ar
     return out;
 }
 
+pub fn enter(ctx: Context, s: borrow facts.State, name: bytes, at: lexer.Cursor) -> Result<void, predicate.Problem> {
+    if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
+        if len(hit.value.loans) > 0 {
+            let saved = try capture(
+                borrow .s,
+                sig: hit.value,
+                .at,
+                actual: map.empty<ast.Expr>(),
+                prefix: "$entry."
+            );
+            assert(map.count<ast.Expr>(saved) > 0);
+        }
+    }
+}
+
+pub fn exit_state(ctx: Context, s: facts.State, name: bytes, at: lexer.Cursor) -> Result<void, predicate.Problem> {
+    let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) else {
+        return;
+    }
+    let sig = hit.value;
+    if len(sig.unconditional) == 0 {
+        return;
+    }
+    let bindings = versions(.sig, .at, actual: map.empty<ast.Expr>(), prefix: "$entry.");
+    for rule in sig.unconditional {
+        if !facts.known(
+            .s,
+            item: try predicate.replace(item: rule.expanded, .bindings),
+            value: true
+        ) {
+            return err(
+                failed(.at, message: "cannot prove postcondition", site: rule.original.at)
+            );
+        }
+    }
+}
+
 fn failed(at: lexer.Cursor, message: bytes, site: lexer.Cursor) -> predicate.Problem {
     return new predicate.Problem {
         .at,
@@ -313,6 +381,15 @@ pub fn guards(ctx: Context, layers: array.InternalArray<Layer>, actual: ast.Expr
         grow.append(borrow checks, new Check { .original, .expanded, pre: false });
     }
     return checks;
+}
+
+fn invalidate(s: borrow facts.State, items: array.InternalArray<ast.Arg>) -> void {
+    // A loan can be written even on an error return.
+    for arg in items {
+        if let loan: ast.Borrow = arg.value.kind {
+            facts.write(borrow .s, target: loan.value);
+        }
+    }
 }
 
 pub fn mutation(at: lexer.Cursor, loan: bool, projected: bool) -> Result<void, predicate.Problem> {
@@ -348,13 +425,62 @@ fn normalize(ctx: Context, f: ast.Function, file: bytes) -> Result<Signature, pr
         source.at = predicate.located(at: clause.at, .file);
         grow.append(borrow post, new Check { original: source, expanded: test_expr, pre: false });
     }
+    var loans: array.InternalArray<bytes> = array.of();
+    var unconditional: array.InternalArray<Check> = array.of();
+    if len(post) > 0 {
+        for param in f.params {
+            if let _: ast.Loan = param.ty {
+                grow.append(borrow loans, param.name);
+            }
+        }
+        for check in post {
+            var success = false;
+            for read in places.expression(check.original).reads {
+                for output in f.outputs {
+                    if read == output {
+                        success = true;
+                    }
+                }
+            }
+            if !success {
+                grow.append(borrow unconditional, check);
+            }
+        }
+    }
     return new Signature {
         labels: names(f),
+        .loans,
+        .unconditional,
         outputs: f.outputs,
         .pre,
         .post,
         .result,
     };
+}
+
+// Only retain observations mentioned by the contract. Never equate an
+// entire aggregate with a mutable alias or materialize a runtime copy.
+fn observe(s: borrow facts.State, original: ast.Expr, saved: ast.Expr) -> void {
+    if let b: ast.Binary = original.kind {
+        let pair: ast.Binary = saved.kind else {
+            panic("contract substitution");
+        }
+        observe(borrow .s, original: b.left, saved: pair.left);
+        observe(borrow .s, original: b.right, saved: pair.right);
+        return;
+    }
+    if let u: ast.Unary = original.kind {
+        let unary: ast.Unary = saved.kind else {
+            panic("contract substitution");
+        }
+        observe(borrow .s, original: u.value, saved: unary.value);
+        return;
+    }
+    let from = keys.key(original);
+    let to = keys.key(saved);
+    if keys.valid(from) && keys.valid(to) && !keys.same(a: from, b: to) {
+        facts.snapshot(borrow .s, .from, .to);
+    }
 }
 
 pub fn operation(at: lexer.Cursor, string: bool) -> Result<void, predicate.Problem> {
@@ -365,13 +491,8 @@ pub fn operation(at: lexer.Cursor, string: bool) -> Result<void, predicate.Probl
 
 // The expanded program orders refinement bases before their users.
 // Pure bodies remain available even when a caller's body is deferred.
-pub fn prepare(
-    program: generics.Output,
-    paths: array.InternalArray<bytes>,
-    bodies: array.InternalArray<trees.Body>
-) -> Result<Context, predicate.Problem> {
+pub fn prepare(program: generics.Output, paths: array.InternalArray<bytes>) -> Result<Context, predicate.Problem> {
     var ctx = new Context {
-        lengths: map.empty<array.InternalArray<uint64>>(),
         templates: map.empty<predicate.Template>(),
         comparisons: map.empty<Comparison>(),
         signatures: map.empty<Signature>(),
@@ -424,14 +545,8 @@ pub fn prepare(
             map.put<array.InternalArray<Layer>>(m: borrow ctx.refinements, key: n.name, value: layers)
         );
     }
-    for i, entry in program.functions {
+    for entry in program.functions {
         let f = entry.item;
-        let preserved = trees.lengths(.f, .bodies, index: i);
-        if len(preserved) > 0 {
-            assert(
-                map.put<array.InternalArray<uint64>>(m: borrow ctx.lengths, key: f.name, value: preserved)
-            );
-        }
         if len(f.pre) == 0 && len(f.post) == 0 {
             continue;
         }
@@ -563,8 +678,8 @@ pub fn returned(
         return;
     }
     var s = state;
-    var scope = map.empty<ast.Expr>();
-    var actuals = map.empty<ast.Expr>();
+    var scope = versions(.sig, at: item.at, actual: map.empty<ast.Expr>(), prefix: "$entry.");
+    var actuals = scope;
     for i, label in sig.outputs {
         let fresh = predicate.variable(at: item.at, name: b"$return" + bytes(text(i)));
         assert(map.put<ast.Expr>(m: borrow scope, key: label, value: fresh));
@@ -634,4 +749,24 @@ pub fn tested_type(ctx: Context, item: ast.Expr) -> Result<bytes, predicate.Prob
             related: array.of(),
         }
     );
+}
+
+fn versions(
+    sig: Signature,
+    at: lexer.Cursor,
+    actual: map.Map<ast.Expr>,
+    prefix: bytes
+) -> map.Map<ast.Expr> {
+    var result = actual;
+    for label in sig.loans {
+        var target = predicate.variable(.at, name: label);
+        if let found: optional.Some<ast.Expr> = map.get<ast.Expr>(m: actual, key: label) {
+            target = found.value;
+        }
+        assert(map.put<ast.Expr>(m: borrow result, key: label + "'", value: target));
+        let fresh = predicate.variable(.at, name: prefix + label);
+        let inserted = map.put<ast.Expr>(m: borrow result, key: label, value: fresh);
+        assert(inserted == (map.count<ast.Expr>(actual) == 0));
+    }
+    return result;
 }

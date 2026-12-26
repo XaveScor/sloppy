@@ -48,12 +48,42 @@ each element of `array.InternalArray<Small>`.
 A binder in a result, including `Result<port: uint16, Error>` or
 `(lo: int64, hi: int64)`, names a successful result only in contracts.
 All clauses follow the complete signature. A clause referencing an output
-is a postcondition. Other clauses are preconditions. Constraints referencing
-a mutable loan are ambiguous and rejected. Output names share the function's
+is a postcondition. Other clauses are preconditions. Output names share the function's
 namespace with parameters and local bindings. Each name
 can be declared only once, including in disjoint branches. This rule does
 not extend the lexical scope of a binding. The discard pattern `_` does
 not declare a name.
+
+## Mutable parameters
+
+In a function contract, `xs` denotes the input and `xs'` denotes the
+state of a `borrow` parameter at return. Attach the ASCII apostrophe to
+the parameter name, before field access. No other expression can take a
+prime. Inside the body, `xs` continues to refer to the current value.
+
+```sloppy
+import internal.array;
+
+fn pop(xs: borrow bytes) -> byte
+    satisfies len(xs) > 0
+    satisfies len(xs') == len(xs) - 1
+{
+    return array.take_last(borrow xs);
+}
+```
+
+A clause mentioning a prime is a postcondition. A postcondition referring
+to a named result applies only on success. All other postconditions must
+hold on fallthrough, explicit return, error return and propagated errors.
+Panic has no continuation. All arguments are evaluated once in source order.
+The proof uses symbolic input observations, with no runtime copies or guards.
+
+A call invalidates facts about each borrowed place, even if the body only
+writes an element. Only explicit guarantees and type invariants can be
+relied on across this boundary. Passing a field does not invalidate its
+siblings. For arguments with nested writes or snapshots of the same root
+the checker may conservatively discard postconditions. Within a function,
+direct element writes still preserve the container length.
 
 ## Predicate checking
 

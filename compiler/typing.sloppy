@@ -212,11 +212,11 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
                 ty: sequence.item
             )
         );
-        facts.append(s: borrow s.proof, .target);
+        facts.resize(s: borrow s.proof, .target, growing: true);
     } else if name == "internal.array.take_last" {
         try array_bound(s: s.proof, .at, a: zero, op: "<", b: count_key);
         result = sequence.item;
-        facts.shrink(s: borrow s.proof, .target);
+        facts.resize(s: borrow s.proof, .target, growing: false);
     } else if name == "internal.array.transfer" {
         assert(len(args_list) == 2);
         let dest = array.at(args_list, 1).value;
@@ -328,7 +328,14 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
         } else {
             facts.forget(s: borrow s.proof, name: keys.path(lhs) + ".#capacity");
         }
-        facts.append(s: borrow s.proof, target: lhs);
+        facts.resize(s: borrow s.proof, target: lhs, growing: true);
+    } else if local && len(contracts.clauses(ctx: scope.ctx, name: scope.caller, post: true)) > 0 && !places.has_borrow(rhs) {
+        var computed = rhs;
+        if op != "=" {
+            assert(len(op) == 2);
+            computed = predicate.binary(.at, left: lhs, op: array.section(op, end: 1), right: rhs);
+        }
+        facts.store(s: borrow s.proof, target: lhs, value: computed);
     } else {
         facts.write(s: borrow s.proof, target: lhs);
     }
@@ -618,6 +625,7 @@ fn branch(
                 },
             };
         }
+        try contracts.exit_state(ctx: scope.ctx, s: s.proof, name: scope.caller, .at);
         escape(borrow .s, at: array.at(inputs, 0).at);
     }
     let entry = s.proof;
@@ -1765,6 +1773,7 @@ fn invoke(
             };
         }
         if call.propagate && !handled {
+            try contracts.exit_state(ctx: scope.ctx, s: s.proof, name: scope.caller, .at);
             effects.record_call(flow: borrow s.flow, callee: name, errors: sig.failures);
             escape(borrow .s, .at);
         }
@@ -2242,6 +2251,7 @@ fn raise(scope: Scope, s: borrow State, at: lexer.Cursor, item: ast.Expr) -> Res
             return err(symbols.issue(.at, code: problem.code, message: problem.message));
         },
     };
+    try contracts.exit_state(ctx: scope.ctx, s: s.proof, name: scope.caller, .at);
     escape(borrow .s, .at);
     return new ir.Raise {
         .value,
@@ -2416,6 +2426,7 @@ fn returned(scope: Scope, s: borrow State, at: lexer.Cursor, r: ast.Return) -> R
         if !void_result {
             return err(wrong);
         }
+        try contracts.exit_state(ctx: scope.ctx, s: s.proof, name: scope.caller, .at);
         return new ir.Return { value: ir.ResultValue(new ast.Absent {}) };
     }
     if void_result {

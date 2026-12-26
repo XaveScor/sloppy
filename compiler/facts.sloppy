@@ -58,23 +58,48 @@ pub fn add(s: borrow State, a: keys.Key, op: bytes, b: keys.Key) -> void {
     pair(borrow .s, .a, .op, .b);
 }
 
-// Appending keeps old indices and makes the former end valid. Any equality
-// referring to the old length (including len(xs) - 1) must expire.
-pub fn append(s: borrow State, target: ast.Expr) -> void {
+// Apply a constant change to a scalar observation. Preserve relations
+// only to keys independent of the overwritten place.
+fn apply_offset(
+    s: borrow State,
+    target: ast.Expr,
+    key: keys.Key,
+    delta: integer.Int,
+    length_only: bool
+) -> void {
     let name = keys.path(target);
     if name == "" {
         write(borrow .s, .target);
         return;
     }
-    let size = keys.size(name);
-    let old = bounds(.s, k: size);
-    let edges = outgoing(.s, k: size);
-    remove(borrow .s, .name, length_only: true);
-    add(borrow .s, a: size, op: ">=", b: keys.Key(next(old.lo)));
-    add(borrow .s, a: size, op: "<=", b: keys.Key(next(old.hi)));
+    let old = bounds(.s, k: key);
+    let edges = outgoing(.s, k: key);
+    remove(borrow .s, .name, .length_only);
+    add(
+        borrow .s,
+        a: key,
+        op: ">=",
+        b: keys.Key(integer.offset(a: old.lo, .delta))
+    );
+    add(
+        borrow .s,
+        a: key,
+        op: "<=",
+        b: keys.Key(integer.offset(a: old.hi, .delta))
+    );
     for edge in edges {
-        if (edge.op == ">" || edge.op == ">=" || edge.op == "==") && !keys.depends(k: edge.right, .name, length_only: false) {
-            add(borrow .s, a: edge.right, op: "<", b: size);
+        if keys.depends(k: edge.right, .name, length_only: false) || numeric(edge.right) {
+            continue;
+        }
+        if edge.op == "==" {
+            let offset = keys.Key(new keys.Offset { base: edge.right, .delta });
+            pair(borrow .s, a: key, op: "==", b: offset);
+        }
+        if !delta.negative && delta.magnitude > 0 && (edge.op == ">" || edge.op == ">=" || edge.op == "==") {
+            pair(borrow .s, a: key, op: ">", b: edge.right);
+        }
+        if delta.negative && (edge.op == "<" || edge.op == "<=" || edge.op == "==") {
+            pair(borrow .s, a: key, op: "<", b: edge.right);
         }
     }
 }
@@ -157,7 +182,11 @@ pub fn bind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) -> v
         }
     }
     let key = keys.key(value);
-    add(borrow .s, a: dest, op: "==", b: key);
+    if let _: ast.Field = value.kind {
+        snapshot(borrow .s, from: key, to: dest);
+    } else {
+        add(borrow .s, a: dest, op: "==", b: key);
+    }
     if let offset: keys.Offset = key {
         shift_capacity(borrow .s, .dest, .offset);
     }
@@ -184,7 +213,12 @@ fn bind_lengths(s: borrow State, name: bytes, value: ast.Expr) -> void {
     }
     if let record: ast.Construct = value.kind {
         for field in record.fields {
-            bind_lengths(borrow .s, name: name + "." + field.label, value: field.value);
+            let field_name = name + "." + field.label;
+            let field_key = keys.key(field.value);
+            if numeric(field_key) {
+                add(borrow .s, a: keys.variable(field_name), op: "==", b: field_key);
+            }
+            bind_lengths(borrow .s, name: field_name, value: field.value);
         }
         return;
     }
@@ -495,22 +529,6 @@ pub fn invalidate(s: borrow State, effects: places.Effects) -> void {
 
 // Discard any equality on the contents, including element projections.
 // Only restore edges to operands unaffected by this write.
-pub fn keep_length(s: borrow State, target: ast.Expr) -> void {
-    let name = keys.path(target);
-    if name == "" {
-        write(borrow .s, .target);
-        return;
-    }
-    let size = keys.size(name);
-    let saved = outgoing(.s, k: size);
-    forget(borrow .s, .name);
-    for edge in saved {
-        if !keys.depends(k: edge.right, .name, length_only: false) {
-            pair(borrow .s, a: size, op: edge.op, b: edge.right);
-        }
-    }
-}
-
 pub fn known(s: State, item: ast.Expr, value: bool) -> bool {
     let result: bool = truth(.s, .item) else {
         return false;
@@ -647,6 +665,19 @@ fn proves(s: State, a: keys.Key, op: bytes, b: keys.Key, paths: bool) -> bool {
         }
     }
     let edges = outgoing(.s, k: a);
+    if paths && op == "==" {
+        if let expected: keys.Offset = b {
+            for link in edges {
+                if link.op == "==" {
+                    if let actual: keys.Offset = link.right {
+                        if integer.same(a: actual.delta, b: expected.delta) && proves(.s, a: actual.base, .op, b: expected.base, .paths) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if contains(.edges, .op, .b) {
         return true;
     }
@@ -815,6 +846,19 @@ fn remove(s: borrow State, name: bytes, length_only: bool) -> void {
     s.rows = kept;
 }
 
+pub fn resize(s: borrow State, target: ast.Expr, growing: bool) -> void {
+    if !growing && keys.path(target) != "" {
+        forget(borrow .s, name: keys.path(target) + "[");
+    }
+    apply_offset(
+        borrow .s,
+        .target,
+        key: keys.length(target),
+        delta: integer.number(negative: !growing, magnitude: 1),
+        length_only: true
+    );
+}
+
 pub fn restrict(s: borrow State, name: bytes, range: integer.Interval) -> void {
     infer(borrow .s, a: keys.variable(name), op: "==", .range);
 }
@@ -916,19 +960,45 @@ fn shift_capacity(s: borrow State, dest: keys.Key, offset: keys.Offset) -> void 
     }
 }
 
-// Shrinking invalidates the old last index and the facts about its value.
-pub fn shrink(s: borrow State, target: ast.Expr) -> void {
-    let name = keys.path(target);
-    if name == "" {
-        write(borrow .s, .target);
+pub fn snapshot(s: borrow State, from: keys.Key, to: keys.Key) -> void {
+    if numeric(from) {
+        add(borrow .s, a: to, op: "==", b: from);
         return;
     }
-    let size = keys.size(name);
-    let old = bounds(.s, k: size);
-    remove(borrow .s, .name, length_only: true);
-    forget(borrow .s, name: name + "[");
-    add(borrow .s, a: size, op: ">=", b: keys.Key(prev(old.lo)));
-    add(borrow .s, a: size, op: "<=", b: keys.Key(prev(old.hi)));
+    let edges = outgoing(.s, k: from);
+    add(borrow .s, a: to, op: "==", b: from);
+    for edge in edges {
+        if comparison(edge.op) {
+            pair(borrow .s, a: to, op: edge.op, b: edge.right);
+        }
+    }
+}
+
+pub fn store(s: borrow State, target: ast.Expr, value: ast.Expr) -> void {
+    let dest = keys.key(target);
+    let source = keys.key(value);
+    if let offset: keys.Offset = source {
+        if keys.same(a: dest, b: offset.base) {
+            apply_offset(borrow .s, .target, key: dest, delta: offset.delta, length_only: false);
+            return;
+        }
+    }
+    let name = keys.path(target);
+    write(borrow .s, .target);
+    if name != "" && !keys.depends(k: source, .name, length_only: false) {
+        if keys.valid(source) {
+            snapshot(borrow .s, from: source, to: dest);
+        }
+        var size = keys.length(value);
+        if let moved: ast.Move = value.kind {
+            size = keys.length(moved.value);
+        }
+        if !keys.depends(k: size, .name, length_only: false) {
+            if keys.valid(size) {
+                snapshot(borrow .s, from: size, to: keys.size(name));
+            }
+        }
+    }
 }
 
 fn string(item: ast.Expr) -> StringValue {
@@ -951,9 +1021,9 @@ pub fn transferred(s: borrow State, source: ast.Expr, destination: ast.Expr) -> 
         write(borrow .s, target: destination);
         return;
     }
-    let old = bounds(.s, k: keys.size(a));
-    remove(borrow .s, name: a, length_only: true);
     remove(borrow .s, name: b, length_only: true);
+    snapshot(borrow .s, from: keys.size(a), to: keys.size(b));
+    remove(borrow .s, name: a, length_only: true);
     forget(borrow .s, name: a + "[");
     forget(borrow .s, name: b + "[");
     add(
@@ -962,8 +1032,6 @@ pub fn transferred(s: borrow State, source: ast.Expr, destination: ast.Expr) -> 
         op: "==",
         b: keys.Key(integer.natural(0))
     );
-    add(borrow .s, a: keys.size(b), op: ">=", b: keys.Key(old.lo));
-    add(borrow .s, a: keys.size(b), op: "<=", b: keys.Key(old.hi));
 }
 
 pub fn truth(s: State, item: ast.Expr) -> Truth {
