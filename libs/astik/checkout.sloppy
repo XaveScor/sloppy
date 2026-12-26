@@ -61,7 +61,9 @@ pub fn scan(
         .root,
         .prefix,
         .excluded,
-        ignore: array.of(),
+        inherited: array.of(),
+        working_tree: false,
+        ignored_parent: false,
         tracked: set.empty(),
         borrow .files
     );
@@ -113,7 +115,9 @@ fn walk(
     root: bytes,
     prefix: bytes,
     excluded: set.Set,
-    ignore: array.InternalArray<rules.Rule>,
+    inherited: array.InternalArray<rules.Rule>,
+    working_tree: bool,
+    ignored_parent: bool,
     tracked: set.Set,
     files: borrow array.InternalArray<File>
 ) -> Result<void, store.Failure> {
@@ -121,7 +125,24 @@ fn walk(
     if !try fs.info(folder).dir {
         return err(store.error(b"expected directory " + folder));
     }
-    for item in try fs.list_dir(folder) {
+    let items = try fs.list_dir(folder);
+    var ignore = inherited;
+    if working_tree && !ignored_parent {
+        for source in array.of(b".gitignore", ".astikignore") {
+            for entry in items {
+                if entry == source {
+                    let file = path.join(base: folder, name: entry);
+                    if try fs.info(file).file {
+                        for rule in rules.parse(data: try store.read(file), attributes: false, .prefix) {
+                            grow.append(borrow ignore, rule);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for item in items {
         let name = path.join(base: prefix, name: item);
         if item == ".git" || item == ".astik" || set.contains(s: excluded, key: name) {
             continue;
@@ -129,11 +150,22 @@ fn walk(
         try validate(name);
         let full = path.join(base: root, .name);
         let info = try fs.info(full);
-        if !set.contains(s: tracked, key: name) && rules.matches(rules: ignore, .name, dir: info.dir) {
+        // Tracked descendants require a walk even through excluded directories.
+        let ignored = ignored_parent || rules.ignored(rules: ignore, .name, dir: info.dir);
+        if ignored && !set.contains(s: tracked, key: name) {
             continue;
         }
         if info.dir {
-            try walk(.root, prefix: name, .excluded, .ignore, .tracked, borrow .files);
+            try walk(
+                .root,
+                prefix: name,
+                .excluded,
+                inherited: ignore,
+                .working_tree,
+                ignored_parent: ignored,
+                .tracked,
+                borrow .files
+            );
         } else if info.file {
             var mode = b"100644";
             if try fs.executable(full) {
@@ -148,20 +180,13 @@ fn walk(
 
 pub fn working(root: bytes, tracked: set.Set) -> Result<array.InternalArray<File>, store.Failure> {
     var files: array.InternalArray<File> = array.of();
-    var ignore: array.InternalArray<rules.Rule> = array.of();
-    let names = array.of(b".astikignore", ".gitignore");
-    for name in names {
-        let file = path.join(base: root, .name);
-        if try store.exists(file) {
-            ignore = rules.parse(data: try store.read(file), attributes: false);
-            break;
-        }
-    }
     try walk(
         .root,
         prefix: "",
         excluded: set.empty(),
-        .ignore,
+        inherited: array.of(),
+        working_tree: true,
+        ignored_parent: false,
         .tracked,
         borrow .files
     );

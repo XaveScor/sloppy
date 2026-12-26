@@ -9,8 +9,51 @@ import store;
 #[derive(Copy)]
 pub struct Rule {
     pattern: bytes,
+    offset: uint64,
+    basename: bool,
     directory: bool,
     enabled: bool,
+}
+
+// The walker has already decided whether each ancestor is visible.
+pub fn ignored(rules: array.InternalArray<Rule>, name: bytes, dir: bool) -> bool {
+    var active = false;
+    for rule in rules {
+        if rule.directory && !dir {
+            continue;
+        }
+        assert(rule.offset <= len(name));
+        var candidate = array.section(name, start: rule.offset);
+        if rule.basename {
+            candidate = path.filename(name);
+        }
+        if glob.wildmatch(pattern: rule.pattern, path: candidate) {
+            active = rule.enabled;
+        }
+    }
+    return active;
+}
+
+fn line_end(line: bytes, attributes: bool) -> uint64 {
+    var end = len(line);
+    if end > 0 && array.at(line, end - 1) == '\r' {
+        end -= 1;
+    }
+    var keep: uint64 = 0;
+    var escaped = false;
+    for i in 0..end {
+        assert(i < len(line));
+        let c = array.at(line, i);
+        if attributes {
+            if !ascii.is_space(c) {
+                keep = i + 1;
+            }
+        } else if escaped || c != ' ' {
+            keep = i + 1;
+        }
+        escaped = !escaped && c == '\\';
+    }
+    return keep;
 }
 
 pub fn matches(rules: array.InternalArray<Rule>, name: bytes, dir: bool) -> bool {
@@ -28,17 +71,14 @@ pub fn matches(rules: array.InternalArray<Rule>, name: bytes, dir: bool) -> bool
     return active;
 }
 
-pub fn parse(data: bytes, attributes: bool) -> array.InternalArray<Rule> {
+pub fn parse(data: bytes, attributes: bool, prefix: bytes) -> array.InternalArray<Rule> {
     var out: array.InternalArray<Rule> = array.of();
-    for line in store.split(.data, sep: '\n') {
-        var end = len(line);
-        while end > 0 {
-            assert(end <= len(line));
-            if !ascii.is_space(array.at(line, end - 1)) {
-                break;
-            }
-            end -= 1;
-        }
+    var content = data;
+    if !attributes && len(data) >= 3 && array.section(data, end: 3) == b"﻿" {
+        content = array.section(data, start: 3);
+    }
+    for line in store.split(data: content, sep: '\n') {
+        var end = line_end(.line, .attributes);
         if end == 0 || len(line) == 0 || array.at(line, 0) == '#' {
             continue;
         }
@@ -79,10 +119,15 @@ pub fn parse(data: bytes, attributes: bool) -> array.InternalArray<Rule> {
         }
         assert(start <= end && end <= len(line));
         var pattern = array.section(line, .start, .end);
-        if !rooted && !contains_byte(data: pattern, needle: '/') {
+        let basename = !rooted && !contains_byte(data: pattern, needle: '/');
+        var offset = len(prefix);
+        if offset > 0 {
+            offset += 1;
+        }
+        if attributes && basename {
             pattern = b"**/" + pattern;
         }
-        grow.append(borrow out, new Rule { .pattern, .directory, .enabled });
+        grow.append(borrow out, new Rule { .pattern, .offset, .basename, .directory, .enabled });
     }
     return out;
 }

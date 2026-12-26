@@ -1,5 +1,6 @@
 module glob;
 import internal.array;
+import std.ascii;
 import std.collections.grow;
 
 #[derive(Copy)]
@@ -8,10 +9,133 @@ struct Cell {
     matched: bool,
 }
 
+fn bracket(
+    pattern: bytes,
+    start: uint64,
+    row: borrow array.InternalArray<Cell>,
+    empty: bool
+) -> uint64 {
+    var i = start;
+    let negate = i < len(pattern) && (array.at(pattern, i) == '!' || array.at(pattern, i) == '^');
+    if negate {
+        i += 1;
+    }
+    var members = array.allocate<bool>(256);
+    while len(members) < 256 {
+        grow.append(borrow members, false);
+    }
+    var first = true;
+    while i < len(pattern) {
+        var low = array.at(pattern, i);
+        i += 1;
+        if !first && low == ']' {
+            var previous = empty;
+            for j in 0..len(row) {
+                let old = array.at(row, j).matched;
+                let b = array.at(row, j).b;
+                assert(len(members) == 256);
+                array.at(row, j).matched = previous && b != '/' && array.at(members, uint64(b)) != negate;
+                previous = old;
+            }
+            return i;
+        }
+        first = false;
+        if low == '[' && i < len(pattern) && array.at(pattern, i) == ':' {
+            i += 1;
+            let begin = i;
+            while i < len(pattern) && array.at(pattern, i) != ':' {
+                i += 1;
+            }
+            if i >= len(pattern) || i + 1 >= len(pattern) || array.at(pattern, i + 1) != ']' {
+                return 0;
+            }
+            assert(begin <= i);
+            let name = array.section(pattern, start: begin, end: i);
+            var valid = false;
+            for octet in uint64(0)..128 {
+                if named_class(.name, b: byte(octet)) {
+                    assert(octet < len(members));
+                    array.at(members, octet) = true;
+                    valid = true;
+                }
+            }
+            if !valid {
+                return 0;
+            }
+            i += 2;
+            continue;
+        }
+        if low == '\\' && i < len(pattern) {
+            low = array.at(pattern, i);
+            i += 1;
+        }
+        var high = low;
+        if i < len(pattern) && array.at(pattern, i) == '-' && i + 1 < len(pattern) && array.at(pattern, i + 1) != ']' {
+            i += 1;
+            if i < len(pattern) && array.at(pattern, i) == '\\' {
+                i += 1;
+            }
+            if i >= len(pattern) {
+                return 0;
+            }
+            high = array.at(pattern, i);
+            i += 1;
+        }
+        for k in uint64(low)..uint64(high) + 1 {
+            assert(k < len(members));
+            array.at(members, k) = true;
+        }
+    }
+    return 0;
+}
+
+pub fn matches(pattern: bytes, path: bytes) -> bool {
+    return run(.pattern, .path, extended: false);
+}
+
+fn named_class(name: bytes, b: byte) -> bool {
+    if name == "alnum" {
+        return ascii.is_alnum(b);
+    }
+    if name == "alpha" {
+        return ascii.is_alpha(b);
+    }
+    if name == "blank" {
+        return b == ' ' || b == 9;
+    }
+    if name == "cntrl" {
+        return b < 32 || b == 127;
+    }
+    if name == "digit" {
+        return ascii.is_digit(b);
+    }
+    if name == "graph" {
+        return b > 32 && b < 127;
+    }
+    if name == "lower" {
+        return b >= 'a' && b <= 'z';
+    }
+    if name == "print" {
+        return b >= 32 && b < 127;
+    }
+    if name == "punct" {
+        return b > 32 && b < 127 && !ascii.is_alnum(b);
+    }
+    if name == "space" {
+        return ascii.is_space(b);
+    }
+    if name == "upper" {
+        return b >= 'A' && b <= 'Z';
+    }
+    return name == "xdigit" && (ascii.is_digit(b) || ascii.to_lower(b) >= 'a' && ascii.to_lower(b) <= 'f');
+}
+
 // Each cell tracks the prefix ending at its byte. Keep the empty prefix
 // separate so even the longest path needs no extra index past its end.
-pub fn matches(pattern: bytes, path: bytes) -> bool {
-    if !contains_byte(data: pattern, needle: '*') && !contains_byte(data: pattern, needle: '?') {
+fn run(pattern: bytes, path: bytes, extended: bool) -> bool {
+    if !contains_byte(data: pattern, needle: '*') && !contains_byte(data: pattern, needle: '?') && (
+        !extended || !contains_byte(data: pattern, needle: '\\') && !contains_byte(data: pattern, needle: '[')
+    ) {
         return path == pattern;
     }
     var empty = true;
@@ -21,13 +145,30 @@ pub fn matches(pattern: bytes, path: bytes) -> bool {
     }
     var i: uint64 = 0;
     while i < len(pattern) {
-        let c = array.at(pattern, i);
+        var c = array.at(pattern, i);
+        let start = i;
         i = i + 1;
+        if extended && c == '[' {
+            i = bracket(.pattern, start: i, borrow .row, .empty);
+            if i == 0 {
+                return false;
+            }
+            empty = false;
+            continue;
+        }
         if c == '*' {
             var recursive = false;
             if i < len(pattern) && array.at(pattern, i) == '*' {
-                recursive = true;
-                i = i + 1;
+                i += 1;
+                if extended {
+                    while i < len(pattern) && array.at(pattern, i) == '*' {
+                        i += 1;
+                    }
+                    assert(start < len(pattern));
+                    recursive = (start == 0 || array.at(pattern, start - 1) == '/') && (i == len(pattern) || i < len(pattern) && array.at(pattern, i) == '/');
+                } else {
+                    recursive = true;
+                }
             }
             if recursive && i < len(pattern) && array.at(pattern, i) == '/' {
                 // **/ can skip zero directories or stop after any separator.
@@ -45,12 +186,20 @@ pub fn matches(pattern: bytes, path: bytes) -> bool {
                 }
             }
         } else {
+            let wildcard = c == '?';
+            if extended && c == '\\' {
+                if i >= len(pattern) {
+                    return false;
+                }
+                c = array.at(pattern, i);
+                i += 1;
+            }
             var previous = empty;
             empty = false;
             for j in 0..len(row) {
                 let old = array.at(row, j).matched;
                 let b = array.at(row, j).b;
-                array.at(row, j).matched = previous && (c == b || c == '?' && b != '/');
+                array.at(row, j).matched = previous && (c == b || wildcard && b != '/');
                 previous = old;
             }
         }
@@ -60,4 +209,9 @@ pub fn matches(pattern: bytes, path: bytes) -> bool {
     }
     let last: uint64 satisfies len(row) > 0 && last == len(row) - 1 = len(row) - 1;
     return array.at(row, last).matched;
+}
+
+// Git-style escaping, bracket expressions and component-boundary **.
+pub fn wildmatch(pattern: bytes, path: bytes) -> bool {
+    return run(.pattern, .path, extended: true);
 }

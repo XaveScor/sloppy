@@ -154,6 +154,52 @@ echo 'ignored/' >>.astikignore
 "$a" verify
 fail convert .
 cd ..
+mkdir ignore
+cd ignore
+"$a" init
+mkdir -p cache sub/deep sibling
+echo before >cache/tracked
+"$a" commit base
+echo after >cache/tracked
+printf 'git-only\nshared\n' >.gitignore
+cat >.astikignore <<'RULES'
+# comment
+!shared
+cache/
+!cache/new
+/root
+*.log
+sub/**/item[0-9]
+\#literal
+\!literal
+literal\*
+RULES
+printf 'space\\ \ntrimmed   \r\n' >>.astikignore
+printf '\357\273\277/local\n!keep.log\n' >sub/.astikignore
+touch git-only shared root sub/root sub/local sub/deep/local sibling/local
+touch sub/item3 sub/deep/item4 sub/deep/itemX sub/keep.log sibling/keep.log
+touch '#literal' '!literal' 'literal*' 'space ' trimmed
+echo 'invalid(' >cache/new
+echo 'invalid(' >cache/new.sloppy
+cat >"$tmp/expected" <<'EOF2'
+ M cache/tracked
+?? .astikignore
+?? .gitignore
+?? shared
+?? sibling/local
+?? sub/.astikignore
+?? sub/deep/itemX
+?? sub/deep/local
+?? sub/keep.log
+?? sub/root
+EOF2
+"$a" status --short | diff -u "$tmp/expected" -
+"$a" commit filtered
+test -z "$("$a" status --short)"
+test "$(cat cache/new.sloppy)" = 'invalid('
+rm cache/tracked
+test "$("$a" status --short)" = ' D cache/tracked'
+cd ..
 mkdir plain
 cd plain
 "$a" init
