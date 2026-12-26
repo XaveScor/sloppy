@@ -18,7 +18,7 @@ cd work
 "$a" init
 mkdir src
 printf 'module math;fn sum()->byte{return 1;}fn other()->byte{return 2;}' >src/math.sloppy
-printf 'module owner;interface Read{fn read(self:Self)->byte;}pub struct Value{private n:byte,impl Copy{} impl Read{fn read(self:Self)->byte{return self.n;}}}' >src/owner.sloppy
+printf 'module owner;interface Read{fn read(self:Self)->byte;}#[derive(Copy)]pub struct Value{private n:byte, impl Read{fn read(self:Self)->byte{return self.n;}}}' >src/owner.sloppy
 printf 'binary\000\377' >image
 printf 'fixture.sloppy text\n' >.astikattributes
 echo broken >fixture.sloppy
