@@ -1,3 +1,28 @@
+test full_tag_domain_forces_an_explicit_outer_tag {
+    var variants = b"";
+    for i in uint64(0)..255 {
+        variants += b" | .V" + bytes(text(i));
+    }
+    let source = program(
+        array.of(
+            b"type Small =" + variants + ";",
+            b"type Full =" + variants + " | .V255;",
+            b"type Wide =" + variants + " | .V255 | .V256;",
+            "type A = | .Value(Small) | .Empty;",
+            "type B = | .Value(Full) | .Empty;",
+            "type C = | .Value(Wide) | .Empty;",
+            "fn main()->uint8{let b=B.Value(.V255);let .Value(v)=b else{return 1;}",
+            "if let .V255=v{}else{return 2;}let c=C.Value(.V256);let .Value(w)=c else{return 3;}",
+            "if let .V256=w{return 0;}return 4;}"
+        )
+    );
+    let ir = compile(source);
+    present(body: ir, pattern: b"%\"sl.A\" = type { i8 }");
+    present(body: ir, pattern: b"%\"sl.B\" = type { i8, %\"sl.Full\" }");
+    present(body: ir, pattern: b"%\"sl.C\" = type { i16 }");
+    runs(source);
+}
+
 test function_checks_are_local_to_one_exact_definition {
     let ir = program(
         array.of(
@@ -24,7 +49,106 @@ test function_checks_are_local_to_one_exact_definition {
     present(body: definition(.ir, symbol: "@sl.helper"), pattern: "@sl.drain(");
 }
 
-test scoped_tags_dispatch_once_and_share_equal_payload_slots {
+test heterogeneous_variants_share_aligned_storage {
+    let source = program(
+        array.of(
+            "#[derive(Copy)] struct Padded { a:uint8, n:uint64, b:uint8 }",
+            "type Rich = | .Empty | .Wide(uint128) | .Record(Padded) | .Pair((uint64,bool)) | .Text(bytes);",
+            "fn main()->uint8 {",
+            "let x=Rich.Record(new Padded{a:1,n:18446744073709551615,b:3});",
+            "let .Record(r)=x else{return 1;}",
+            "assert(r.a==1 && r.n==18446744073709551615 && r.b==3);",
+            "let y=Rich.Wide(340282366920938463463374607431768211455);",
+            "let .Wide(w)=y else{return 2;}",
+            "assert(w==340282366920938463463374607431768211455);",
+            "let z=Rich.Pair((uint64(42),true));",
+            "let .Pair(pair)=z else{return 3;}",
+            "let (n,flag)=pair;",
+            "assert(n==42 && flag);",
+            "let t=Rich.Text(b\"hello\");",
+            "let .Text(data)=t else{return 4;}",
+            "assert(data==b\"hello\");return 0;}"
+        )
+    );
+    let ir = compile(source);
+    present(body: ir, pattern: b"%\"sl.Rich\" = type { i8, [2 x i128] }");
+    runs(source);
+}
+
+test nested_niches_consume_only_unused_codes {
+    let source = program(
+        array.of(
+            "type Maybe<T> = | .Empty | .Value(T);",
+            "type Color = | .Red | .Green | .Blue;",
+            "type Chain = | .More(Chain) | .End;",
+            "type Flag = | .Off | .Bit(bool) | .Unknown;",
+            "fn read(f:Flag)->uint8{return match f{.Off=>0,.Bit(b)=>match b{true=>1,false=>2},.Unknown=>3};}",
+            "fn main()->uint8{",
+            "assert(read(.Off)==0 && read(.Bit(true))==1 && read(.Bit(false))==2 && read(.Unknown)==3);",
+            "let x:Maybe<Maybe<bool>> = .Value(.Empty);",
+            "let .Value(inner)=x else{return 1;}",
+            "if let .Value(_)=inner{return 2;}",
+            "let y:Maybe<Color> = .Value(.Blue);",
+            "let .Value(c)=y else{return 3;}",
+            "if let .Blue=c{}else{return 4;}",
+            "let z:Maybe<uint8> = .Value(255);",
+            "let .Value(n)=z else{return 5;}",
+            "assert(n==255);",
+            "let t=Chain.More(.End);",
+            "let .More(end)=t else{return 6;}",
+            "if let .More(_)=end{return 7;}return 0;}"
+        )
+    );
+    let ir = compile(source);
+    present(body: ir, pattern: b"%\"sl.Maybe<bool>\" = type { i8 }");
+    present(body: ir, pattern: b"%\"sl.Maybe<Maybe<bool>>\" = type { i8 }");
+    present(body: ir, pattern: b"%\"sl.Color\" = type { i8 }");
+    present(body: ir, pattern: b"%\"sl.Maybe<Color>\" = type { i8 }");
+    present(body: ir, pattern: b"%\"sl.Flag\" = type { i8 }");
+    present(body: ir, pattern: b"%\"sl.Chain\" = type { ptr }");
+    present(body: ir, pattern: b"%\"sl.Maybe<uint8>\" = type { i8, i8 }");
+    runs(source);
+}
+
+test refinement_niches_preserve_valid_boundaries {
+    let source = program(
+        array.of(
+            "type Positive = n:uint64 satisfies n>0;",
+            "type Hole = n:int32 satisfies n!=17;",
+            "type Maybe<T> = | .Value(T) | .Empty;",
+            "fn read(x:Maybe<Positive>)->uint64{return match x{.Value(n)=>n,.Empty=>0};}",
+            "fn probe(x:Maybe<Hole>)->int32{return match x{.Value(n)=>n,.Empty=>17};}",
+            "fn main()->uint8{",
+            "assert(read(.Empty)==0 && read(.Value(1))==1 && read(.Value(18446744073709551615))==18446744073709551615);",
+            "assert(probe(.Empty)==17 && probe(.Value(0))==0 && probe(.Value(18))==18);return 0;}"
+        )
+    );
+    let ir = compile(source);
+    present(body: ir, pattern: b"%\"sl.Maybe<Positive>\" = type { i64 }");
+    present(body: ir, pattern: b"%\"sl.Maybe<Hole>\" = type { i32 }");
+    runs(source);
+}
+
+test results_share_storage_for_success_and_errors {
+    let source = program(
+        array.of(
+            "struct A{n:uint64} struct B{data:bytes}",
+            "fn pick(n:uint8)->Result<uint128,A|B>{",
+            "if n==1{return err(new A{n:42});}",
+            "if n==2{return err(new B{data:b\"hello\"});}",
+            "return 340282366920938463463374607431768211455;}",
+            "fn probe(n:uint8)->uint64{",
+            "let x=try pick(n) match{(a:A)=>return a.n,(b:B)=>return len(b.data)};",
+            "assert(x==340282366920938463463374607431768211455);return 0;}",
+            "fn main()->uint8{assert(probe(0)==0 && probe(1)==42 && probe(2)==5);return 0;}"
+        )
+    );
+    let ir = compile(source);
+    present(body: ir, pattern: b"{ i32, [2 x i128] } @\"sl.fn.pick\"");
+    runs(source);
+}
+
+test scoped_tags_dispatch_once_and_share_one_payload_slot {
     let source = program(
         array.of(
             "type Token = | .Word | .String(bytes) | .Raw(bytes) | .Byte(byte);",
@@ -34,7 +158,7 @@ test scoped_tags_dispatch_once_and_share_equal_payload_slots {
         )
     );
     let ir = compile(source);
-    present(body: ir, pattern: b"%\"sl.Token\" = type { i32, i8, {  }, %seq }");
+    present(body: ir, pattern: b"%\"sl.Token\" = type { i8, [3 x i64] }");
     let body = function(.ir, name: "probe");
     count(.body, pattern: "switch i32", expected: 1);
     absent(.body, pattern: "icmp eq i32");
