@@ -37,6 +37,14 @@ pub struct Context {
 }
 
 #[derive(Copy)]
+pub struct Guarantee {
+    label: bytes,
+    suffix: bytes,
+    length: bool,
+    order: bytes,
+}
+
+#[derive(Copy)]
 pub struct Layer {
     file: bytes,
     name: bytes,
@@ -52,6 +60,7 @@ pub struct Range {
 
 #[derive(Copy)]
 pub struct Signature {
+    guarantees: array.InternalArray<Guarantee>,
     labels: array.InternalArray<bytes>,
     loans: array.InternalArray<bytes>,
     unconditional: array.InternalArray<Check>,
@@ -229,7 +238,15 @@ pub fn before(
         if len(sig.loans) > 0 && !places.nested(items) && !places.snapshot(items) {
             let current = arguments(labels: sig.labels, .items, .indices);
             let snapshot = try capture(borrow .s, .sig, .at, actual: current, prefix: call_site(.at));
-            invalidate(borrow .s, .items);
+            for arg in items {
+                if let loan: ast.Borrow = arg.value.kind {
+                    facts.change(
+                        borrow .s,
+                        target: loan.value,
+                        trends: trends(.sig, label: arg.label, target: loan.value)
+                    );
+                }
+            }
             for rule in sig.unconditional {
                 facts.assume(
                     borrow .s,
@@ -390,6 +407,79 @@ fn invalidate(s: borrow facts.State, items: array.InternalArray<ast.Arg>) -> voi
     }
 }
 
+pub fn loop_change(
+    ctx: Context,
+    s: borrow facts.State,
+    target: ast.Expr,
+    origin: places.Origin
+) -> void {
+    if let call: places.Invocation = origin {
+        let name = call.name;
+        if name == "internal.array.set" || name == "internal.array.replace" || name == "internal.array.take_last" || name == "internal.array.initialize_next" {
+            let order = match name {
+                "internal.array.take_last" => b"<=",
+                "internal.array.initialize_next" => b">=",
+                else => b"==",
+            };
+            facts.change(
+                borrow .s,
+                .target,
+                trends: array.of(new facts.Trend { key: keys.length(target), .order }, new facts.Trend { key: keys.capacity(target), order: "==" })
+            );
+            return;
+        }
+        if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
+            facts.change(
+                borrow .s,
+                .target,
+                trends: trends(sig: hit.value, label: call.label, .target)
+            );
+            return;
+        }
+    }
+    if let a: ast.Assign = origin {
+        if ast.is_append(a.op) {
+            facts.change(
+                borrow .s,
+                .target,
+                trends: array.of(new facts.Trend { key: keys.length(target), order: ">=" })
+            );
+            return;
+        }
+        if a.op == "+=" || a.op == "-=" {
+            if let n: integer.Int = keys.key(a.value) {
+                let step_order = match n.negative == (a.op == "-=") {
+                    true => b">=",
+                    false => b"<=",
+                };
+                facts.change(
+                    borrow .s,
+                    .target,
+                    trends: array.of(new facts.Trend { key: keys.key(target), order: step_order })
+                );
+                return;
+            }
+        }
+        if a.op == "=" {
+            if let offset: keys.Offset = keys.key(a.value) {
+                if keys.same(a: keys.key(target), b: offset.base) {
+                    let direction = match offset.delta.negative {
+                        true => b"<=",
+                        false => b">=",
+                    };
+                    facts.change(
+                        borrow .s,
+                        .target,
+                        trends: array.of(new facts.Trend { key: offset.base, order: direction })
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    facts.write(borrow .s, .target);
+}
+
 pub fn mutation(at: lexer.Cursor, loan: bool, projected: bool) -> Result<void, predicate.Problem> {
     if loan {
         return err(predicate.issue(.at, message: "cannot lend refined storage for mutation"));
@@ -424,6 +514,7 @@ fn normalize(ctx: Context, f: ast.Function, file: bytes) -> Result<Signature, pr
         grow.append(borrow post, new Check { original: source, expanded: test_expr, pre: false });
     }
     var loans: array.InternalArray<bytes> = array.of();
+    var guarantees: array.InternalArray<Guarantee> = array.of();
     var unconditional: array.InternalArray<Check> = array.of();
     if len(post) > 0 {
         for param in f.params {
@@ -442,10 +533,12 @@ fn normalize(ctx: Context, f: ast.Function, file: bytes) -> Result<Signature, pr
             }
             if !success {
                 grow.append(borrow unconditional, check);
+                summarize(out: borrow guarantees, item: check.expanded, .loans);
             }
         }
     }
     return new Signature {
+        .guarantees,
         labels: names(f),
         .loans,
         .unconditional,
@@ -557,9 +650,66 @@ pub fn prepare(program: generics.Output, paths: array.InternalArray<bytes>) -> R
     return ctx;
 }
 
+fn projection(
+    out: borrow array.InternalArray<Guarantee>,
+    loans: array.InternalArray<bytes>,
+    current: keys.Key,
+    old: keys.Key,
+    op: bytes
+) -> void {
+    let path = property_path(current);
+    if path == "" {
+        return;
+    }
+    let length = keys.same(a: current, b: keys.size(path));
+    for label in loans {
+        let prime = label + "'";
+        if path != prime && !keys.descendant(candidate: path, name: prime) {
+            continue;
+        }
+        assert(len(prime) <= len(path));
+        let suffix = array.section(path, start: len(prime));
+        let expected = match length {
+            true => keys.size(label + suffix),
+            false => keys.variable(label + suffix),
+        };
+        var order = op;
+        if let shift: keys.Offset = old {
+            if op != "==" || !keys.same(a: shift.base, b: expected) {
+                return;
+            }
+            if shift.delta.magnitude != 0 {
+                order = match shift.delta.negative {
+                    true => b"<=",
+                    false => b">=",
+                };
+            }
+        } else if !keys.same(a: old, b: expected) {
+            return;
+        }
+        if order == "<" {
+            order = "<=";
+        }
+        if order == ">" {
+            order = ">=";
+        }
+        grow.append(borrow out, new Guarantee { .label, .suffix, .length, .order });
+    }
+}
+
 fn proof(ctx: Context, item: ast.Expr) -> Result<ast.Expr, predicate.Problem> {
     var fuel = predicate.budget();
     return try predicate.expand(templates: ctx.templates, .item, borrow .fuel, file: "");
+}
+
+fn property_path(k: keys.Key) -> bytes {
+    if let p: keys.Path = k {
+        return p.name;
+    }
+    if let l: keys.Length = k {
+        return l.name;
+    }
+    return "";
 }
 
 pub fn prove(
@@ -721,6 +871,37 @@ pub fn returned(
     }
 }
 
+// Summarize only relations between the same projection at entry and exit.
+// Named results may be absent on an error, so only unconditional clauses
+// reach this pass. Full offset equalities are still applied at each call.
+fn summarize(
+    out: borrow array.InternalArray<Guarantee>,
+    item: ast.Expr,
+    loans: array.InternalArray<bytes>
+) -> void {
+    let b: ast.Binary = item.kind else {
+        return;
+    }
+    if b.op == "&&" {
+        summarize(borrow .out, item: b.left, .loans);
+        summarize(borrow .out, item: b.right, .loans);
+        return;
+    }
+    if !facts.comparison(b.op) || b.op == "!=" {
+        return;
+    }
+    let left = keys.key(b.left);
+    let right = keys.key(b.right);
+    projection(borrow .out, .loans, current: left, old: right, op: b.op);
+    projection(
+        borrow .out,
+        .loans,
+        current: right,
+        old: left,
+        op: facts.reverse(b.op)
+    );
+}
+
 pub fn tested_type(ctx: Context, item: ast.Expr) -> Result<bytes, predicate.Problem> {
     if let lit: ast.Literal = item.kind {
         if let name: bytes = lit {
@@ -747,6 +928,29 @@ pub fn tested_type(ctx: Context, item: ast.Expr) -> Result<bytes, predicate.Prob
             related: array.of(),
         }
     );
+}
+
+fn trends(sig: Signature, label: bytes, target: ast.Expr) -> array.InternalArray<facts.Trend> {
+    var out: array.InternalArray<facts.Trend> = array.of();
+    if len(sig.guarantees) == 0 {
+        return out;
+    }
+    let base = keys.path(target);
+    if base == "" {
+        return out;
+    }
+    for g in sig.guarantees {
+        if g.label != label && !(label == "" && len(sig.labels) == 1) {
+            continue;
+        }
+        let path = base + g.suffix;
+        let key = match g.length {
+            true => keys.size(path),
+            false => keys.variable(path),
+        };
+        grow.append(borrow out, new facts.Trend { .key, order: g.order });
+    }
+    return out;
 }
 
 fn versions(

@@ -142,6 +142,28 @@ async test changes_survive_failure_and_the_loan_ends_before_match -> Result<void
     assert(s.count == 0);
 }
 
+test checked_offsets_and_branch_joins {
+    let pre = b"struct C{i:uint64,}fn bump(x:borrow C)->void satisfies x'.i>x.i satisfies x'.i==x.i+1{x.i+=1;}";
+    let head = pre + "fn f(x:borrow C,b:bool)->void satisfies x'.i>=x.i";
+    check.accepts(head + "{if b{x.i+=1;}}");
+    check.accepts(head + "{if b{x.i+=1;}else{x.i+=2;}}");
+    check.accepts(head + "{while b{bump(borrow x);break;}}");
+    check.accepts(pre + "fn f(x:borrow C)->void satisfies x.i<100 satisfies x'.i==x.i+2{bump(borrow x);bump(borrow x);}");
+    check.accepts(pre + "fn f(x:borrow C)->void satisfies x.i<100 satisfies x'.i==x.i+2{x.i+=1;x.i+=1;}");
+    check.rejects(
+        src: head + "{while b{if x.i>0{x.i-=1;break;}x.i+=1;}}",
+        message: "cannot prove postcondition"
+    );
+    check.rejects(
+        src: head + "{while b{x.i=number_overflow(x.i+1);break;}}",
+        message: "cannot prove postcondition"
+    );
+    check.rejects(
+        src: pre + "fn f(x:borrow C,b:bool)->void satisfies x'.i>x.i{while b{x.i+=1;break;}}",
+        message: "cannot prove postcondition"
+    );
+}
+
 test loan_contracts_are_the_only_cross_call_state_proof {
     let prefix = b"import internal.array;fn touch(xs:borrow bytes)->void satisfies len(xs)>0";
     let caller = b"{array.at(xs,0)='a';}fn read(xs:borrow bytes)->byte satisfies len(xs)>0{touch(borrow xs);return array.at(xs,0);}";
@@ -202,6 +224,32 @@ test loan_states_are_checked_at_entry_and_every_exit {
             message: "cannot prove postcondition"
         );
     }
+}
+
+test loop_bounds_follow_induction_and_all_exits {
+    check.accepts("import internal.array;fn f(xs:borrow bytes)->byte satisfies len(xs)>0 satisfies len(xs')==len(xs)-1{let n=len(xs);var carry=array.take_last(borrow xs);var i=n-1;while i>0{i-=1;carry=array.replace(borrow xs,i,carry);}return carry;}");
+    check.accepts("import internal.array;fn f(xs:borrow bytes)->void{var i=len(xs);while i>0{i=i-1;array.set(borrow xs,i,0);}}");
+    check.accepts("import internal.array;import std.collections.grow;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==2{continue;}grow.append(borrow xs,0);}return array.at(xs,i);}");
+    check.rejects(
+        src: "import internal.array;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==1{xs=b\"\";break;}array.set(borrow xs,i,0);}return array.at(xs,i);}",
+        message: "E0103"
+    );
+    check.rejects(
+        src: "import internal.array;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==1{xs=b\"\";continue;}array.set(borrow xs,i,0);}return array.at(xs,i);}",
+        message: "E0103"
+    );
+}
+
+test loop_effects_preserve_only_declared_projections {
+    let prefix = b"import internal.array;struct C{xs:bytes,i:uint64,}fn mark(c:borrow C)->void ";
+    let body = b"{c.i=0;}fn f(c:borrow C)->void{let n=len(c.xs);for j in 0..n{mark(borrow c);array.set(borrow c.xs,j,1);}}";
+    check.accepts(prefix + "satisfies len(c'.xs)==len(c.xs)" + body);
+    check.rejects(src: prefix + body, message: "E0103");
+    check.rejects(
+        src: prefix + "satisfies len(c'.xs)==len(c.xs){c.i=100;}fn f(c:borrow C)->byte satisfies c.i<len(c.xs){while c.i<5{mark(borrow c);break;}return array.at(c.xs,c.i);}",
+        message: "E0103"
+    );
+    check.accepts("import internal.array;fn f(xs:borrow bytes,i:uint64)->byte satisfies i<len(xs){var j:uint64 satisfies j<len(xs)=i;for k in 0..len(xs){array.set(borrow xs,k,0);if array.at(xs,k)<array.at(xs,j){j=k;}}return array.at(xs,j);}");
 }
 
 test prime_requires_a_mutable_parameter_in_a_contract {

@@ -47,8 +47,8 @@ Use a named type such as `type Small = n: uint8 satisfies n < 5;` to restrict
 each element of `array.InternalArray<Small>`.
 A binder in a result, including `Result<port: uint16, Error>` or
 `(lo: int64, hi: int64)`, names a successful result only in contracts.
-All clauses follow the complete signature. A clause referencing an output
-is a postcondition. Other clauses are preconditions. Output names share the function's
+All clauses follow the complete signature. A clause referencing a named output or a
+primed parameter is a postcondition. Other clauses are preconditions. Output names share the function's
 namespace with parameters and local bindings. Each name
 can be declared only once, including in disjoint branches. This rule does
 not extend the lexical scope of a binding. The discard pattern `_` does
@@ -78,12 +78,29 @@ hold on fallthrough, explicit return, error return and propagated errors.
 Panic has no continuation. All arguments are evaluated once in source order.
 The proof uses symbolic input observations, with no runtime copies or guards.
 
-A call invalidates facts about each borrowed place, even if the body only
-writes an element. Only explicit guarantees and type invariants can be
-relied on across this boundary. Passing a field does not invalidate its
+A call invalidates facts about each borrowed place unless explicit
+guarantees or type invariants preserve them. For example, a function
+that writes an element can declare `satisfies len(xs') == len(xs)`. Passing a field does not invalidate its
 siblings. For arguments with nested writes or snapshots of the same root
 the checker may conservatively discard postconditions. Within a function,
 direct element writes still preserve the container length.
+
+## Loops and branches
+
+The checker considers writes on every path through a loop, including
+`break`, `continue` and nested loops. Unconditional guarantees describe
+how each call changes a field or length. A comparison can survive if
+each write preserves it. For example, `i < len(xs)` survives increases in
+length when `i` stays fixed, while `n == len(xs)` requires unchanged
+length. A shrinking array can invalidate both facts. A local refinement
+must hold on entry and on every assignment. Changes to its bound must
+preserve the comparison for the refinement to remain available.
+
+A loop can execute zero times, so incrementing a counter in its body
+alone does not establish strict growth at exit. A checked constant step
+can combine with another checked step on the same path. Wrapping
+arithmetic gives no such guarantee. At a branch join, equality on one
+path and strict growth on the other imply non-decrease.
 
 ## Predicate checking
 

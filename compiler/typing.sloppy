@@ -329,7 +329,7 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
             facts.forget(s: borrow s.proof, name: keys.path(lhs) + ".#capacity");
         }
         facts.resize(s: borrow s.proof, target: lhs, growing: true);
-    } else if local && len(contracts.clauses(ctx: scope.ctx, name: scope.caller, post: true)) > 0 && !places.has_borrow(rhs) {
+    } else if local && (ir.numeric(ty) && (op != "=" || self_offset(.lhs, .rhs)) || len(contracts.clauses(ctx: scope.ctx, name: scope.caller, post: true)) > 0) && !places.has_borrow(rhs) {
         var computed = rhs;
         if op != "=" {
             assert(len(op) == 2);
@@ -1896,13 +1896,21 @@ fn loop_body(scope: Scope, s: borrow State, body: array.InternalArray<ast.Stmt>)
 }
 
 // A local refinement is checked on every assignment. Restore only relations
-// already true on entry whose other operand cannot change in this loop.
+// already true on entry that all changes to the bound preserve.
 fn loop_writes(scope: Scope, s: borrow facts.State, changes: places.Effects) -> void {
     if len(changes.writes) == 0 {
         return;
     }
     let entry = s;
-    facts.invalidate(borrow .s, effects: changes);
+    for i, dest in changes.writes {
+        assert(i < len(changes.origins));
+        contracts.loop_change(
+            ctx: scope.ctx,
+            borrow .s,
+            target: dest,
+            origin: array.at(changes.origins, i)
+        );
+    }
     for local in scope.locals {
         if !local.mutable {
             continue;
@@ -1921,14 +1929,26 @@ fn loop_writes(scope: Scope, s: borrow facts.State, changes: places.Effects) -> 
                 continue;
             }
             let bound = keys.key(rel.right);
-            var stable = keys.valid(bound);
-            for target in changes.writes {
+            if !keys.valid(bound) || keys.depends(k: bound, name: local.name, length_only: false) || !facts.known(s: entry, .item, value: true) {
+                continue;
+            }
+            // Assignment checks already cover the refined local. Test
+            // the independent bound against the same effects as the loop.
+            var evidence = facts.empty();
+            let witness = keys.variable("$invariant");
+            facts.add(s: borrow evidence, a: witness, op: rel.op, b: bound);
+            for j, target in changes.writes {
                 if keys.depends(k: bound, name: places.root(target), length_only: false) {
-                    stable = false;
-                    break;
+                    assert(j < len(changes.origins));
+                    contracts.loop_change(
+                        ctx: scope.ctx,
+                        s: borrow evidence,
+                        .target,
+                        origin: array.at(changes.origins, j)
+                    );
                 }
             }
-            if stable && facts.known(s: entry, .item, value: true) {
+            if facts.proven(s: evidence, a: witness, op: rel.op, b: bound) {
                 facts.assume(borrow .s, .item, value: true);
             }
         }
@@ -2494,6 +2514,13 @@ fn select(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -
     }
     s.proof = after;
     return (new ir.Select { subject: array.at(subject.inputs, 0), .arms }, falls);
+}
+
+fn self_offset(lhs: ast.Expr, rhs: ast.Expr) -> bool {
+    let shift: keys.Offset = keys.key(rhs) else {
+        return false;
+    }
+    return keys.same(a: keys.key(lhs), b: shift.base);
 }
 
 fn shape_test(item: ast.Expr, binder: bytes) -> bool {

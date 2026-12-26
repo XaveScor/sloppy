@@ -7,14 +7,27 @@ import std.collections.grow;
 // arms. A break only leaves the loop whose body is being scanned.
 #[derive(Copy)]
 pub struct Effects {
+    track: bool,
+    origins: array.InternalArray<Origin>,
     writes: array.InternalArray<ast.Expr>,
     reads: array.InternalArray<bytes>,
     exits: bool,
     skips: bool,
 }
 
+#[derive(Copy)]
+pub struct Invocation {
+    name: bytes,
+    label: bytes,
+}
+
+// Keep the source of each loop write so typing can use resolved contracts.
+// Ordinary expression scans only need the places themselves.
+pub type Origin = ast.Assign | Invocation | ast.Absent;
+
 pub fn block(body: array.InternalArray<ast.Stmt>) -> Effects {
     var out = empty();
+    out.track = true;
     statements(borrow .out, .body);
     return out;
 }
@@ -35,6 +48,8 @@ fn choice(out: borrow Effects, item: ast.Choice) -> void {
 
 fn empty() -> Effects {
     return new Effects {
+        track: false,
+        origins: array.of(),
         writes: array.of(),
         reads: array.of(),
         exits: false,
@@ -58,10 +73,15 @@ fn maybe(out: borrow Effects, value: ast.OptionalExpr) -> void {
     }
 }
 
-fn mutation(out: borrow Effects, target: ast.Expr, value: ast.Expr) -> void {
+fn mutation(out: borrow Effects, change: ast.Assign) -> void {
+    let target = change.target;
+    let value = change.value;
     visit(borrow .out, item: target);
     visit(borrow .out, item: value);
     grow.append(borrow out.writes, target);
+    if out.track {
+        grow.append(borrow out.origins, Origin(change));
+    }
 }
 
 pub fn nested(items: array.InternalArray<ast.Arg>) -> bool {
@@ -120,7 +140,7 @@ fn statements(out: borrow Effects, body: array.InternalArray<ast.Stmt>) -> void 
                 visit(borrow .out, item: bind.value);
             },
             (a: ast.Assign) => {
-                mutation(borrow .out, target: a.target, value: a.value);
+                mutation(borrow .out, change: a);
             },
             (call: ast.Invoke) => {
                 visit(borrow .out, item: call.value);
@@ -197,6 +217,9 @@ fn visit(out: borrow Effects, item: ast.Expr) -> void {
         },
         (loan: ast.Borrow) => {
             grow.append(borrow out.writes, loan.value);
+            if out.track {
+                grow.append(borrow out.origins, Origin(new ast.Absent {}));
+            }
             visit(borrow .out, item: loan.value);
         },
         (n: ast.Construct) => {
@@ -206,6 +229,17 @@ fn visit(out: borrow Effects, item: ast.Expr) -> void {
         },
         (c: ast.Call) => {
             for a in c.arguments_list {
+                if out.track {
+                    if let ref_arg: ast.Borrow = a.value.kind {
+                        grow.append(borrow out.writes, ref_arg.value);
+                        grow.append(
+                            borrow out.origins,
+                            Origin(new Invocation { name: c.name, label: a.label })
+                        );
+                        visit(borrow .out, item: ref_arg.value);
+                        continue;
+                    }
+                }
                 visit(borrow .out, item: a.value);
             }
         },

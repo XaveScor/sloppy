@@ -13,7 +13,7 @@ pub struct Bound {
 }
 
 // Group edges by their left operand. A branch copy shares all rows until
-// the first mutation. A join keeps exactly the edges present on both paths.
+// the first mutation. A join retains relations guaranteed on both paths.
 #[derive(Copy)]
 pub struct Edge {
     op: bytes,
@@ -38,6 +38,14 @@ struct Step {
 }
 
 type StringValue = keys.Unknown | bytes;
+
+// The order compares an observation after a write with its old value.
+// An empty order means the write can change it arbitrarily.
+#[derive(Copy)]
+pub struct Trend {
+    key: keys.Key,
+    order: bytes,
+}
 
 pub type Truth = keys.Unknown | bool;
 
@@ -92,8 +100,10 @@ fn apply_offset(
             continue;
         }
         if edge.op == "==" {
-            let offset = keys.Key(new keys.Offset { base: edge.right, .delta });
-            pair(borrow .s, a: key, op: "==", b: offset);
+            let offset = composed(base: edge.right, .delta);
+            if keys.valid(offset) {
+                pair(borrow .s, a: key, op: "==", b: offset);
+            }
         }
         if !delta.negative && delta.magnitude > 0 && (edge.op == ">" || edge.op == ">=" || edge.op == "==") {
             pair(borrow .s, a: key, op: ">", b: edge.right);
@@ -142,6 +152,18 @@ pub fn assume(s: borrow State, item: ast.Expr, value: bool) -> void {
             };
             let left = keys.key(bin.left);
             let right = keys.key(bin.right);
+            if relation == "==" {
+                if let shift: keys.Offset = right {
+                    for link in outgoing(.s, k: shift.base) {
+                        if link.op == "==" {
+                            if let _: keys.Offset = link.right {
+                                let total = composed(base: link.right, delta: shift.delta);
+                                add(borrow .s, a: left, op: "==", b: total);
+                            }
+                        }
+                    }
+                }
+            }
             add(borrow .s, a: left, op: relation, b: right);
             if numeric(right) {
                 search_success(borrow .s, dest: left);
@@ -293,6 +315,50 @@ pub fn bounds(s: State, k: keys.Key) -> integer.Interval {
     return range;
 }
 
+// Each write in a loop can execute zero or more times. Keep an edge only
+// if every individual write preserves it, including on a continue or break.
+pub fn change(s: borrow State, target: ast.Expr, trends: array.InternalArray<Trend>) -> void {
+    let name = keys.path(target);
+    if name == "" || len(trends) == 0 {
+        write(borrow .s, .target);
+        return;
+    }
+    var rows: array.InternalArray<Row> = array.of();
+    for row in s.rows {
+        let left = direction(k: row.left, .name, .trends);
+        if left == "" {
+            continue;
+        }
+        var edges: array.InternalArray<Edge> = array.of();
+        for edge in row.edges {
+            let right = direction(k: edge.right, .name, .trends);
+            if right == "" {
+                continue;
+            }
+            if left == "==" && right == "==" {
+                grow.append(borrow edges, edge);
+                continue;
+            }
+            if left == right {
+                continue;
+            }
+            let order = match left {
+                "==" => reverse(right),
+                else => left,
+            };
+            if edge.op == "==" {
+                grow.append(borrow edges, new Edge { op: order, right: edge.right });
+            } else if edge.op == order || edge.op == "<" && order == "<=" || edge.op == ">" && order == ">=" {
+                grow.append(borrow edges, edge);
+            }
+        }
+        if len(edges) > 0 {
+            grow.append(borrow rows, new Row { left: row.left, .edges });
+        }
+    }
+    s.rows = rows;
+}
+
 // A checked addition that returned successfully constrains the original
 // operand. Subsequent writes invalidate this bound like any other guard.
 pub fn checked_offset(s: borrow State, a: keys.Key, b: keys.Key, limit: integer.Int) -> void {
@@ -303,6 +369,26 @@ pub fn checked_offset(s: borrow State, a: keys.Key, b: keys.Key, limit: integer.
         let upper = integer.offset(a: limit, delta: integer.opposite(delta));
         add(borrow .s, .a, op: "<=", b: keys.Key(upper));
     }
+}
+
+// A strict comparison on one path and equality on the other still give
+// a non-strict bound. Never join relations with different endpoints.
+fn common(edge: Edge, candidates: array.InternalArray<Edge>) -> bytes {
+    if !comparison(edge.op) || edge.op == "!=" {
+        return "";
+    }
+    for other in candidates {
+        if !keys.same(a: edge.right, b: other.right) {
+            continue;
+        }
+        if (edge.op == "<" || edge.op == "<=" || edge.op == "==") && (other.op == "<" || other.op == "<=" || other.op == "==") {
+            return "<=";
+        }
+        if (edge.op == ">" || edge.op == ">=" || edge.op == "==") && (other.op == ">" || other.op == ">=" || other.op == "==") {
+            return ">=";
+        }
+    }
+    return "";
 }
 
 pub fn compare(s: State, a: keys.Key, op: bytes, b: keys.Key) -> Truth {
@@ -336,6 +422,23 @@ pub fn comparison(op: bytes) -> bool {
     return op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
 }
 
+// Compose adjacent checked offsets without growing nested keys on each
+// assignment. Drop the shortcut if the sum cannot be represented.
+fn composed(base: keys.Key, delta: integer.Int) -> keys.Key {
+    if let prior: keys.Offset = base {
+        let sum = try integer.constant(a: prior.delta, op: '+', b: delta) match {
+            (_: integer.Undefined) => {
+                return keys.unknown();
+            },
+        };
+        if sum.magnitude == 0 {
+            return prior.base;
+        }
+        return keys.Key(new keys.Offset { base: prior.base, delta: sum });
+    }
+    return keys.Key(new keys.Offset { .base, .delta });
+}
+
 fn contains(edges: array.InternalArray<Edge>, op: bytes, b: keys.Key) -> bool {
     for edge in edges {
         if edge.op == op && keys.same(a: edge.right, .b) {
@@ -343,6 +446,21 @@ fn contains(edges: array.InternalArray<Edge>, op: bytes, b: keys.Key) -> bool {
         }
     }
     return false;
+}
+
+fn direction(k: keys.Key, name: bytes, trends: array.InternalArray<Trend>) -> bytes {
+    if !keys.depends(.k, .name, length_only: false) {
+        return "==";
+    }
+    for trend in trends {
+        if keys.same(a: k, b: trend.key) {
+            return trend.order;
+        }
+    }
+    if let offset: keys.Offset = k {
+        return direction(k: offset.base, .name, .trends);
+    }
+    return "";
 }
 
 pub fn empty() -> State {
@@ -500,6 +618,11 @@ pub fn intersect(s: borrow State, other: State) -> void {
         for edge in row.edges {
             if contains(edges: candidates, op: edge.op, b: edge.right) || fits_remaining(.other, a: row.left, .edge) {
                 grow.append(borrow edges, edge);
+            } else {
+                let op = common(.edge, .candidates);
+                if op != "" && !contains(.edges, .op, b: edge.right) {
+                    grow.append(borrow edges, new Edge { .op, right: edge.right });
+                }
             }
         }
         if len(edges) > 0 {
@@ -863,7 +986,7 @@ pub fn restrict(s: borrow State, name: bytes, range: integer.Interval) -> void {
     infer(borrow .s, a: keys.variable(name), op: "==", .range);
 }
 
-fn reverse(op: bytes) -> bytes {
+pub fn reverse(op: bytes) -> bytes {
     return match op {
         ">" => b"<",
         ">=" => b"<=",
