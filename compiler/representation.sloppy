@@ -19,7 +19,7 @@ pub struct Layouts {
 pub struct Plan {
     shape: Shape,
     tag: bytes,
-    storage: bytes,
+    storage: Storage,
     empty: array.InternalArray<bool>,
     carrier: uint64,
     // Indexed by logical tag. Only the data-carrying tag has no sentinel.
@@ -35,6 +35,13 @@ pub struct Shape {
     // First unused unsigned code of a dense scalar domain. Zero means
     // that the representation offers no such guarantee.
     spare: uint64,
+}
+
+#[derive(Copy)]
+pub struct Storage {
+    ty: bytes,
+    // Integer element type for raw word arrays. Empty for native payloads.
+    word: bytes,
 }
 
 pub fn build(table: symbols.Table) -> Layouts {
@@ -187,6 +194,10 @@ fn measure(table: symbols.Table, layouts: borrow Layouts, ty: ir.Type) -> Shape 
     return result;
 }
 
+pub fn native(ty: bytes) -> Storage {
+    return new Storage { .ty, word: "" };
+}
+
 fn overlap(a: Shape, b: Shape) -> Shape {
     var result = a;
     if b.alignment > result.alignment {
@@ -210,7 +221,7 @@ pub fn result_storage(
     layouts: borrow Layouts,
     output: ir.Type,
     failures: array.InternalArray<bytes>
-) -> bytes {
+) -> Storage {
     var largest = measure(.table, borrow .layouts, ty: output);
     for name in failures {
         largest = overlap(a: largest, b: measure(.table, borrow .layouts, ty: ir.named(name)));
@@ -261,12 +272,13 @@ fn sentinels(
     return values;
 }
 
-fn storage(item: Shape) -> bytes {
+fn storage(item: Shape) -> Storage {
     let word = b"i" + bytes(text(item.alignment * 8));
     if item.size == item.alignment {
-        return word;
+        return new Storage { ty: word, .word };
     }
-    return b"[" + bytes(text(item.size / item.alignment)) + " x " + word + "]";
+    let ty = b"[" + bytes(text(item.size / item.alignment)) + " x " + word + "]";
+    return new Storage { .ty, .word };
 }
 
 fn sum_layout(table: symbols.Table, layouts: borrow Layouts, sum: symbols.Sum) -> Plan {
@@ -297,7 +309,7 @@ fn sum_layout(table: symbols.Table, layouts: borrow Layouts, sum: symbols.Sum) -
             var word = storage(shape);
             if len(available) > 0 {
                 if array.at(available, 0) == "null" {
-                    word = "ptr";
+                    word = native("ptr");
                 }
                 for pos in uint64(0)..count {
                     if pos == carrier {
@@ -330,8 +342,8 @@ fn sum_layout(table: symbols.Table, layouts: borrow Layouts, sum: symbols.Sum) -
         tag.spare = count;
         return new Plan {
             shape: tag,
-            tag: storage(tag),
-            storage: "",
+            tag: storage(tag).ty,
+            storage: native(""),
             .empty,
             .carrier,
             sentinels: codes,
@@ -339,7 +351,7 @@ fn sum_layout(table: symbols.Table, layouts: borrow Layouts, sum: symbols.Sum) -
     }
     return new Plan {
         shape: padded(field(prefix: tag, item: largest)),
-        tag: storage(tag),
+        tag: storage(tag).ty,
         storage: storage(largest),
         .empty,
         .carrier,

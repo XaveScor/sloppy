@@ -1,3 +1,25 @@
+test compatible_results_forward_the_packed_error {
+    let source = program(
+        array.of(
+            "struct Bad { code:uint64 }",
+            "fn send(f:bool)->Result<uint64,Bad>{if f{return err(new Bad{code:42});}return 8;}",
+            "fn repeat(f:bool)->Result<uint64,Bad>{return try send(f);}",
+            "fn main()->uint8{",
+            "let y=try repeat(true) match{(e:Bad)=>e.code};",
+            "let ok=try repeat(false) match{(_:Bad)=>return 1};assert(ok==8);",
+            "assert(y==42);return 0;}"
+        )
+    );
+    let ir = compile(source);
+    let body = function(.ir, name: "repeat");
+    present(.body, pattern: "call { i32, i64 }");
+    absent(.body, pattern: "alloca {");
+    absent(.body, pattern: "store {");
+    absent(.body, pattern: "load {");
+    absent(.body, pattern: "i32 1, 0");
+    runs(source);
+}
+
 test full_tag_domain_forces_an_explicit_outer_tag {
     var variants = b"";
     for i in uint64(0)..255 {
@@ -145,6 +167,35 @@ test results_share_storage_for_success_and_errors {
     );
     let ir = compile(source);
     present(body: ir, pattern: b"{ i32, [2 x i128] } @\"sl.fn.pick\"");
+    runs(source);
+}
+
+test scalar_payloads_and_nested_branches_stay_in_ssa {
+    let source = program(
+        array.of(
+            "type Choice = | .Byte(uint8) | .Pair((uint64,uint64)) | .Flag(bool);",
+            "type Color = | .Red | .Blue;",
+            "type Maybe = | .None | .Some(Color);",
+            "fn make()->Choice {return .Byte(255);}",
+            "fn probe(x:Choice)->uint64 {return match x{.Byte(b)=>uint64(b), .Pair(_)=>0,.Flag(f)=>match f{true=>1,false=>2}};}",
+            "fn color()->Maybe {return .Some(.Blue);}",
+            "fn main()->uint8{",
+            "assert(probe(make())==255 && probe(.Flag(false))==2);",
+            "let .Some(c)=color() else{return 1;}",
+            "if let .Red=c{return 2;}",
+            "assert(probe(.Pair((uint64(1),uint64(2))))==0);return 0;}"
+        )
+    );
+    let ir = compile(source);
+    for name in array.of(b"make", "probe", "color") {
+        let body = function(.ir, .name);
+        absent(.body, pattern: "alloca ");
+        absent(.body, pattern: "store ");
+        absent(.body, pattern: "load [2 x i64]");
+    }
+    let dispatch = function(.ir, name: "probe");
+    count(body: dispatch, pattern: "phi i64", expected: 2);
+    present(body: dispatch, pattern: "trunc i64");
     runs(source);
 }
 
