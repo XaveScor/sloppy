@@ -36,9 +36,9 @@ Sloppy генерирует LLVM IR и собирает программы че�
 Для сборки нужны Clang, заголовки POSIX и компилятор C11.
 Для `std.http` нужен `/usr/bin/curl`.
 
-Для первой сборки нужен [Sloppy v0.18.0](https://github.com/XaveScor/sloppy/releases/tag/v0.18.0).
-Сохраните компилятор в `bootstrap/sloppy` и выполните `chmod +x bootstrap/sloppy`
-или укажите путь к исполняемому файлу в `SLOPPY_STAGE0`.
+Для первой сборки из истории Astik понадобятся `./astik` и [Sloppy v0.18.0](https://github.com/XaveScor/sloppy/releases/tag/v0.18.0).
+Команда `SLOPPY_STAGE0=/path/to/sloppy-0.18.0 ./bootstrap/adt.sh` соберёт
+промежуточный компилятор с поддержкой ADT и установит его в `bootstrap/sloppy`.
 
 Из корня репозитория выполните
 

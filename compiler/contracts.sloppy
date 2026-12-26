@@ -11,7 +11,6 @@ import places;
 import predicate;
 import std.collections.grow;
 import std.map;
-import std.optional;
 
 // Only the original expression is emitted. The checker validates both
 // trees, with strict arithmetic on the expanded one.
@@ -86,10 +85,10 @@ pub fn after(
     let call: ast.Call = item.kind else {
         return;
     }
-    let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: call.name) else {
+    let .Some(hit) = map.get<Signature>(m: ctx.signatures, key: call.name) else {
         return;
     }
-    let sig = hit.value;
+    let sig = hit;
     let items = call.arguments_list;
     if len(outputs) == 0 || len(sig.post) == 0 || len(outputs) != len(sig.outputs) || places.nested(items) || places.snapshot(items) {
         return;
@@ -153,9 +152,9 @@ pub fn assume(ctx: Context, s: borrow facts.State, item: ast.Expr, value: bool) 
         }
         if b.op == "satisfies" && value {
             let name = try tested_type(.ctx, item: b.right);
-            if let ref: optional.Some<array.InternalArray<Layer>> = map.get<array.InternalArray<Layer>>(m: ctx.refinements, key: name) {
+            if let .Some(ref) = map.get<array.InternalArray<Layer>>(m: ctx.refinements, key: name) {
                 if keys.path(b.left) != "" {
-                    try assume_type(.ctx, borrow .s, layers: ref.value, actual: b.left);
+                    try assume_type(.ctx, borrow .s, layers: ref, actual: b.left);
                 }
             }
             return;
@@ -165,8 +164,8 @@ pub fn assume(ctx: Context, s: borrow facts.State, item: ast.Expr, value: bool) 
         if keys.plain(call) && len(call.arguments_list) == 1 {
             let actual = array.at(call.arguments_list, 0).value;
             if let _: ast.Variable = actual.kind {
-                if let hit: optional.Some<Comparison> = map.get<Comparison>(m: ctx.comparisons, key: call.name) {
-                    let condition = try predicate.substitute(item: hit.value.test_expr, binder: hit.value.parameter, .actual);
+                if let .Some(hit) = map.get<Comparison>(m: ctx.comparisons, key: call.name) {
+                    let condition = try predicate.substitute(item: hit.test_expr, binder: hit.parameter, .actual);
                     facts.assume(borrow .s, item: condition, .value);
                     return;
                 }
@@ -205,8 +204,8 @@ pub fn before(
     indices: array.InternalArray<uint64>,
     ranges: array.InternalArray<Range>
 ) -> Result<void, predicate.Problem> {
-    if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
-        let sig = hit.value;
+    if let .Some(hit) = map.get<Signature>(m: ctx.signatures, key: name) {
+        let sig = hit;
         if len(sig.pre) > 0 {
             let bindings = arguments(labels: sig.labels, .items, .indices);
             var evidence = facts.empty();
@@ -276,10 +275,10 @@ fn capture(
     var current = actual;
     for label in sig.loans {
         let key = label + "'";
-        let hit: optional.Some<ast.Expr> = map.get<ast.Expr>(m: bindings, .key) else {
+        let .Some(hit) = map.get<ast.Expr>(m: bindings, .key) else {
             return err(predicate.issue(.at, message: b"missing output state for " + label));
         }
-        assert(map.put<ast.Expr>(m: borrow current, .key, value: hit.value));
+        assert(map.put<ast.Expr>(m: borrow current, .key, value: hit));
         facts.forget(borrow .s, name: prefix + label);
     }
     for rule in sig.post {
@@ -291,13 +290,13 @@ fn capture(
 }
 
 pub fn clauses(ctx: Context, name: bytes, post: bool) -> array.InternalArray<Check> {
-    let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) else {
+    let .Some(hit) = map.get<Signature>(m: ctx.signatures, key: name) else {
         return array.of();
     }
     if post {
-        return hit.value.post;
+        return hit.post;
     }
-    return hit.value.pre;
+    return hit.pre;
 }
 
 pub fn collection(ctx: Context, s: facts.State, item: ast.Expr, stable: bool) -> facts.Bound {
@@ -336,11 +335,11 @@ fn conditions(layers: array.InternalArray<Layer>, actual: ast.Expr) -> Result<ar
 }
 
 pub fn enter(ctx: Context, s: borrow facts.State, name: bytes, at: lexer.Cursor) -> Result<void, predicate.Problem> {
-    if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
-        if len(hit.value.loans) > 0 {
+    if let .Some(hit) = map.get<Signature>(m: ctx.signatures, key: name) {
+        if len(hit.loans) > 0 {
             let saved = try capture(
                 borrow .s,
-                sig: hit.value,
+                sig: hit,
                 .at,
                 actual: map.empty<ast.Expr>(),
                 prefix: "$entry."
@@ -351,10 +350,10 @@ pub fn enter(ctx: Context, s: borrow facts.State, name: bytes, at: lexer.Cursor)
 }
 
 pub fn exit_state(ctx: Context, s: facts.State, name: bytes, at: lexer.Cursor) -> Result<void, predicate.Problem> {
-    let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) else {
+    let .Some(hit) = map.get<Signature>(m: ctx.signatures, key: name) else {
         return;
     }
-    let sig = hit.value;
+    let sig = hit;
     if len(sig.unconditional) == 0 {
         return;
     }
@@ -427,11 +426,11 @@ pub fn loop_change(
             );
             return;
         }
-        if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
+        if let .Some(hit) = map.get<Signature>(m: ctx.signatures, key: name) {
             facts.change(
                 borrow .s,
                 .target,
-                trends: trends(sig: hit.value, label: call.label, .target)
+                trends: trends(sig: hit, label: call.label, .target)
             );
             return;
         }
@@ -618,8 +617,8 @@ pub fn prepare(program: generics.Output, paths: array.InternalArray<bytes>) -> R
         assert(def.file < len(paths) && len(n.variants) == 1);
         var layers: array.InternalArray<Layer> = array.of();
         if let base: ast.Named = array.at(n.variants, 0) {
-            if let parent: optional.Some<array.InternalArray<Layer>> = map.get<array.InternalArray<Layer>>(m: ctx.refinements, key: base.name) {
-                layers = parent.value;
+            if let .Some(parent) = map.get<array.InternalArray<Layer>>(m: ctx.refinements, key: base.name) {
+                layers = parent;
             }
         }
         grow.append(
@@ -792,8 +791,8 @@ pub fn refinement(ctx: Context, layers: array.InternalArray<Layer>, copyable: bo
 }
 
 pub fn result_bounds(ctx: Context, name: bytes, length: bool) -> integer.Interval {
-    if let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) {
-        let sig = hit.value;
+    if let .Some(hit) = map.get<Signature>(m: ctx.signatures, key: name) {
+        let sig = hit;
         if len(sig.outputs) == 1 {
             let id = array.at(sig.outputs, 0);
             if length {
@@ -816,10 +815,10 @@ pub fn returned(
     range: Range,
     aggregate: bool
 ) -> Result<void, predicate.Problem> {
-    let hit: optional.Some<Signature> = map.get<Signature>(m: ctx.signatures, key: name) else {
+    let .Some(hit) = map.get<Signature>(m: ctx.signatures, key: name) else {
         return;
     }
-    let sig = hit.value;
+    let sig = hit;
     if len(sig.post) == 0 {
         return;
     }
@@ -960,8 +959,8 @@ fn versions(
     var result = actual;
     for label in sig.loans {
         var target = predicate.variable(.at, name: label);
-        if let found: optional.Some<ast.Expr> = map.get<ast.Expr>(m: actual, key: label) {
-            target = found.value;
+        if let .Some(found) = map.get<ast.Expr>(m: actual, key: label) {
+            target = found;
         }
         assert(map.put<ast.Expr>(m: borrow result, key: label + "'", value: target));
         let fresh = predicate.variable(.at, name: prefix + label);

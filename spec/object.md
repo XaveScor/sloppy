@@ -469,7 +469,7 @@ fn describe<T: Display & Debug>(value: T, debug: bool) -> str {
 
 В объявлениях типов и ограничениях у каждого разделителя одно назначение.
 
-- `|` объединяет только типы, как в `type Format = Json | Xml;`.
+- `|` разделяет варианты суммы, как в `type Format = | Json | Xml;`.
   Требование реализовать хотя бы один из нескольких интерфейсов выразить нельзя.
 - `&` разделяет только обязательные интерфейсы в ограничении параметра типа,
   как в `T: Display & Debug`. Такое ограничение не создаёт новый тип.
@@ -514,7 +514,7 @@ struct User {
 код. Реализация обязана работать с любым `S: Serializer`.
 
 ```sloppy
-type Format = Json | Xml;
+type Format = | Json | Xml;
 
 fn encode<T: Serialize>(value: T, format: Format) -> bytes {
     return match move format {
@@ -878,9 +878,9 @@ struct Playlist {
   `T: Display` вызов `(move value).Debug.format()` в теле функции запрещён.
 - Компилятор отклоняет `T: Display & Display`, `T: Display + Debug`
   и `type Both = Display & Debug;`.
-- Компилятор отклоняет `T: Display | Debug` и `type Either = Display | Debug;`,
+- Компилятор отклоняет `T: Display | Debug` и `type Either = | Display | Debug;`,
   поскольку `Display` и `Debug` — интерфейсы. Для типов `Json` и `Xml`
-  допустимо `type Format = Json | Xml;` и запрещено `type Both = Json & Xml;`.
+  допустимо `type Format = | Json | Xml;` и запрещено `type Both = Json & Xml;`.
 - Смешанные записи `A & B | C`, `A | B & C`, `(A & B) | C` и
   `A & (B | C)` запрещены и в ограничениях, и в объявлениях типов.
 - Одна реализация `Serialize` для `User` записывает `id` и `name` в JSON, XML

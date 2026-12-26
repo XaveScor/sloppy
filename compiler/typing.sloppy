@@ -20,11 +20,10 @@ import resolve;
 import std.byteops;
 import std.collections.grow;
 import std.map;
-import std.optional;
 import std.set;
 import symbols;
 
-type OptionalBound = ast.Absent | facts.Bound;
+type OptionalBound = | ast.Absent | facts.Bound;
 
 #[derive(Copy)]
 pub struct Scope {
@@ -399,12 +398,12 @@ fn attempt(
         if group && call.propagate {
             return err(symbols.issue(at: site, code: "E0202", message: "nested try"));
         }
-        let hit: optional.Some<symbols.Signature> = map.get<symbols.Signature>(m: scope.table.functions, key: call.name) else {
+        let .Some(hit) = map.get<symbols.Signature>(m: scope.table.functions, key: call.name) else {
             return err(
                 symbols.issue(at: site, code: "E0202", message: "try requires a Result call")
             );
         }
-        let sig = hit.value;
+        let sig = hit;
         if len(sig.failures) == 0 {
             return err(
                 symbols.issue(at: site, code: "E0202", message: "try requires a Result call")
@@ -740,13 +739,13 @@ fn builtin(
     if name == "number_overflow" {
         return try overflow(.scope, borrow .s, .at, .call, .hint);
     }
-    if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: scope.table.sums, key: name) {
+    if let .Some(sum) = map.get<symbols.Sum>(m: scope.table.sums, key: name) {
         if len(items) != 1 {
             return err(
                 symbols.issue(.at, code: "E0102", message: b"'" + name + "' takes one value")
             );
         }
-        return try inject(.scope, borrow .s, .at, sum: sum.value, arg: array.at(items, 0));
+        return try inject(.scope, borrow .s, .at, .sum, arg: array.at(items, 0));
     }
     if name == "bytes" || name == "str" || name == "bool" || actions.maximum(name) != "" {
         let target = ir.primitive(name);
@@ -1100,10 +1099,10 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
             );
         }
         let target = symbols.resolve(table: scope.table, item: array.at(u.record, 0), file: scope.file);
-        let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: scope.table.records, key: ir.display(target)) else {
+        let .Some(rec) = map.get<symbols.Record>(m: scope.table.records, key: ir.display(target)) else {
             return err(symbols.error(.at, message: "expected a struct pattern"));
         }
-        if len(u.names) != len(rec.value.fields) {
+        if len(u.names) != len(rec.fields) {
             return err(
                 symbols.issue(.at, code: "E0703", message: "destructuring must bind every field")
             );
@@ -1121,7 +1120,7 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
             );
         }
         var results: array.InternalArray<ir.Binding> = array.of();
-        for field in rec.value.fields {
+        for field in rec.fields {
             grow.append(
                 borrow results,
                 try capture(borrow .scope, borrow .s, .at, name: field.name, ty: field.ty)
@@ -1274,8 +1273,8 @@ fn endpoints(scope: Scope, s: borrow State, first: ast.Expr, last: ast.Expr) -> 
 
 fn error_route(table: symbols.Table, name: bytes, indirect: bool) -> ir.ErrorRoute {
     var children: array.InternalArray<ir.ErrorRoute> = array.of();
-    if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: name) {
-        for alt in sum.value.variants {
+    if let .Some(sum) = map.get<symbols.Sum>(m: table.sums, key: name) {
+        for alt in sum.variants {
             grow.append(
                 borrow children,
                 error_route(.table, name: ir.display(alt.ty), indirect: alt.indirect)
@@ -1779,8 +1778,8 @@ fn invoke(
         }
         inner.in_attempt = true;
     }
-    if let hit: optional.Some<symbols.Signature> = map.get<symbols.Signature>(m: scope.table.functions, key: name) {
-        let sig = hit.value;
+    if let .Some(hit) = map.get<symbols.Signature>(m: scope.table.functions, key: name) {
+        let sig = hit;
         if sig.asynchronous && !call.awaited {
             return err(
                 symbols.issue(.at, code: "E0301", message: b"async call to '" + name + "' requires await")
@@ -2248,12 +2247,12 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
 fn probe(scope: Scope, s: borrow State, at: lexer.Cursor, b: ast.Binary) -> Result<ir.Node, predicate.Problem> {
     let ctx = scope.ctx;
     let name = try contracts.tested_type(.ctx, item: b.right);
-    let hit: optional.Some<ir.Type> = map.get<ir.Type>(m: scope.table.refinements, key: name) else {
+    let .Some(hit) = map.get<ir.Type>(m: scope.table.refinements, key: name) else {
         return err(symbols.error(.at, message: b"unknown refinement '" + name + "'"));
     }
-    let base = ir.base(hit.value);
+    let base = ir.base(hit);
     let subject = try typed(.scope, borrow .s, item: b.left, ty: base);
-    let layers = ir.layers(hit.value);
+    let layers = ir.layers(hit);
     let ty = ir.primitive("bool");
     if try contracts.proven(.ctx, s: s.proof, .layers, actual: b.left) {
         return ir.leaf(.at, .ty, op: ir.Operation(ast.Literal(true)));
@@ -2356,12 +2355,12 @@ fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -
         );
     }
     try symbols.validate(.table, .at, .ty);
-    let def: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: n.name) else {
+    let .Some(def) = map.get<symbols.Record>(m: table.records, key: n.name) else {
         return err(symbols.error(.at, message: "use an explicit conversion for nominal types"));
     }
     if !symbols.local(a: n.name, b: scope.caller) {
         var opaque = false;
-        for field in def.value.fields {
+        for field in def.fields {
             opaque = opaque || field.hidden;
         }
         if opaque {
@@ -2388,7 +2387,7 @@ fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -
         grow.append(borrow fields, name);
         grow.append(borrow inputs, try typed(.scope, borrow .s, item: arg.value, ty: target));
     }
-    for required in def.value.fields {
+    for required in def.fields {
         if !set.contains(s: seen, key: required.name) {
             return err(symbols.error(.at, message: b"missing field '" + required.name + "'"));
         }

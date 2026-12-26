@@ -11,7 +11,6 @@ import resolve;
 import std.byteops;
 import std.collections.grow;
 import std.map;
-import std.optional;
 import std.set;
 import symbols;
 
@@ -27,6 +26,7 @@ struct Local {
 
 #[derive(Copy)]
 struct State {
+    payload_slots: map.Map<array.InternalArray<uint64>>,
     cleanup: bool,
     regions: array.InternalArray<bytes>,
     loop_region: uint64,
@@ -115,7 +115,11 @@ fn aggregate_visitor(
                 code += label + ":\n";
             }
             let field = b"%p" + num(i);
-            code += b"  " + field + " = getelementptr " + t + ", ptr %value, i32 0, i32 " + num(i) + "\n";
+            var position = i;
+            if tagged {
+                position = payload_slot(.s, .t, index: i);
+            }
+            code += b"  " + field + " = getelementptr " + t + ", ptr %value, i32 0, i32 " + num(position) + "\n";
             code += b"  call void " + visit + "(ptr " + field + ", i8 %mode)\n";
             if tagged {
                 code += "  ret void\n";
@@ -756,11 +760,14 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> Result<bytes, Un
     if symbols.drops(table: s.table, ty: node.ty) {
         outer_scope = active_region(borrow s);
     }
+    var labels: array.InternalArray<bytes> = array.of();
+    if let _: ast.Absent = choice.status {
+        labels = try dispatch_labels(borrow .s, arms: choice.cases, value: subject);
+    }
     for i, arm in choice.cases {
         let prior = len(s.regions);
         enter_region(borrow s);
-        let reject = fresh(borrow s);
-        try pattern(borrow .s, .ty, value: subject, item: arm.pattern, .reject);
+        let reject = try match_arm(borrow .s, .labels, index: i, .ty, value: subject, item: arm.pattern);
         let j = choice.count + i;
         assert(j < len(node.inputs));
         if let handler: ir.Block = array.at(node.inputs, j).op {
@@ -779,9 +786,13 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> Result<bytes, Un
         }
         assert(prior < len(s.regions));
         s.regions = array.section(s.regions, end: prior);
-        start(borrow .s, label: reject);
+        if reject != "" {
+            start(borrow .s, label: reject);
+        }
     }
-    end(borrow .s, code: "unreachable");
+    if s.live {
+        end(borrow .s, code: "unreachable");
+    }
     start(borrow .s, label: finish);
     pop(borrow .s, .roots);
     return load(borrow .s, .t, .address);
@@ -905,21 +916,24 @@ fn decimal(n: integer.Int) -> bytes {
     return bytes(text(n.magnitude));
 }
 
-fn declarations(table: symbols.Table) -> Result<bytes, Unsupported> {
+fn declarations(
+    table: symbols.Table,
+    slots: borrow map.Map<array.InternalArray<uint64>>
+) -> Result<bytes, Unsupported> {
     var out = b"";
     for key in map.keys<symbols.Record>(table.records) {
         if generics.symbolic(key) {
             continue;
         }
-        let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, .key) else {
+        let .Some(rec) = map.get<symbols.Record>(m: table.records, .key) else {
             return err(new Unsupported { message: "missing record declaration" });
         }
-        var fields = array.allocate<bytes>(len(rec.value.fields));
-        for field in rec.value.fields {
+        var fields = array.allocate<bytes>(len(rec.fields));
+        for field in rec.fields {
             grow.append(borrow fields, try layout(field.ty));
         }
         var t = named(key);
-        if rec.value.drop_fn != "" {
+        if rec.drop_fn != "" {
             out += t + " = type { ptr }\n";
             t = fields_type(key);
         }
@@ -929,16 +943,25 @@ fn declarations(table: symbols.Table) -> Result<bytes, Unsupported> {
         if generics.symbolic(name) {
             continue;
         }
-        let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: name) else {
+        let .Some(sum) = map.get<symbols.Sum>(m: table.sums, key: name) else {
             return err(new Unsupported { message: b"missing sum declaration " + name });
         }
         var items = array.of(b"i32");
-        for alt in sum.value.variants {
+        var scoped = false;
+        for alt in sum.variants {
+            scoped = scoped || alt.label != "";
             if alt.indirect {
                 grow.append(borrow items, "ptr");
             } else {
                 grow.append(borrow items, try layout(alt.ty));
             }
+        }
+        if scoped {
+            let (packed, indices) = shared_fields(items);
+            items = packed;
+            assert(
+                map.put<array.InternalArray<uint64>>(m: borrow slots, key: named(name), value: indices)
+            );
         }
         out += named(name) + " = type " + aggregate(items) + "\n";
     }
@@ -957,10 +980,43 @@ fn destructor(table: symbols.Table, ty: ir.Type) -> bytes {
     let n: ir.Name = ir.base(ty) else {
         return b"";
     }
-    let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: n.name) else {
+    let .Some(rec) = map.get<symbols.Record>(m: table.records, key: n.name) else {
         return b"";
     }
-    return rec.value.drop_fn;
+    return rec.drop_fn;
+}
+
+// Only flat, exhaustive sum matches have a single dispatch key.
+// Products, literals and partial error handlers retain ordered checks.
+fn dispatch_labels(s: borrow State, arms: array.InternalArray<ir.Arm>, value: bytes) -> Result<array.InternalArray<bytes>, Unsupported> {
+    var labels: array.InternalArray<bytes> = array.of();
+    if len(arms) < 2 {
+        return labels;
+    }
+    for arm in arms {
+        if let _: ir.Alternative = arm.pattern {
+            continue;
+        }
+        return labels;
+    }
+    let first: ir.Alternative = array.at(arms, 0).pattern else {
+        return labels;
+    }
+    let tag = extract(borrow .s, t: try layout(first.variant.owner), .value, index: 0);
+    let invalid = fresh(borrow s);
+    var code = b"switch i32 " + tag + ", label %" + invalid + " [";
+    for item in arms {
+        let alt: ir.Alternative = item.pattern else {
+            panic("invalid variant dispatch");
+        }
+        let label = fresh(borrow s);
+        grow.append(borrow labels, label);
+        code += b"\n    i32 " + num(alt.variant.tag) + ", label %" + label;
+    }
+    end(borrow .s, code: code + "\n  ]");
+    start(borrow .s, label: invalid);
+    end(borrow .s, code: "unreachable");
+    return labels;
 }
 
 fn dispose(s: borrow State, ty: ir.Type, value: bytes) -> Result<void, Unsupported> {
@@ -1011,6 +1067,7 @@ pub fn emit(
         assert(set.insert(s: borrow external, key: name));
     }
     var s = initial(.table, .external);
+    let definitions = try declarations(.table, slots: borrow s.payload_slots);
     var index = map.empty<uint64>();
     for i, f in functions {
         assert(map.put<uint64>(m: borrow index, key: f.name, value: i));
@@ -1042,11 +1099,11 @@ pub fn emit(
     while cursor < len(s.queue) {
         let key = array.at(s.queue, cursor);
         cursor += 1;
-        let hit: optional.Some<uint64> = map.get<uint64>(m: index, .key) else {
+        let .Some(hit) = map.get<uint64>(m: index, .key) else {
             return err(new Unsupported { message: b"missing LLVM function '" + key + "'" });
         }
-        assert(hit.value < len(functions));
-        let target = array.at(functions, hit.value);
+        assert(hit < len(functions));
+        let target = array.at(functions, hit);
         if target.asynchronous {
             driver = async_runtime;
         }
@@ -1055,7 +1112,7 @@ pub fn emit(
             bodies += try executable(target);
         }
     }
-    return b"; Generated by Sloppy\n" + runtime + "\n" + driver + "\n" + try declarations(table) + "\n" + s.globals + "\n" + bodies;
+    return b"; Generated by Sloppy\n" + runtime + "\n" + driver + "\n" + definitions + "\n" + s.globals + "\n" + bodies;
 }
 
 fn end(s: borrow State, code: bytes) -> void
@@ -1497,10 +1554,10 @@ fn fail(s: borrow State, at: lexer.Cursor, message: bytes) -> void {
 }
 
 fn field_index(table: symbols.Table, ty: ir.Type, name: bytes) -> Result<uint64, Unsupported> {
-    let hit: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: ir.display(ir.base(ty))) else {
+    let .Some(hit) = map.get<symbols.Record>(m: table.records, key: ir.display(ir.base(ty))) else {
         return err(new Unsupported { message: "missing record declaration" });
     }
-    for i, f in hit.value.fields {
+    for i, f in hit.fields {
         if f.name == name {
             return i;
         }
@@ -1884,6 +1941,7 @@ fn indirect_argument(ty: ir.Type, asynchronous: bool) -> bool {
 
 fn initial(table: symbols.Table, external: set.Set) -> State {
     return new State {
+        payload_slots: map.empty<array.InternalArray<uint64>>(),
         cleanup: true,
         regions: array.of(),
         loop_region: 0,
@@ -2030,17 +2088,17 @@ fn invoke_raw(
             message: "buffer length out of bounds"
         );
     }
-    let sig: optional.Some<symbols.Signature> = map.get<symbols.Signature>(m: s.table.functions, key: name) else {
+    let .Some(sig) = map.get<symbols.Signature>(m: s.table.functions, key: name) else {
         return err(new Unsupported { message: b"missing callee " + name });
     }
-    assert(op.asynchronous == sig.value.asynchronous);
+    assert(op.asynchronous == sig.asynchronous);
     if set.contains(s: s.external, key: name) {
         if op.asynchronous {
             // The adapter sees the already evaluated arguments exactly once.
             // Marshal native pointers only after the driver resumes this wait.
             suspend(borrow s);
         }
-        return try foreign(borrow .s, sig: sig.value, .values);
+        return try foreign(borrow .s, .sig, .values);
     }
     schedule(borrow .s, .name);
     var params: array.InternalArray<bytes> = array.of();
@@ -2050,7 +2108,7 @@ fn invoke_raw(
         grow.append(borrow params, "ptr %driver");
         grow.append(borrow params, b"ptr " + destination);
     }
-    for i, ty in sig.value.params {
+    for i, ty in sig.params {
         assert(i < len(values));
         let arg_type = try layout(ty);
         if proof_argument(table: s.table, .name, .ty) {
@@ -2240,6 +2298,37 @@ fn loop_body(
     s.again = outer_again;
 }
 
+fn match_arm(
+    s: borrow State,
+    labels: array.InternalArray<bytes>,
+    index: uint64,
+    ty: ir.Type,
+    value: bytes,
+    item: ir.Pattern
+) -> Result<bytes, Unsupported> {
+    if len(labels) == 0 {
+        let reject = fresh(borrow s);
+        try pattern(borrow .s, .ty, .value, .item, .reject);
+        return reject;
+    }
+    assert(index < len(labels));
+    start(borrow .s, label: array.at(labels, index));
+    let alt: ir.Alternative = item else {
+        panic("invalid variant arm");
+    }
+    let t = try layout(ty);
+    let part = try payload(
+        borrow .s,
+        .t,
+        .value,
+        index: alt.variant.tag + 1,
+        ty: alt.ty,
+        indirect: alt.variant.indirect
+    );
+    try bind(borrow .s, name: alt.name, ty: alt.ty, value: part);
+    return b"";
+}
+
 fn matches_literal(s: borrow State, ty: ir.Type, value: bytes, item: ir.Literal) -> Result<bytes, Unsupported> {
     match item {
         (flag: bool) => {
@@ -2318,8 +2407,8 @@ fn num(n: uint64) -> bytes {
 // arrays and boxed alternatives so recursive types refer to the same helper.
 fn owner_visitor(s: borrow State, ty: ir.Type) -> Result<bytes, Unsupported> {
     let key = b"owner:" + ir.display(ty);
-    if let hit: optional.Some<bytes> = map.get<bytes>(m: s.visitors, .key) {
-        return hit.value;
+    if let .Some(hit) = map.get<bytes>(m: s.visitors, .key) {
+        return hit;
     }
     let name = b"@sl.owners." + fresh(borrow s);
     assert(map.put<bytes>(m: borrow s.visitors, .key, value: name));
@@ -2340,19 +2429,19 @@ fn owner_visitor(s: borrow State, ty: ir.Type) -> Result<bytes, Unsupported> {
     } else if let tuple: array.InternalArray<ir.Type> = base {
         fields = tuple;
     } else if let n: ir.Name = base {
-        if let rec: optional.Some<symbols.Record> = map.get<symbols.Record>(m: s.table.records, key: n.name) {
-            for member in rec.value.fields {
+        if let .Some(rec) = map.get<symbols.Record>(m: s.table.records, key: n.name) {
+            for member in rec.fields {
                 grow.append(borrow fields, member.ty);
             }
-        } else if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: n.name) {
+        } else if let .Some(sum) = map.get<symbols.Sum>(m: s.table.sums, key: n.name) {
             var arms = b"";
             code += "  %tag = load i32, ptr %p\n  switch i32 %tag, label %end [\n";
-            for i, alt in sum.value.variants {
+            for i, alt in sum.variants {
                 if symbols.drops(table: s.table, ty: alt.ty) {
                     let id = num(i);
                     code += "    i32 " + id + ", label %case" + id + "\n";
                     var pos = b"%cell" + id;
-                    arms += "case" + id + ":\n  " + pos + " = getelementptr " + t + ", ptr %p, i32 0, i32 " + num(i + 1) + "\n";
+                    arms += "case" + id + ":\n  " + pos + " = getelementptr " + t + ", ptr %p, i32 0, i32 " + num(payload_slot(.s, .t, index: i + 1)) + "\n";
                     if alt.indirect {
                         arms += "  %box" + id + " = load ptr, ptr " + pos + "\n  %missing" + id + " = icmp eq ptr %box" + id + ", null\n  br i1 %missing" + id + ", label %end, label %live" + id + "\nlive" + id + ":\n";
                         pos = b"%box" + id;
@@ -2387,7 +2476,8 @@ fn pack(s: borrow State, t: bytes, tag: uint64, item: bytes, value: bytes) -> by
         value: num(tag),
         index: 0
     );
-    return insert(borrow .s, .t, base: header, .item, .value, index: tag + 1);
+    let position = payload_slot(.s, .t, index: tag + 1);
+    return insert(borrow .s, .t, base: header, .item, .value, index: position);
 }
 
 fn pattern(
@@ -2434,11 +2524,20 @@ fn payload(
     ty: ir.Type,
     indirect: bool
 ) -> Result<bytes, Unsupported> {
-    let part = extract(borrow .s, .t, .value, .index);
+    let position = payload_slot(.s, .t, .index);
+    let part = extract(borrow .s, .t, .value, index: position);
     if indirect {
         return load(borrow .s, t: try layout(ty), address: part);
     }
     return part;
+}
+
+fn payload_slot(s: State, t: bytes, index: uint64) -> uint64 {
+    if let .Some(indices) = map.get<array.InternalArray<uint64>>(m: s.payload_slots, key: t) {
+        assert(index < len(indices));
+        return array.at(indices, index);
+    }
+    return index;
 }
 
 // Project fields through their declaration indices. Detach an array before
@@ -2585,17 +2684,17 @@ fn read_field(s: borrow State, ty: ir.Type, value: bytes, name: bytes) -> Result
 }
 
 fn record_visitor(s: borrow State, t: bytes, name: bytes) -> Result<bytes, Unsupported> {
-    if let known: optional.Some<bytes> = map.get<bytes>(m: s.visitors, key: t) {
-        return known.value;
+    if let .Some(known) = map.get<bytes>(m: s.visitors, key: t) {
+        return known;
     }
     var fields: array.InternalArray<bytes> = array.of();
-    if let record: optional.Some<symbols.Record> = map.get<symbols.Record>(m: s.table.records, key: name) {
-        for member in record.value.fields {
+    if let .Some(record) = map.get<symbols.Record>(m: s.table.records, key: name) {
+        for member in record.fields {
             grow.append(borrow fields, try visitor(borrow .s, ty: member.ty));
         }
-    } else if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: name) {
+    } else if let .Some(sum) = map.get<symbols.Sum>(m: s.table.sums, key: name) {
         grow.append(borrow fields, "null");
-        for alt in sum.value.variants {
+        for alt in sum.variants {
             if alt.indirect {
                 grow.append(borrow fields, "@sl.box.ref");
             } else {
@@ -2640,7 +2739,7 @@ fn remap(
     let ty: ir.Name = array.at(node.inputs, 0).ty else {
         return err(new Unsupported { message: "expected named status type" });
     }
-    let hit: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: s.table.sums, key: ty.name) else {
+    let .Some(hit) = map.get<symbols.Sum>(m: s.table.sums, key: ty.name) else {
         return err(new Unsupported { message: b"unknown status type " + ty.name });
     }
     let from = named(ty.name);
@@ -2648,13 +2747,13 @@ fn remap(
     let tag = extract(borrow .s, t: from, .value, index: 0);
     var out = b"zeroinitializer";
     for i, target in tags {
-        assert(i < len(hit.value.variants));
+        assert(i < len(hit.variants));
         let part = extract(borrow .s, t: from, .value, index: i + 1);
         let packed = pack(
             borrow .s,
             .t,
             tag: target,
-            item: try layout(array.at(hit.value.variants, i).ty),
+            item: try layout(array.at(hit.variants, i).ty),
             value: part
         );
         let matches = temp(borrow .s, rhs: b"icmp eq i32 " + tag + ", " + num(i));
@@ -2719,16 +2818,21 @@ fn select_cases(s: borrow State, item: ir.Select) -> Result<void, Unsupported> {
     let value = try expr(borrow .s, node: item.subject);
     let finish = fresh(borrow s);
     var falls = false;
-    for arm in item.arms {
+    var headers = array.allocate<ir.Arm>(len(item.arms));
+    for entry in item.arms {
+        grow.append(borrow headers, entry.header);
+    }
+    let labels = try dispatch_labels(borrow .s, arms: headers, .value);
+    for i, arm in item.arms {
         let prior = len(s.regions);
         enter_region(borrow s);
-        let reject = fresh(borrow s);
-        try pattern(
+        let reject = try match_arm(
             borrow .s,
+            .labels,
+            index: i,
             ty: item.subject.ty,
             .value,
-            item: arm.header.pattern,
-            .reject
+            item: arm.header.pattern
         );
         try scoped_block(borrow .s, body: arm.body);
         if s.live {
@@ -2738,12 +2842,46 @@ fn select_cases(s: borrow State, item: ir.Select) -> Result<void, Unsupported> {
         s.regions = array.section(s.regions, end: prior);
         falls = falls || s.live;
         jump(borrow .s, to: finish);
-        start(borrow .s, label: reject);
+        if reject != "" {
+            start(borrow .s, label: reject);
+        }
     }
-    end(borrow .s, code: "unreachable");
+    if s.live {
+        end(borrow .s, code: "unreachable");
+    }
     if falls {
         start(borrow .s, label: finish);
     }
+}
+
+// Equal LLVM payload types can occupy the same field without pointer
+// casts. Keep small scalars next to the tag, before aligned sequences.
+// Index zero belongs to the tag and is never shared with a payload.
+fn shared_fields(items: array.InternalArray<bytes>) -> (array.InternalArray<bytes>, array.InternalArray<uint64>) {
+    var fields = array.of(b"i32");
+    var positions = map.empty<uint64>();
+    for small in array.of(true, false) {
+        for i, item in items {
+            if i == 0 {
+                continue;
+            }
+            let scalar = item == "i8" || item == "i1" || item == "i16" || item == "i32";
+            if small == scalar && !map.contains<uint64>(m: positions, key: item) {
+                assert(map.put<uint64>(m: borrow positions, key: item, value: len(fields)));
+                grow.append(borrow fields, item);
+            }
+        }
+    }
+    var indices: array.InternalArray<uint64> = array.of(0);
+    for pos, field in items {
+        if pos > 0 {
+            let .Some(index) = map.get<uint64>(m: positions, key: field) else {
+                panic("missing variant field");
+            }
+            grow.append(borrow indices, index);
+        }
+    }
+    return (fields, indices);
 }
 
 // The caller keeps every argument alive through the call. A writable
@@ -2788,11 +2926,11 @@ fn single_array(table: symbols.Table, ty: ir.Type) -> bool {
     let n: ir.Name = base else {
         return false;
     }
-    let record: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: n.name) else {
+    let .Some(record) = map.get<symbols.Record>(m: table.records, key: n.name) else {
         return false;
     }
-    let fields = record.value.fields;
-    if len(fields) == 1 && record.value.drop_fn == "" {
+    let fields = record.fields;
+    if len(fields) == 1 && record.drop_fn == "" {
         if let _: ir.ArrayType = ir.base(array.at(fields, 0).ty) {
             return true;
         }
@@ -2805,8 +2943,8 @@ fn site(file: bytes, at: lexer.Cursor, paths: map.Map<bytes>) -> bytes {
     if at.file != "" {
         path = at.file;
     }
-    if let shown: optional.Some<bytes> = map.get<bytes>(m: paths, key: path) {
-        path = shown.value;
+    if let .Some(shown) = map.get<bytes>(m: paths, key: path) {
+        path = shown;
     }
     return b"panic: " + path + ":" + num(at.line) + ":" + num(at.column) + ": ";
 }
@@ -3084,8 +3222,8 @@ fn temp(s: borrow State, rhs: bytes) -> bytes {
 // A visitor never escapes this call. Share temporary spill space between
 // visits of the same type to bound stack growth in recursive walkers.
 fn temporary_slot(s: borrow State, t: bytes, key: bytes) -> bytes {
-    if let known: optional.Some<bytes> = map.get<bytes>(m: s.scratch, .key) {
-        return known.value;
+    if let .Some(known) = map.get<bytes>(m: s.scratch, .key) {
+        return known;
     }
     let address = slot(borrow .s, .t);
     assert(map.put<bytes>(m: borrow s.scratch, .key, value: address));
@@ -3110,11 +3248,11 @@ fn test_runner(
     let size = temp(borrow .s, rhs: b"call i64 @strlen(ptr " + name + ")");
     let selected = byte_view(borrow .s, data: name, count: size);
     for key in tests {
-        let hit: optional.Some<uint64> = map.get<uint64>(m: index, .key) else {
+        let .Some(hit) = map.get<uint64>(m: index, .key) else {
             return err(new Unsupported { message: b"missing test " + key });
         }
-        assert(hit.value < len(functions));
-        let f = array.at(functions, hit.value);
+        assert(hit < len(functions));
+        let f = array.at(functions, hit);
         s.file = f.file;
         schedule(borrow .s, name: key);
         let next = fresh(borrow s);
@@ -3213,8 +3351,8 @@ fn visitor(s: borrow State, ty: ir.Type) -> Result<bytes, Unsupported> {
         return try record_visitor(borrow .s, .t, name: n.name);
     }
     if let parts: array.InternalArray<ir.Type> = ir.base(ty) {
-        if let hit: optional.Some<bytes> = map.get<bytes>(m: s.visitors, key: t) {
-            return hit.value;
+        if let .Some(hit) = map.get<bytes>(m: s.visitors, key: t) {
+            return hit;
         }
         var fields = array.allocate<bytes>(len(parts));
         for part in parts {
