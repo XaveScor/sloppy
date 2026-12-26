@@ -243,9 +243,17 @@ pub fn schema() -> bytes {
     return value;
 }
 EOF
-sed -e 's/^module fmt;/module fmt; import std.process;/' -e 's/^pub fn format(/fn baseline_format(/' next/fmt.sloppy >next/fmt.tmp
+sed -e 's/^module fmt;/module fmt; import std.process;/' -e 's/^pub fn format(/fn baseline_format(/' -e 's/^pub fn print_tree(/fn baseline_print_tree(/' next/fmt.sloppy >next/fmt.tmp
 mv next/fmt.tmp next/fmt.sloppy
 cat >>next/fmt.sloppy <<'EOF'
+
+pub fn print_tree(file: ast.File, notes: array.InternalArray<Comment>, tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
+    let mode = try process.env("ASTIK_TEST_TREE") match {
+        (_: process.ProcessError) => { return try baseline_print_tree(.file, .notes, .tests); },
+    };
+    if mode == "fail" { return err(new ChangedTokens {}); }
+    return b"\n" + try baseline_print_tree(.file, .notes, .tests);
+}
 
 pub fn format(source: bytes, tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
     let value = try process.env("ASTIK_TEST_PRINTER") match {
@@ -255,6 +263,12 @@ pub fn format(source: bytes, tests: bool) -> Result<bytes, parser.ParseError | C
 }
 EOF
 "$sloppy" build "$tmp/next/main.sloppy" -o "$tmp/next/astik"
+# The schema still matches. Both a projection error and a byte mismatch
+# must return the exact saved text, including the original comments.
+for mode in fail whitespace; do
+    ASTIK_TEST_TREE=$mode next/astik project -C records export "fallback-$mode" --rev "$initial"
+    diff -r saved "fallback-$mode"
+done
 export ASTIK_TEST_PRINTER='fn wrong() -> void {}'
 # A merge may synthesize a module neither parent has seen before.
 project branch left

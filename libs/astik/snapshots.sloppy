@@ -9,9 +9,12 @@ import reconcile;
 import rules;
 import std.byteops;
 import std.collections.grow;
+import std.fs;
+import std.optional;
 import std.path;
 import std.set;
 import std.sqlite;
+import std.zlib;
 import store;
 import textmerge;
 import vault;
@@ -318,19 +321,18 @@ pub fn materialize(db: borrow sqlite.Database, rev: bytes) -> Result<array.Inter
 
 fn materialize_entry(db: borrow sqlite.Database, e: wire.Table, revision: wire.Table) -> Result<bytes, objects.Failure> {
     let kind = wire.get(t: e, k: "kind");
-    if is_module(kind) && wire.get(t: revision, k: "schema") == version.schema() {
-        let raw = try reader.expand(borrow .db, id: wire.get(t: e, k: "tree"));
-        let comments = try objects.get(borrow .db, kind: "comments", id: wire.get(t: e, k: "comments"));
-        let data = try projection.restore(.raw, .comments, tests: kind == "tests");
-        if vault.digest(b"source\x00" + data) != wire.get(t: e, k: "source") {
-            return err(store.error(b"inconsistent AST projection: " + wire.get(t: e, k: "key")));
-        }
-        return data;
-    } else if is_module(kind) {
-        return try objects.get(borrow .db, kind: "source", id: wire.get(t: e, k: "source"));
-    } else {
+    if !is_module(kind) {
         return try objects.get(borrow .db, .kind, id: wire.get(t: e, k: "content"));
     }
+    let source_id = wire.get(t: e, k: "source");
+    if wire.get(t: revision, k: "schema") == version.schema() {
+        if let .Some(data) = projected_source(borrow .db, .e, tests: kind == "tests") {
+            if vault.digest(b"source\x00" + data) == source_id {
+                return data;
+            }
+        }
+    }
+    return try objects.get(borrow .db, kind: "source", id: source_id);
 }
 
 pub fn merge(db: borrow sqlite.Database, left: bytes, right: bytes) -> Result<bytes, objects.Failure> {
@@ -436,6 +438,32 @@ pub fn parents(c: wire.Table) -> array.InternalArray<bytes> {
         return array.of();
     }
     return store.split(.data, sep: ' ');
+}
+
+fn project_entry(db: borrow sqlite.Database, e: wire.Table, tests: bool) -> Result<bytes, objects.Failure> {
+    let raw = try reader.expand(borrow .db, id: wire.get(t: e, k: "tree"));
+    let comments = try objects.get(borrow .db, kind: "comments", id: wire.get(t: e, k: "comments"));
+    return try projection.restore(.raw, .comments, .tests);
+}
+
+// A new printer can fail or produce different bytes even with an unchanged
+// AST schema. Only the stored, verified source can substitute for that output.
+fn projected_source(db: borrow sqlite.Database, e: wire.Table, tests: bool) -> optional.Optional<bytes> {
+    let data = try project_entry(borrow .db, .e, .tests) match {
+        (_: vault.Error) => {
+            return .None;
+        },
+        (_: fs.FileError) => {
+            return .None;
+        },
+        (_: sqlite.Error) => {
+            return .None;
+        },
+        (_: zlib.Error) => {
+            return .None;
+        },
+    };
+    return .Some(data);
 }
 
 pub fn snapshot(db: borrow sqlite.Database, rev: bytes) -> Result<wire.Table, objects.Failure> {
