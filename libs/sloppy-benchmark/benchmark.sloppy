@@ -63,35 +63,36 @@ pub fn compare(
     plan: Plan
 ) -> Result<Report, Error> {
     try validate(plan);
-    var pairs: array.InternalArray<Pair> = array.of();
     let warmup = uint64(plan.warmup_pairs);
-    for i in uint64(0)..warmup + uint64(plan.pairs) {
-        let reverse = i % 2 != 0;
-        let first = try read_worker(
-            program: match reverse {
-                true => candidate,
-                false => baseline,
-            },
-            .arguments,
-            .checksum
-        );
-        let second = try read_worker(
-            program: match reverse {
-                true => baseline,
-                false => candidate,
-            },
-            .arguments,
-            .checksum
-        );
-        if i < warmup {
-            continue;
+    let pairs: array.InternalArray<Pair> = collect {
+        for i in uint64(0)..warmup + uint64(plan.pairs) {
+            let reverse = i % 2 != 0;
+            let first = try read_worker(
+                program: match reverse {
+                    true => candidate,
+                    false => baseline,
+                },
+                .arguments,
+                .checksum
+            );
+            let second = try read_worker(
+                program: match reverse {
+                    true => baseline,
+                    false => candidate,
+                },
+                .arguments,
+                .checksum
+            );
+            if i < warmup {
+                continue;
+            }
+            if reverse {
+                yield new Pair { baseline_ms: second, candidate_ms: first };
+            } else {
+                yield new Pair { baseline_ms: first, candidate_ms: second };
+            }
         }
-        if reverse {
-            grow.append(borrow pairs, new Pair { baseline_ms: second, candidate_ms: first });
-        } else {
-            grow.append(borrow pairs, new Pair { baseline_ms: first, candidate_ms: second });
-        }
-    }
+    };
     return try summarize(.pairs, .plan);
 }
 
@@ -203,18 +204,19 @@ pub fn summarize(pairs: array.InternalArray<Pair>, plan: Plan) -> Result<Report,
         return err(new Error { message: "incomplete set of measured pairs" });
     }
     var baseline: array.InternalArray<uint64> = array.of();
-    var candidate: array.InternalArray<uint64> = array.of();
     var over: uint64 = 0;
-    for pair in pairs {
-        if pair.baseline_ms == 0 || pair.candidate_ms == 0 {
-            return err(new Error { message: "zero duration" });
+    var candidate: array.InternalArray<uint64> = collect {
+        for pair in pairs {
+            if pair.baseline_ms == 0 || pair.candidate_ms == 0 {
+                return err(new Error { message: "zero duration" });
+            }
+            grow.append(borrow baseline, pair.baseline_ms);
+            yield pair.candidate_ms;
+            if slower(.pair, .plan) {
+                over += 1;
+            }
         }
-        grow.append(borrow baseline, pair.baseline_ms);
-        grow.append(borrow candidate, pair.candidate_ms);
-        if slower(.pair, .plan) {
-            over += 1;
-        }
-    }
+    };
     algorithms.sort<uint64, less>(borrow baseline);
     algorithms.sort<uint64, less>(borrow candidate);
     let middle = len(pairs) / 2;
@@ -229,11 +231,12 @@ pub fn summarize(pairs: array.InternalArray<Pair>, plan: Plan) -> Result<Report,
 }
 
 pub fn tsv(report: Report) -> bytes {
-    var result = b"pair\tbaseline_ms\tcandidate_ms\n";
-    for i, pair in report.pairs {
-        result += bytes(text(i + 1)) + "\t" + bytes(text(pair.baseline_ms)) + "\t" + bytes(text(pair.candidate_ms)) + "\n";
-    }
-    return result;
+    return collect {
+        yield ..b"pair\tbaseline_ms\tcandidate_ms\n";
+        for i, pair in report.pairs {
+            yield ..bytes(text(i + 1)) + "\t" + bytes(text(pair.baseline_ms)) + "\t" + bytes(text(pair.candidate_ms)) + "\n";
+        }
+    };
 }
 
 fn validate(plan: Plan) -> Result<void, Error> {

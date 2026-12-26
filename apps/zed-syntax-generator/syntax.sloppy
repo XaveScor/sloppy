@@ -6,22 +6,25 @@ import std.collections.grow;
 import std.json;
 
 fn binary(b: grammar.Binary) -> Result<json.Value, grammar.Error> {
-    var choices = array.of(try nodes.symbol(b.operand));
-    for i, level in b.operators {
-        var ops: array.InternalArray<json.Value> = array.of();
-        for op in level {
-            grow.append(borrow ops, try nodes.literal(op));
+    let choices: array.InternalArray<json.Value> = collect {
+        yield try nodes.symbol(b.operand);
+        for i, level in b.operators {
+            let ops: array.InternalArray<json.Value> = collect {
+                for op in level {
+                    yield try nodes.literal(op);
+                }
+            };
+            let expr = try nodes.symbol(b.name);
+            let operator = nodes.group(kind: "CHOICE", items: ops);
+            let seq = nodes.group(kind: "SEQ", items: array.of(expr, operator, expr));
+            assert(i < len(b.right));
+            var assoc = "PREC_LEFT";
+            if array.at(b.right, i) {
+                assoc = "PREC_RIGHT";
+            }
+            yield nodes.precedence(kind: assoc, rank: i + 1, content: seq);
         }
-        let expr = try nodes.symbol(b.name);
-        let operator = nodes.group(kind: "CHOICE", items: ops);
-        let seq = nodes.group(kind: "SEQ", items: array.of(expr, operator, expr));
-        assert(i < len(b.right));
-        var assoc = "PREC_LEFT";
-        if array.at(b.right, i) {
-            assoc = "PREC_RIGHT";
-        }
-        grow.append(borrow choices, nodes.precedence(kind: assoc, rank: i + 1, content: seq));
-    }
+    };
     return nodes.group(kind: "CHOICE", items: choices);
 }
 
@@ -35,6 +38,10 @@ pub fn conflicts() -> json.Value {
             json.strings(array.of("primary", "module_base")),
             json.strings(array.of("qualified", "method_receiver")),
             json.strings(array.of("access")),
+            // A capitalized identifier can introduce a variant or a normal name.
+            json.strings(array.of("capital_id", "name")),
+            json.strings(array.of("variant_owner", "primary")),
+            json.strings(array.of("unary", "transfer")),
             // A match can also be an expression, a pattern can start a tuple.
             json.strings(array.of("statement_kind", "primary")),
             json.strings(array.of("pattern", "tuple"))
@@ -72,12 +79,13 @@ fn convert(g: grammar.Grammar, t: grammar.Term) -> Result<json.Value, grammar.Er
             return nodes.group(kind: "CHOICE", items: array.of(value, nodes.blank()));
         },
         '|', '&' => {
-            var items: array.InternalArray<json.Value> = array.of();
-            for part in t.children {
-                if part.op != '~' {
-                    grow.append(borrow items, try convert(.g, t: part));
+            let items: array.InternalArray<json.Value> = collect {
+                for part in t.children {
+                    if part.op != '~' {
+                        yield try convert(.g, t: part);
+                    }
                 }
-            }
+            };
             if len(items) == 0 {
                 return nodes.blank();
             }
@@ -88,10 +96,10 @@ fn convert(g: grammar.Grammar, t: grammar.Term) -> Result<json.Value, grammar.Er
             return nodes.group(.kind, .items);
         },
         '!' => {
-            // Lookahead for calls and standalone match is resolved by GLR.
+            // Lookahead for calls, variants and standalone match is resolved by GLR.
             assert(len(t.children) == 1);
             let look = array.at(t.children, 0);
-            if look.op == '@' && look.value == "call_start" || look.op == '=' && look.value == "match" {
+            if look.op == '@' && (look.value == "call_start" || look.value == "capital_id") || look.op == '=' && (look.value == "match" || look.value == ".") {
                 return nodes.blank();
             }
         },
@@ -106,29 +114,30 @@ fn convert(g: grammar.Grammar, t: grammar.Term) -> Result<json.Value, grammar.Er
 fn fragment(g: grammar.Grammar) -> Result<json.Value, grammar.Error> {
     let normal = try nodes.rule(.g, name: "fragment");
     let tests = try nodes.rule(.g, name: "test_file");
-    var steps: array.InternalArray<json.Value> = array.of();
     var index: uint64 = 0;
-    for step in normal.children {
-        if step.op == '~' {
-            continue;
-        }
-        while index < len(tests.children) && array.at(tests.children, index).op == '~' {
+    let steps: array.InternalArray<json.Value> = collect {
+        for step in normal.children {
+            if step.op == '~' {
+                continue;
+            }
+            while index < len(tests.children) && array.at(tests.children, index).op == '~' {
+                index += 1;
+            }
+            if step.op != '{' || index >= len(tests.children) || array.at(tests.children, index).op != '{' {
+                return err(new grammar.Error { message: "incompatible file entries" });
+            }
+            let other = array.at(tests.children, index);
             index += 1;
+            assert(len(step.children) == 1 && len(other.children) == 1);
+            let a = try convert(.g, t: array.at(step.children, 0));
+            let b = try convert(.g, t: array.at(other.children, 0));
+            var item = a;
+            if json.encode(a) != json.encode(b) {
+                item = nodes.group(kind: "CHOICE", items: array.of(a, b));
+            }
+            yield nodes.wrap(kind: "REPEAT", content: item);
         }
-        if step.op != '{' || index >= len(tests.children) || array.at(tests.children, index).op != '{' {
-            return err(new grammar.Error { message: "incompatible file entries" });
-        }
-        let other = array.at(tests.children, index);
-        index += 1;
-        assert(len(step.children) == 1 && len(other.children) == 1);
-        let a = try convert(.g, t: array.at(step.children, 0));
-        let b = try convert(.g, t: array.at(other.children, 0));
-        var item = a;
-        if json.encode(a) != json.encode(b) {
-            item = nodes.group(kind: "CHOICE", items: array.of(a, b));
-        }
-        grow.append(borrow steps, nodes.wrap(kind: "REPEAT", content: item));
-    }
+    };
     return nodes.group(kind: "SEQ", items: steps);
 }
 
@@ -152,7 +161,12 @@ pub fn production(g: grammar.Grammar, name: bytes) -> Result<json.Value, grammar
         }
     }
     let t = try nodes.rule(.g, .name);
-    return try convert(.g, .t);
+    let rule = try convert(.g, .t);
+    // Prefer fields and shorthand arguments when a dotted name is ambiguous.
+    if name == "access" || name == "transfer" || name == "initializer" {
+        return nodes.precedence(kind: "PREC_DYNAMIC", rank: 1, content: rule);
+    }
+    return rule;
 }
 
 // A repetition normally becomes an invisible Tree-sitter auxiliary rule.
@@ -164,10 +178,11 @@ fn split_access(t: grammar.Term, parts: borrow array.InternalArray<grammar.Term>
         let ref = new grammar.Term { op: '@', value: "access", children: array.of() };
         return new grammar.Term { op: '{', value: "", children: array.of(ref) };
     }
-    var children: array.InternalArray<grammar.Term> = array.of();
-    for child in t.children {
-        grow.append(borrow children, split_access(t: child, borrow .parts));
-    }
+    let children: array.InternalArray<grammar.Term> = collect {
+        for child in t.children {
+            yield split_access(t: child, borrow .parts);
+        }
+    };
     return new grammar.Term { op: t.op, value: t.value, .children };
 }
 
@@ -182,7 +197,8 @@ fn terminal(g: grammar.Grammar, name: bytes) -> Result<json.Value, grammar.Error
                     return try nodes.literal(first.value);
                 }
             }
-            if name == "c_abi" && item.starts.op == '?' {
+            // Leave spelling checks to the compiler, as for the ABI string.
+            if (name == "capital" || name == "c_abi") && item.starts.op == '?' {
                 return try nodes.symbol(item.starts.value);
             }
             return err(new grammar.Error { message: b"unsupported custom terminal " + name });

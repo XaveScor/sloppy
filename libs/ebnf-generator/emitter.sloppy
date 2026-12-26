@@ -26,38 +26,41 @@ pub fn binary_code(b: grammar.Binary, public: bool, cursor: bytes) -> bytes {
     let chain = b"chain_" + b.name;
     let ty = b.output;
     let result_type = b"$peg.Parsed<" + ty + ">";
-    var code = b"fn " + power + "(word:bytes)->uint64 {return match word {\n";
-    var assoc: array.InternalArray<bytes> = array.of();
-    for i, operators in b.operators {
-        var parts: array.InternalArray<bytes> = array.of();
-        for operator in operators {
-            grow.append(borrow parts, grammar.quote(operator));
+    return collect {
+        yield ..b"fn " + power + "(word:bytes)->uint64 {return match word {\n";
+        var assoc: array.InternalArray<bytes> = array.of();
+        for i, operators in b.operators {
+            let parts: array.InternalArray<bytes> = collect {
+                for operator in operators {
+                    yield grammar.quote(operator);
+                }
+            };
+            let keys = byteops.join(.parts, separator: ", ");
+            yield ..keys + " => " + grammar.number(i + 1) + ",\n";
+            assert(i < len(b.right));
+            if array.at(b.right, i) {
+                grow.append(borrow assoc, keys);
+            }
         }
-        let keys = byteops.join(.parts, separator: ", ");
-        code += keys + " => " + grammar.number(i + 1) + ",\n";
-        assert(i < len(b.right));
-        if array.at(b.right, i) {
-            grow.append(borrow assoc, keys);
+        yield .."else => 0,};}\n";
+        yield ..b"fn " + chain + "(s:borrow $peg.State,minimum:uint64)->" + result_type + "{\n";
+        yield ..b"let head:" + ty + "=recognize_" + b.operand + "(borrow s) else {return " + result_type + "(new $peg.Miss {});}\n";
+        yield ..b"var left=head; while true { let op=$peg.word(borrow s); let power=" + power + "(op); if power<minimum {break;}\n";
+        if references(code: b.action, name: "at") {
+            yield ..b"let at:" + cursor + "=$peg.here(borrow s);";
         }
-    }
-    code += "else => 0,};}\n";
-    code += b"fn " + chain + "(s:borrow $peg.State,minimum:uint64)->" + result_type + "{\n";
-    code += b"let head:" + ty + "=recognize_" + b.operand + "(borrow s) else {return " + result_type + "(new $peg.Miss {});}\n";
-    code += b"var left=head; while true { let op=$peg.word(borrow s); let power=" + power + "(op); if power<minimum {break;}\n";
-    if references(code: b.action, name: "at") {
-        code += b"let at:" + cursor + "=$peg.here(borrow s);";
-    }
-    code += b"let m=$peg.mark(borrow s); $peg.consume(borrow s);\n";
-    var next = b"power+1";
-    if len(assoc) > 0 {
-        next = b"match op {" + byteops.join(parts: assoc, separator: ", ") + "=>power,else=>power+1,}";
-    }
-    code += b"let right:" + ty + "=" + chain + "(borrow .s, minimum:" + next + ") else {$peg.restore(borrow .s,.m);break;}\n";
-    code += b"left=" + b.action + "; } return " + result_type + "(left); }\n";
-    if public {
-        code += "pub ";
-    }
-    return code + "fn recognize_" + b.name + "(s:borrow $peg.State)->" + result_type + "{return " + chain + "(borrow .s,minimum:1); }\n";
+        yield ..b"let m=$peg.mark(borrow s); $peg.consume(borrow s);\n";
+        var next = b"power+1";
+        if len(assoc) > 0 {
+            next = b"match op {" + byteops.join(parts: assoc, separator: ", ") + "=>power,else=>power+1,}";
+        }
+        yield ..b"let right:" + ty + "=" + chain + "(borrow .s, minimum:" + next + ") else {$peg.restore(borrow .s,.m);break;}\n";
+        yield ..b"left=" + b.action + "; } return " + result_type + "(left); }\n";
+        if public {
+            yield .."pub ";
+        }
+        yield .."fn recognize_" + b.name + "(s:borrow $peg.State)->" + result_type + "{return " + chain + "(borrow .s,minimum:1); }\n";
+    };
 }
 
 fn capture(g: grammar.Grammar, name: bytes, label: bytes, abort: bytes) -> Result<bytes, grammar.Error> {
@@ -93,11 +96,11 @@ fn emit(g: grammar.Grammar, t: grammar.Term, e: borrow Emitter, abort: bytes) ->
         return t.value + "\n";
     }
     if t.op == '&' {
-        var code = b"";
-        for child in t.children {
-            code += try emit(.g, t: child, borrow .e, .abort);
-        }
-        return code;
+        return collect {
+            for child in t.children {
+                yield ..try emit(.g, t: child, borrow .e, .abort);
+            }
+        };
     }
     if t.op == ':' {
         assert(len(t.children) == 1);
@@ -251,72 +254,75 @@ fn predict(f: First, word: bytes, kind: bytes) -> bytes {
     if f.empty {
         return "true";
     }
-    var parts = array.of(b"s.diagnose");
-    if len(f.literals) > 0 {
-        grow.append(borrow parts, member(value: word, values: f.literals, category: false));
-    }
-    if len(f.classes) > 0 {
-        grow.append(borrow parts, member(value: kind, values: f.classes, category: true));
-    }
+    let parts = collect {
+        yield b"s.diagnose";
+        if len(f.literals) > 0 {
+            yield member(value: word, values: f.literals, category: false);
+        }
+        if len(f.classes) > 0 {
+            yield member(value: kind, values: f.classes, category: true);
+        }
+    };
     return byteops.join(.parts, separator: " || ");
 }
 
 pub fn production(g: grammar.Grammar, name: bytes, t: grammar.Term, public: bool) -> Result<bytes, grammar.Error> {
     let ty = try output_type(.g, .name);
     var e = new Emitter { context: name, output: ty, serial: 0 };
-    var code = b"";
-    if public {
-        code = "pub ";
-    }
-    code += "fn recognize_" + name + "(s:borrow $peg.State)->$peg.Parsed<" + ty + ">{\n";
-    var options = array.of(t);
-    var values: array.InternalArray<bytes> = array.of();
-    if t.op == '|' && !try vocabulary(.g, .t, borrow .values) {
-        options = t.children;
-    }
-    let id = try grammar.lookup(.g, .name);
-    assert(id < len(g.results));
-    let implicit = array.at(g.results, id) == "";
-    if implicit {
-        code += "let spelling=$peg.word(borrow s);\n";
-    }
-    code += "let m=$peg.mark(borrow s);\n";
-    var has_word = false;
-    var has_kind = false;
-    if len(options) > 1 {
-        for candidate in options {
-            let f = try first(.g, t: candidate);
-            if !f.empty {
-                has_word = has_word || len(f.literals) > 0;
-                has_kind = has_kind || len(f.classes) > 0;
+    return collect {
+        if public {
+            yield .."pub ";
+        }
+        yield .."fn recognize_" + name + "(s:borrow $peg.State)->$peg.Parsed<" + ty + ">{\n";
+        var options = array.of(t);
+        var values: array.InternalArray<bytes> = array.of();
+        if t.op == '|' && !try vocabulary(.g, .t, borrow .values) {
+            options = t.children;
+        }
+        let id = try grammar.lookup(.g, .name);
+        assert(id < len(g.results));
+        let implicit = array.at(g.results, id) == "";
+        if implicit {
+            yield .."let spelling=$peg.word(borrow s);\n";
+        }
+        yield .."let m=$peg.mark(borrow s);\n";
+        var has_word = false;
+        var has_kind = false;
+        if len(options) > 1 {
+            for candidate in options {
+                let f = try first(.g, t: candidate);
+                if !f.empty {
+                    has_word = has_word || len(f.literals) > 0;
+                    has_kind = has_kind || len(f.classes) > 0;
+                }
+            }
+            if has_word {
+                yield .."let look=$peg.word(borrow s);\n";
+            }
+            if has_kind {
+                yield .."let category=$peg.kind(borrow s);\n";
             }
         }
-        if has_word {
-            code += "let look=$peg.word(borrow s);\n";
+        for i, option in options {
+            try check_action(t: option, required: !implicit, .name);
+            var condition = b"true";
+            if len(options) > 1 {
+                condition = predict(f: try first(.g, t: option), word: "look", kind: "category");
+            }
+            yield .."while " + condition + " {\n";
+            var abort = b"break;";
+            if i + 1 < len(options) {
+                abort = "$peg.restore(borrow .s,.m); break;";
+            }
+            yield ..try emit(.g, t: option, borrow .e, .abort);
+            if implicit {
+                yield .."return $peg.Parsed<bytes>(spelling);\n";
+            }
+            yield .."}\n";
         }
-        if has_kind {
-            code += "let category=$peg.kind(borrow s);\n";
-        }
-    }
-    for i, option in options {
-        try check_action(t: option, required: !implicit, .name);
-        var condition = b"true";
-        if len(options) > 1 {
-            condition = predict(f: try first(.g, t: option), word: "look", kind: "category");
-        }
-        code += "while " + condition + " {\n";
-        var abort = b"break;";
-        if i + 1 < len(options) {
-            abort = "$peg.restore(borrow .s,.m); break;";
-        }
-        code += try emit(.g, t: option, borrow .e, .abort);
-        if implicit {
-            code += "return $peg.Parsed<bytes>(spelling);\n";
-        }
-        code += "}\n";
-    }
-    code += "$peg.restore(borrow .s,.m);\nreturn $peg.Parsed<" + ty + ">(new $peg.Miss {});\n";
-    return code + "}\n";
+        yield .."$peg.restore(borrow .s,.m);\nreturn $peg.Parsed<" + ty + ">(new $peg.Miss {});\n";
+        yield .."}\n";
+    };
 }
 
 // Named shorthand such as .at is an identifier, but math.apply is not.
@@ -353,10 +359,11 @@ fn references(code: bytes, name: bytes) -> bool {
 }
 
 fn render_keys(values: array.InternalArray<bytes>, category: bool) -> bytes {
-    var computed = array.allocate<bytes>(len(values));
-    for v in values {
-        grow.append(borrow computed, key(.v, .category));
-    }
+    let computed: array.InternalArray<bytes> = collect {
+        for v in values {
+            yield key(.v, .category);
+        }
+    };
     return byteops.join(parts: computed, separator: ", ");
 }
 

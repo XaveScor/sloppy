@@ -72,66 +72,70 @@ pub fn check(
     } else {
         grow.append(borrow remaining, whole);
     }
-    var arms: array.InternalArray<ir.Arm> = array.of();
-    for arm in cases {
-        var row = new Row { axes: array.of() };
-        var extra: array.InternalArray<Row> = array.of();
-        let selected = try pattern(
-            borrow .m,
-            at: arm.at,
-            .ty,
-            selector: arm.selector,
-            borrow .row,
-            borrow .extra
-        );
-        grow.append(borrow arms, new ir.Arm { at: arm.at, pattern: selected });
-        var masks = array.of(row);
-        for alt in extra {
-            grow.append(borrow masks, alt);
-        }
-        for mask in masks {
-            let unreachable_arm = symbols.issue(at: arm.at, code: "E0402", message: "unreachable match arm");
-            if len(remaining) == 0 {
-                return err(unreachable_arm);
-            }
-            if let _: ir.Values = selected {
-                var fits = false;
-                for r in remaining {
-                    assert(len(r.axes) > 0 && len(mask.axes) > 0);
-                    let a = array.at(r.axes, 0);
-                    let b = array.at(mask.axes, 0);
-                    fits = fits || !integer.less(a: b.lo, b: a.lo) && !integer.less(a: a.hi, b: b.hi);
+    let arms: array.InternalArray<ir.Arm> = collect {
+        for arm in cases {
+            var row = new Row { axes: array.of() };
+            var extra: array.InternalArray<Row> = array.of();
+            let selected = try pattern(
+                borrow .m,
+                at: arm.at,
+                .ty,
+                selector: arm.selector,
+                borrow .row,
+                borrow .extra
+            );
+            yield new ir.Arm { at: arm.at, pattern: selected };
+            let masks = collect {
+                yield row;
+                for alt in extra {
+                    yield alt;
                 }
-                if !fits {
-                    return err(
-                        symbols.error(at: arm.at, message: "duplicate or overlapping match pattern")
-                    );
+            };
+            for mask in masks {
+                let unreachable_arm = symbols.issue(at: arm.at, code: "E0402", message: "unreachable match arm");
+                if len(remaining) == 0 {
+                    return err(unreachable_arm);
                 }
+                if let _: ir.Values = selected {
+                    var fits = false;
+                    for r in remaining {
+                        assert(len(r.axes) > 0 && len(mask.axes) > 0);
+                        let a = array.at(r.axes, 0);
+                        let b = array.at(mask.axes, 0);
+                        fits = fits || !integer.less(a: b.lo, b: a.lo) && !integer.less(a: a.hi, b: b.hi);
+                    }
+                    if !fits {
+                        return err(
+                            symbols.error(at: arm.at, message: "duplicate or overlapping match pattern")
+                        );
+                    }
+                }
+                var reached = false;
+                var rest: array.InternalArray<Row> = array.of();
+                for previous in remaining {
+                    reached = subtract(row: previous, .mask, out: borrow rest) || reached;
+                }
+                if !reached {
+                    return err(unreachable_arm);
+                }
+                remaining = rest;
             }
-            var reached = false;
-            var rest: array.InternalArray<Row> = array.of();
-            for previous in remaining {
-                reached = subtract(row: previous, .mask, out: borrow rest) || reached;
-            }
-            if !reached {
-                return err(unreachable_arm);
-            }
-            remaining = rest;
         }
-    }
+    };
     if !partial && len(remaining) > 0 {
         return err(
             symbols.error(.at, message: b"non-exhaustive match on '" + ir.display(ty) + "'")
         );
     }
-    var missing: array.InternalArray<uint64> = array.of();
-    for uncovered in remaining {
-        assert(len(uncovered.axes) == 1);
-        let tags = array.at(uncovered.axes, 0);
-        for tag in uint64(tags.lo.magnitude)..=uint64(tags.hi.magnitude) {
-            grow.append(borrow missing, tag);
+    let missing: array.InternalArray<uint64> = collect {
+        for uncovered in remaining {
+            assert(len(uncovered.axes) == 1);
+            let tags = array.at(uncovered.axes, 0);
+            for tag in uint64(tags.lo.magnitude)..=uint64(tags.hi.magnitude) {
+                yield tag;
+            }
         }
-    }
+    };
     return new Coverage { .arms, .missing };
 }
 
@@ -328,20 +332,18 @@ fn pattern(
             if len(parts) != len(product.items) {
                 return err(symbols.error(.at, message: "tuple pattern arity mismatch"));
             }
-            var children: array.InternalArray<ir.Pattern> = array.of();
-            for i, part in product.items {
-                grow.append(
-                    borrow children,
-                    try pattern(
+            let children: array.InternalArray<ir.Pattern> = collect {
+                for i, part in product.items {
+                    yield try pattern(
                         borrow .m,
                         .at,
                         ty: array.at(parts, i),
                         selector: part,
                         borrow .row,
                         borrow .extra
-                    )
-                );
-            }
+                    );
+                }
+            };
             return ir.Pattern(children);
         },
         (b: ast.Binding) => {
@@ -377,16 +379,17 @@ fn pattern(
                     }
                 }
             }
-            var items: array.InternalArray<ir.Literal> = array.of();
-            for j, p in patterns_list {
-                let (value, span) = try literal(borrow .m, .ty, .p);
-                grow.append(borrow items, value);
-                if j == 0 {
-                    grow.append(borrow row.axes, span);
-                } else {
-                    grow.append(borrow extra, new Row { axes: array.of(span) });
+            let items: array.InternalArray<ir.Literal> = collect {
+                for j, p in patterns_list {
+                    let (value, span) = try literal(borrow .m, .ty, .p);
+                    yield value;
+                    if j == 0 {
+                        grow.append(borrow row.axes, span);
+                    } else {
+                        grow.append(borrow extra, new Row { axes: array.of(span) });
+                    }
                 }
-            }
+            };
             return ir.Pattern(new ir.Values { .items });
         },
     }

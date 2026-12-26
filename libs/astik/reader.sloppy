@@ -2,7 +2,6 @@ module reader;
 import internal.array;
 import objects;
 import std.byteops;
-import std.collections.grow;
 import std.set;
 import std.sqlite;
 import std.zlib;
@@ -26,11 +25,11 @@ pub fn character(n: Node) -> Result<byte, vault.Error> {
 }
 
 pub fn children(n: Node) -> Result<array.InternalArray<Node>, vault.Error> {
-    var out: array.InternalArray<Node> = array.of();
-    for raw in try frames(n.data) {
-        grow.append(borrow out, try node(raw));
-    }
-    return out;
+    return collect {
+        for raw in try frames(n.data) {
+            yield try node(raw);
+        }
+    };
 }
 
 pub fn expand(db: borrow sqlite.Database, id: bytes) -> Result<bytes, objects.Failure> {
@@ -39,37 +38,38 @@ pub fn expand(db: borrow sqlite.Database, id: bytes) -> Result<bytes, objects.Fa
     if scalar(n.tag) {
         return raw;
     }
-    var parts: array.InternalArray<bytes> = array.of();
-    for child in try frames(n.data) {
-        if len(child) >= 2 && array.section(child, end: 2) == "@:" {
-            let data = try expand(borrow .db, id: array.section(child, start: 2));
-            grow.append(borrow parts, wire.frame(data));
-        } else {
-            grow.append(borrow parts, wire.frame(child));
+    let parts: array.InternalArray<bytes> = collect {
+        for child in try frames(n.data) {
+            if len(child) >= 2 && array.section(child, end: 2) == "@:" {
+                let data = try expand(borrow .db, id: array.section(child, start: 2));
+                yield wire.frame(data);
+            } else {
+                yield wire.frame(child);
+            }
         }
-    }
+    };
     return n.tag + ":" + byteops.join(.parts, separator: "");
 }
 
 fn frames(data: bytes) -> Result<array.InternalArray<bytes>, vault.Error> {
     var pos: uint64 = 0;
-    var out: array.InternalArray<bytes> = array.of();
-    while pos < len(data) {
-        let end: uint64 satisfies end < len(data) = find_byte(.data, needle: ':', start: pos) else {
-            return err(store.error("invalid AST frame"));
+    return collect {
+        while pos < len(data) {
+            let end: uint64 satisfies end < len(data) = find_byte(.data, needle: ':', start: pos) else {
+                return err(store.error("invalid AST frame"));
+            }
+            assert(pos <= end);
+            let n = try wire.number(array.section(data, start: pos, .end));
+            pos = end + 1;
+            if pos > len(data) || n > len(data) - pos {
+                return err(store.error("short AST frame"));
+            }
+            let stop = pos + n;
+            assert(pos <= stop && stop <= len(data));
+            yield array.section(data, start: pos, end: stop);
+            pos = stop;
         }
-        assert(pos <= end);
-        let n = try wire.number(array.section(data, start: pos, .end));
-        pos = end + 1;
-        if pos > len(data) || n > len(data) - pos {
-            return err(store.error("short AST frame"));
-        }
-        let stop = pos + n;
-        assert(pos <= stop && stop <= len(data));
-        grow.append(borrow out, array.section(data, start: pos, end: stop));
-        pos = stop;
-    }
-    return out;
+    };
 }
 
 fn intern(db: borrow sqlite.Database, raw: bytes, force: bool) -> Result<bytes, sqlite.Error | zlib.Error | vault.Error> {
@@ -84,15 +84,16 @@ fn intern(db: borrow sqlite.Database, raw: bytes, force: bool) -> Result<bytes, 
     }
     var record = raw;
     if !scalar(n.tag) {
-        var parts: array.InternalArray<bytes> = array.of();
-        for child in try frames(n.data) {
-            let ref = try intern(
-                borrow .db,
-                raw: child,
-                force: n.tag == "File" || n.tag == "array.InternalArray<Function>" || n.tag == "array.InternalArray<Record>" || n.tag == "array.InternalArray<Protocol>" || n.tag == "array.InternalArray<Nominal>" || n.tag == "array.InternalArray<Constant>" || n.tag == "array.InternalArray<Header>"
-            );
-            grow.append(borrow parts, wire.frame(ref));
-        }
+        let parts: array.InternalArray<bytes> = collect {
+            for child in try frames(n.data) {
+                let ref = try intern(
+                    borrow .db,
+                    raw: child,
+                    force: n.tag == "File" || n.tag == "array.InternalArray<Function>" || n.tag == "array.InternalArray<Record>" || n.tag == "array.InternalArray<Protocol>" || n.tag == "array.InternalArray<Nominal>" || n.tag == "array.InternalArray<Constant>" || n.tag == "array.InternalArray<Header>"
+                );
+                yield wire.frame(ref);
+            }
+        };
         record = n.tag + ":" + byteops.join(.parts, separator: "");
     }
     let id = try objects.put(borrow .db, kind: "node", data: record, base: "");

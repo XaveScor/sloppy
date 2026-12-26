@@ -3,7 +3,6 @@ import checkout;
 import internal.array;
 import reconcile;
 import std.byteops;
-import std.collections.grow;
 import store;
 import vault;
 import wire;
@@ -19,27 +18,28 @@ fn combine(lines: array.InternalArray<bytes>, first: Edit, second: Edit) -> Resu
     if first.end > second.start || first.start == second.start {
         return err(store.error("incompatible AST schema: overlapping text edits"));
     }
-    var out: array.InternalArray<bytes> = array.of();
-    for i, line in lines {
-        if i == first.start {
-            for x in first.lines {
-                grow.append(borrow out, x);
+    let out: array.InternalArray<bytes> = collect {
+        for i, line in lines {
+            if i == first.start {
+                for x in first.lines {
+                    yield x;
+                }
+            }
+            if i == second.start {
+                for other_line in second.lines {
+                    yield other_line;
+                }
+            }
+            if i < first.start || i >= first.end && i < second.start || i >= second.end {
+                yield line;
             }
         }
-        if i == second.start {
-            for other_line in second.lines {
-                grow.append(borrow out, other_line);
+        if second.start == len(lines) {
+            for added_line in second.lines {
+                yield added_line;
             }
         }
-        if i < first.start || i >= first.end && i < second.start || i >= second.end {
-            grow.append(borrow out, line);
-        }
-    }
-    if second.start == len(lines) {
-        for added_line in second.lines {
-            grow.append(borrow out, added_line);
-        }
-    }
+    };
     return byteops.join(parts: out, separator: "\n");
 }
 
@@ -60,12 +60,13 @@ fn edit(base: array.InternalArray<bytes>, fresh: array.InternalArray<bytes>) -> 
         end -= 1;
         stop -= 1;
     }
-    var lines: array.InternalArray<bytes> = array.of();
-    for i, line in fresh {
-        if i >= start && i < stop {
-            grow.append(borrow lines, line);
+    let lines: array.InternalArray<bytes> = collect {
+        for i, line in fresh {
+            if i >= start && i < stop {
+                yield line;
+            }
         }
-    }
+    };
     return new Edit { .start, .end, .lines };
 }
 
@@ -85,25 +86,22 @@ pub fn merge(
     let old = index(base);
     let one = index(left);
     let two = index(right);
-    var files: array.InternalArray<checkout.File> = array.of();
-    for name in reconcile.union_keys(a: one, b: two) {
-        let value = try merge_file(
-            a: wire.get(t: old, k: name),
-            b: wire.get(t: one, k: name),
-            c: wire.get(t: two, k: name)
-        );
-        if len(value) >= 6 {
-            grow.append(
-                borrow files,
-                new checkout.File {
+    return collect {
+        for name in reconcile.union_keys(a: one, b: two) {
+            let value = try merge_file(
+                a: wire.get(t: old, k: name),
+                b: wire.get(t: one, k: name),
+                c: wire.get(t: two, k: name)
+            );
+            if len(value) >= 6 {
+                yield new checkout.File {
                     .name,
                     mode: array.section(value, end: 6),
                     data: array.section(value, start: 6),
-                }
-            );
+                };
+            }
         }
-    }
-    return files;
+    };
 }
 
 fn merge_file(a: bytes, b: bytes, c: bytes) -> Result<bytes, vault.Error> {

@@ -1,7 +1,6 @@
 module diagnostic;
 import internal.array;
 import std.byteops;
-import std.collections.grow;
 import std.json;
 
 #[derive(Copy)]
@@ -40,58 +39,55 @@ pub struct Unlocated {
 }
 
 pub fn display(errors: array.InternalArray<Error>) -> bytes {
-    var lines: array.InternalArray<bytes> = array.of();
-    for e in errors {
-        var line = e.code + " " + e.message;
-        if let at: Site = e.site {
-            line = position(at) + ": " + line;
-        }
-        if len(e.chain) > 1 {
-            for i, name in e.chain {
-                if i == 0 {
-                    line += " via ";
-                } else {
-                    line += " -> ";
-                }
-                line += name;
+    let lines: array.InternalArray<bytes> = collect {
+        for e in errors {
+            var line = e.code + " " + e.message;
+            if let at: Site = e.site {
+                line = position(at) + ": " + line;
             }
+            if len(e.chain) > 1 {
+                for i, name in e.chain {
+                    if i == 0 {
+                        line += " via ";
+                    } else {
+                        line += " -> ";
+                    }
+                    line += name;
+                }
+            }
+            for r in e.related {
+                line += " (" + r.label + " at " + position(r.site) + ")";
+            }
+            yield bytes(line);
         }
-        for r in e.related {
-            line += " (" + r.label + " at " + position(r.site) + ")";
-        }
-        grow.append(borrow lines, bytes(line));
-    }
+    };
     return byteops.join(parts: lines, separator: "\n");
 }
 
 pub fn encode(errors: array.InternalArray<Error>) -> bytes {
-    var entries: array.InternalArray<json.Value> = array.of();
-    for e in errors {
-        let info = lookup(e.code);
-        assert(info.reason != "");
-        var site = json.null();
-        if let at: Site = e.site {
-            site = location(at);
-        }
-        var name = json.null();
-        if e.function != "" {
-            name = json.string(e.function);
-        }
-        var related: array.InternalArray<json.Value> = array.of();
-        for r in e.related {
-            grow.append(
-                borrow related,
-                json.object(
-                    array.of(
-                        json.member(key: "label", value: json.string(r.label)),
-                        json.member(key: "location", value: location(r.site))
-                    )
-                )
-            );
-        }
-        grow.append(
-            borrow entries,
-            json.object(
+    let entries: array.InternalArray<json.Value> = collect {
+        for e in errors {
+            let info = lookup(e.code);
+            assert(info.reason != "");
+            var site = json.null();
+            if let at: Site = e.site {
+                site = location(at);
+            }
+            var name = json.null();
+            if e.function != "" {
+                name = json.string(e.function);
+            }
+            let related: array.InternalArray<json.Value> = collect {
+                for r in e.related {
+                    yield json.object(
+                        array.of(
+                            json.member(key: "label", value: json.string(r.label)),
+                            json.member(key: "location", value: location(r.site))
+                        )
+                    );
+                }
+            };
+            yield json.object(
                 array.of(
                     json.member(key: "code", value: json.string(e.code)),
                     json.member(key: "severity", value: json.string("error")),
@@ -103,9 +99,9 @@ pub fn encode(errors: array.InternalArray<Error>) -> bytes {
                     json.member(key: "chain", value: json.strings(e.chain)),
                     json.member(key: "related", value: json.array_value(related))
                 )
-            )
-        );
-    }
+            );
+        }
+    };
     return json.encode(json.array_value(entries));
 }
 
@@ -115,10 +111,12 @@ pub fn explain(code: str) -> bytes {
     if info.reason == "" {
         return "";
     }
-    var lines = array.of(bytes(code + " " + info.reason));
-    for hint in info.suggestions {
-        grow.append(borrow lines, bytes("- " + hint));
-    }
+    let lines = collect {
+        yield bytes(code + " " + info.reason);
+        for hint in info.suggestions {
+            yield bytes("- " + hint);
+        }
+    };
     return byteops.join(parts: lines, separator: "\n");
 }
 

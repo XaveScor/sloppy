@@ -2,7 +2,6 @@ module fs;
 import internal.array;
 import std.byteops;
 import std.collections.algorithms;
-import std.collections.grow;
 import std.errno;
 
 const BLOCK: uint64 = 65536;
@@ -161,20 +160,21 @@ pub fn list_dir(path: bytes) -> Result<array.InternalArray<bytes>, FileError> {
     }
     var dir = Dir.Handle.create(handle);
     var buf = buffer(4096);
-    var names: array.InternalArray<bytes> = array.of();
-    while true {
-        let n = sl_readdir(handle: (borrow dir).Handle.raw(), data: borrow buf);
-        if n < 0 {
-            return err(os_error(n));
+    var names: array.InternalArray<bytes> = collect {
+        while true {
+            let n = sl_readdir(handle: (borrow dir).Handle.raw(), data: borrow buf);
+            if n < 0 {
+                return err(os_error(n));
+            }
+            if n == 0 {
+                break;
+            }
+            let name = try prefix(borrow .buf, n: uint64(n));
+            if name != "." && name != ".." {
+                yield name;
+            }
         }
-        if n == 0 {
-            break;
-        }
-        let name = try prefix(borrow .buf, n: uint64(n));
-        if name != "." && name != ".." {
-            grow.append(borrow names, name);
-        }
-    }
+    };
     algorithms.sort<bytes, before>(borrow names);
     return names;
 }
@@ -299,37 +299,37 @@ pub fn read_chunk(file: borrow File, limit: uint64) -> Result<ReadChunk, FileErr
     if limit == 0 {
         return err(new FileError { missing: false, message: "chunk size must be positive" });
     }
-    var output = buffer(0);
-    var remaining = limit;
-    while remaining > 0 {
-        var capacity = BLOCK;
-        if remaining < BLOCK {
-            capacity = remaining;
-        }
-        var buf = buffer(capacity);
-        let n = sl_read(fd: (borrow file).Descriptor.raw(), data: borrow buf);
-        if n < 0 {
-            return err(os_error(n));
-        }
-        if n == 0 {
-            break;
-        }
-        let count = uint64(n);
-        if count == capacity {
-            // A complete single-block request can transfer its storage directly.
-            if count == limit {
-                return new ReadChunk { data: freeze(move buf), eof: false };
+    let data: bytes = collect {
+        var remaining = limit;
+        while remaining > 0 {
+            var capacity = BLOCK;
+            if remaining < BLOCK {
+                capacity = remaining;
             }
-            buffer_append(borrow .output, data: freeze(move buf));
+            var buf = buffer(capacity);
+            let n = sl_read(fd: (borrow file).Descriptor.raw(), data: borrow buf);
+            if n < 0 {
+                return err(os_error(n));
+            }
+            if n == 0 {
+                break;
+            }
+            let count = uint64(n);
+            if count == capacity {
+                // A complete single-block request can transfer its storage directly.
+                if count == limit {
+                    return new ReadChunk { data: freeze(move buf), eof: false };
+                }
+                yield ..freeze(move buf);
+                remaining = remaining - count;
+                continue;
+            } else {
+                let part = try prefix(borrow .buf, n: count);
+                yield ..part;
+            }
             remaining = remaining - count;
-            continue;
-        } else {
-            let part = try prefix(borrow .buf, n: count);
-            buffer_append(borrow .output, data: part);
         }
-        remaining = remaining - count;
-    }
-    let data = freeze(move output);
+    };
     return new ReadChunk { .data, eof: len(data) == 0 };
 }
 
@@ -453,14 +453,17 @@ pub fn write_atomic(path: bytes, data: bytes) -> Result<void, FileError> {
     }
     assert(start <= len(path));
     let hex = b"0123456789abcdef";
-    var name = array.section(path, end: start) + ".tmp-";
-    for random_byte in try random_bytes(16) {
-        let hi = uint64(random_byte / 16);
-        let lo = uint64(random_byte % 16);
-        assert(hi < len(hex) && lo < len(hex));
-        grow.append(borrow name, array.at(hex, hi));
-        grow.append(borrow name, array.at(hex, lo));
-    }
+    let name: bytes = collect {
+        yield ..array.section(path, end: start);
+        yield ..".tmp-";
+        for random_byte in try random_bytes(16) {
+            let hi = uint64(random_byte / 16);
+            let lo = uint64(random_byte % 16);
+            assert(hi < len(hex) && lo < len(hex));
+            yield array.at(hex, hi);
+            yield array.at(hex, lo);
+        }
+    };
     let fd = sl_open_write(path: name, exclusive: 1);
     try check_code(fd);
     try publish(.fd, .name, .path, .data) match {

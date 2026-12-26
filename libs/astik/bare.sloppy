@@ -414,12 +414,13 @@ pub fn verify(db: borrow sqlite.Database, root: bytes, branch: bytes, rev: bytes
                 grow.append(borrow expected, item);
             }
             if portable.digest(files: expected) != portable.digest(files) {
-                var published: array.InternalArray<checkout.File> = array.of();
-                for disk_item in files {
-                    if portable.managed(name: disk_item.name) {
-                        grow.append(borrow published, disk_item);
+                let published: array.InternalArray<checkout.File> = collect {
+                    for disk_item in files {
+                        if portable.managed(name: disk_item.name) {
+                            yield disk_item;
+                        }
                     }
-                }
+                };
                 if portable.digest(files: published) != try objects.lookup(borrow .db, key: b"v" + rev) {
                     return err(store.error("Git snapshot differs from Astik"));
                 }
@@ -437,17 +438,18 @@ fn write_commit(
 ) -> Result<bytes, objects.Failure> {
     let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
     var parent_ids: array.InternalArray<bytes> = array.of();
-    var parents: array.InternalArray<bytes> = array.of();
-    for parent in snapshots.parents(c) {
-        let parent_sha = try publish_history(borrow .db, .repo, rev: parent);
-        grow.append(borrow parents, parent_sha);
-        let original = try objects.lookup(borrow .db, key: b"u" + parent_sha);
-        if len(original) > 0 {
-            grow.append(borrow parent_ids, original);
-        } else {
-            grow.append(borrow parent_ids, parent);
+    let parents: array.InternalArray<bytes> = collect {
+        for parent in snapshots.parents(c) {
+            let parent_sha = try publish_history(borrow .db, .repo, rev: parent);
+            yield parent_sha;
+            let original = try objects.lookup(borrow .db, key: b"u" + parent_sha);
+            if len(original) > 0 {
+                grow.append(borrow parent_ids, original);
+            } else {
+                grow.append(borrow parent_ids, parent);
+            }
         }
-    }
+    };
     // A converted Git prefix can give the same parent different local IDs.
     // Keep the portable graph in the IDs declared by the published snapshots.
     var record = c;
@@ -469,11 +471,14 @@ fn write_commit(
         return err(store.error("no Git base for local history"));
     }
     let tree = try write_tree(.repo, previous: array.at(parents, 0), files: entries);
-    var argv = array.of(b"commit-tree", tree);
-    for ancestor in parents {
-        grow.append(borrow argv, "-p");
-        grow.append(borrow argv, ancestor);
-    }
+    let argv: array.InternalArray<bytes> = collect {
+        yield b"commit-tree";
+        yield tree;
+        for ancestor in parents {
+            yield "-p";
+            yield ancestor;
+        }
+    };
     let fresh = try gitwork.run(
         .repo,
         .argv,

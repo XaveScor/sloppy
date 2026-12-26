@@ -117,33 +117,35 @@ pub fn failure(e: engine.Failure, machine: bool) -> packet.Reply {
 }
 
 fn located(errors: array.InternalArray<diagnostic.Error>, base: bytes, shown: bytes) -> engine.Failure {
-    var out: array.InternalArray<diagnostic.Error> = array.of();
-    for item in errors {
-        var e = item;
-        if let site: diagnostic.Site = e.site {
-            var point = site;
-            point.file = engine.string(rebase(file: bytes(site.file), .base, .shown));
-            e.site = diagnostic.Location(point);
-        }
-        var notes: array.InternalArray<diagnostic.Related> = array.of();
-        for note in item.related {
-            var value = note;
-            value.site.file = engine.string(rebase(file: bytes(note.site.file), .base, .shown));
-            if value.label == "contract" {
-                e.message = e.message + " (" + value.site.file + ":" + text(value.site.line) + ":" + text(value.site.column) + ")";
-            } else {
-                grow.append(borrow notes, value);
+    let out: array.InternalArray<diagnostic.Error> = collect {
+        for item in errors {
+            var e = item;
+            if let site: diagnostic.Site = e.site {
+                var point = site;
+                point.file = engine.string(rebase(file: bytes(site.file), .base, .shown));
+                e.site = diagnostic.Location(point);
             }
-        }
-        e.related = notes;
-        if e.code == "E0000" || e.code == "E0601" {
-            let msg = bytes(e.message);
-            if base != "" && len(msg) > len(base) && array.section(msg, end: len(base)) == base && array.at(msg, len(base)) == '/' {
-                e.message = engine.string(rebase(file: msg, .base, .shown));
+            let notes: array.InternalArray<diagnostic.Related> = collect {
+                for note in item.related {
+                    var value = note;
+                    value.site.file = engine.string(rebase(file: bytes(note.site.file), .base, .shown));
+                    if value.label == "contract" {
+                        e.message = e.message + " (" + value.site.file + ":" + text(value.site.line) + ":" + text(value.site.column) + ")";
+                    } else {
+                        yield value;
+                    }
+                }
+            };
+            e.related = notes;
+            if e.code == "E0000" || e.code == "E0601" {
+                let msg = bytes(e.message);
+                if base != "" && len(msg) > len(base) && array.section(msg, end: len(base)) == base && array.at(msg, len(base)) == '/' {
+                    e.message = engine.string(rebase(file: msg, .base, .shown));
+                }
             }
+            yield e;
         }
-        grow.append(borrow out, e);
-    }
+    };
     return new engine.Failure { errors: out };
 }
 
@@ -269,17 +271,18 @@ pub fn request(p: borrow Project, input: bytes, shown: bytes, req: Request) -> R
         units: array.of(),
     };
     var others: array.InternalArray<Entry> = array.of();
-    var peers: array.InternalArray<storage.Snapshot> = array.of();
     var previous = false;
-    for item in p.entries {
-        if item.file == file {
-            entry = item;
-            previous = true;
-        } else {
-            grow.append(borrow others, item);
-            grow.append(borrow peers, item.saved);
+    let peers: array.InternalArray<storage.Snapshot> = collect {
+        for item in p.entries {
+            if item.file == file {
+                entry = item;
+                previous = true;
+            } else {
+                grow.append(borrow others, item);
+                yield item.saved;
+            }
         }
-    }
+    };
     p.entries = array.of();
     let response = try process_entry(borrow .p, borrow .entry, .peers, .req, .shown, retry: false) match {
         (err_value: engine.Failure) => failure(e: err_value, machine: req.machine),
@@ -370,10 +373,11 @@ fn translate(entry: borrow Entry, shown: bytes, tests: bool) -> Result<packet.Re
     }
     assert(len(entry.products) > 0);
     let unit = array.at(entry.products, 0).unit;
-    var paths = array.allocate<bytes>(len(unit.paths));
-    for file in unit.paths {
-        grow.append(borrow paths, rebase(.file, base: path.parent(entry.file), .shown));
-    }
+    let paths: array.InternalArray<bytes> = collect {
+        for file in unit.paths {
+            yield rebase(.file, base: path.parent(entry.file), .shown);
+        }
+    };
     let generated = try pipeline.generate(
         .unit,
         suite: tests,
@@ -402,19 +406,19 @@ fn translate(entry: borrow Entry, shown: bytes, tests: bool) -> Result<packet.Re
 }
 
 pub fn words(line: bytes) -> array.InternalArray<bytes> {
-    var result: array.InternalArray<bytes> = array.of();
     var i: uint64 = 0;
-    while i < len(line) {
-        if ascii.is_space(array.at(line, i)) {
-            i += 1;
-            continue;
+    return collect {
+        while i < len(line) {
+            if ascii.is_space(array.at(line, i)) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < len(line) && !ascii.is_space(array.at(line, i)) {
+                i += 1;
+            }
+            assert(start <= i && i <= len(line));
+            yield array.section(line, .start, end: i);
         }
-        let start = i;
-        while i < len(line) && !ascii.is_space(array.at(line, i)) {
-            i += 1;
-        }
-        assert(start <= i && i <= len(line));
-        grow.append(borrow result, array.section(line, .start, end: i));
-    }
-    return result;
+    };
 }

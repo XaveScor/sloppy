@@ -26,45 +26,46 @@ fn build(
 ) -> Result<uint8, engine.Failure | fs.FileError | process.ProcessError | io.WriteError> {
     var plans: array.InternalArray<incremental.Tests> = array.of();
     var cached: array.InternalArray<bool> = array.of();
-    var passed_tests: array.InternalArray<bool> = array.of();
     var hits: uint64 = 0;
     var dir_name = b"";
     var key = b"";
-    if tests && !command.uncached {
-        let folder = try compiler_host.canonical(path.parent(storage.absolute(file)));
-        let root = path.join(base: folder, name: path.filename(file));
-        dir_name = storage.directory(.root, tests: true);
-        key = b"tests/" + root;
-        if dir_name != "" {
-            let prior = storage.disk(dir: dir_name, .key, input: "");
-            let plan = try incremental.test_plan(inputs: generated.graph, data: prior) match {
-                (_: cache.Invalid) => {
-                    return err(engine.failed("invalid test dependency graph"));
-                },
-            };
-            cached = plan.cached;
-            var cursor: uint64 = 0;
-            for i, name in plan.names {
-                grow.append(borrow passed_tests, false);
-                if name == "" {
-                    continue;
+    var passed_tests: array.InternalArray<bool> = collect {
+        if tests && !command.uncached {
+            let folder = try compiler_host.canonical(path.parent(storage.absolute(file)));
+            let root = path.join(base: folder, name: path.filename(file));
+            dir_name = storage.directory(.root, tests: true);
+            key = b"tests/" + root;
+            if dir_name != "" {
+                let prior = storage.disk(dir: dir_name, .key, input: "");
+                let plan = try incremental.test_plan(inputs: generated.graph, data: prior) match {
+                    (_: cache.Invalid) => {
+                        return err(engine.failed("invalid test dependency graph"));
+                    },
+                };
+                cached = plan.cached;
+                var cursor: uint64 = 0;
+                for i, name in plan.names {
+                    yield false;
+                    if name == "" {
+                        continue;
+                    }
+                    if cursor >= len(generated.entries) || array.at(generated.entries, cursor).index != i || array.at(generated.entries, cursor).name != name {
+                        return err(engine.failed("invalid test index"));
+                    }
+                    cursor += 1;
+                    assert(i < len(cached));
+                    if array.at(cached, i) {
+                        hits += 1;
+                        try io.println(b"test " + name + " ... cached");
+                    }
                 }
-                if cursor >= len(generated.entries) || array.at(generated.entries, cursor).index != i || array.at(generated.entries, cursor).name != name {
-                    return err(engine.failed("invalid test index"));
+                if cursor != len(generated.entries) {
+                    return err(engine.failed("incomplete test suite"));
                 }
-                cursor += 1;
-                assert(i < len(cached));
-                if array.at(cached, i) {
-                    hits += 1;
-                    try io.println(b"test " + name + " ... cached");
-                }
+                grow.append(borrow plans, plan);
             }
-            if cursor != len(generated.entries) {
-                return err(engine.failed("incomplete test suite"));
-            }
-            grow.append(borrow plans, plan);
         }
-    }
+    };
     let total = len(generated.entries);
     assert(hits <= total);
     let pending = total - hits;
@@ -327,15 +328,16 @@ fn report(failure: engine.Failure, machine: bool) -> uint8 {
 }
 
 async fn run_tests(command: cli.Command) -> Result<uint8, engine.Failure | fs.FileError | process.ProcessError | io.WriteError> {
-    var files: array.InternalArray<bytes> = array.of();
-    if try fs.info(command.input).dir {
-        for entry in try suites(command.input) {
-            grow.append(borrow files, entry);
+    let files: array.InternalArray<bytes> = collect {
+        if try fs.info(command.input).dir {
+            for entry in try suites(command.input) {
+                yield entry;
+            }
+        } else {
+            let names = try engine.pair(command.input);
+            yield names.suite;
         }
-    } else {
-        let names = try engine.pair(command.input);
-        grow.append(borrow files, names.suite);
-    }
+    };
     if len(files) == 0 {
         return err(engine.failed("no .test.sloppy files found"));
     }
@@ -354,19 +356,19 @@ async fn run_tests(command: cli.Command) -> Result<uint8, engine.Failure | fs.Fi
 }
 
 fn suites(directory: bytes) -> Result<array.InternalArray<bytes>, fs.FileError> {
-    var result: array.InternalArray<bytes> = array.of();
-    for name in try fs.list_dir(directory) {
-        let file = path.join(base: directory, .name);
-        let info = try fs.info(file);
-        if (info.dir || info.file) && !info.link && cli.discover(.name, directory: info.dir) {
-            if info.dir {
-                for entry in try suites(file) {
-                    grow.append(borrow result, entry);
+    return collect {
+        for name in try fs.list_dir(directory) {
+            let file = path.join(base: directory, .name);
+            let info = try fs.info(file);
+            if (info.dir || info.file) && !info.link && cli.discover(.name, directory: info.dir) {
+                if info.dir {
+                    for entry in try suites(file) {
+                        yield entry;
+                    }
+                } else {
+                    yield file;
                 }
-            } else {
-                grow.append(borrow result, file);
             }
         }
-    }
-    return result;
+    };
 }

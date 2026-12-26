@@ -137,28 +137,29 @@ fn analyze(
         storage.save(borrow .s, plan: array.at(plans, 0), analysis: checked);
     }
     if len(checked.errors) > 0 {
-        var errors: array.InternalArray<diagnostic.Error> = array.of();
-        for finding in checked.errors {
-            assert(finding.index < len(input.program.functions));
-            let def = array.at(input.program.functions, finding.index);
-            assert(def.file < len(paths));
-            let file = array.at(paths, def.file);
-            var error = problem(e: finding.problem, .file, owner: def.item.name);
-            for note in finding.related {
-                grow.append(
-                    borrow error.related,
-                    new diagnostic.Related {
-                        label: note.label,
-                        site: new diagnostic.Site {
-                            file: string(file),
-                            line: note.at.line,
-                            column: note.at.column,
-                        },
-                    }
-                );
+        let errors: array.InternalArray<diagnostic.Error> = collect {
+            for finding in checked.errors {
+                assert(finding.index < len(input.program.functions));
+                let def = array.at(input.program.functions, finding.index);
+                assert(def.file < len(paths));
+                let file = array.at(paths, def.file);
+                var error = problem(e: finding.problem, .file, owner: def.item.name);
+                for note in finding.related {
+                    grow.append(
+                        borrow error.related,
+                        new diagnostic.Related {
+                            label: note.label,
+                            site: new diagnostic.Site {
+                                file: string(file),
+                                line: note.at.line,
+                                column: note.at.column,
+                            },
+                        }
+                    );
+                }
+                yield error;
             }
-            grow.append(borrow errors, error);
-        }
+        };
         return err(new Failure { .errors });
     }
     let session = compiler.checked(
@@ -365,37 +366,39 @@ fn load(s: borrow storage.State, tracked: borrow Inputs, source: bytes, suite: b
                     has_module: false
                 );
                 var paths = array.of(file);
-                var images = array.of(first);
-                if request.name == "" && suite != "" {
-                    let suite_target = try compiler_host.canonical(suite);
-                    if loader.inside(base: standard, file: canonical) && !loader.inside(base: standard, file: suite_target) {
-                        return err(untrusted(at: lexer.start(), file: suite, message: "standard library tests must be inside the trusted directory"));
-                    }
-                    var header = false;
-                    if let _: ast.Header = first.file.header {
-                        header = true;
-                    }
-                    let extra = try read(
-                        borrow .s,
-                        borrow .tracked,
-                        standard: false,
-                        file: suite,
-                        target: suite_target,
-                        tests: true,
-                        has_module: header
-                    );
-                    var has_tests = false;
-                    for item in extra.file.functions {
-                        if item.testing {
-                            has_tests = true;
+                let images = collect {
+                    yield first;
+                    if request.name == "" && suite != "" {
+                        let suite_target = try compiler_host.canonical(suite);
+                        if loader.inside(base: standard, file: canonical) && !loader.inside(base: standard, file: suite_target) {
+                            return err(untrusted(at: lexer.start(), file: suite, message: "standard library tests must be inside the trusted directory"));
                         }
+                        var header = false;
+                        if let _: ast.Header = first.file.header {
+                            header = true;
+                        }
+                        let extra = try read(
+                            borrow .s,
+                            borrow .tracked,
+                            standard: false,
+                            file: suite,
+                            target: suite_target,
+                            tests: true,
+                            has_module: header
+                        );
+                        var has_tests = false;
+                        for item in extra.file.functions {
+                            if item.testing {
+                                has_tests = true;
+                            }
+                        }
+                        if !has_tests {
+                            return err(failed(suite + ": no test declarations"));
+                        }
+                        grow.append(borrow paths, suite);
+                        yield extra;
                     }
-                    if !has_tests {
-                        return err(failed(suite + ": no test declarations"));
-                    }
-                    grow.append(borrow paths, suite);
-                    grow.append(borrow images, extra);
-                }
+                };
                 let external = try loader.enter(borrow .state, .request, .canonical, .paths, .images) match {
                     (bad: parser.ParseError) => {
                         return err(syntax(e: bad, .file));
@@ -536,23 +539,25 @@ fn resolve_scope(s: borrow storage.State, ready: loader.Ready) -> Result<array.I
         }
         s.counts.resolved += 1;
     }
-    var originals = array.allocate<ast.File>(len(ready.images));
-    for tree in ready.images {
-        grow.append(borrow originals, try trees.complete(tree));
-    }
+    let originals: array.InternalArray<ast.File> = collect {
+        for tree in ready.images {
+            yield try trees.complete(tree);
+        }
+    };
     let resolved = try loader.rewrite(.ready, files: originals) match {
         (invalid: parser.ParseError) => {
             return err(syntax(e: invalid, file: ""));
         },
     };
-    var out: array.InternalArray<trees.Tree> = array.of();
-    for item in resolved {
-        if s.enabled {
-            grow.append(borrow out, trees.store(item));
-        } else {
-            grow.append(borrow out, trees.plain(item));
+    let out: array.InternalArray<trees.Tree> = collect {
+        for item in resolved {
+            if s.enabled {
+                yield trees.store(item);
+            } else {
+                yield trees.plain(item);
+            }
         }
-    }
+    };
     if s.enabled {
         storage.put(borrow .s, .key, input: ready.key, value: trees.pack(out));
     }

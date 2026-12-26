@@ -173,12 +173,12 @@ fn accepts(sets: array.InternalArray<Bits>, ins: Inst, b: byte, dotall: bool) ->
 }
 
 fn add_event(events: array.InternalArray<CaptureEvent>, value: CaptureEvent) -> array.InternalArray<CaptureEvent> {
-    var result: array.InternalArray<CaptureEvent> = array.of();
-    for event in events {
-        grow.append(borrow result, event);
-    }
-    grow.append(borrow result, value);
-    return result;
+    return collect {
+        for event in events {
+            yield event;
+        }
+        yield value;
+    };
 }
 
 fn after_backslash(b: byte, next: uint64) -> Result<Atom, RegexError> {
@@ -211,72 +211,73 @@ fn capture_events(re: Program, line: bytes, span: Span) -> array.InternalArray<C
         while len(seen) < len(re.code) {
             grow.append(borrow seen, false);
         }
-        var next: array.InternalArray<CaptureThread> = array.of();
         var j: uint64 = 0;
-        while j < len(active) {
-            let current = array.at(active, j);
-            j += 1;
-            var pc = current.pc;
-            var events = current.events;
-            while pc < len(re.code) && pc < len(seen) && !array.at(seen, pc) {
-                array.at(seen, pc) = true;
-                let instruction = array.at(re.code, pc);
-                let op = instruction.op;
-                if op == '#' {
-                    if i == span.end {
-                        return events;
+        let next: array.InternalArray<CaptureThread> = collect {
+            while j < len(active) {
+                let current = array.at(active, j);
+                j += 1;
+                var pc = current.pc;
+                var events = current.events;
+                while pc < len(re.code) && pc < len(seen) && !array.at(seen, pc) {
+                    array.at(seen, pc) = true;
+                    let instruction = array.at(re.code, pc);
+                    let op = instruction.op;
+                    if op == '#' {
+                        if i == span.end {
+                            return events;
+                        }
+                        break;
                     }
-                    break;
+                    if op == '>' {
+                        pc = instruction.arg;
+                        continue;
+                    }
+                    if op == '|' || op == 'Q' || op == 'R' || op == 'q' || op == 'r' {
+                        grow.append(borrow active, new CaptureThread { pc: instruction.arg, .events });
+                    } else if op == 'O' || op == 'C' {
+                        events = add_event(
+                            .events,
+                            value: new CaptureEvent { group: instruction.arg, offset: i, open: op == 'O' }
+                        );
+                    } else if op == 'A' || op == 'z' {
+                        if op == 'A' && (i != 0 || !re.at_start) || op == 'z' && i != len(line) {
+                            break;
+                        }
+                    } else if op == '^' || op == '$' {
+                        if op == '^' && i != 0 && !(re.multi && array.at(line, i - 1) == '\n') {
+                            break;
+                        }
+                        if op == '$' && !end_anchor(.re, .line, .i) {
+                            break;
+                        }
+                    } else if op == 'y' || op == 'Y' {
+                        if op == 'y' && i > 0 && word(array.at(line, i - 1)) {
+                            break;
+                        }
+                        if op == 'Y' && i < len(line) && word(array.at(line, i)) {
+                            break;
+                        }
+                    } else if op == 'b' || op == 'B' {
+                        let left = i > 0 && word(array.at(line, i - 1));
+                        let right = i < len(line) && word(array.at(line, i));
+                        if left != right != (op == 'b') {
+                            break;
+                        }
+                    } else if op != ':' {
+                        if i < span.end && accepts(
+                            sets: re.sets,
+                            ins: instruction,
+                            b: array.at(line, i),
+                            dotall: re.dotall
+                        ) {
+                            yield new CaptureThread { pc: pc + 1, .events };
+                        }
+                        break;
+                    }
+                    pc += 1;
                 }
-                if op == '>' {
-                    pc = instruction.arg;
-                    continue;
-                }
-                if op == '|' || op == 'Q' || op == 'R' || op == 'q' || op == 'r' {
-                    grow.append(borrow active, new CaptureThread { pc: instruction.arg, .events });
-                } else if op == 'O' || op == 'C' {
-                    events = add_event(
-                        .events,
-                        value: new CaptureEvent { group: instruction.arg, offset: i, open: op == 'O' }
-                    );
-                } else if op == 'A' || op == 'z' {
-                    if op == 'A' && (i != 0 || !re.at_start) || op == 'z' && i != len(line) {
-                        break;
-                    }
-                } else if op == '^' || op == '$' {
-                    if op == '^' && i != 0 && !(re.multi && array.at(line, i - 1) == '\n') {
-                        break;
-                    }
-                    if op == '$' && !end_anchor(.re, .line, .i) {
-                        break;
-                    }
-                } else if op == 'y' || op == 'Y' {
-                    if op == 'y' && i > 0 && word(array.at(line, i - 1)) {
-                        break;
-                    }
-                    if op == 'Y' && i < len(line) && word(array.at(line, i)) {
-                        break;
-                    }
-                } else if op == 'b' || op == 'B' {
-                    let left = i > 0 && word(array.at(line, i - 1));
-                    let right = i < len(line) && word(array.at(line, i));
-                    if left != right != (op == 'b') {
-                        break;
-                    }
-                } else if op != ':' {
-                    if i < span.end && accepts(
-                        sets: re.sets,
-                        ins: instruction,
-                        b: array.at(line, i),
-                        dotall: re.dotall
-                    ) {
-                        grow.append(borrow next, new CaptureThread { pc: pc + 1, .events });
-                    }
-                    break;
-                }
-                pc += 1;
             }
-        }
+        };
         if i == span.end {
             break;
         }
@@ -693,10 +694,11 @@ fn expand_repetition(
     if atom >= end {
         return err(new RegexError { message: "invalid repetition atom" });
     }
-    var fragment: array.InternalArray<Inst> = array.of();
-    for pos in atom..end {
-        grow.append(borrow fragment, array.at(code, pos));
-    }
+    let fragment: array.InternalArray<Inst> = collect {
+        for pos in atom..end {
+            yield array.at(code, pos);
+        }
+    };
     var total = repetition.maximum;
     if repetition.unbounded {
         total = repetition.minimum + 1;
@@ -744,59 +746,59 @@ pub fn expand_replacement(re: Regex, line: bytes, span: Span, replacement: bytes
         }
     }
     let events = capture_events(re: program, line: subject, .span);
-    var output = buffer(0);
     var i: uint64 = 0;
-    while i < len(replacement) {
-        if array.at(replacement, i) != '$' || i + 1 >= len(replacement) {
-            buffer_append(borrow .output, data: array.section(replacement, start: i, end: i + 1));
-            i += 1;
-            continue;
-        }
-        let next = array.at(replacement, i + 1);
-        if next == '$' {
-            buffer_append(borrow .output, data: "$");
-            i += 2;
-            continue;
-        }
-        var name_start = i + 1;
-        var name_end = name_start;
-        var braced = false;
-        if next == '{' {
-            braced = true;
-            name_start += 1;
-            name_end = name_start;
-            while name_end < len(replacement) && array.at(replacement, name_end) != '}' {
-                name_end += 1;
-            }
-            if name_end == len(replacement) {
-                buffer_append(borrow .output, data: "$");
+    return collect {
+        while i < len(replacement) {
+            if array.at(replacement, i) != '$' || i + 1 >= len(replacement) {
+                yield array.at(replacement, i);
                 i += 1;
                 continue;
             }
-        } else {
-            while name_end < len(replacement) {
-                let ch = array.at(replacement, name_end);
-                if !ascii.is_alnum(ch) && ch != '_' {
-                    break;
+            let next = array.at(replacement, i + 1);
+            if next == '$' {
+                yield '$';
+                i += 2;
+                continue;
+            }
+            var name_start = i + 1;
+            var name_end = name_start;
+            var braced = false;
+            if next == '{' {
+                braced = true;
+                name_start += 1;
+                name_end = name_start;
+                while name_end < len(replacement) && array.at(replacement, name_end) != '}' {
+                    name_end += 1;
                 }
-                name_end += 1;
+                if name_end == len(replacement) {
+                    yield '$';
+                    i += 1;
+                    continue;
+                }
+            } else {
+                while name_end < len(replacement) {
+                    let ch = array.at(replacement, name_end);
+                    if !ascii.is_alnum(ch) && ch != '_' {
+                        break;
+                    }
+                    name_end += 1;
+                }
+                if name_end == name_start {
+                    yield '$';
+                    i += 1;
+                    continue;
+                }
             }
-            if name_end == name_start {
-                buffer_append(borrow .output, data: "$");
+            assert(name_start <= name_end && name_end <= len(replacement));
+            let name = array.section(replacement, start: name_start, end: name_end);
+            let group = capture_index(names: program.names, .name);
+            yield ..capture_value(.line, .span, .events, .group);
+            i = name_end;
+            if braced {
                 i += 1;
-                continue;
             }
         }
-        assert(name_start <= name_end && name_end <= len(replacement));
-        let name = array.section(replacement, start: name_start, end: name_end);
-        let group = capture_index(names: program.names, .name);
-        buffer_append(borrow .output, data: capture_value(.line, .span, .events, .group));
-        i = name_end;
-        if braced {
-            i += 1;
-        }
-    }
-    return freeze(move output);
+    };
 }
 
 pub fn find(re: Regex, line: bytes, start: uint64, scratch: borrow Scratch) -> Span {
@@ -827,72 +829,73 @@ fn find_program(re: Program, line: bytes, start: uint64) -> Span {
         while len(seen) < len(re.code) {
             grow.append(borrow seen, false);
         }
-        var next: array.InternalArray<Thread> = array.of();
         var accepted = false;
         var j: uint64 = 0;
-        while j < len(active) && !accepted {
-            let thread = array.at(active, j);
-            j += 1;
-            var pending = array.of(thread);
-            while len(pending) > 0 && !accepted {
-                let last = len(pending) - 1;
-                let candidate = array.at(pending, last);
-                pending = array.section(pending, end: last);
-                var pc = candidate.pc;
-                while pc < len(re.code) && pc < len(seen) && !array.at(seen, pc) {
-                    array.at(seen, pc) = true;
-                    let ins = array.at(re.code, pc);
-                    if ins.op == '#' {
-                        answer = new Span { found: true, start: candidate.start, end: i };
-                        accepted = true;
-                        break;
-                    }
-                    if ins.op == '>' {
-                        pc = ins.arg;
-                        continue;
-                    }
-                    if ins.op == '|' || ins.op == 'Q' || ins.op == 'R' || ins.op == 'q' || ins.op == 'r' {
-                        let jump_first = ins.op == 'R' || ins.op == 'q';
-                        if jump_first {
-                            grow.append(borrow pending, new Thread { pc: pc + 1, start: candidate.start });
+        let next: array.InternalArray<Thread> = collect {
+            while j < len(active) && !accepted {
+                let thread = array.at(active, j);
+                j += 1;
+                var pending = array.of(thread);
+                while len(pending) > 0 && !accepted {
+                    let last = len(pending) - 1;
+                    let candidate = array.at(pending, last);
+                    pending = array.section(pending, end: last);
+                    var pc = candidate.pc;
+                    while pc < len(re.code) && pc < len(seen) && !array.at(seen, pc) {
+                        array.at(seen, pc) = true;
+                        let ins = array.at(re.code, pc);
+                        if ins.op == '#' {
+                            answer = new Span { found: true, start: candidate.start, end: i };
+                            accepted = true;
+                            break;
+                        }
+                        if ins.op == '>' {
                             pc = ins.arg;
                             continue;
                         }
-                        grow.append(borrow pending, new Thread { pc: ins.arg, start: candidate.start });
-                    } else if ins.op == 'A' || ins.op == 'z' {
-                        if ins.op == 'A' && (i != 0 || !re.at_start) || ins.op == 'z' && i != len(line) {
+                        if ins.op == '|' || ins.op == 'Q' || ins.op == 'R' || ins.op == 'q' || ins.op == 'r' {
+                            let jump_first = ins.op == 'R' || ins.op == 'q';
+                            if jump_first {
+                                grow.append(borrow pending, new Thread { pc: pc + 1, start: candidate.start });
+                                pc = ins.arg;
+                                continue;
+                            }
+                            grow.append(borrow pending, new Thread { pc: ins.arg, start: candidate.start });
+                        } else if ins.op == 'A' || ins.op == 'z' {
+                            if ins.op == 'A' && (i != 0 || !re.at_start) || ins.op == 'z' && i != len(line) {
+                                break;
+                            }
+                        } else if ins.op == '^' || ins.op == '$' {
+                            if ins.op == '^' && i != 0 && !(re.multi && array.at(line, i - 1) == '\n') {
+                                break;
+                            }
+                            if ins.op == '$' && !end_anchor(.re, .line, .i) {
+                                break;
+                            }
+                        } else if ins.op == 'y' || ins.op == 'Y' {
+                            if ins.op == 'y' && i > 0 && word(array.at(line, i - 1)) {
+                                break;
+                            }
+                            if ins.op == 'Y' && i < len(line) && word(array.at(line, i)) {
+                                break;
+                            }
+                        } else if ins.op == 'b' || ins.op == 'B' {
+                            let left = i > 0 && word(array.at(line, i - 1));
+                            let right = i < len(line) && word(array.at(line, i));
+                            if left != right != (ins.op == 'b') {
+                                break;
+                            }
+                        } else if ins.op != ':' && ins.op != 'O' && ins.op != 'C' {
+                            if i < len(line) && accepts(sets: re.sets, .ins, b: array.at(line, i), dotall: re.dotall) {
+                                yield new Thread { pc: pc + 1, start: candidate.start };
+                            }
                             break;
                         }
-                    } else if ins.op == '^' || ins.op == '$' {
-                        if ins.op == '^' && i != 0 && !(re.multi && array.at(line, i - 1) == '\n') {
-                            break;
-                        }
-                        if ins.op == '$' && !end_anchor(.re, .line, .i) {
-                            break;
-                        }
-                    } else if ins.op == 'y' || ins.op == 'Y' {
-                        if ins.op == 'y' && i > 0 && word(array.at(line, i - 1)) {
-                            break;
-                        }
-                        if ins.op == 'Y' && i < len(line) && word(array.at(line, i)) {
-                            break;
-                        }
-                    } else if ins.op == 'b' || ins.op == 'B' {
-                        let left = i > 0 && word(array.at(line, i - 1));
-                        let right = i < len(line) && word(array.at(line, i));
-                        if left != right != (ins.op == 'b') {
-                            break;
-                        }
-                    } else if ins.op != ':' && ins.op != 'O' && ins.op != 'C' {
-                        if i < len(line) && accepts(sets: re.sets, .ins, b: array.at(line, i), dotall: re.dotall) {
-                            grow.append(borrow next, new Thread { pc: pc + 1, start: candidate.start });
-                        }
-                        break;
+                        pc += 1;
                     }
-                    pc += 1;
                 }
             }
-        }
+        };
         if i == len(line) || answer.found && len(next) == 0 {
             break;
         }

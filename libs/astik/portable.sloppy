@@ -20,21 +20,22 @@ import wire;
 // Validate a published tree independently of the current workspace and refs.
 pub fn check_tree(files: array.InternalArray<checkout.File>) -> Result<void, vault.Error> {
     var sources: array.InternalArray<checkout.File> = array.of();
-    var semantic: array.InternalArray<checkout.File> = array.of();
     var revision = b"";
     var data = b"";
-    for f in files {
-        if f.name == ".astik/meta" {
-            data = f.data;
-        } else if f.name == ".astik/revision" {
-            revision = f.data;
-        } else if managed(name: f.name) {
-            grow.append(borrow semantic, f);
-        } else {
-            try checkout.validate(f.name);
-            grow.append(borrow sources, f);
+    let semantic: array.InternalArray<checkout.File> = collect {
+        for f in files {
+            if f.name == ".astik/meta" {
+                data = f.data;
+            } else if f.name == ".astik/revision" {
+                revision = f.data;
+            } else if managed(name: f.name) {
+                yield f;
+            } else {
+                try checkout.validate(f.name);
+                grow.append(borrow sources, f);
+            }
         }
-    }
+    };
     let lines = store.split(data: revision, sep: '\n');
     if len(lines) < 2 {
         return err(store.error("missing published revision"));
@@ -94,51 +95,48 @@ pub fn digest(files: array.InternalArray<checkout.File>) -> bytes {
 }
 
 pub fn disk(root: bytes) -> Result<array.InternalArray<checkout.File>, store.Failure> {
-    var out: array.InternalArray<checkout.File> = array.of();
     let dir = path.join(base: root, name: ".astik/snapshot");
-    if try store.exists(dir) {
-        var files: array.InternalArray<checkout.File> = array.of();
-        try checkout.scan(root: dir, prefix: "", excluded: set.empty(), borrow .files);
-        for f in files {
-            grow.append(
-                borrow out,
-                new checkout.File {
+    return collect {
+        if try store.exists(dir) {
+            var files: array.InternalArray<checkout.File> = array.of();
+            try checkout.scan(root: dir, prefix: "", excluded: set.empty(), borrow .files);
+            for f in files {
+                yield new checkout.File {
                     name: b".astik/snapshot/" + f.name,
                     mode: f.mode,
                     data: f.data,
-                }
-            );
-        }
-    }
-    let names = array.of(b".astik/meta", ".astik/revision");
-    for name in names {
-        let full = path.join(base: root, .name);
-        if try store.exists(full) {
-            if try fs.executable(full) {
-                return err(store.error("executable snapshot metadata"));
+                };
             }
-            grow.append(borrow out, file(.name, data: try store.read(full)));
         }
-    }
-    return out;
+        let names = array.of(b".astik/meta", ".astik/revision");
+        for name in names {
+            let full = path.join(base: root, .name);
+            if try store.exists(full) {
+                if try fs.executable(full) {
+                    return err(store.error("executable snapshot metadata"));
+                }
+                yield file(.name, data: try store.read(full));
+            }
+        }
+    };
 }
 
 // A portable checkout contains no database offsets, zlib streams or Git IDs.
 // Escape arbitrary scalar bytes without changing the underlying wire frames.
 fn escape(data: bytes) -> bytes {
-    var out = b"";
-    for c in data {
-        if c < 32 || c >= 127 || c == '%' {
-            grow.append(borrow out, '%');
-            for digit in bytes(text(uint64(c))) {
-                grow.append(borrow out, digit);
+    return collect {
+        for c in data {
+            if c < 32 || c >= 127 || c == '%' {
+                yield '%';
+                for digit in bytes(text(uint64(c))) {
+                    yield digit;
+                }
+                yield ';';
+            } else {
+                yield c;
             }
-            grow.append(borrow out, ';');
-        } else {
-            grow.append(borrow out, c);
         }
-    }
-    return out;
+    };
 }
 
 fn file(name: bytes, data: bytes) -> checkout.File {
@@ -157,25 +155,26 @@ fn layout(items: wire.Table, source: bytes, names: borrow wire.Table) -> Result<
             wire.set(t: borrow names, k: wire.get(t: item, k: "key"), v: id);
         }
     }
-    var rows: array.InternalArray<bytes> = array.of();
     var pos: uint64 = 0;
-    for name in wire.keys(names) {
-        let entry_id = wire.get(t: names, k: name);
-        let named_item = try wire.decode(wire.get(t: items, k: entry_id));
-        var row = entry_id + " " + name;
-        let fields = array.of(b"docs", "head", "body");
-        for field in fields {
-            let value = wire.get(t: named_item, k: field);
-            assert(pos <= len(source));
-            let at: uint64 satisfies at <= len(source) = byteops.find(data: source, pattern: value, start: pos) else {
-                return err(store.error("unit does not match source"));
+    let rows: array.InternalArray<bytes> = collect {
+        for name in wire.keys(names) {
+            let entry_id = wire.get(t: names, k: name);
+            let named_item = try wire.decode(wire.get(t: items, k: entry_id));
+            var row = entry_id + " " + name;
+            let fields = array.of(b"docs", "head", "body");
+            for field in fields {
+                let value = wire.get(t: named_item, k: field);
+                assert(pos <= len(source));
+                let at: uint64 satisfies at <= len(source) = byteops.find(data: source, pattern: value, start: pos) else {
+                    return err(store.error("unit does not match source"));
+                }
+                assert(at >= pos);
+                row = row + " " + bytes(text(at - pos)) + " " + bytes(text(len(value)));
+                pos = at + len(value);
             }
-            assert(at >= pos);
-            row = row + " " + bytes(text(at - pos)) + " " + bytes(text(len(value)));
-            pos = at + len(value);
+            yield row;
         }
-        grow.append(borrow rows, row);
-    }
+    };
     return byteops.join(parts: rows, separator: "\n");
 }
 
@@ -273,15 +272,16 @@ pub fn render(
 }
 
 pub fn restore(db: borrow sqlite.Database, files: array.InternalArray<checkout.File>) -> Result<bytes, objects.Failure> {
-    var sources: array.InternalArray<checkout.File> = array.of();
     var index = wire.empty();
-    for f in files {
-        if !managed(name: f.name) {
-            try checkout.validate(f.name);
-            grow.append(borrow sources, f);
+    let sources: array.InternalArray<checkout.File> = collect {
+        for f in files {
+            if !managed(name: f.name) {
+                try checkout.validate(f.name);
+                yield f;
+            }
+            wire.set(t: borrow index, k: f.name, v: f.data);
         }
-        wire.set(t: borrow index, k: f.name, v: f.data);
-    }
+    };
     let revision = wire.get(t: index, k: ".astik/revision");
     let lines = store.split(data: revision, sep: '\n');
     if len(lines) < 2 {
@@ -460,28 +460,28 @@ fn tree(entries: wire.Table) -> bytes {
 }
 
 fn unescape(data: bytes) -> Result<bytes, vault.Error> {
-    var out = b"";
     var i: uint64 = 0;
-    while i < len(data) {
-        let c = array.at(data, i);
-        i += 1;
-        if c != '%' {
-            grow.append(borrow out, c);
-            continue;
+    return collect {
+        while i < len(data) {
+            let c = array.at(data, i);
+            i += 1;
+            if c != '%' {
+                yield c;
+                continue;
+            }
+            assert(i <= len(data));
+            let end: uint64 satisfies end < len(data) = find_byte(.data, needle: ';', start: i) else {
+                return err(store.error("bad snapshot escape"));
+            }
+            assert(i <= end);
+            let n = try wire.number(array.section(data, start: i, .end));
+            if n > 255 {
+                return err(store.error("invalid escaped byte"));
+            }
+            yield byte(n);
+            i = end + 1;
         }
-        assert(i <= len(data));
-        let end: uint64 satisfies end < len(data) = find_byte(.data, needle: ';', start: i) else {
-            return err(store.error("bad snapshot escape"));
-        }
-        assert(i <= end);
-        let n = try wire.number(array.section(data, start: i, .end));
-        if n > 255 {
-            return err(store.error("invalid escaped byte"));
-        }
-        grow.append(borrow out, byte(n));
-        i = end + 1;
-    }
-    return out;
+    };
 }
 
 fn unit(rows: bytes, source: bytes, tail: bytes) -> Result<bytes, vault.Error> {

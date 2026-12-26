@@ -98,56 +98,56 @@ fn after_brace(kind: byte, parent: byte, next: bytes) -> bool {
 // Match trivia to syntax boundaries. Parentheses, optional separators and
 // shorthand arguments can disappear when printing a parsed expression.
 fn attach(original: array.InternalArray<Part>, printed: array.InternalArray<Part>) -> array.InternalArray<Part> {
-    var out: array.InternalArray<Part> = array.of();
     var j: uint64 = 0;
     var i: uint64 = 0;
-    while i < len(original) {
-        let part = array.at(original, i);
-        if comment(part.raw) {
-            grow.append(borrow out, part);
-            i += 1;
-            continue;
-        }
-        if j >= len(printed) {
-            i += 1;
-            continue;
-        }
-        if array.at(printed, j).raw != part.raw {
-            // Resynchronise at the closest shared token after a rewrite.
-            var distance: uint64 = 1;
-            var found = false;
-            while distance <= 16 && !found {
-                for skip in 0..=distance {
-                    let a = i + skip;
-                    let b = j + (distance - skip);
-                    if a < len(original) && b < len(printed) && array.at(original, a).raw == array.at(printed, b).raw {
-                        while i < a {
-                            if comment(array.at(original, i).raw) {
-                                grow.append(borrow out, array.at(original, i));
-                            }
-                            i += 1;
-                        }
-                        while j < b {
-                            grow.append(borrow out, array.at(printed, j));
-                            j += 1;
-                        }
-                        found = true;
-                        break;
-                    }
-                }
-                distance += 1;
+    return collect {
+        while i < len(original) {
+            let part = array.at(original, i);
+            if comment(part.raw) {
+                yield part;
+                i += 1;
+                continue;
             }
+            if j >= len(printed) {
+                i += 1;
+                continue;
+            }
+            if array.at(printed, j).raw != part.raw {
+                // Resynchronise at the closest shared token after a rewrite.
+                var distance: uint64 = 1;
+                var found = false;
+                while distance <= 16 && !found {
+                    for skip in 0..=distance {
+                        let a = i + skip;
+                        let b = j + (distance - skip);
+                        if a < len(original) && b < len(printed) && array.at(original, a).raw == array.at(printed, b).raw {
+                            while i < a {
+                                if comment(array.at(original, i).raw) {
+                                    yield array.at(original, i);
+                                }
+                                i += 1;
+                            }
+                            while j < b {
+                                yield array.at(printed, j);
+                                j += 1;
+                            }
+                            found = true;
+                            break;
+                        }
+                    }
+                    distance += 1;
+                }
+            }
+            assert(j < len(printed));
+            yield array.at(printed, j);
+            j += 1;
+            i += 1;
         }
-        assert(j < len(printed));
-        grow.append(borrow out, array.at(printed, j));
-        j += 1;
-        i += 1;
-    }
-    while j < len(printed) {
-        grow.append(borrow out, array.at(printed, j));
-        j += 1;
-    }
-    return out;
+        while j < len(printed) {
+            yield array.at(printed, j);
+            j += 1;
+        }
+    };
 }
 
 fn closes(word: bytes) -> bool {
@@ -163,16 +163,16 @@ pub fn comments(source: bytes, tests: bool) -> Result<array.InternalArray<Commen
     let rendered = try printer.source(parsed.file);
     let printed = try tokens(source: rendered, .tests);
     let parts = attach(original: spelling(.source, .parsed), .printed);
-    var out: array.InternalArray<Comment> = array.of();
     var gap: uint64 = 0;
-    for part in parts {
-        if comment(part.raw) {
-            grow.append(borrow out, new Comment { .gap, raw: part.raw, detached: part.detached });
-        } else {
-            gap += 1;
+    return collect {
+        for part in parts {
+            if comment(part.raw) {
+                yield new Comment { .gap, raw: part.raw, detached: part.detached };
+            } else {
+                gap += 1;
+            }
         }
-    }
-    return out;
+    };
 }
 
 fn ends_expression(word: bytes) -> bool {
@@ -300,25 +300,23 @@ fn opens(part: Part) -> bool {
 pub fn print_tree(file: ast.File, notes: array.InternalArray<Comment>, tests: bool) -> Result<bytes, parser.ParseError | ChangedTokens> {
     let rendered = try printer.source(file);
     let printed = try tokens(source: rendered, .tests);
-    var parts: array.InternalArray<Part> = array.of();
     var i: uint64 = 0;
-    for note in notes {
-        if note.gap < i || note.gap > len(printed) || !comment(note.raw) {
-            return err(new ChangedTokens {});
+    let parts: array.InternalArray<Part> = collect {
+        for note in notes {
+            if note.gap < i || note.gap > len(printed) || !comment(note.raw) {
+                return err(new ChangedTokens {});
+            }
+            while i < note.gap {
+                yield array.at(printed, i);
+                i += 1;
+            }
+            yield new Part { raw: note.raw, detached: note.detached, angle: false };
         }
-        while i < note.gap {
-            grow.append(borrow parts, array.at(printed, i));
+        while i < len(printed) {
+            yield array.at(printed, i);
             i += 1;
         }
-        grow.append(
-            borrow parts,
-            new Part { raw: note.raw, detached: note.detached, angle: false }
-        );
-    }
-    while i < len(printed) {
-        grow.append(borrow parts, array.at(printed, i));
-        i += 1;
-    }
+    };
     return render(parts);
 }
 
@@ -451,39 +449,36 @@ fn spaced(prev: Part, word: bytes, prefix: bool) -> bool {
 }
 
 fn spelling(source: bytes, parsed: parser.Parsed) -> array.InternalArray<Part> {
-    var parts: array.InternalArray<Part> = array.of();
     var angle: uint64 = 0;
-    for i, span in parsed.spelling {
-        assert(span.end <= len(source));
-        var start = span.start.offset;
-        while start < span.end && angle < len(parsed.angles) && array.at(parsed.angles, angle).offset == start {
-            grow.append(
-                borrow parts,
-                new Part {
+    return collect {
+        for i, span in parsed.spelling {
+            assert(span.end <= len(source));
+            var start = span.start.offset;
+            while start < span.end && angle < len(parsed.angles) && array.at(parsed.angles, angle).offset == start {
+                yield new Part {
                     raw: array.section(source, .start, through: start),
                     angle: true,
                     detached: false,
-                }
-            );
-            start += 1;
-            angle += 1;
-        }
-        if start < span.end {
-            var raw = array.section(source, .start, end: span.end);
-            var detached = false;
-            if comment(raw) {
-                raw = parser.trim_comment(raw);
-                if i > 0 && i <= len(parsed.spelling) {
-                    detached = array.at(parsed.spelling, i - 1).start.line == span.start.line;
-                }
-                if i + 1 < len(parsed.spelling) && array.at(parsed.spelling, i + 1).start.line > span.start.line + 1 {
-                    detached = true;
-                }
+                };
+                start += 1;
+                angle += 1;
             }
-            grow.append(borrow parts, new Part { .raw, angle: false, .detached });
+            if start < span.end {
+                var raw = array.section(source, .start, end: span.end);
+                var detached = false;
+                if comment(raw) {
+                    raw = parser.trim_comment(raw);
+                    if i > 0 && i <= len(parsed.spelling) {
+                        detached = array.at(parsed.spelling, i - 1).start.line == span.start.line;
+                    }
+                    if i + 1 < len(parsed.spelling) && array.at(parsed.spelling, i + 1).start.line > span.start.line + 1 {
+                        detached = true;
+                    }
+                }
+                yield new Part { .raw, angle: false, .detached };
+            }
         }
-    }
-    return parts;
+    };
 }
 
 // Merge the two ordered streams by byte offset. Only the parser knows

@@ -90,40 +90,40 @@ fn cases(ctx: Context, ty: Payload) -> Result<array.InternalArray<bytes>, Proble
     var pending = array.of(ty);
     var depth: uint64 = 1;
     var seen = set.empty();
-    var leaves: array.InternalArray<bytes> = array.of();
-    while depth > 0 {
-        depth = depth - 1;
-        assert(depth < len(pending));
-        let current = array.at(pending, depth);
-        if !current.named {
-            return err(invalid(message: b"error must be a struct, got '" + current.name + "'"));
-        }
-        if !set.insert(s: borrow seen, key: current.name) {
-            return err(invalid(message: b"duplicate error '" + current.name + "' in '" + ty.name + "'"));
-        }
-        if let .Some(hit) = map.get<uint64>(m: ctx.registry.nominal, key: current.name) {
-            assert(hit < len(ctx.nominal));
-            let variants = array.at(ctx.nominal, hit).item.variants;
-            var i = len(variants);
-            while i > 0 {
-                i = i - 1;
-                let child = payload(array.at(variants, i));
-                if depth < len(pending) {
-                    array.at(pending, depth) = child;
-                } else {
-                    assert(depth == len(pending));
-                    grow.append(borrow pending, child);
-                }
-                depth += 1;
-            }
-        } else {
-            if current.name == "Success" || !set.contains(s: ctx.registry.records, key: current.name) {
+    return collect {
+        while depth > 0 {
+            depth = depth - 1;
+            assert(depth < len(pending));
+            let current = array.at(pending, depth);
+            if !current.named {
                 return err(invalid(message: b"error must be a struct, got '" + current.name + "'"));
             }
-            grow.append(borrow leaves, current.name);
+            if !set.insert(s: borrow seen, key: current.name) {
+                return err(invalid(message: b"duplicate error '" + current.name + "' in '" + ty.name + "'"));
+            }
+            if let .Some(hit) = map.get<uint64>(m: ctx.registry.nominal, key: current.name) {
+                assert(hit < len(ctx.nominal));
+                let variants = array.at(ctx.nominal, hit).item.variants;
+                var i = len(variants);
+                while i > 0 {
+                    i = i - 1;
+                    let child = payload(array.at(variants, i));
+                    if depth < len(pending) {
+                        array.at(pending, depth) = child;
+                    } else {
+                        assert(depth == len(pending));
+                        grow.append(borrow pending, child);
+                    }
+                    depth += 1;
+                }
+            } else {
+                if current.name == "Success" || !set.contains(s: ctx.registry.records, key: current.name) {
+                    return err(invalid(message: b"error must be a struct, got '" + current.name + "'"));
+                }
+                yield current.name;
+            }
         }
-    }
-    return leaves;
+    };
 }
 
 fn declared_error(owner: bytes, declared: array.InternalArray<bytes>, name: bytes) -> Result<void, Problem> {
@@ -137,25 +137,26 @@ fn declared_error(owner: bytes, declared: array.InternalArray<bytes>, name: byte
 
 fn flatten(ctx: Context, file: uint64, items: array.InternalArray<ast.ErrorType>) -> Result<Declaration, generics.Failure> {
     var seen = set.empty();
-    var out: array.InternalArray<ast.ErrorType> = array.of();
-    for e in items {
-        let leaves = try cases(.ctx, ty: payload(e.ty)) match {
-            (problem: Problem) => {
-                return err(
-                    types.issue(.file, at: e.at, code: problem.code, message: problem.message)
-                );
-            },
-        };
-        for leaf in leaves {
-            if !set.insert(s: borrow seen, key: leaf) {
-                return err(
-                    types.issue(.file, at: e.at, code: "E0202", message: b"duplicate error '" + leaf + "'")
-                );
+    let out: array.InternalArray<ast.ErrorType> = collect {
+        for e in items {
+            let leaves = try cases(.ctx, ty: payload(e.ty)) match {
+                (problem: Problem) => {
+                    return err(
+                        types.issue(.file, at: e.at, code: problem.code, message: problem.message)
+                    );
+                },
+            };
+            for leaf in leaves {
+                if !set.insert(s: borrow seen, key: leaf) {
+                    return err(
+                        types.issue(.file, at: e.at, code: "E0202", message: b"duplicate error '" + leaf + "'")
+                    );
+                }
+                let ty = ast.Type(new ast.Named { parameter: false, name: leaf, arguments_list: array.of() });
+                yield new ast.ErrorType { at: e.at, .ty };
             }
-            let ty = ast.Type(new ast.Named { parameter: false, name: leaf, arguments_list: array.of() });
-            grow.append(borrow out, new ast.ErrorType { at: e.at, .ty });
         }
-    }
+    };
     return new Declaration { items: out, names: seen };
 }
 
@@ -214,23 +215,25 @@ pub fn prepare(program: borrow generics.Output, registry: types.Registry) -> Res
     }
     // Updating an array while iterating its snapshot can copy every signature
     // for each declaration. Build both arrays once and publish them together.
-    var callbacks = array.allocate<generics.Callback>(len(program.callbacks));
-    for cb in program.callbacks {
-        assert(set.insert(s: borrow ctx.callbacks, key: cb.name));
-        let callback_decl = try flatten(.ctx, file: cb.proto.file, items: cb.proto.item.failures);
-        var callback = cb;
-        callback.proto.item.failures = callback_decl.items;
-        grow.append(borrow callbacks, callback);
-    }
-    var functions: array.InternalArray<generics.Located<ast.Function>> = array.of();
-    for def in program.functions {
-        var updated = def;
-        if len(def.item.failures) > 0 {
-            let decl = try flatten(.ctx, file: def.file, items: def.item.failures);
-            updated.item.failures = decl.items;
+    let callbacks: array.InternalArray<generics.Callback> = collect {
+        for cb in program.callbacks {
+            assert(set.insert(s: borrow ctx.callbacks, key: cb.name));
+            let callback_decl = try flatten(.ctx, file: cb.proto.file, items: cb.proto.item.failures);
+            var callback = cb;
+            callback.proto.item.failures = callback_decl.items;
+            yield callback;
         }
-        grow.append(borrow functions, updated);
-    }
+    };
+    let functions: array.InternalArray<generics.Located<ast.Function>> = collect {
+        for def in program.functions {
+            var updated = def;
+            if len(def.item.failures) > 0 {
+                let decl = try flatten(.ctx, file: def.file, items: def.item.failures);
+                updated.item.failures = decl.items;
+            }
+            yield updated;
+        }
+    };
     program.checks = array.of();
     program.callbacks = callbacks;
     program.functions = functions;
@@ -312,22 +315,19 @@ pub fn unused(ctx: Context, functions: array.InternalArray<Summary>) -> array.In
             }
         }
     }
-    var out: array.InternalArray<Unused> = array.of();
-    for function, candidate in functions {
-        for index, name in candidate.declared {
-            if !set.contains(s: known, key: key(owner: candidate.owner, .name)) {
-                grow.append(
-                    borrow out,
-                    new Unused {
+    return collect {
+        for function, candidate in functions {
+            for index, name in candidate.declared {
+                if !set.contains(s: known, key: key(owner: candidate.owner, .name)) {
+                    yield new Unused {
                         .function,
                         .index,
                         message: b"unused error '" + name + "' in '" + candidate.owner + "'",
-                    }
-                );
+                    };
+                }
             }
         }
-    }
-    return out;
+    };
 }
 
 // Validate the effect at the call site, before its result is consumed.

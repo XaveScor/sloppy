@@ -4,7 +4,6 @@ import std.ascii;
 
 // Like Astik's tree visitor, derive both directions from compiler/ast.sloppy.
 // Cache files retain cursors and distinguish every alternative by its index.
-import std.collections.grow;
 import std.fs;
 import std.io;
 import std.set;
@@ -17,53 +16,55 @@ fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError |
     let source = try fs.read("compiler/ast.sloppy");
     let parsed = try parser.parse(.source, tests: false, has_module: false, formatting: false);
     let schema = parsed.file;
-    var code = b"module codec;\nimport internal.array;\nimport std.collections.grow;\nimport ast;\nimport cache;\n";
-    var empty = set.empty();
-    for r in schema.records {
-        if len(r.fields) == 0 {
-            assert(set.insert(s: borrow empty, key: b"ast." + r.name));
-            continue;
-        }
-        code += writer(r.name);
-        if r.name == "Call" || r.name == "Named" {
-            code += "if w.semantic { grow.append(borrow w.references, v.name); }\n";
-        }
-        if r.name == "Binary" {
-            code += "if w.semantic && v.op == \"satisfies\" { cache.refinement(borrow .w, expr: v.right); }\n";
-        }
-        for field in r.fields {
-            let line = try write_value(ty: field.ty, expr: b"v." + field.name);
-            if field.name == "documentation" {
-                code += "if !w.semantic { " + line + " }\n";
-            } else {
-                code += line;
+    let code: bytes = collect {
+        yield ..b"module codec;\nimport internal.array;\nimport std.collections.grow;\nimport ast;\nimport cache;\n";
+        var empty = set.empty();
+        for r in schema.records {
+            if len(r.fields) == 0 {
+                assert(set.insert(s: borrow empty, key: b"ast." + r.name));
+                continue;
             }
-        }
-        code += "}\n" + reader(r.name) + "return new ast." + r.name + " {\n";
-        for member in r.fields {
-            code += member.name + ": " + try read_value(member.ty) + ",\n";
-        }
-        code += "};\n}\n";
-    }
-    for t in schema.nominal {
-        code += writer(t.name) + "match v {\n";
-        var decode = reader(t.name) + "let tag = try cache.read_byte(borrow r);\n";
-        for i, ty in t.variants {
-            let tag = bytes(text(i));
-            var binding = b"part_" + tag;
-            var put = b"";
-            var get = b"new " + try spelling(ty) + " {}";
-            if set.contains(s: empty, key: try spelling(ty)) {
-                binding = "_";
-            } else {
-                put = try write_value(.ty, expr: binding);
-                get = try read_value(ty);
+            yield ..writer(r.name);
+            if r.name == "Call" || r.name == "Named" {
+                yield .."if w.semantic { grow.append(borrow w.references, v.name); }\n";
             }
-            code += b"(" + binding + ": " + try spelling(ty) + ") => { grow.append(borrow w.data," + tag + "); " + put + " },\n";
-            decode += b"if tag == " + tag + " { return ast." + t.name + "(" + get + "); }\n";
+            if r.name == "Binary" {
+                yield .."if w.semantic && v.op == \"satisfies\" { cache.refinement(borrow .w, expr: v.right); }\n";
+            }
+            for field in r.fields {
+                let line = try write_value(ty: field.ty, expr: b"v." + field.name);
+                if field.name == "documentation" {
+                    yield .."if !w.semantic { " + line + " }\n";
+                } else {
+                    yield ..line;
+                }
+            }
+            yield .."}\n" + reader(r.name) + "return new ast." + r.name + " {\n";
+            for member in r.fields {
+                yield ..member.name + ": " + try read_value(member.ty) + ",\n";
+            }
+            yield .."};\n}\n";
         }
-        code += "}\n}\n" + decode + "return err(new cache.Invalid {});\n}\n";
-    }
+        for t in schema.nominal {
+            yield ..writer(t.name) + "match v {\n";
+            var decode = reader(t.name) + "let tag = try cache.read_byte(borrow r);\n";
+            for i, ty in t.variants {
+                let tag = bytes(text(i));
+                var binding = b"part_" + tag;
+                var put = b"";
+                var get = b"new " + try spelling(ty) + " {}";
+                if set.contains(s: empty, key: try spelling(ty)) {
+                    binding = "_";
+                } else {
+                    put = try write_value(.ty, expr: binding);
+                    get = try read_value(ty);
+                }
+                yield ..b"(" + binding + ": " + try spelling(ty) + ") => { grow.append(borrow w.data," + tag + "); " + put + " },\n";
+                decode += b"if tag == " + tag + " { return ast." + t.name + "(" + get + "); }\n";
+            }
+            yield .."}\n}\n" + decode + "return err(new cache.Invalid {});\n}\n";
+        }
+    };
     try io.stdout(code);
 }
 
@@ -119,14 +120,14 @@ fn report(message: bytes) -> uint8 {
 }
 
 fn snake(name: bytes) -> bytes {
-    var out = b"";
-    for i, b in name {
-        if i > 0 && ascii.to_lower(b) != b {
-            grow.append(borrow out, '_');
+    return collect {
+        for i, b in name {
+            if i > 0 && ascii.to_lower(b) != b {
+                yield '_';
+            }
+            yield ascii.to_lower(b);
         }
-        grow.append(borrow out, ascii.to_lower(b));
-    }
-    return out;
+    };
 }
 
 fn spelling(ty: ast.Type) -> Result<bytes, Unsupported> {

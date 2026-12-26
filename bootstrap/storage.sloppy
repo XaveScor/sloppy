@@ -7,7 +7,6 @@ import incremental;
 import internal.array;
 import ir;
 import pipeline;
-import std.collections.grow;
 import std.compiler_host;
 import std.fs;
 import std.map;
@@ -77,10 +76,11 @@ pub fn begin(
     next: uint64,
     counts: Counts
 ) -> State {
-    var modules = array.allocate<cache.Memory>(len(peers));
-    for peer in peers {
-        grow.append(borrow modules, peer.slots);
-    }
+    let modules: array.InternalArray<cache.Memory> = collect {
+        for peer in peers {
+            yield peer.slots;
+        }
+    };
     return new State {
         enabled: memory || dir != "",
         .memory,
@@ -243,33 +243,34 @@ pub fn prepare(s: borrow State, input: borrow pipeline.Input, tests: bool) -> Re
     );
     s.counts.shared += state.shared;
     var changed = state.shared > 0 || tests && s.emit;
-    var prior: array.InternalArray<pipeline.Fact> = array.of();
-    for index, def in input.program.functions {
-        if def.item.external {
-            continue;
-        }
-        s.counts.functions += 1;
-        assert(index < len(state.reuse));
-        let summary = array.at(state.reuse, index);
-        if summary != "" {
-            var hit = try pipeline.restore(.input, .index, data: summary);
-            if !s.emit || generics.symbolic(def.item.name) {
-                grow.append(borrow prior, hit);
+    let prior: array.InternalArray<pipeline.Fact> = collect {
+        for index, def in input.program.functions {
+            if def.item.external {
                 continue;
             }
-            let id = bytes(text(hit.handle));
-            if let .Some(existing) = body(.s, key: id) {
-                hit.body = array.of(existing);
-                if map.put<ir.Function>(m: borrow s.pending, key: id, value: existing) {
-                    assert(hit.handle != 0);
+            s.counts.functions += 1;
+            assert(index < len(state.reuse));
+            let summary = array.at(state.reuse, index);
+            if summary != "" {
+                var hit = try pipeline.restore(.input, .index, data: summary);
+                if !s.emit || generics.symbolic(def.item.name) {
+                    yield hit;
+                    continue;
                 }
-                grow.append(borrow prior, hit);
-                continue;
+                let id = bytes(text(hit.handle));
+                if let .Some(existing) = body(.s, key: id) {
+                    hit.body = array.of(existing);
+                    if map.put<ir.Function>(m: borrow s.pending, key: id, value: existing) {
+                        assert(hit.handle != 0);
+                    }
+                    yield hit;
+                    continue;
+                }
             }
+            s.counts.checked += 1;
+            changed = true;
         }
-        s.counts.checked += 1;
-        changed = true;
-    }
+    };
     try pipeline.materialize(borrow .input, .prior);
     let graph = get(borrow .s, key: b"effects/" + key, input: "", shared: false);
     return new Plan { .key, .state, .prior, .graph, .changed };

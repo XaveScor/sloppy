@@ -22,7 +22,7 @@
 (field (binding (name) @property))
 [(simple (binding (name) @variable))
  (statement_kind (binding (name) @variable))
- (conditional (binding (name) @variable))
+ (conditional_binding (binding (name) @variable))
  (nominal (binding (name) @variable))]
 ((typed (binding (name) @variable)) (#not-eq? @variable "_"))
 (simple id: (name) @variable)

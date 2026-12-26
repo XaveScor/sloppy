@@ -6,7 +6,6 @@ import lexer;
 import parser;
 import std.byteops;
 import std.collections.algorithms;
-import std.collections.grow;
 
 #[derive(Copy)]
 struct Item {
@@ -31,20 +30,21 @@ fn alternative(xs: array.InternalArray<ast.Stmt>) -> bytes {
 }
 
 fn args_text(xs: array.InternalArray<ast.Arg>, fields: bool) -> bytes {
-    var parts: array.InternalArray<bytes> = array.of();
-    for x in xs {
-        var v = expression(x.value);
-        if len(x.label) > 0 && v == x.label {
-            v = b"." + x.label;
-        } else if !fields && len(x.label) > 0 && v == b"borrow " + x.label {
-            v = b"borrow ." + x.label;
-        } else if !fields && len(x.label) > 0 && v == b"move " + x.label {
-            v = b"move ." + x.label;
-        } else {
-            v = label(x.label) + v;
+    let parts: array.InternalArray<bytes> = collect {
+        for x in xs {
+            var v = expression(x.value);
+            if len(x.label) > 0 && v == x.label {
+                v = b"." + x.label;
+            } else if !fields && len(x.label) > 0 && v == b"borrow " + x.label {
+                v = b"borrow ." + x.label;
+            } else if !fields && len(x.label) > 0 && v == b"move " + x.label {
+                v = b"move ." + x.label;
+            } else {
+                v = label(x.label) + v;
+            }
+            yield v;
         }
-        grow.append(borrow parts, v);
-    }
+    };
     return comma(parts);
 }
 
@@ -53,18 +53,20 @@ fn binding(b: ast.Binding) -> bytes {
 }
 
 fn bindings(xs: array.InternalArray<ast.Binding>) -> bytes {
-    var out = array.allocate<bytes>(len(xs));
-    for x in xs {
-        grow.append(borrow out, binding(x));
-    }
+    let out: array.InternalArray<bytes> = collect {
+        for x in xs {
+            yield binding(x);
+        }
+    };
     return comma(out);
 }
 
 fn block(xs: array.InternalArray<ast.Stmt>) -> bytes {
-    var parts = array.allocate<bytes>(len(xs));
-    for x in xs {
-        grow.append(borrow parts, statement(x.kind));
-    }
+    let parts: array.InternalArray<bytes> = collect {
+        for x in xs {
+            yield statement(x.kind);
+        }
+    };
     return b"{" + byteops.join(.parts, separator: " ") + "}";
 }
 
@@ -85,14 +87,15 @@ fn choice(c: ast.Choice) -> bytes {
             head = expression(c.value) + " match";
         }
     }
-    var parts: array.InternalArray<bytes> = array.of();
-    for arm in c.cases {
-        let action = match arm.action {
-            (v: ast.Expr) => expression(v),
-            (body: array.InternalArray<ast.Stmt>) => block(body),
-        };
-        grow.append(borrow parts, selector(arm.selector) + " => " + action);
-    }
+    let parts: array.InternalArray<bytes> = collect {
+        for arm in c.cases {
+            let action = match arm.action {
+                (v: ast.Expr) => expression(v),
+                (body: array.InternalArray<ast.Stmt>) => block(body),
+            };
+            yield selector(arm.selector) + " => " + action;
+        }
+    };
     return head + " {" + comma(parts) + "}";
 }
 
@@ -175,10 +178,11 @@ fn expression(x: ast.Expr) -> bytes {
             return choice(selection);
         },
         (elements: array.InternalArray<ast.Expr>) => {
-            var parts = array.allocate<bytes>(len(elements));
-            for item in elements {
-                grow.append(borrow parts, expression(item));
-            }
+            let parts: array.InternalArray<bytes> = collect {
+                for item in elements {
+                    yield expression(item);
+                }
+            };
             return b"array.of(" + comma(parts) + ")";
         },
         (construct: ast.Construct) => {
@@ -230,17 +234,18 @@ fn generics(xs: array.InternalArray<ast.Generic>) -> Result<bytes, parser.ParseE
     if len(xs) == 0 {
         return "";
     }
-    var parts: array.InternalArray<bytes> = array.of();
-    for x in xs {
-        var value = x.name;
-        if len(x.bounds) > 0 {
-            value += b": " + byteops.join(parts: x.bounds, separator: " & ");
+    let parts: array.InternalArray<bytes> = collect {
+        for x in xs {
+            var value = x.name;
+            if len(x.bounds) > 0 {
+                value += b": " + byteops.join(parts: x.bounds, separator: " & ");
+            }
+            if let p: ast.Prototype = x.callback {
+                value += ": fn(" + bindings(p.params) + ")" + try output(at: x.at, t: p.output, names: array.of(), failures: p.failures);
+            }
+            yield value;
         }
-        if let p: ast.Prototype = x.callback {
-            value += ": fn(" + bindings(p.params) + ")" + try output(at: x.at, t: p.output, names: array.of(), failures: p.failures);
-        }
-        grow.append(borrow parts, value);
-    }
+    };
     return b"<" + comma(parts) + ">";
 }
 
@@ -329,18 +334,20 @@ fn output(
         let tuple: ast.Named = t else {
             return err(new parser.ParseError { .at, code: "E0001", message: "expected tuple output" });
         }
-        var parts = array.allocate<bytes>(len(tuple.arguments_list));
-        for i, part in tuple.arguments_list {
-            assert(i < len(names));
-            grow.append(borrow parts, label(array.at(names, i)) + ty(part));
-        }
+        let parts: array.InternalArray<bytes> = collect {
+            for i, part in tuple.arguments_list {
+                assert(i < len(names));
+                yield label(array.at(names, i)) + ty(part);
+            }
+        };
         value = b"(" + comma(parts) + ")";
     }
     if len(failures) > 0 {
-        var errors = array.allocate<bytes>(len(failures));
-        for e in failures {
-            grow.append(borrow errors, ty(e.ty));
-        }
+        let errors: array.InternalArray<bytes> = collect {
+            for e in failures {
+                yield ty(e.ty);
+            }
+        };
         value = b"Result<" + value + ", " + byteops.join(parts: errors, separator: " | ") + ">";
     }
     return b" -> " + value;
@@ -381,42 +388,42 @@ fn precedence(op: bytes) -> uint64 {
 fn quote(data: bytes, delimiter: byte, binary: bool) -> bytes {
     let hex = b"0123456789abcdef";
     let escape_high = binary && non_utf8(data);
-    var out = array.of(delimiter);
-    for c in data {
-        if c == delimiter || c == '\\' {
-            grow.append(borrow out, '\\');
-            grow.append(borrow out, c);
-        } else if c == '\n' {
-            out += "\\n";
-        } else if c == '\r' {
-            out += "\\r";
-        } else if c == '\t' {
-            out += "\\t";
-        } else if c < 32 || c == 127 || escape_high && c >= 128 {
-            let hi = uint64(c) / 16;
-            let lo = uint64(c) % 16;
-            assert(hi < len(hex) && lo < len(hex));
-            out += "\\x";
-            grow.append(borrow out, array.at(hex, hi));
-            grow.append(borrow out, array.at(hex, lo));
-        } else {
-            grow.append(borrow out, c);
+    return collect {
+        yield delimiter;
+        for c in data {
+            if c == delimiter || c == '\\' {
+                yield '\\';
+                yield c;
+            } else if c == '\n' {
+                yield .."\\n";
+            } else if c == '\r' {
+                yield .."\\r";
+            } else if c == '\t' {
+                yield .."\\t";
+            } else if c < 32 || c == 127 || escape_high && c >= 128 {
+                let hi = uint64(c) / 16;
+                let lo = uint64(c) % 16;
+                assert(hi < len(hex) && lo < len(hex));
+                yield .."\\x";
+                yield array.at(hex, hi);
+                yield array.at(hex, lo);
+            } else {
+                yield c;
+            }
         }
-    }
-    grow.append(borrow out, delimiter);
-    return out;
+        yield delimiter;
+    };
 }
 
 pub fn restrictions(xs: array.InternalArray<ast.Expr>) -> bytes {
-    var out = b"";
-    for x in xs {
-        out += " satisfies " + expression(x);
-    }
-    return out;
+    return collect {
+        for x in xs {
+            yield .." satisfies " + expression(x);
+        }
+    };
 }
 
 fn selector(s: ast.Selector) -> bytes {
-    var parts: array.InternalArray<bytes> = array.of();
     match s {
         (b: ast.Binding) => {
             if let n: ast.Named = b.ty {
@@ -427,22 +434,23 @@ fn selector(s: ast.Selector) -> bytes {
             return b"(" + binding(b) + ")";
         },
         (p: ast.Product) => {
-            for item in p.items {
-                grow.append(borrow parts, selector(item));
-            }
+            let parts: array.InternalArray<bytes> = collect {
+                for item in p.items {
+                    yield selector(item);
+                }
+            };
             return b"(" + comma(parts) + ")";
         },
         (ps: array.InternalArray<ast.Pattern>) => {
             if len(ps) == 0 {
                 return "else";
             }
-            for pattern_item in ps {
-                grow.append(
-                    borrow parts,
-                    expression(pattern_item.start) + bounds(end: pattern_item.end, inclusive: pattern_item.inclusive)
-                );
-            }
-            return comma(parts);
+            let patterns: array.InternalArray<bytes> = collect {
+                for pattern_item in ps {
+                    yield expression(pattern_item.start) + bounds(end: pattern_item.end, inclusive: pattern_item.inclusive);
+                }
+            };
+            return comma(patterns);
         },
     }
 }
@@ -461,101 +469,83 @@ pub fn signature(f: ast.Function) -> Result<bytes, parser.ParseError> {
 }
 
 pub fn source(file: ast.File) -> Result<bytes, parser.ParseError> {
-    var items: array.InternalArray<Item> = array.of();
-    if let h: ast.Header = file.header {
-        grow.append(
-            borrow items,
-            new Item { key: "0", at: h.at.offset, data: b"module " + h.name + ";" }
-        );
-    }
-    for imported in file.imports {
-        grow.append(
-            borrow items,
-            new Item {
+    var items: array.InternalArray<Item> = collect {
+        if let h: ast.Header = file.header {
+            yield new Item { key: "0", at: h.at.offset, data: b"module " + h.name + ";" };
+        }
+        for imported in file.imports {
+            yield new Item {
                 key: b"1" + imported.name,
                 at: imported.at.offset,
                 data: b"import " + imported.name + ";",
-            }
-        );
-    }
-    for c in file.constants {
-        grow.append(
-            borrow items,
-            new Item {
+            };
+        }
+        for c in file.constants {
+            yield new Item {
                 key: b"2" + c.name,
                 at: c.at.offset,
                 data: when(flag: c.public, value: "pub ") + "const " + label(c.name) + c.base + " = " + actions.decimal(c.value) + ";",
-            }
-        );
-    }
-    for n in file.nominal {
-        var variant_parts = array.allocate<bytes>(len(n.variants));
-        for v in n.variants {
-            grow.append(borrow variant_parts, ty(v));
+            };
         }
-        grow.append(
-            borrow items,
-            new Item {
+        for n in file.nominal {
+            let variant_parts: array.InternalArray<bytes> = collect {
+                for v in n.variants {
+                    yield ty(v);
+                }
+            };
+            yield new Item {
                 key: b"2" + n.name,
                 at: n.at.offset,
                 data: when(flag: n.public, value: "pub ") + "type " + n.name + try generics(n.generics) + " = " + when(flag: ast.sum(n), value: "| ") + label(n.binder) + byteops.join(parts: variant_parts, separator: " | ") + restrictions(n.conditions) + ";",
-            }
-        );
-    }
-    for proto in file.protocols {
-        var declaration = when(flag: proto.public, value: "pub ") + "interface " + proto.name + "{";
-        for method in proto.methods {
-            declaration += try signature(method) + ";";
+            };
         }
-        grow.append(
-            borrow items,
-            new Item {
+        for proto in file.protocols {
+            var declaration = when(flag: proto.public, value: "pub ") + "interface " + proto.name + "{";
+            for method in proto.methods {
+                declaration += try signature(method) + ";";
+            }
+            yield new Item {
                 key: b"2" + proto.name,
                 at: proto.at.offset,
                 data: declaration + "}",
+            };
+        }
+        for r in file.records {
+            var head = b"";
+            var impls = r.implementations;
+            if len(impls) > 0 && array.at(impls, 0).name == "#Copy" {
+                head = "#[derive(Copy)]";
+                impls = array.section(impls, start: 1);
             }
-        );
-    }
-    for r in file.records {
-        var head = b"";
-        var impls = r.implementations;
-        if len(impls) > 0 && array.at(impls, 0).name == "#Copy" {
-            head = "#[derive(Copy)]";
-            impls = array.section(impls, start: 1);
-        }
-        head += when(flag: r.public, value: "pub ") + "struct ";
-        head += r.name + try generics(r.generics);
-        head += "{" + bindings(r.fields);
-        if len(r.fields) > 0 && len(impls) > 0 {
-            head += ",";
-        }
-        for implementation in impls {
-            head += b"impl " + implementation.name + "{";
-            for op in implementation.methods {
-                head += try function(op);
+            head += when(flag: r.public, value: "pub ") + "struct ";
+            head += r.name + try generics(r.generics);
+            head += "{" + bindings(r.fields);
+            if len(r.fields) > 0 && len(impls) > 0 {
+                head += ",";
             }
-            head += "}";
+            for implementation in impls {
+                head += b"impl " + implementation.name + "{";
+                for op in implementation.methods {
+                    head += try function(op);
+                }
+                head += "}";
+            }
+            yield new Item { key: b"2" + r.name, at: r.at.offset, data: head + "}" };
         }
-        grow.append(
-            borrow items,
-            new Item { key: b"2" + r.name, at: r.at.offset, data: head + "}" }
-        );
-    }
-    for f in file.functions {
-        grow.append(
-            borrow items,
-            new Item {
+        for f in file.functions {
+            yield new Item {
                 key: when(flag: !f.testing, value: "2") + when(flag: f.testing, value: "3") + f.name,
                 at: f.at.offset,
                 data: try function(f),
-            }
-        );
-    }
+            };
+        }
+    };
     algorithms.sort<Item, earlier>(xs: borrow items);
-    var parts = array.allocate<bytes>(len(items));
-    for item in items {
-        grow.append(borrow parts, item.data);
-    }
+    let parts: array.InternalArray<bytes> = collect {
+        for item in items {
+            yield item.data;
+        }
+    };
     return byteops.join(.parts, separator: "\n");
 }
 
@@ -646,10 +636,11 @@ pub fn ty(t: ast.Type) -> bytes {
 }
 
 fn types(xs: array.InternalArray<ast.Type>) -> bytes {
-    var out = array.allocate<bytes>(len(xs));
-    for x in xs {
-        grow.append(borrow out, ty(x));
-    }
+    let out: array.InternalArray<bytes> = collect {
+        for x in xs {
+            yield ty(x);
+        }
+    };
     return comma(out);
 }
 

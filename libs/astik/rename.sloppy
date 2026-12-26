@@ -4,7 +4,6 @@ import internal.array;
 import pack;
 import parser;
 import std.byteops;
-import std.collections.grow;
 import std.map;
 import std.path;
 import store;
@@ -47,31 +46,31 @@ pub fn apply(
     wire.set(t: borrow meta, k: "rename_path", v: target);
     wire.set(t: borrow meta, k: "from", v: array.at(pieces, 1));
     wire.set(t: borrow meta, k: "to", v: to);
-    var out: array.InternalArray<checkout.File> = array.of();
-    for f in files {
-        let module_kind = wire.get(t: modules, k: f.name);
-        if len(module_kind) == 0 {
-            grow.append(borrow out, f);
-            continue;
+    return collect {
+        for f in files {
+            let module_kind = wire.get(t: modules, k: f.name);
+            if len(module_kind) == 0 {
+                yield f;
+                continue;
+            }
+            let local = f.name == target || f.name == path.join(base: path.parent(target), name: scope + ".test.sloppy");
+            var owner = b"";
+            if local {
+                owner = scope;
+            }
+            let changed = try rewrite(
+                file: f,
+                tests: module_kind == "tests",
+                .local,
+                declaration: f.name == target,
+                .key,
+                scope: owner,
+                from: array.at(pieces, 1),
+                .to
+            );
+            yield changed;
         }
-        let local = f.name == target || f.name == path.join(base: path.parent(target), name: scope + ".test.sloppy");
-        var owner = b"";
-        if local {
-            owner = scope;
-        }
-        let changed = try rewrite(
-            file: f,
-            tests: module_kind == "tests",
-            .local,
-            declaration: f.name == target,
-            .key,
-            scope: owner,
-            from: array.at(pieces, 1),
-            .to
-        );
-        grow.append(borrow out, changed);
-    }
-    return out;
+    };
 }
 
 fn rewrite(
@@ -93,39 +92,40 @@ fn rewrite(
     let syntax = tree.node_file(borrow .s, item: parsed.file);
     assert(len(syntax) == 0);
     var out = file;
-    var parts: array.InternalArray<bytes> = array.of();
     var previous = b"";
     var start: uint64 = 0;
     var pending = false;
     var found = false;
-    for span in parsed.spelling {
-        let at = span.start.offset;
-        assert(at <= span.end && span.end <= len(file.data));
-        let word = array.section(file.data, start: at, end: span.end);
-        if len(word) >= 2 && array.section(word, end: 2) == "//" {
-            continue;
-        }
-        let call = store.lookup(table: s.sites, key: bytes(text(at)));
-        if call == key && (local || word == "." || word == "try" || word == "await" || word == "(") {
-            pending = true;
-        }
-        if word == from && (pending || declaration && previous == "fn") {
-            if previous == "fn" {
-                found = true;
+    let parts: array.InternalArray<bytes> = collect {
+        for span in parsed.spelling {
+            let at = span.start.offset;
+            assert(at <= span.end && span.end <= len(file.data));
+            let word = array.section(file.data, start: at, end: span.end);
+            if len(word) >= 2 && array.section(word, end: 2) == "//" {
+                continue;
             }
-            assert(start <= at);
-            grow.append(borrow parts, array.section(file.data, .start, end: at));
-            grow.append(borrow parts, to);
-            start = span.end;
-            pending = false;
+            let call = store.lookup(table: s.sites, key: bytes(text(at)));
+            if call == key && (local || word == "." || word == "try" || word == "await" || word == "(") {
+                pending = true;
+            }
+            if word == from && (pending || declaration && previous == "fn") {
+                if previous == "fn" {
+                    found = true;
+                }
+                assert(start <= at);
+                yield array.section(file.data, .start, end: at);
+                yield to;
+                start = span.end;
+                pending = false;
+            }
+            previous = word;
         }
-        previous = word;
-    }
-    if declaration && !found {
-        return err(store.error("function not found"));
-    }
-    assert(start <= len(file.data));
-    grow.append(borrow parts, array.section(file.data, .start));
+        if declaration && !found {
+            return err(store.error("function not found"));
+        }
+        assert(start <= len(file.data));
+        yield array.section(file.data, .start);
+    };
     out.data = byteops.join(.parts, separator: "");
     return out;
 }

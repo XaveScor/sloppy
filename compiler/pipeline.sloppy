@@ -114,66 +114,68 @@ pub fn analyze(
     var summaries: array.InternalArray<effects.Summary> = array.of();
     var inferred: array.InternalArray<array.InternalArray<query.Inferred>> = array.of();
     var errors: array.InternalArray<Finding> = array.of();
-    var flow_errors: array.InternalArray<Finding> = array.of();
     var cursor: uint64 = 0;
-    for index, def in input.program.functions {
-        let f = def.item;
-        if !f.testing && f.name == "main" {
-            unit.has_main = true;
-        }
-        if f.external {
-            grow.append(borrow unit.externals, f.name);
-            grow.append(borrow inferred, array.of());
-            continue;
-        }
-        if hit(.prior, .cursor, .index) {
-            assert(cursor < len(prior));
-            grow.append(borrow facts, array.at(prior, cursor));
-            cursor += 1;
-        } else {
-            assert(def.file < len(input.paths));
-            let current = try routes(.input, .f);
-            let checked = try checker.analyze(
-                .table,
-                ctx: input.contracts,
-                routes: current,
-                file: array.at(input.paths, def.file),
-                .f
-            ) match {
-                (problem: predicate.Problem) => {
-                    grow.append(borrow errors, new Finding { .index, .problem, related: array.of() });
-                    continue;
-                },
-            };
-            for finding in check_flow(.input, .index, .f, result: checked) {
-                grow.append(borrow flow_errors, finding);
+    let flow_errors: array.InternalArray<Finding> = collect {
+        for index, def in input.program.functions {
+            let f = def.item;
+            if !f.testing && f.name == "main" {
+                unit.has_main = true;
             }
-            var body: array.InternalArray<ir.Function> = array.of();
-            if keep && !generics.symbolic(f.name) {
-                grow.append(borrow body, checked.function);
+            if f.external {
+                grow.append(borrow unit.externals, f.name);
+                grow.append(borrow inferred, array.of());
+                continue;
             }
-            grow.append(
-                borrow facts,
-                new Fact {
-                    .index,
-                    summary: checked.routes.summary,
-                    inferred: checked.inferred,
-                    .body,
-                    handle: 0,
-                    fresh: true,
+            if hit(.prior, .cursor, .index) {
+                assert(cursor < len(prior));
+                grow.append(borrow facts, array.at(prior, cursor));
+                cursor += 1;
+            } else {
+                assert(def.file < len(input.paths));
+                let current = try routes(.input, .f);
+                let checked = try checker.analyze(
+                    .table,
+                    ctx: input.contracts,
+                    routes: current,
+                    file: array.at(input.paths, def.file),
+                    .f
+                ) match {
+                    (problem: predicate.Problem) => {
+                        grow.append(borrow errors, new Finding { .index, .problem, related: array.of() });
+                        continue;
+                    },
+                };
+                for finding in check_flow(.input, .index, .f, result: checked) {
+                    yield finding;
                 }
-            );
-        }
-        let fact = array.at(facts, len(facts) - 1);
-        grow.append(borrow inferred, fact.inferred);
-        grow.append(borrow summaries, fact.summary);
-        if len(fact.body) > 0 {
-            grow.append(borrow unit.functions, array.at(fact.body, 0));
-            if f.testing {
-                grow.append(borrow unit.tests, new Entry { .index, name: f.name });
+                let body: array.InternalArray<ir.Function> = collect {
+                    if keep && !generics.symbolic(f.name) {
+                        yield checked.function;
+                    }
+                };
+                grow.append(
+                    borrow facts,
+                    new Fact {
+                        .index,
+                        summary: checked.routes.summary,
+                        inferred: checked.inferred,
+                        .body,
+                        handle: 0,
+                        fresh: true,
+                    }
+                );
+            }
+            let fact = array.at(facts, len(facts) - 1);
+            grow.append(borrow inferred, fact.inferred);
+            grow.append(borrow summaries, fact.summary);
+            if len(fact.body) > 0 {
+                grow.append(borrow unit.functions, array.at(fact.body, 0));
+                if f.testing {
+                    grow.append(borrow unit.tests, new Entry { .index, name: f.name });
+                }
             }
         }
-    }
+    };
     var graph = b"";
     var validated = false;
     if len(errors) == 0 {
@@ -220,20 +222,17 @@ fn check_flow(input: Input, index: uint64, f: ast.Function, result: checker.Chec
             );
         },
     };
-    var out: array.InternalArray<Finding> = array.of();
-    for item in liveness.check(input: context, .f, .writes) {
-        grow.append(
-            borrow out,
-            issue(
+    return collect {
+        for item in liveness.check(input: context, .f, .writes) {
+            yield issue(
                 .index,
                 at: item.at,
                 code: "E0401",
                 message: item.message,
                 related: array.of()
-            )
-        );
-    }
-    return out;
+            );
+        }
+    };
 }
 
 // Report a broken template once at its declaration. Keep distinct
@@ -283,10 +282,11 @@ pub fn generate(
     if !suite && !unit.has_main {
         return err(new llvm.Unsupported { message: "expected fn main() with an integer result" });
     }
-    var names = array.allocate<bytes>(len(unit.tests));
-    for test_entry in unit.tests {
-        grow.append(borrow names, test_entry.name);
-    }
+    let names: array.InternalArray<bytes> = collect {
+        for test_entry in unit.tests {
+            yield test_entry.name;
+        }
+    };
     let module_text = try llvm.emit(
         table: unit.table,
         functions: unit.functions,
@@ -325,22 +325,23 @@ fn issue(
 // proof templates even when their own checks can be reused.
 pub fn materialize(input: borrow Input, prior: array.InternalArray<Fact>) -> Result<void, cache.Invalid> {
     var cursor: uint64 = 0;
-    var functions: array.InternalArray<generics.Located<ast.Function>> = array.of();
-    for index, def in input.program.functions {
-        let reuse = hit(.prior, .cursor, .index);
-        if reuse {
-            cursor += 1;
-        }
-        var updated = def;
-        if !reuse || trees.proof_body(def.item) {
-            assert(index < len(input.bodies));
-            let body = array.at(input.bodies, index);
-            if len(def.item.body) == 0 && len(body.statements) > 0 {
-                updated.item.body = try trees.restore(body);
+    let functions: array.InternalArray<generics.Located<ast.Function>> = collect {
+        for index, def in input.program.functions {
+            let reuse = hit(.prior, .cursor, .index);
+            if reuse {
+                cursor += 1;
             }
+            var updated = def;
+            if !reuse || trees.proof_body(def.item) {
+                assert(index < len(input.bodies));
+                let body = array.at(input.bodies, index);
+                if len(def.item.body) == 0 && len(body.statements) > 0 {
+                    updated.item.body = try trees.restore(body);
+                }
+            }
+            yield updated;
         }
-        grow.append(borrow functions, updated);
-    }
+    };
     input.program.functions = functions;
 }
 
@@ -396,23 +397,20 @@ fn unused(
     facts: array.InternalArray<Fact>,
     summaries: array.InternalArray<effects.Summary>
 ) -> array.InternalArray<Finding> {
-    var errors: array.InternalArray<Finding> = array.of();
-    for e in effects.unused(ctx: input.graph, functions: summaries) {
-        assert(e.function < len(facts));
-        let index = array.at(facts, e.function).index;
-        assert(index < len(input.program.functions));
-        let failures = array.at(input.program.functions, index).item.failures;
-        assert(e.index < len(failures));
-        grow.append(
-            borrow errors,
-            issue(
+    return collect {
+        for e in effects.unused(ctx: input.graph, functions: summaries) {
+            assert(e.function < len(facts));
+            let index = array.at(facts, e.function).index;
+            assert(index < len(input.program.functions));
+            let failures = array.at(input.program.functions, index).item.failures;
+            assert(e.index < len(failures));
+            yield issue(
                 .index,
                 at: array.at(failures, e.index).at,
                 code: "E0202",
                 message: e.message,
                 related: array.of()
-            )
-        );
-    }
-    return errors;
+            );
+        }
+    };
 }

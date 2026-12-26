@@ -1,7 +1,5 @@
 module lines;
 import internal.array;
-import std.byteops;
-import std.collections.grow;
 import std.fs;
 
 #[derive(Copy)]
@@ -63,35 +61,33 @@ pub fn read_batch_until(file: borrow fs.File, tail: bytes, limit: uint64, stop: 
     if contains_byte(data: tail, needle: '\n') {
         return err(new fs.FileError { missing: false, message: "unfinished line contains LF" });
     }
-    // Collect fragments and join once so a long line takes linear copying.
-    var parts: array.InternalArray<bytes> = array.of();
-    if len(tail) > 0 {
-        grow.append(borrow parts, tail);
-    }
     var rest = b"";
-    while true {
-        let chunk = try fs.read_chunk(borrow .file, .limit);
-        if chunk.eof {
+    var stopped = false;
+    let data: bytes = collect {
+        yield ..tail;
+        while true {
+            let chunk = try fs.read_chunk(borrow .file, .limit);
+            if chunk.eof {
+                break;
+            }
+            let end = complete_prefix(chunk.data);
+            if end == 0 {
+                yield ..chunk.data;
+                if stop != '\n' && contains_byte(data: chunk.data, needle: stop) {
+                    stopped = true;
+                    break;
+                }
+                continue;
+            }
+            yield ..array.section(chunk.data, .end);
+            if end < len(chunk.data) {
+                rest = array.section(chunk.data, start: end);
+            }
             break;
         }
-        let end = complete_prefix(chunk.data);
-        if end == 0 {
-            grow.append(borrow parts, chunk.data);
-            if stop != '\n' && contains_byte(data: chunk.data, needle: stop) {
-                return new Batch {
-                    data: "",
-                    tail: byteops.join(.parts, separator: ""),
-                    eof: false,
-                };
-            }
-            continue;
-        }
-        grow.append(borrow parts, array.section(chunk.data, .end));
-        if end < len(chunk.data) {
-            rest = array.section(chunk.data, start: end);
-        }
-        break;
+    };
+    if stopped {
+        return new Batch { data: "", tail: data, eof: false };
     }
-    let data = byteops.join(.parts, separator: "");
     return new Batch { .data, tail: rest, eof: len(data) == 0 };
 }

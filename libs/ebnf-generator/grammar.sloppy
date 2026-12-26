@@ -86,10 +86,11 @@ pub fn add(items: borrow array.InternalArray<bytes>, value: bytes) -> Result<voi
 fn atom(r: borrow Reader) -> Result<Term, Error> {
     let word = try take(borrow r);
     if word == "{{" {
-        var parts: array.InternalArray<bytes> = array.of();
-        while peek(r) != "}}" {
-            grow.append(borrow parts, try take(borrow r));
-        }
+        let parts: array.InternalArray<bytes> = collect {
+            while peek(r) != "}}" {
+                yield try take(borrow r);
+            }
+        };
         assert(try take(borrow r) == "}}");
         return new Term {
             op: '~',
@@ -150,27 +151,29 @@ fn binary(r: borrow Reader, g: borrow Grammar) -> Result<void, Error> {
     try expect(borrow .r, word: "operand");
     let operand = try take(borrow r);
     var operators: array.InternalArray<array.InternalArray<bytes>> = array.of();
-    var right: array.InternalArray<bool> = array.of();
     var seen: array.InternalArray<bytes> = array.of();
-    while peek(r) == "left" || peek(r) == "right" {
-        grow.append(borrow right, try take(borrow r) == "right");
-        var level: array.InternalArray<bytes> = array.of();
-        while peek(r) != "left" && peek(r) != "right" && peek(r) != "{{" {
-            let t = try atom(borrow r);
-            if t.op != '=' {
-                return err(new Error { message: "expected literal operator" });
+    let right: array.InternalArray<bool> = collect {
+        while peek(r) == "left" || peek(r) == "right" {
+            yield try take(borrow r) == "right";
+            let level: array.InternalArray<bytes> = collect {
+                while peek(r) != "left" && peek(r) != "right" && peek(r) != "{{" {
+                    let t = try atom(borrow r);
+                    if t.op != '=' {
+                        return err(new Error { message: "expected literal operator" });
+                    }
+                    if slot(names: seen, name: t.value) < len(seen) {
+                        return err(new Error { message: b"duplicate binary operator " + t.value });
+                    }
+                    grow.append(borrow seen, t.value);
+                    yield t.value;
+                }
+            };
+            if len(level) == 0 {
+                return err(new Error { message: "empty precedence level" });
             }
-            if slot(names: seen, name: t.value) < len(seen) {
-                return err(new Error { message: b"duplicate binary operator " + t.value });
-            }
-            grow.append(borrow seen, t.value);
-            grow.append(borrow level, t.value);
+            grow.append(borrow operators, level);
         }
-        if len(level) == 0 {
-            return err(new Error { message: "empty precedence level" });
-        }
-        grow.append(borrow operators, level);
-    }
+    };
     let code = try action(borrow r);
     if len(operators) == 0 || len(code) <= 2 || array.section(code, end: 2) != "= " {
         return err(new Error { message: "invalid binary action" });
@@ -289,20 +292,22 @@ fn expect(r: borrow Reader, word: bytes) -> Result<void, Error> {
 }
 
 fn expression(r: borrow Reader, end: bytes) -> Result<Term, Error> {
-    var choices: array.InternalArray<Term> = array.of();
-    while true {
-        var sequence: array.InternalArray<Term> = array.of();
-        while peek(r) != end && peek(r) != "|" {
-            grow.append(borrow sequence, try atom(borrow r));
+    let choices: array.InternalArray<Term> = collect {
+        while true {
+            let sequence: array.InternalArray<Term> = collect {
+                while peek(r) != end && peek(r) != "|" {
+                    yield try atom(borrow r);
+                }
+            };
+            if len(sequence) == 0 {
+                return err(new Error { message: b"empty sequence before " + end });
+            }
+            yield group(op: '&', children: sequence);
+            if try take(borrow r) == end {
+                break;
+            }
         }
-        if len(sequence) == 0 {
-            return err(new Error { message: b"empty sequence before " + end });
-        }
-        grow.append(borrow choices, group(op: '&', children: sequence));
-        if try take(borrow r) == end {
-            break;
-        }
-    }
+    };
     return group(op: '|', children: choices);
 }
 
@@ -375,17 +380,19 @@ fn peek(r: Reader) -> bytes {
 
 pub fn quote(data: bytes) -> bytes {
     let digits = b"0123456789abcdef";
-    var computed = b"b\"";
-    for b in data {
-        if b >= 32 && b < 127 && b != '\\' && b != '"' {
-            grow.append(borrow computed, b);
-        } else {
-            let hi = uint64(b) / 16;
-            let lo = uint64(b) % 16;
-            assert(hi < len(digits) && lo < len(digits));
-            computed += b"\\x" + array.of(array.at(digits, hi), array.at(digits, lo));
+    let computed: bytes = collect {
+        yield ..b"b\"";
+        for b in data {
+            if b >= 32 && b < 127 && b != '\\' && b != '"' {
+                yield b;
+            } else {
+                let hi = uint64(b) / 16;
+                let lo = uint64(b) % 16;
+                assert(hi < len(digits) && lo < len(digits));
+                yield ..b"\\x" + array.of(array.at(digits, hi), array.at(digits, lo));
+            }
         }
-    }
+    };
     return computed + "\"";
 }
 
@@ -455,11 +462,11 @@ fn take(r: borrow Reader) -> Result<bytes, Error>
 }
 
 pub fn uppercase(value: bytes) -> bytes {
-    var spelling = b"";
-    for b in value {
-        grow.append(borrow spelling, ascii.to_upper(b));
-    }
-    return spelling;
+    return collect {
+        for b in value {
+            yield ascii.to_upper(b);
+        }
+    };
 }
 
 fn valid_name(word: bytes) -> bool {
@@ -472,17 +479,18 @@ fn valid_name(word: bytes) -> bool {
 }
 
 pub fn validate(g: Grammar, roots: array.InternalArray<bytes>, lexical: bool) -> Result<void, Error> {
-    var seen: array.InternalArray<bool> = array.of();
-    for name in g.names {
-        grow.append(borrow seen, false);
-        if try nullable(
-            .g,
-            t: new Term { op: '@', value: name, children: array.of() },
-            stack: array.of()
-        ) && lexical {
-            return err(new Error { message: b"nullable token " + name });
+    var seen: array.InternalArray<bool> = collect {
+        for name in g.names {
+            yield false;
+            if try nullable(
+                .g,
+                t: new Term { op: '@', value: name, children: array.of() },
+                stack: array.of()
+            ) && lexical {
+                return err(new Error { message: b"nullable token " + name });
+            }
         }
-    }
+    };
     for root_name in roots {
         try visit(
             .g,
@@ -555,28 +563,29 @@ fn visit(
 }
 
 fn words(data: bytes) -> Result<array.InternalArray<bytes>, Error> {
-    var computed: array.InternalArray<bytes> = array.of();
     var comment = false;
     var i: uint64 satisfies i <= len(data) = 0;
-    while i < len(data) {
-        if ascii.is_space(array.at(data, i)) {
-            i += 1;
-            continue;
+    let computed: array.InternalArray<bytes> = collect {
+        while i < len(data) {
+            if ascii.is_space(array.at(data, i)) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < len(data) && !ascii.is_space(array.at(data, i)) {
+                i += 1;
+            }
+            assert(start <= i && i <= len(data));
+            let part = array.section(data, .start, end: i);
+            if comment {
+                comment = part != "*)";
+            } else if part == "(*" {
+                comment = true;
+            } else {
+                yield part;
+            }
         }
-        let start = i;
-        while i < len(data) && !ascii.is_space(array.at(data, i)) {
-            i += 1;
-        }
-        assert(start <= i && i <= len(data));
-        let part = array.section(data, .start, end: i);
-        if comment {
-            comment = part != "*)";
-        } else if part == "(*" {
-            comment = true;
-        } else {
-            grow.append(borrow computed, part);
-        }
-    }
+    };
     if comment {
         return err(new Error { message: "unterminated comment" });
     }

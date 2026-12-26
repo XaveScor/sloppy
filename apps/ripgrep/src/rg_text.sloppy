@@ -1,47 +1,43 @@
 module rg_text;
 import internal.array;
 import std.byteops;
-import std.collections.grow;
 import std.glob;
 
 pub fn display_path(path: bytes, separator: bytes) -> bytes {
     if separator == "/" {
         return path;
     }
-    var result = buffer(0);
-    for pos in uint64(0)..len(path) {
-        if array.at(path, pos) == '/' {
-            buffer_append(output: borrow result, data: separator);
-        } else {
-            buffer_append(
-                output: borrow result,
-                data: array.section(path, start: pos, end: pos + 1)
-            );
+    return collect {
+        for c in path {
+            if c == '/' {
+                yield ..separator;
+            } else {
+                yield c;
+            }
         }
-    }
-    return freeze(move result);
+    };
 }
 
 pub fn expand_any(pattern: bytes) -> bytes {
     let normalized = replace_literal(data: pattern, old: "(?-u)", replacement: "");
-    var result = buffer(0);
     var start: uint64 = 0;
-    while start < len(normalized) {
-        let found = byteops.find(data: normalized, pattern: "\\p{Any}", .start);
-        if found < 0 {
-            break;
+    return collect {
+        while start < len(normalized) {
+            let found = byteops.find(data: normalized, pattern: "\\p{Any}", .start);
+            if found < 0 {
+                break;
+            }
+            let end = uint64(found);
+            if end < start || end > len(normalized) {
+                break;
+            }
+            yield ..array.section(normalized, .start, .end);
+            yield .."\\X";
+            start = end + 7;
         }
-        let end = uint64(found);
-        if end < start || end > len(normalized) {
-            break;
-        }
-        buffer_append(output: borrow result, data: array.section(normalized, .start, .end));
-        buffer_append(output: borrow result, data: "\\X");
-        start = end + 7;
-    }
-    assert(start <= len(normalized));
-    buffer_append(output: borrow result, data: array.section(normalized, .start));
-    return freeze(move result);
+        assert(start <= len(normalized));
+        yield ..array.section(normalized, .start);
+    };
 }
 
 pub fn glob_match(pattern: bytes, path: bytes) -> bool {
@@ -125,129 +121,116 @@ fn hex(c: byte) -> int64 {
 }
 
 pub fn lowercase(data: bytes) -> bytes {
-    var result = buffer(0);
     let alphabet = b"abcdefghijklmnopqrstuvwxyz";
-    for pos in uint64(0)..len(data) {
-        let c = array.at(data, pos);
-        if c >= 'A' && c <= 'Z' {
-            let index = uint64(c) - 65;
-            buffer_append(
-                output: borrow result,
-                data: array.section(alphabet, start: index, end: index + 1)
-            );
-        } else {
-            buffer_append(
-                output: borrow result,
-                data: array.section(data, start: pos, end: pos + 1)
-            );
+    return collect {
+        for pos in uint64(0)..len(data) {
+            let c = array.at(data, pos);
+            if c >= 'A' && c <= 'Z' {
+                let index = uint64(c) - 65;
+                yield array.at(alphabet, index);
+            } else {
+                yield array.at(data, pos);
+            }
         }
-    }
-    return freeze(move result);
+    };
 }
 
 pub fn nul_to_newline(data: bytes) -> bytes {
-    var result = buffer(0);
-    for i in uint64(0)..len(data) {
-        if array.at(data, i) == 0 {
-            buffer_append(output: borrow result, data: "\n");
-        } else {
-            buffer_append(output: borrow result, data: array.section(data, start: i, end: i + 1));
+    return collect {
+        for c in data {
+            if c == 0 {
+                yield '\n';
+            } else {
+                yield c;
+            }
         }
-    }
-    return freeze(move result);
+    };
 }
 
 pub fn quote_pattern(pattern: bytes) -> bytes {
-    var result = buffer(0);
-    for pos in uint64(0)..len(pattern) {
-        let c = array.at(pattern, pos);
-        if contains_byte(data: "^$.|?*+()[]{}\\", needle: c) {
-            buffer_append(output: borrow result, data: "\\");
+    return collect {
+        for c in pattern {
+            if contains_byte(data: "^$.|?*+()[]{}\\", needle: c) {
+                yield '\\';
+            }
+            yield c;
         }
-        buffer_append(
-            output: borrow result,
-            data: array.section(pattern, start: pos, end: pos + 1)
-        );
-    }
-    return freeze(move result);
+    };
 }
 
 fn replace_literal(data: bytes, old: bytes, replacement: bytes) -> bytes {
-    var result = buffer(0);
     var start: uint64 = 0;
-    while start < len(data) {
-        let found = byteops.find(.data, pattern: old, .start);
-        if found < 0 {
-            break;
+    return collect {
+        while start < len(data) {
+            let found = byteops.find(.data, pattern: old, .start);
+            if found < 0 {
+                break;
+            }
+            let end = uint64(found);
+            if end < start || end > len(data) {
+                break;
+            }
+            yield ..array.section(data, .start, .end);
+            yield ..replacement;
+            start = end + len(old);
         }
-        let end = uint64(found);
-        if end < start || end > len(data) {
-            break;
-        }
-        buffer_append(output: borrow result, data: array.section(data, .start, .end));
-        buffer_append(output: borrow result, data: replacement);
-        start = end + len(old);
-    }
-    assert(start <= len(data));
-    buffer_append(output: borrow result, data: array.section(data, .start));
-    return freeze(move result);
+        assert(start <= len(data));
+        yield ..array.section(data, .start);
+    };
 }
 
 pub fn replacement_text(replacement: bytes, matched: bytes) -> bytes {
-    var result = buffer(0);
     var i: uint64 = 0;
-    while i < len(replacement) {
-        let c = array.at(replacement, i);
-        if c == '$' && i + 1 < len(replacement) {
-            let next = array.at(replacement, i + 1);
-            if next == '$' {
-                buffer_append(output: borrow result, data: "$");
-                i += 2;
-                continue;
-            }
-            if next == '0' {
-                buffer_append(output: borrow result, data: matched);
-                i += 2;
-                continue;
-            }
-            if next == '{' && i + 3 < len(replacement) {
-                assert(i + 2 < len(replacement));
-                if array.at(replacement, i + 2) == '0' && array.at(replacement, i + 3) == '}' {
-                    buffer_append(output: borrow result, data: matched);
-                    i += 4;
+    return collect {
+        while i < len(replacement) {
+            let c = array.at(replacement, i);
+            if c == '$' && i + 1 < len(replacement) {
+                let next = array.at(replacement, i + 1);
+                if next == '$' {
+                    yield '$';
+                    i += 2;
                     continue;
                 }
+                if next == '0' {
+                    yield ..matched;
+                    i += 2;
+                    continue;
+                }
+                if next == '{' && i + 3 < len(replacement) {
+                    assert(i + 2 < len(replacement));
+                    if array.at(replacement, i + 2) == '0' && array.at(replacement, i + 3) == '}' {
+                        yield ..matched;
+                        i += 4;
+                        continue;
+                    }
+                }
             }
+            yield array.at(replacement, i);
+            i += 1;
         }
-        buffer_append(
-            output: borrow result,
-            data: array.section(replacement, start: i, end: i + 1)
-        );
-        i += 1;
-    }
-    return freeze(move result);
+    };
 }
 
 pub fn unescape(data: bytes) -> bytes {
-    var result = b"";
     var i: uint64 = 0;
-    while i < len(data) {
-        if array.at(data, i) == '\\' && i + 3 < len(data) {
-            assert(i + 1 < len(data) && i + 2 < len(data));
-            if array.at(data, i + 1) == 'x' {
-                let high = hex(array.at(data, i + 2));
-                let low = hex(array.at(data, i + 3));
-                if high >= 0 && low >= 0 {
-                    grow.append(borrow result, byte(high * 16 + low));
-                    i += 4;
-                    continue;
+    return collect {
+        while i < len(data) {
+            if array.at(data, i) == '\\' && i + 3 < len(data) {
+                assert(i + 1 < len(data) && i + 2 < len(data));
+                if array.at(data, i + 1) == 'x' {
+                    let high = hex(array.at(data, i + 2));
+                    let low = hex(array.at(data, i + 3));
+                    if high >= 0 && low >= 0 {
+                        yield byte(high * 16 + low);
+                        i += 4;
+                        continue;
+                    }
                 }
             }
+            yield array.at(data, i);
+            i += 1;
         }
-        grow.append(borrow result, array.at(data, i));
-        i += 1;
-    }
-    return result;
+    };
 }
 
 pub fn valid_glob(pattern: bytes) -> bool {

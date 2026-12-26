@@ -4,22 +4,23 @@ import grammar;
 import internal.array;
 import nodes;
 import std.byteops;
-import std.collections.grow;
 import std.json;
 
 // Tree-sitter reads Unicode scalars. The EBNF classes only distinguish ASCII
 // bytes. Use the complement for sets that include non-ASCII input.
 fn character_class(t: grammar.Term, negative: bool) -> Result<bytes, grammar.Error> {
     let inverted = try automata.matches_byte(.t, b: 128);
-    var charset = b"[";
-    if inverted != negative {
-        charset += "^";
-    }
-    for b in byte(0)..=127 {
-        if try automata.matches_byte(.t, .b) != inverted {
-            charset += hex(b);
+    let charset: bytes = collect {
+        yield ..b"[";
+        if inverted != negative {
+            yield .."^";
         }
-    }
+        for b in byte(0)..=127 {
+            if try automata.matches_byte(.t, .b) != inverted {
+                yield ..hex(b);
+            }
+        }
+    };
     if charset == "[^" {
         return "[\\s\\S]";
     }
@@ -54,11 +55,11 @@ pub fn pattern(g: grammar.Grammar, t: grammar.Term, depth: uint64) -> Result<byt
         return try pattern(.g, t: ref, depth: depth + 1);
     }
     if t.op == '=' {
-        var literal = b"";
-        for b in t.value {
-            literal += hex(b);
-        }
-        return literal;
+        return collect {
+            for b in t.value {
+                yield ..hex(b);
+            }
+        };
     }
     if t.op == '?' {
         return try character_class(.t, negative: false);
@@ -72,10 +73,11 @@ pub fn pattern(g: grammar.Grammar, t: grammar.Term, depth: uint64) -> Result<byt
         assert(len(pred.children) == 1);
         return try character_class(t: array.at(pred.children, 0), negative: true);
     }
-    var parts: array.InternalArray<bytes> = array.of();
-    for child in t.children {
-        grow.append(borrow parts, try pattern(.g, t: child, .depth));
-    }
+    let parts: array.InternalArray<bytes> = collect {
+        for child in t.children {
+            yield try pattern(.g, t: child, .depth);
+        }
+    };
     let separator = match t.op {
         '|' => b"|",
         else => b"",
@@ -118,14 +120,15 @@ fn quoted(g: grammar.Grammar, t: grammar.Term) -> Result<json.Value, grammar.Err
     if choice.op != '|' {
         return err(new grammar.Error { message: "expected literal alternatives" });
     }
-    var items: array.InternalArray<json.Value> = array.of();
-    for part in choice.children {
-        if part.op == '@' && part.value == "escape" {
-            grow.append(borrow items, try nodes.symbol("escape"));
-        } else {
-            grow.append(borrow items, try token(.g, t: part, immediate: true));
+    let items: array.InternalArray<json.Value> = collect {
+        for part in choice.children {
+            if part.op == '@' && part.value == "escape" {
+                yield try nodes.symbol("escape");
+            } else {
+                yield try token(.g, t: part, immediate: true);
+            }
         }
-    }
+    };
     var content = nodes.group(kind: "CHOICE", .items);
     if body.op == '{' {
         content = nodes.wrap(kind: "REPEAT", .content);

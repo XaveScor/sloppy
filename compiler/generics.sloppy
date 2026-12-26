@@ -161,14 +161,14 @@ fn arity(at: lexer.Cursor, name: bytes, expected: uint64, got: uint64) -> Result
 
 fn batches(data: bytes) -> Result<array.InternalArray<Batch>, cache.Invalid> {
     var r = cache.reader(data);
-    var out: array.InternalArray<Batch> = array.of();
-    while r.pos < len(data) {
-        let input = try cache.read_bytes(borrow r);
-        let names = try cache.read_bytes(borrow r);
-        let output = try cache.read_bytes(borrow r);
-        grow.append(borrow out, new Batch { .input, .names, .output });
-    }
-    return out;
+    return collect {
+        while r.pos < len(data) {
+            let input = try cache.read_bytes(borrow r);
+            let names = try cache.read_bytes(borrow r);
+            let output = try cache.read_bytes(borrow r);
+            yield new Batch { .input, .names, .output };
+        }
+    };
 }
 
 fn bind(
@@ -240,23 +240,23 @@ fn binding(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void,
 
 fn bindings(s: borrow State, items: array.InternalArray<ast.Binding>, callback: bool) -> Result<array.InternalArray<ast.Binding>, parser.ParseError> {
     var labels = set.empty();
-    var out: array.InternalArray<ast.Binding> = array.of();
-    for original in items {
-        var v = original;
-        if callback && !set.insert(s: borrow labels, key: v.name) {
-            return err(issue(at: v.at, message: b"duplicate callback parameter '" + v.name + "'"));
-        }
-        v.ty = try ty(borrow .s, at: v.at, item: v.ty);
-        if callback {
-            if let _: ast.Loan = v.ty {
-                // The type checker validates loans once all types are known.
-            } else {
-                try value_type(.s, at: v.at, item: v.ty);
+    return collect {
+        for original in items {
+            var v = original;
+            if callback && !set.insert(s: borrow labels, key: v.name) {
+                return err(issue(at: v.at, message: b"duplicate callback parameter '" + v.name + "'"));
             }
+            v.ty = try ty(borrow .s, at: v.at, item: v.ty);
+            if callback {
+                if let _: ast.Loan = v.ty {
+                    // The type checker validates loans once all types are known.
+                } else {
+                    try value_type(.s, at: v.at, item: v.ty);
+                }
+            }
+            yield v;
         }
-        grow.append(borrow out, v);
-    }
-    return out;
+    };
 }
 
 fn blank() -> Output {
@@ -586,13 +586,13 @@ pub fn expand_cached(
 }
 
 fn failures(s: borrow State, items: array.InternalArray<ast.ErrorType>) -> Result<array.InternalArray<ast.ErrorType>, parser.ParseError> {
-    var out = array.allocate<ast.ErrorType>(len(items));
-    for original in items {
-        var v = original;
-        v.ty = try ty(borrow .s, at: v.at, item: v.ty);
-        grow.append(borrow out, v);
-    }
-    return out;
+    return collect {
+        for original in items {
+            var v = original;
+            v.ty = try ty(borrow .s, at: v.at, item: v.ty);
+            yield v;
+        }
+    };
 }
 
 fn function(
@@ -760,23 +760,18 @@ fn instance(env: Bindings, name: bytes, params: array.InternalArray<ast.Generic>
     if len(params) == 0 {
         return name;
     }
-    var parts: array.InternalArray<bytes> = array.of();
-    for p in params {
-        if let _: ast.Prototype = p.callback {
-            grow.append(
-                borrow parts,
-                try lookup<bytes>(m: env.functions, key: p.name, at: p.at)
-            );
-        } else {
-            grow.append(
-                borrow parts,
-                spelling(
+    let parts: array.InternalArray<bytes> = collect {
+        for p in params {
+            if let _: ast.Prototype = p.callback {
+                yield try lookup<bytes>(m: env.functions, key: p.name, at: p.at);
+            } else {
+                yield spelling(
                     item: try lookup<ast.Type>(m: env.types, key: p.name, at: p.at),
                     key: true
-                )
-            );
+                );
+            }
         }
-    }
+    };
     return name + "<" + byteops.join(.parts, separator: ", ") + ">";
 }
 
@@ -821,11 +816,12 @@ fn nominal(
     var v = def.item;
     v.name = name;
     v.generics = array.of();
-    var variants = array.allocate<ast.Type>(len(v.variants));
-    for item in v.variants {
-        let value = try ty(borrow .s, at: v.at, .item);
-        grow.append(borrow variants, value);
-    }
+    let variants: array.InternalArray<ast.Type> = collect {
+        for item in v.variants {
+            let value = try ty(borrow .s, at: v.at, .item);
+            yield value;
+        }
+    };
     v.variants = variants;
     v.conditions = try walk.expressions<State, ty, head, binding>(borrow .s, items: v.conditions);
     grow.append(
@@ -1041,39 +1037,42 @@ pub fn result_type(item: ast.Type, errors: array.InternalArray<ast.ErrorType>) -
     if len(errors) == 0 {
         return output;
     }
-    var names = array.allocate<bytes>(len(errors));
-    for e in errors {
-        grow.append(borrow names, spelling(item: e.ty, key: false));
-    }
+    let names: array.InternalArray<bytes> = collect {
+        for e in errors {
+            yield spelling(item: e.ty, key: false);
+        }
+    };
     return b"Result<" + output + ", " + byteops.join(parts: names, separator: " | ") + ">";
 }
 
 pub fn signature(p: ast.Prototype) -> bytes {
-    var parts: array.InternalArray<bytes> = array.of();
-    for param in p.params {
-        var part = spelling(item: param.ty, key: false);
-        if len(param.name) > 0 {
-            part = param.name + ": " + part;
+    let parts: array.InternalArray<bytes> = collect {
+        for param in p.params {
+            var part = spelling(item: param.ty, key: false);
+            if len(param.name) > 0 {
+                part = param.name + ": " + part;
+            }
+            yield part;
         }
-        grow.append(borrow parts, part);
-    }
+    };
     return b"fn(" + byteops.join(.parts, separator: ", ") + ") -> " + result_type(item: p.output, errors: p.failures);
 }
 
 pub fn source_names(data: bytes) -> bytes {
-    var out = b"";
     var start: uint64 = 0;
-    while start < len(data) {
-        let open: uint64 satisfies open < len(data) = byteops.find(.data, pattern: "@{", .start) else {
-            break;
+    let out: bytes = collect {
+        while start < len(data) {
+            let open: uint64 satisfies open < len(data) = byteops.find(.data, pattern: "@{", .start) else {
+                break;
+            }
+            let close: uint64 satisfies close < len(data) = find_byte(.data, needle: '}', start: open) else {
+                break;
+            }
+            assert(start <= open);
+            yield ..array.section(data, .start, end: open);
+            start = close + 1;
         }
-        let close: uint64 satisfies close < len(data) = find_byte(.data, needle: '}', start: open) else {
-            break;
-        }
-        assert(start <= open);
-        out += array.section(data, .start, end: open);
-        start = close + 1;
-    }
+    };
     assert(start <= len(data));
     return out + array.section(data, .start);
 }
@@ -1092,10 +1091,11 @@ pub fn spelling(item: ast.Type, key: bool) -> bytes {
                 return n.name + "<" + spelling(item: ast.element(n), .key) + ">";
             }
             if n.name == "$tuple" {
-                var parts = array.allocate<bytes>(len(n.arguments_list));
-                for arg in n.arguments_list {
-                    grow.append(borrow parts, spelling(item: arg, .key));
-                }
+                let parts: array.InternalArray<bytes> = collect {
+                    for arg in n.arguments_list {
+                        yield spelling(item: arg, .key);
+                    }
+                };
                 return b"(" + byteops.join(.parts, separator: ", ") + ")";
             }
             if key && n.parameter {
@@ -1129,14 +1129,15 @@ pub fn template(name: bytes, params: array.InternalArray<ast.Generic>) -> bytes 
     if len(params) == 0 {
         return name;
     }
-    var parts = array.allocate<bytes>(len(params));
-    for p in params {
-        if let _: ast.Prototype = p.callback {
-            grow.append(borrow parts, b"@{" + name + "}" + p.name);
-        } else {
-            grow.append(borrow parts, b"@{}" + p.name);
+    let parts: array.InternalArray<bytes> = collect {
+        for p in params {
+            if let _: ast.Prototype = p.callback {
+                yield b"@{" + name + "}" + p.name;
+            } else {
+                yield b"@{}" + p.name;
+            }
         }
-    }
+    };
     return name + "<" + byteops.join(.parts, separator: ", ") + ">";
 }
 
@@ -1148,11 +1149,12 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, par
         return item;
     }
     if ast.variant(n.name) || n.name == "$tuple" || ast.is_array(n) {
-        var arguments_list = array.allocate<ast.Type>(len(n.arguments_list));
-        for arg in n.arguments_list {
-            let resolved = try ty(borrow .s, .at, item: arg);
-            grow.append(borrow arguments_list, resolved);
-        }
+        let arguments_list: array.InternalArray<ast.Type> = collect {
+            for arg in n.arguments_list {
+                let resolved = try ty(borrow .s, .at, item: arg);
+                yield resolved;
+            }
+        };
         return ast.Type(new ast.Named { name: n.name, parameter: false, .arguments_list });
     }
     if n.parameter {

@@ -46,47 +46,47 @@ fn check_first(t: grammar.Term, categories: array.InternalArray<bytes>) -> Resul
 
 // Expand only the template itself. Substituted actions are opaque Sloppy code.
 fn expand(source: bytes, bindings: array.InternalArray<grammar.Binding>) -> bytes {
-    var output = buffer(0);
     var start: uint64 = 0;
     var i: uint64 satisfies i <= len(source) = 0;
-    while i < len(source) {
-        let c = array.at(source, i);
-        i += 1;
-        if c == '"' || c == '\'' {
-            while i < len(source) {
-                let b = array.at(source, i);
+    return collect {
+        while i < len(source) {
+            let c = array.at(source, i);
+            i += 1;
+            if c == '"' || c == '\'' {
+                while i < len(source) {
+                    let b = array.at(source, i);
+                    i += 1;
+                    if b == c {
+                        break;
+                    }
+                    if b == '\\' && i < len(source) {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if c != '$' {
+                continue;
+            }
+            let begin = i;
+            while i < len(source) && ascii.is_alpha(array.at(source, i)) {
                 i += 1;
-                if b == c {
+            }
+            assert(begin <= i && i <= len(source));
+            let key = array.section(source, start: begin, end: i);
+            for binding in bindings {
+                if key == binding.key {
+                    assert(begin > 0 && start <= begin - 1 && begin - 1 <= len(source));
+                    yield ..array.section(source, .start, end: begin - 1);
+                    yield ..binding.value;
+                    start = i;
                     break;
                 }
-                if b == '\\' && i < len(source) {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if c != '$' {
-            continue;
-        }
-        let begin = i;
-        while i < len(source) && ascii.is_alpha(array.at(source, i)) {
-            i += 1;
-        }
-        assert(begin <= i && i <= len(source));
-        let key = array.section(source, start: begin, end: i);
-        for binding in bindings {
-            if key == binding.key {
-                assert(begin > 0 && start <= begin - 1 && begin - 1 <= len(source));
-                buffer_append(borrow .output, data: array.section(source, .start, end: begin - 1));
-                buffer_append(borrow .output, data: binding.value);
-                start = i;
-                break;
             }
         }
-    }
-    assert(start <= len(source));
-    buffer_append(borrow .output, data: array.section(source, .start));
-    return freeze(move output);
+        assert(start <= len(source));
+        yield ..array.section(source, .start);
+    };
 }
 
 pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_template: bytes) -> Result<array.InternalArray<Source>, grammar.Error> {
@@ -149,63 +149,64 @@ pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_templa
     );
     let peg_code = expand(source: peg_template, .bindings);
     var header = b"module " + name + ";\nimport " + peg_name + ";\n";
-    var output: array.InternalArray<bytes> = array.of();
-    if !external {
-        var skipped = b"";
-        if len(lex.options.skip) > 0 {
-            skipped = b"if " + emitter.member(value: "scan.kind", values: lex.options.skip, category: true) + " { continue; }";
-        }
-        let fallback = grammar.option(.o, key: "%default", default_value: "raw");
-        var decode = fallback;
-        if len(o.decoders) > 0 {
-            decode = "match scan.kind {";
-            for decoder in o.decoders {
-                if grammar.slot(names: visible, name: decoder.key) == len(visible) {
-                    return err(new grammar.Error { message: b"unknown decoder " + decoder.key });
-                }
-                decode += dfa_name + ".K_" + grammar.uppercase(decoder.key) + "=>" + decoder.value + ",";
+    let output: array.InternalArray<bytes> = collect {
+        if !external {
+            var skipped = b"";
+            if len(lex.options.skip) > 0 {
+                skipped = b"if " + emitter.member(value: "scan.kind", values: lex.options.skip, category: true) + " { continue; }";
             }
-            decode += "else=>" + fallback + ",}";
-        }
-        let skip_code = expand(source: skipped, .bindings);
-        try grammar.bind(items: borrow bindings, key: "skip", value: skip_code);
-        try grammar.bind(items: borrow bindings, key: "decode", value: decode);
-        try grammar.bind(
-            items: borrow bindings,
-            key: "init",
-            value: grammar.option(.o, key: "%init", default_value: "b\"\"")
-        );
-        try grammar.bind(
-            items: borrow bindings,
-            key: "end",
-            value: grammar.option(.o, key: "%end", default_value: "b\"\"")
-        );
-        grow.append(borrow output, expand(source: lexer_template, .bindings));
-        for root in o.roots {
-            grow.append(borrow output, expand(source: try api(.g, name: root), .bindings));
-        }
-    }
-    for i, rule in g.names {
-        let public = grammar.slot(names: o.roots, name: rule) < len(o.roots);
-        var body = b"";
-        for b in o.binaries {
-            if b.name == rule {
-                if try emitter.output_type(.g, name: b.operand) != b.output {
-                    return err(new grammar.Error { message: b"mismatched operand " + b.operand });
+            let fallback = grammar.option(.o, key: "%default", default_value: "raw");
+            var decode = fallback;
+            if len(o.decoders) > 0 {
+                decode = "match scan.kind {";
+                for decoder in o.decoders {
+                    if grammar.slot(names: visible, name: decoder.key) == len(visible) {
+                        return err(new grammar.Error { message: b"unknown decoder " + decoder.key });
+                    }
+                    decode += dfa_name + ".K_" + grammar.uppercase(decoder.key) + "=>" + decoder.value + ",";
                 }
+                decode += "else=>" + fallback + ",}";
+            }
+            let skip_code = expand(source: skipped, .bindings);
+            try grammar.bind(items: borrow bindings, key: "skip", value: skip_code);
+            try grammar.bind(items: borrow bindings, key: "decode", value: decode);
+            try grammar.bind(
+                items: borrow bindings,
+                key: "init",
+                value: grammar.option(.o, key: "%init", default_value: "b\"\"")
+            );
+            try grammar.bind(
+                items: borrow bindings,
+                key: "end",
+                value: grammar.option(.o, key: "%end", default_value: "b\"\"")
+            );
+            yield expand(source: lexer_template, .bindings);
+            for root in o.roots {
+                yield expand(source: try api(.g, name: root), .bindings);
+            }
+        }
+        for i, rule in g.names {
+            let public = grammar.slot(names: o.roots, name: rule) < len(o.roots);
+            var body = b"";
+            for b in o.binaries {
+                if b.name == rule {
+                    if try emitter.output_type(.g, name: b.operand) != b.output {
+                        return err(new grammar.Error { message: b"mismatched operand " + b.operand });
+                    }
+                    assert(i < len(g.rules));
+                    if try grammar.nullable(.g, t: array.at(g.rules, i), stack: array.of()) {
+                        return err(new grammar.Error { message: "nullable operand" });
+                    }
+                    body = emitter.binary_code(.b, .public, cursor: location);
+                }
+            }
+            if body == "" {
                 assert(i < len(g.rules));
-                if try grammar.nullable(.g, t: array.at(g.rules, i), stack: array.of()) {
-                    return err(new grammar.Error { message: "nullable operand" });
-                }
-                body = emitter.binary_code(.b, .public, cursor: location);
+                body = try emitter.production(.g, name: rule, t: array.at(g.rules, i), .public);
             }
+            yield expand(source: body, .bindings);
         }
-        if body == "" {
-            assert(i < len(g.rules));
-            body = try emitter.production(.g, name: rule, t: array.at(g.rules, i), .public);
-        }
-        grow.append(borrow output, expand(source: body, .bindings));
-    }
+    };
     let joined_body = byteops.join(parts: output, separator: "\n");
     if byteops.contains(data: joined_body, pattern: dfa_name + ".") {
         header += "import " + dfa_name + ";\n";
@@ -226,11 +227,11 @@ pub fn generate(lexical: bytes, syntax: bytes, peg_template: bytes, lexer_templa
 }
 
 fn imports(names: array.InternalArray<bytes>) -> bytes {
-    var code = b"";
-    for name in names {
-        code += b"import " + name + ";\n";
-    }
-    return code;
+    return collect {
+        for name in names {
+            yield ..b"import " + name + ";\n";
+        }
+    };
 }
 
 pub fn read(lexical: bytes, syntax: bytes) -> Result<(grammar.Grammar, grammar.Grammar, array.InternalArray<bytes>), grammar.Error> {
@@ -276,16 +277,16 @@ fn token_categories(g: grammar.Grammar) -> Result<array.InternalArray<bytes>, gr
             return err(new grammar.Error { message: b"unknown token " + rejected });
         }
     }
-    var visible: array.InternalArray<bytes> = array.of();
-    for name in names {
-        let skip = grammar.slot(names: g.options.skip, .name) < len(g.options.skip);
-        let reject = grammar.slot(names: g.options.reject, .name) < len(g.options.reject);
-        if skip && reject {
-            return err(new grammar.Error { message: b"skipped reject token " + name });
+    return collect {
+        for name in names {
+            let skip = grammar.slot(names: g.options.skip, .name) < len(g.options.skip);
+            let reject = grammar.slot(names: g.options.reject, .name) < len(g.options.reject);
+            if skip && reject {
+                return err(new grammar.Error { message: b"skipped reject token " + name });
+            }
+            if !skip && !reject {
+                yield name;
+            }
         }
-        if !skip && !reject {
-            grow.append(borrow visible, name);
-        }
-    }
-    return visible;
+    };
 }

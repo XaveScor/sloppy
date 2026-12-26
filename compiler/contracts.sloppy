@@ -323,15 +323,15 @@ pub fn collection(ctx: Context, s: facts.State, item: ast.Expr, stable: bool) ->
 }
 
 fn conditions(layers: array.InternalArray<Layer>, actual: ast.Expr) -> Result<array.InternalArray<ast.Expr>, predicate.Problem> {
-    var out: array.InternalArray<ast.Expr> = array.of();
-    for layer in layers {
-        for item in layer.conditions {
-            var expanded = try predicate.substitute(.item, binder: layer.binder, .actual);
-            expanded.at = predicate.located(at: item.at, file: layer.file);
-            grow.append(borrow out, expanded);
+    return collect {
+        for layer in layers {
+            for item in layer.conditions {
+                var expanded = try predicate.substitute(.item, binder: layer.binder, .actual);
+                expanded.at = predicate.located(at: item.at, file: layer.file);
+                yield expanded;
+            }
         }
-    }
-    return out;
+    };
 }
 
 pub fn enter(ctx: Context, s: borrow facts.State, name: bytes, at: lexer.Cursor) -> Result<void, predicate.Problem> {
@@ -383,17 +383,17 @@ fn failed(at: lexer.Cursor, message: bytes, site: lexer.Cursor) -> predicate.Pro
 
 pub fn guards(ctx: Context, layers: array.InternalArray<Layer>, actual: ast.Expr) -> Result<array.InternalArray<Check>, predicate.Problem> {
     var fuel = predicate.budget();
-    var checks: array.InternalArray<Check> = array.of();
-    for original in try conditions(.layers, .actual) {
-        let expanded = try predicate.expand(
-            templates: ctx.templates,
-            item: original,
-            borrow .fuel,
-            file: original.at.file
-        );
-        grow.append(borrow checks, new Check { .original, .expanded, pre: false });
-    }
-    return checks;
+    return collect {
+        for original in try conditions(.layers, .actual) {
+            let expanded = try predicate.expand(
+                templates: ctx.templates,
+                item: original,
+                borrow .fuel,
+                file: original.at.file
+            );
+            yield new Check { .original, .expanded, pre: false };
+        }
+    };
 }
 
 fn invalidate(s: borrow facts.State, items: array.InternalArray<ast.Arg>) -> void {
@@ -488,53 +488,55 @@ pub fn mutation(at: lexer.Cursor, loan: bool, projected: bool) -> Result<void, p
 }
 
 fn names(f: ast.Function) -> array.InternalArray<bytes> {
-    var labels = array.allocate<bytes>(len(f.params));
-    for p in f.params {
-        grow.append(borrow labels, p.name);
-    }
-    return labels;
+    return collect {
+        for p in f.params {
+            yield p.name;
+        }
+    };
 }
 
 fn normalize(ctx: Context, f: ast.Function, file: bytes) -> Result<Signature, predicate.Problem> {
     var fuel = predicate.budget();
     var pre: array.InternalArray<Check> = array.of();
-    var post: array.InternalArray<Check> = array.of();
     var result = facts.empty();
     for original in f.pre {
         let expanded = try predicate.expand(templates: ctx.templates, item: original, borrow .fuel, .file);
         grow.append(borrow pre, new Check { .original, .expanded, pre: true });
     }
-    for clause in f.post {
-        let test_expr = try predicate.expand(templates: ctx.templates, item: clause, borrow .fuel, .file);
-        facts.assume(s: borrow result, item: test_expr, value: true);
-        var source = clause;
-        source.at = predicate.located(at: clause.at, .file);
-        grow.append(borrow post, new Check { original: source, expanded: test_expr, pre: false });
-    }
+    let post: array.InternalArray<Check> = collect {
+        for clause in f.post {
+            let test_expr = try predicate.expand(templates: ctx.templates, item: clause, borrow .fuel, .file);
+            facts.assume(s: borrow result, item: test_expr, value: true);
+            var source = clause;
+            source.at = predicate.located(at: clause.at, .file);
+            yield new Check { original: source, expanded: test_expr, pre: false };
+        }
+    };
     var loans: array.InternalArray<bytes> = array.of();
     var guarantees: array.InternalArray<Guarantee> = array.of();
-    var unconditional: array.InternalArray<Check> = array.of();
-    if len(post) > 0 {
-        for param in f.params {
-            if let _: ast.Loan = param.ty {
-                grow.append(borrow loans, param.name);
-            }
-        }
-        for check in post {
-            var success = false;
-            for read in places.expression(check.original).reads {
-                for output in f.outputs {
-                    if read == output {
-                        success = true;
-                    }
+    let unconditional: array.InternalArray<Check> = collect {
+        if len(post) > 0 {
+            for param in f.params {
+                if let _: ast.Loan = param.ty {
+                    grow.append(borrow loans, param.name);
                 }
             }
-            if !success {
-                grow.append(borrow unconditional, check);
-                summarize(out: borrow guarantees, item: check.expanded, .loans);
+            for check in post {
+                var success = false;
+                for read in places.expression(check.original).reads {
+                    for output in f.outputs {
+                        if read == output {
+                            success = true;
+                        }
+                    }
+                }
+                if !success {
+                    yield check;
+                    summarize(out: borrow guarantees, item: check.expanded, .loans);
+                }
             }
         }
-    }
+    };
     return new Signature {
         .guarantees,
         labels: names(f),

@@ -1,7 +1,6 @@
 module process;
 import internal.array;
 import std.byteops;
-import std.collections.grow;
 import std.errno;
 import std.map;
 import std.path;
@@ -370,20 +369,21 @@ fn start_child(
         return err(new ProcessError { message: "zero byte in program" });
     }
     // The C adapter gets one NUL-delimited argv, including argv[0].
-    var argv = buffer(0);
-    buffer_append(output: borrow argv, data: program);
-    for arg in arguments {
-        if contains_byte(data: arg, needle: 0) {
-            return err(new ProcessError { message: "zero byte in argument" });
+    let argv: bytes = collect {
+        yield ..program;
+        for arg in arguments {
+            if contains_byte(data: arg, needle: 0) {
+                return err(new ProcessError { message: "zero byte in argument" });
+            }
+            yield '\x00';
+            yield ..arg;
         }
-        buffer_append(output: borrow argv, data: b"\x00");
-        buffer_append(output: borrow argv, data: arg);
-    }
+    };
     let vars = try variables(environment);
     var staged = try stage(input);
     let handle = launch(
         .program,
-        argv: freeze(move argv),
+        .argv,
         .capture,
         input: (borrow staged).Descriptor.raw(),
         .vars
@@ -431,27 +431,28 @@ fn variables(environment: array.InternalArray<bytes>) -> Result<Environment, Pro
         }
     }
     let raw = try inherited();
-    var parts: array.InternalArray<bytes> = array.of();
     var start: uint64 = 0;
-    for i, c in raw {
-        if c == 0 {
-            assert(start <= i);
-            let raw_pair = array.section(raw, .start, end: i);
-            start = i + 1;
-            let raw_sep: uint64 satisfies raw_sep < len(raw_pair) = find_byte(data: raw_pair, needle: '=', start: 0) else {
-                grow.append(borrow parts, raw_pair);
-                continue;
-            }
-            if !map.contains<bytes>(m: values, key: array.section(raw_pair, end: raw_sep)) {
-                grow.append(borrow parts, raw_pair);
+    let parts: array.InternalArray<bytes> = collect {
+        for i, c in raw {
+            if c == 0 {
+                assert(start <= i);
+                let raw_pair = array.section(raw, .start, end: i);
+                start = i + 1;
+                let raw_sep: uint64 satisfies raw_sep < len(raw_pair) = find_byte(data: raw_pair, needle: '=', start: 0) else {
+                    yield raw_pair;
+                    continue;
+                }
+                if !map.contains<bytes>(m: values, key: array.section(raw_pair, end: raw_sep)) {
+                    yield raw_pair;
+                }
             }
         }
-    }
-    for variable_name in map.keys<bytes>(values) {
-        if let .Some(stored) = map.get<bytes>(m: values, key: variable_name) {
-            grow.append(borrow parts, stored);
+        for variable_name in map.keys<bytes>(values) {
+            if let .Some(stored) = map.get<bytes>(m: values, key: variable_name) {
+                yield stored;
+            }
         }
-    }
+    };
     return new Environment { vars: byteops.join(.parts, separator: b"\x00"), .search };
 }
 

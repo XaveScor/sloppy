@@ -120,72 +120,73 @@ fn issue(at: lexer.Cursor, code: str, message: bytes) -> ParseError {
 pub fn parse(source: bytes, tests: bool, has_module: bool, formatting: bool) -> Result<Parsed, ParseError> {
     var scan = dfa.scanner(source);
     var cursor = lexer.start();
-    var spelling: array.InternalArray<Span> = array.of();
     var tokens: array.InternalArray<peg.Input> = array.of();
     var user = syntax.new_context(formatting);
     var pending: array.InternalArray<bytes> = array.of();
     var previous: uint64 = 0;
-    while true {
-        let t = try lexer.next_token(s: borrow scan, borrow .cursor) match {
-            (e: lexer.LexError) => {
-                return err(syntax_error(at: e.at, message: bytes(e.message)));
-            },
-            (overflow: lexer.IntegerOverflow) => {
-                return err(issue(at: overflow.at, code: "E0101", message: "integer out of range"));
-            },
-        };
-        if formatting && t.start.offset < cursor.offset {
-            grow.append(borrow spelling, new Span { start: t.start, end: cursor.offset });
-        }
-        // Collect only standalone lines adjacent to the next token. The
-        // grammar decides which token positions can own documentation.
-        if t.start.line != previous + 1 {
-            pending = array.of();
-        }
-        if let .Comment = t.kind {
-            if t.start.line > previous {
-                let start = t.start.offset;
-                assert(start <= cursor.offset && cursor.offset <= len(source));
-                let raw = trim_comment(array.section(source, .start, end: cursor.offset));
-                assert(len(raw) >= 2);
-                if len(raw) > 2 && array.at(raw, 2) == ' ' {
-                    grow.append(borrow pending, array.section(raw, start: 3));
-                } else {
-                    grow.append(borrow pending, array.section(raw, start: 2));
+    let spelling: array.InternalArray<Span> = collect {
+        while true {
+            let t = try lexer.next_token(s: borrow scan, borrow .cursor) match {
+                (e: lexer.LexError) => {
+                    return err(syntax_error(at: e.at, message: bytes(e.message)));
+                },
+                (overflow: lexer.IntegerOverflow) => {
+                    return err(issue(at: overflow.at, code: "E0101", message: "integer out of range"));
+                },
+            };
+            if formatting && t.start.offset < cursor.offset {
+                yield new Span { start: t.start, end: cursor.offset };
+            }
+            // Collect only standalone lines adjacent to the next token. The
+            // grammar decides which token positions can own documentation.
+            if t.start.line != previous + 1 {
+                pending = array.of();
+            }
+            if let .Comment = t.kind {
+                if t.start.line > previous {
+                    let start = t.start.offset;
+                    assert(start <= cursor.offset && cursor.offset <= len(source));
+                    let raw = trim_comment(array.section(source, .start, end: cursor.offset));
+                    assert(len(raw) >= 2);
+                    if len(raw) > 2 && array.at(raw, 2) == ' ' {
+                        grow.append(borrow pending, array.section(raw, start: 3));
+                    } else {
+                        grow.append(borrow pending, array.section(raw, start: 2));
+                    }
                 }
+                previous = cursor.line;
+                continue;
             }
             previous = cursor.line;
-            continue;
-        }
-        previous = cursor.line;
-        if len(pending) > 0 {
-            grow.append(
-                borrow user.docs,
-                new syntax.Documentation { pos: len(tokens), lines: pending }
-            );
-            pending = array.of();
-        }
-        assert(t.start.offset <= cursor.offset && cursor.offset <= len(source));
-        let word = array.section(source, start: t.start.offset, end: cursor.offset);
-        if word == "Result" {
-            if len(tokens) == 0 || array.at(tokens, len(tokens) - 1).raw != "->" {
-                return err(
-                    syntax_error(at: t.start, message: "Result is only allowed as a function result")
+            if len(pending) > 0 {
+                grow.append(
+                    borrow user.docs,
+                    new syntax.Documentation { pos: len(tokens), lines: pending }
                 );
+                pending = array.of();
+            }
+            assert(t.start.offset <= cursor.offset && cursor.offset <= len(source));
+            let word = array.section(source, start: t.start.offset, end: cursor.offset);
+            if word == "Result" {
+                if len(tokens) == 0 || array.at(tokens, len(tokens) - 1).raw != "->" {
+                    return err(
+                        syntax_error(at: t.start, message: "Result is only allowed as a function result")
+                    );
+                }
+            }
+            var kind = scan.kind;
+            if len(word) == 0 {
+                kind = 0;
+            }
+            grow.append(
+                borrow tokens,
+                new peg.Input { raw: word, .kind, at: t.start, value: t.kind }
+            );
+            if len(word) == 0 {
+                break;
             }
         }
-        var kind = scan.kind;
-        if len(word) == 0 {
-            kind = 0;
-        }
-        grow.append(
-            borrow tokens,
-            new peg.Input { raw: word, .kind, at: t.start, value: t.kind }
-        );
-        if len(word) == 0 {
-            break;
-        }
-    }
+    };
     assert(len(tokens) > 0);
     let end = len(tokens) - 1;
     var s = peg.parser(.tokens, .user);

@@ -11,10 +11,15 @@ import run
 BASE = Path(os.environ.get("SLOPPY_STAGE0", run.ROOT / "bootstrap/sloppy")).resolve()
 CASES = ("nul_to_newline", "reserved_map", "filter_even", "duplicate", "join")
 BEFORE = r"""
-import std.byteops;
-
+// Keep the baseline independent of std.byteops.join, which now uses collect.
 fn joined(parts: array.InternalArray<bytes>) -> bytes {
-    return byteops.join(.parts, separator: ",");
+    if len(parts) == 1 { return array.at(parts, 0); }
+    var output = buffer(0);
+    for i, part in parts {
+        if i > 0 { buffer_append(borrow .output, data: ","); }
+        buffer_append(borrow .output, data: part);
+    }
+    return freeze(move output);
 }
 fn replace(xs: bytes) -> bytes {
     var result = buffer(0);

@@ -108,20 +108,20 @@ fn bindings(
     public: bool,
     parameters: bool
 ) -> Result<array.InternalArray<ast.Binding>, parser.ParseError> {
-    var out: array.InternalArray<ast.Binding> = array.of();
-    for original in items {
-        var v = original;
-        if len(v.name) > 0 {
-            if parameters {
-                try binding_name(borrow .s, at: v.at, name: v.name);
-            } else {
-                try identifier(at: v.at, name: v.name, style: "snake_case");
+    return collect {
+        for original in items {
+            var v = original;
+            if len(v.name) > 0 {
+                if parameters {
+                    try binding_name(borrow .s, at: v.at, name: v.name);
+                } else {
+                    try identifier(at: v.at, name: v.name, style: "snake_case");
+                }
             }
+            v.ty = try ty(borrow .s, at: v.at, item: v.ty, public: public && !v.hidden);
+            yield v;
         }
-        v.ty = try ty(borrow .s, at: v.at, item: v.ty, public: public && !v.hidden);
-        grow.append(borrow out, v);
-    }
-    return out;
+    };
 }
 
 fn bound(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<bytes, parser.ParseError> {
@@ -166,13 +166,13 @@ pub fn empty() -> Registry {
 }
 
 fn failures(s: borrow Scope, items: array.InternalArray<ast.ErrorType>, public: bool) -> Result<array.InternalArray<ast.ErrorType>, parser.ParseError> {
-    var out = array.allocate<ast.ErrorType>(len(items));
-    for original in items {
-        var v = original;
-        v.ty = try ty(borrow .s, at: v.at, item: v.ty, .public);
-        grow.append(borrow out, v);
-    }
-    return out;
+    return collect {
+        for original in items {
+            var v = original;
+            v.ty = try ty(borrow .s, at: v.at, item: v.ty, .public);
+            yield v;
+        }
+    };
 }
 
 pub fn finish(s: Scope) -> Registry {
@@ -197,30 +197,30 @@ fn generics(s: borrow Scope, items: array.InternalArray<ast.Generic>, public: bo
             );
         }
     }
-    var out: array.InternalArray<ast.Generic> = array.of();
-    for original in items {
-        var resolved_param = original;
-        var required = set.empty();
-        for i, constraint in original.bounds {
-            let id = try bound(borrow .s, at: original.at, name: constraint, .public);
-            if !set.insert(s: borrow required, key: id) {
-                return err(
-                    generic_error(at: original.at, message: b"duplicate interface '" + constraint + "'")
-                );
+    return collect {
+        for original in items {
+            var resolved_param = original;
+            var required = set.empty();
+            for i, constraint in original.bounds {
+                let id = try bound(borrow .s, at: original.at, name: constraint, .public);
+                if !set.insert(s: borrow required, key: id) {
+                    return err(
+                        generic_error(at: original.at, message: b"duplicate interface '" + constraint + "'")
+                    );
+                }
+                assert(i < len(resolved_param.bounds));
+                array.at(resolved_param.bounds, i) = id;
             }
-            assert(i < len(resolved_param.bounds));
-            array.at(resolved_param.bounds, i) = id;
+            if let proto: ast.Prototype = resolved_param.callback {
+                var p = proto;
+                p.params = try bindings(borrow .s, items: p.params, .public, parameters: true);
+                p.output = try ty(borrow .s, at: resolved_param.at, item: p.output, .public);
+                p.failures = try failures(borrow .s, items: p.failures, .public);
+                resolved_param.callback = ast.Callback(p);
+            }
+            yield resolved_param;
         }
-        if let proto: ast.Prototype = resolved_param.callback {
-            var p = proto;
-            p.params = try bindings(borrow .s, items: p.params, .public, parameters: true);
-            p.output = try ty(borrow .s, at: resolved_param.at, item: p.output, .public);
-            p.failures = try failures(borrow .s, items: p.failures, .public);
-            resolved_param.callback = ast.Callback(p);
-        }
-        grow.append(borrow out, resolved_param);
-    }
-    return out;
+    };
 }
 
 fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.Expression, parser.ParseError> {
@@ -410,13 +410,14 @@ fn projection(at: lexer.Cursor, call: ast.Call) -> Result<ast.Expression, parser
         return err(issue(.at, message: "unexpected modifiers on array projection"));
     }
     if name == "internal.array.of" {
-        var elements = array.allocate<ast.Expr>(len(items));
-        for arg in items {
-            if arg.label != "" {
-                return err(issue(.at, message: "unexpected element label"));
+        let elements: array.InternalArray<ast.Expr> = collect {
+            for arg in items {
+                if arg.label != "" {
+                    return err(issue(.at, message: "unexpected element label"));
+                }
+                yield arg.value;
             }
-            grow.append(borrow elements, arg.value);
-        }
+        };
         return ast.Expression(elements);
     }
     if name == "internal.array.at" {
@@ -803,12 +804,12 @@ fn types(
     items: array.InternalArray<ast.Type>,
     public: bool
 ) -> Result<array.InternalArray<ast.Type>, parser.ParseError> {
-    var out = array.allocate<ast.Type>(len(items));
-    for item in items {
-        let resolved = try ty(borrow .s, .at, .item, .public);
-        grow.append(borrow out, resolved);
-    }
-    return out;
+    return collect {
+        for item in items {
+            let resolved = try ty(borrow .s, .at, .item, .public);
+            yield resolved;
+        }
+    };
 }
 
 // Empty aliases are forbidden by the grammar. Report the first unused

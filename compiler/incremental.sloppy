@@ -279,13 +279,14 @@ pub fn plan(
     }
     // Declaration keys include file identity. Run the full comparison for
     // each successful peer before taking any of its remaining matches.
-    var missing: array.InternalArray<uint64> = array.of();
-    for i, def in program.functions {
-        assert(i < len(state.reuse));
-        if !def.item.testing && !def.item.external && len(array.at(state.reuse, i)) == 0 {
-            grow.append(borrow missing, i);
+    let missing: array.InternalArray<uint64> = collect {
+        for i, def in program.functions {
+            assert(i < len(state.reuse));
+            if !def.item.testing && !def.item.external && len(array.at(state.reuse, i)) == 0 {
+                yield i;
+            }
         }
-    }
+    };
     for prior in cache.candidates(.peers, keys: array.of("check", "suite")) {
         if state.shared == len(missing) {
             break;
@@ -307,16 +308,16 @@ fn previous(data: bytes) -> Result<array.InternalArray<Previous>, cache.Invalid>
     if try cache.read_number(borrow r) != cache.ANALYSIS_FORMAT {
         return err(new cache.Invalid {});
     }
-    var entries: array.InternalArray<Previous> = array.of();
-    while r.pos < len(data) {
-        let name = try cache.read_bytes(borrow r);
-        let head = try cache.read_bytes(borrow r);
-        let body = try cache.read_bytes(borrow r);
-        let summary = try cache.read_bytes(borrow r);
-        let key = new Key { .name, .head, .body };
-        grow.append(borrow entries, new Previous { .key, .summary, present: false });
-    }
-    return entries;
+    return collect {
+        while r.pos < len(data) {
+            let name = try cache.read_bytes(borrow r);
+            let head = try cache.read_bytes(borrow r);
+            let body = try cache.read_bytes(borrow r);
+            let summary = try cache.read_bytes(borrow r);
+            let key = new Key { .name, .head, .body };
+            yield new Previous { .key, .summary, present: false };
+        }
+    };
 }
 
 // Propagate through interfaces to a fixed point, including recursive
@@ -387,59 +388,62 @@ pub fn test_plan(inputs: bytes, data: bytes) -> Result<Tests, cache.Invalid> {
     let total = try cache.read_number(borrow r);
     var items: array.InternalArray<Item> = array.of();
     var names: array.InternalArray<bytes> = array.of();
-    var record: array.InternalArray<bool> = array.of();
-    while r.pos < len(inputs) {
-        let name = try cache.read_bytes(borrow r);
-        let head = try cache.read_bytes(borrow r);
-        let exposed = try cache.read_array<bytes, cache.read_bytes>(borrow r);
-        if len(items) < count {
-            if try cache.read_bool(borrow r) {
-                grow.append(borrow names, name);
-            } else {
-                grow.append(borrow names, b"");
+    var record: array.InternalArray<bool> = collect {
+        while r.pos < len(inputs) {
+            let name = try cache.read_bytes(borrow r);
+            let head = try cache.read_bytes(borrow r);
+            let exposed = try cache.read_array<bytes, cache.read_bytes>(borrow r);
+            if len(items) < count {
+                if try cache.read_bool(borrow r) {
+                    grow.append(borrow names, name);
+                } else {
+                    grow.append(borrow names, b"");
+                }
+                yield try cache.read_bool(borrow r);
             }
-            grow.append(borrow record, try cache.read_bool(borrow r));
+            grow.append(
+                borrow items,
+                new Item {
+                    key: new Key { .name, .head, body: "" },
+                    .exposed,
+                    internal: array.of(),
+                }
+            );
         }
-        grow.append(
-            borrow items,
-            new Item {
-                key: new Key { .name, .head, body: "" },
-                .exposed,
-                internal: array.of(),
-            }
-        );
-    }
+    };
     if len(names) != count || len(items) != total {
         return err(new cache.Invalid {});
     }
     let state = compare(.items, .count, .data);
-    var cached: array.InternalArray<bool> = array.of();
-    for i, eligible in record {
-        assert(i < len(state.reuse));
-        let hit = eligible && array.at(state.reuse, i) == "ok";
-        grow.append(borrow cached, hit);
-        if hit {
-            array.at(record, i) = false;
+    let cached: array.InternalArray<bool> = collect {
+        for i, eligible in record {
+            assert(i < len(state.reuse));
+            let hit = eligible && array.at(state.reuse, i) == "ok";
+            yield hit;
+            if hit {
+                array.at(record, i) = false;
+            }
         }
-    }
+    };
     return new Tests { .state, .names, .cached, .record };
 }
 
 // Keep earlier hits and only mark tests that actually returned successfully.
 // A failing sibling must not lose the other results or acquire a hit itself.
 pub fn test_results(tests: Tests, passed: array.InternalArray<bool>) -> bytes {
-    var summaries: array.InternalArray<bytes> = array.of();
     var publish = false;
-    for i, hit in tests.cached {
-        assert(i < len(tests.record) && i < len(passed));
-        let fresh = array.at(tests.record, i) && array.at(passed, i);
-        if hit || fresh {
-            grow.append(borrow summaries, b"ok");
-            publish = publish || fresh;
-        } else {
-            grow.append(borrow summaries, b"");
+    let summaries: array.InternalArray<bytes> = collect {
+        for i, hit in tests.cached {
+            assert(i < len(tests.record) && i < len(passed));
+            let fresh = array.at(tests.record, i) && array.at(passed, i);
+            if hit || fresh {
+                yield b"ok";
+                publish = publish || fresh;
+            } else {
+                yield b"";
+            }
         }
-    }
+    };
     if publish {
         return save(state: tests.state, .summaries);
     }

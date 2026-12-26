@@ -7,7 +7,6 @@ import std.byteops;
 
 // Build-time generator. Derive the Merkle visitor from the compiler's AST
 // using the very same parser as the repository importer.
-import std.collections.grow;
 import std.fs;
 import std.io;
 import std.set;
@@ -29,33 +28,34 @@ fn base(ty: ast.Type) -> Result<bytes, Unsupported> {
 // The packed tree omits source positions. Derive declaration keys from
 // the same field order as the encoder, including the test discriminator.
 fn declaration_fields(file: ast.File) -> bytes {
-    var out = b"";
-    for r in file.records {
-        match r.name {
-            "Header", "Constant", "Nominal", "Record", "Protocol", "Function" => {
-            },
-            _ => {
-                continue;
-            },
-        }
-        var index: uint64 = 0;
-        for f in r.fields {
-            if let n: ast.Named = f.ty {
-                if n.name == "lexer.Cursor" {
+    return collect {
+        for r in file.records {
+            match r.name {
+                "Header", "Constant", "Nominal", "Record", "Protocol", "Function" => {
+                },
+                _ => {
                     continue;
-                }
+                },
             }
-            if f.name == "name" || f.name == "testing" {
-                var key = b"";
-                for c in r.name + "_" + f.name {
-                    grow.append(borrow key, ascii.to_upper(c));
+            var index: uint64 = 0;
+            for f in r.fields {
+                if let n: ast.Named = f.ty {
+                    if n.name == "lexer.Cursor" {
+                        continue;
+                    }
                 }
-                out += b"pub const " + key + ": uint64 = " + bytes(text(index)) + ";\n";
+                if f.name == "name" || f.name == "testing" {
+                    let key: bytes = collect {
+                        for c in r.name + "_" + f.name {
+                            yield ascii.to_upper(c);
+                        }
+                    };
+                    yield ..b"pub const " + key + ": uint64 = " + bytes(text(index)) + ";\n";
+                }
+                index += 1;
             }
-            index += 1;
         }
-    }
-    return out;
+    };
 }
 
 fn decode_field(ty: ast.Type, value: bytes) -> Result<bytes, Unsupported> {
@@ -66,52 +66,47 @@ fn decode_field(ty: ast.Type, value: bytes) -> Result<bytes, Unsupported> {
 }
 
 fn decoder(file: ast.File, arrays: set.Set) -> Result<bytes, Unsupported> {
-    var code = b"";
-    for r in file.records {
-        code += b"pub fn read_" + snake(r.name) + "(n: reader.Node) -> Result<ast." + r.name + ", vault.Error> {\n";
-        code += "let fields = try reader.children(n);\n";
-        var values: array.InternalArray<bytes> = array.of();
-        var count: uint64 = 0;
-        for f in r.fields {
-            if let ty: ast.Named = f.ty {
-                if ty.name == "lexer.Cursor" {
-                    grow.append(
-                        borrow values,
-                        f.name + ": new lexer.Cursor { file: \"\", offset: 0, line: 0, column: 0 }"
-                    );
-                    continue;
+    return collect {
+        for r in file.records {
+            yield ..b"pub fn read_" + snake(r.name) + "(n: reader.Node) -> Result<ast." + r.name + ", vault.Error> {\n";
+            yield .."let fields = try reader.children(n);\n";
+            var count: uint64 = 0;
+            let values: array.InternalArray<bytes> = collect {
+                for f in r.fields {
+                    if let ty: ast.Named = f.ty {
+                        if ty.name == "lexer.Cursor" {
+                            yield f.name + ": new lexer.Cursor { file: \"\", offset: 0, line: 0, column: 0 }";
+                            continue;
+                        }
+                    }
+                    yield f.name + ": " + try decode_field(ty: f.ty, value: b"array.at(fields," + bytes(text(count)) + ")");
+                    count += 1;
                 }
-            }
-            grow.append(
-                borrow values,
-                f.name + ": " + try decode_field(ty: f.ty, value: b"array.at(fields," + bytes(text(count)) + ")")
-            );
-            count += 1;
+            };
+            yield .."if n.tag != \"" + r.name + "\" || len(fields) != " + bytes(text(count)) + " { return err(store.error(\"invalid " + r.name + "\")); }\n";
+            yield .."return new ast." + r.name + " {" + byteops.join(parts: values, separator: ", ") + "};\n}\n";
         }
-        code += "if n.tag != \"" + r.name + "\" || len(fields) != " + bytes(text(count)) + " { return err(store.error(\"invalid " + r.name + "\")); }\n";
-        code += "return new ast." + r.name + " {" + byteops.join(parts: values, separator: ", ") + "};\n}\n";
-    }
-    for t in file.nominal {
-        code += b"fn read_" + snake(t.name) + "(n: reader.Node) -> Result<ast." + t.name + ", vault.Error> {\n";
-        for variant in t.variants {
-            var tag = try base(variant);
-            if let .Some(element) = ast.schema_element(variant) {
-                tag = b"array.InternalArray<" + try base(element) + ">";
+        for t in file.nominal {
+            yield ..b"fn read_" + snake(t.name) + "(n: reader.Node) -> Result<ast." + t.name + ", vault.Error> {\n";
+            for variant in t.variants {
+                var tag = try base(variant);
+                if let .Some(element) = ast.schema_element(variant) {
+                    tag = b"array.InternalArray<" + try base(element) + ">";
+                }
+                var condition = b"n.tag == \"" + tag + "\"";
+                if tag == "Literal" {
+                    condition = "n.tag == \"Integer\" || n.tag == \"bool\" || n.tag == \"byte\" || n.tag == \"bytes\" || n.tag == \"str\"";
+                }
+                yield .."if " + condition + " { return ast." + t.name + "(" + try decode_field(ty: variant, value: "n") + "); }\n";
             }
-            var condition = b"n.tag == \"" + tag + "\"";
-            if tag == "Literal" {
-                condition = "n.tag == \"Integer\" || n.tag == \"bool\" || n.tag == \"byte\" || n.tag == \"bytes\" || n.tag == \"str\"";
-            }
-            code += "if " + condition + " { return ast." + t.name + "(" + try decode_field(ty: variant, value: "n") + "); }\n";
+            yield .."return err(store.error(\"invalid " + t.name + "\"));\n}\n";
         }
-        code += "return err(store.error(\"invalid " + t.name + "\"));\n}\n";
-    }
-    for name in set.values(arrays) {
-        let array_type = b"array.InternalArray<" + native(name) + ">";
-        code += b"fn read_many_" + snake(name) + "(n: reader.Node) -> Result<" + array_type + ", vault.Error> {\n";
-        code += "let children = try reader.children(n);\nvar out = array.allocate<" + native(name) + ">(len(children));\nfor child in children { grow.append(borrow out, " + read_value(.name, value: "child") + "); }\nreturn out;\n}\n";
-    }
-    return code;
+        for name in set.values(arrays) {
+            let array_type = b"array.InternalArray<" + native(name) + ">";
+            yield ..b"fn read_many_" + snake(name) + "(n: reader.Node) -> Result<" + array_type + ", vault.Error> {\n";
+            yield .."let children = try reader.children(n);\nreturn collect { for child in children { yield " + read_value(.name, value: "child") + "; } };\n}\n";
+        }
+    };
 }
 
 fn emit_field(arrays: borrow set.Set, ty: ast.Type, expr: bytes) -> Result<bytes, Unsupported> {
@@ -147,57 +142,57 @@ fn finish(tag: bytes) -> bytes {
 }
 
 fn generate(file: ast.File) -> Result<bytes, Unsupported> {
-    var code = b"module tree;\nimport internal.array;\nimport std.collections.grow;\nimport ast;\nimport pack;\nimport lexer;\nimport vault;\nimport store;\nimport reader;\n";
-    var arrays = set.empty();
-    var empty = set.empty();
-    for r in file.records {
-        if len(r.fields) == 0 {
-            assert(set.insert(s: borrow empty, key: r.name));
-            continue;
+    return collect {
+        yield ..b"module tree;\nimport internal.array;\nimport ast;\nimport pack;\nimport lexer;\nimport vault;\nimport store;\nimport reader;\n";
+        var arrays = set.empty();
+        var empty = set.empty();
+        for r in file.records {
+            if len(r.fields) == 0 {
+                assert(set.insert(s: borrow empty, key: r.name));
+                continue;
+            }
+            yield ..signature(name: snake(r.name), ty: native(r.name));
+            if r.name == "Expr" {
+                yield .."if let call: ast.Call = item.kind { pack.site(borrow .s, offset: item.at.offset, value: call.name); }\n";
+            }
+            let parts: array.InternalArray<bytes> = collect {
+                for f in r.fields {
+                    if let n: ast.Named = f.ty {
+                        if n.name == "lexer.Cursor" {
+                            continue;
+                        }
+                    }
+                    yield try emit_field(borrow .arrays, ty: f.ty, expr: b"item." + f.name);
+                }
+            };
+            yield ..b"let parts: array.InternalArray<bytes> = array.of(" + byteops.join(.parts, separator: ", ") + ");\n" + finish(r.name);
         }
-        code += signature(name: snake(r.name), ty: native(r.name));
-        if r.name == "Expr" {
-            code += "if let call: ast.Call = item.kind { pack.site(borrow .s, offset: item.at.offset, value: call.name); }\n";
-        }
-        var parts: array.InternalArray<bytes> = array.of();
-        for f in r.fields {
-            if let n: ast.Named = f.ty {
-                if n.name == "lexer.Cursor" {
+        for t in file.nominal {
+            yield ..signature(name: snake(t.name), ty: native(t.name)) + "match item {\n";
+            for index, variant in t.variants {
+                let part = b"part_" + bytes(text(index));
+                if let .Some(l) = ast.schema_element(variant) {
+                    let array_type = b"array.InternalArray<" + native(try base(l)) + ">";
+                    yield ..b"(" + part + ": " + array_type + ") => return " + try emit_field(borrow .arrays, ty: variant, expr: part) + ",\n";
                     continue;
                 }
+                let tag = try base(variant);
+                let ty = native(tag);
+                if set.contains(s: empty, key: tag) {
+                    yield ..b"(_: " + ty + ") => return pack.node(borrow .s, tag: \"" + tag + "\", parts: array.of()),\n";
+                    continue;
+                }
+                yield ..b"(" + part + ": " + ty + ") => return " + try emit_field(borrow .arrays, ty: variant, expr: part) + ",\n";
             }
-            grow.append(
-                borrow parts,
-                try emit_field(borrow .arrays, ty: f.ty, expr: b"item." + f.name)
-            );
+            yield .."}\n}\n";
         }
-        code += b"let parts: array.InternalArray<bytes> = array.of(" + byteops.join(.parts, separator: ", ") + ");\n" + finish(r.name);
-    }
-    for t in file.nominal {
-        code += signature(name: snake(t.name), ty: native(t.name)) + "match item {\n";
-        for index, variant in t.variants {
-            let part = b"part_" + bytes(text(index));
-            if let .Some(l) = ast.schema_element(variant) {
-                let array_type = b"array.InternalArray<" + native(try base(l)) + ">";
-                code += b"(" + part + ": " + array_type + ") => return " + try emit_field(borrow .arrays, ty: variant, expr: part) + ",\n";
-                continue;
-            }
-            let tag = try base(variant);
-            let ty = native(tag);
-            if set.contains(s: empty, key: tag) {
-                code += b"(_: " + ty + ") => return pack.node(borrow .s, tag: \"" + tag + "\", parts: array.of()),\n";
-                continue;
-            }
-            code += b"(" + part + ": " + ty + ") => return " + try emit_field(borrow .arrays, ty: variant, expr: part) + ",\n";
+        for name in set.values(arrays) {
+            yield ..signature(name: b"many_" + snake(name), ty: b"array.InternalArray<" + native(name) + ">");
+            yield ..b"let parts: array.InternalArray<bytes> = collect { for part in item { yield " + encode(.name, value: "part") + "; } };\n";
+            yield ..finish(b"array.InternalArray<" + name + ">");
         }
-        code += "}\n}\n";
-    }
-    for name in set.values(arrays) {
-        code += signature(name: b"many_" + snake(name), ty: b"array.InternalArray<" + native(name) + ">");
-        code += b"var parts = array.allocate<bytes>(len(item));\nfor part in item { grow.append(borrow parts, " + encode(.name, value: "part") + "); }\n";
-        code += finish(b"array.InternalArray<" + name + ">");
-    }
-    return code + try decoder(.file, .arrays);
+        yield ..try decoder(.file, .arrays);
+    };
 }
 
 fn main() -> uint8 {
@@ -268,12 +263,12 @@ fn signature(name: bytes, ty: bytes) -> bytes {
 }
 
 fn snake(name: bytes) -> bytes {
-    var out = b"";
-    for i, b in name {
-        if i > 0 && ascii.to_lower(b) != b {
-            grow.append(borrow out, '_');
+    return collect {
+        for i, b in name {
+            if i > 0 && ascii.to_lower(b) != b {
+                yield '_';
+            }
+            yield ascii.to_lower(b);
         }
-        grow.append(borrow out, ascii.to_lower(b));
-    }
-    return out;
+    };
 }
