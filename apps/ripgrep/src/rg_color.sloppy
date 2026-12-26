@@ -1,0 +1,174 @@
+module rg_color;
+import internal.array;
+import rg_regex;
+import std.byteops;
+
+#[derive(Copy)]
+pub struct ColorError {
+    message: bytes,
+}
+
+#[derive(Copy)]
+pub struct Palette {
+    path: Style,
+    line: Style,
+    column: Style,
+    matched: Style,
+}
+
+#[derive(Copy)]
+pub struct Style {
+    foreground: int8,
+    background: int8,
+    bold: bool,
+}
+
+pub fn active(style: Style) -> bool {
+    return style.foreground >= 0 || style.background >= 0 || style.bold;
+}
+
+pub fn apply(palette: Palette, specification: bytes) -> Result<Palette, ColorError> {
+    let first = byteops.find(data: specification, pattern: ":", start: 0);
+    if first < 0 {
+        return err(new ColorError { message: "invalid color specification" });
+    }
+    let split = uint64(first);
+    assert(split < len(specification));
+    let target = array.section(specification, end: split);
+    let directive = array.section(specification, start: split + 1);
+    var result = palette;
+    var style = result.matched;
+    if target == "path" {
+        style = result.path;
+    } else if target == "line" {
+        style = result.line;
+    } else if target == "column" {
+        style = result.column;
+    } else if target != "match" {
+        return err(new ColorError { message: "invalid color target" });
+    }
+    if directive == "none" {
+        style = new Style { foreground: -1, background: -1, bold: false };
+    } else {
+        let second = byteops.find(data: directive, pattern: ":", start: 0);
+        if second < 0 {
+            return err(new ColorError { message: "invalid color directive" });
+        }
+        let colon = uint64(second);
+        assert(colon < len(directive));
+        let key = array.section(directive, end: colon);
+        let value = array.section(directive, start: colon + 1);
+        if key == "style" {
+            if value == "bold" {
+                style.bold = true;
+            } else if value == "nobold" {
+                style.bold = false;
+            } else if value != "intense" && value != "nointense" && value != "underline" && value != "nounderline" && value != "italic" && value != "noitalic" {
+                return err(new ColorError {
+                    message: "error parsing flag --colors: unrecognized style attribute '" + value + "'. Choose from: nobold, bold, nointense, intense, nounderline, underline, noitalic, italic.",
+                });
+            }
+        } else if key == "fg" || key == "bg" {
+            let number = color_number(value);
+            if number < 0 {
+                return err(new ColorError { message: "invalid color name" });
+            }
+            if key == "fg" {
+                style.foreground = 30 + number;
+            } else {
+                style.background = 40 + number;
+            }
+        } else {
+            return err(new ColorError { message: "invalid color directive" });
+        }
+    }
+    if target == "path" {
+        result.path = style;
+    } else if target == "line" {
+        result.line = style;
+    } else if target == "column" {
+        result.column = style;
+    } else {
+        result.matched = style;
+    }
+    return result;
+}
+
+fn color_number(name: bytes) -> int8 {
+    return match name {
+        "black" => 0,
+        "red" => 1,
+        "green" => 2,
+        "yellow" => 3,
+        "blue" => 4,
+        "magenta" => 5,
+        "cyan" => 6,
+        "white" => 7,
+        else => -1,
+    };
+}
+
+pub fn defaults() -> Palette {
+    return new Palette {
+        path: new Style { foreground: 35, background: -1, bold: false },
+        line: new Style { foreground: 32, background: -1, bold: false },
+        column: new Style { foreground: 32, background: -1, bold: false },
+        matched: new Style { foreground: 31, background: -1, bold: true },
+    };
+}
+
+pub fn highlight(
+    data: bytes,
+    spans: array.InternalArray<rg_regex.Span>,
+    style: Style,
+    skip: uint64
+) -> bytes {
+    if !active(style) {
+        return data;
+    }
+    var result = buffer(0);
+    var cursor: uint64 = 0;
+    for span in spans {
+        if span.end <= skip || span.start >= skip + len(data) {
+            continue;
+        }
+        var start = span.start;
+        var end = span.end;
+        if start < skip {
+            start = skip;
+        }
+        if end > skip + len(data) {
+            end = skip + len(data);
+        }
+        start -= skip;
+        end -= skip;
+        if start < cursor || start >= end || end > len(data) {
+            continue;
+        }
+        assert(cursor <= start);
+        buffer_append(
+            output: borrow result,
+            data: array.section(data, start: cursor, end: start)
+        );
+        let matched = array.section(data, .start, .end);
+        buffer_append(output: borrow result, data: paint(data: matched, .style));
+        cursor = end;
+    }
+    assert(cursor <= len(data));
+    buffer_append(output: borrow result, data: array.section(data, start: cursor));
+    return freeze(move result);
+}
+
+pub fn paint(data: bytes, style: Style) -> bytes {
+    var result = b"\x1b[0m";
+    if style.bold {
+        result = result + b"\x1b[1m";
+    }
+    if style.foreground >= 0 {
+        result = result + b"\x1b[" + bytes(text(style.foreground)) + "m";
+    }
+    if style.background >= 0 {
+        result = result + b"\x1b[" + bytes(text(style.background)) + "m";
+    }
+    return result + data + b"\x1b[0m";
+}

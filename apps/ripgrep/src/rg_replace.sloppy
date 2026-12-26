@@ -1,0 +1,111 @@
+module rg_replace;
+import internal.array;
+import rg_regex;
+import std.byteops;
+import std.collections.grow;
+
+#[derive(Copy)]
+pub struct Group {
+    start: uint64,
+    end: uint64,
+    number: int64,
+    joins_next: bool,
+}
+
+pub fn apply(
+    scratch: borrow rg_regex.Scratch,
+    re: rg_regex.Regex,
+    line: bytes,
+    replacement: bytes
+) -> bytes {
+    var result = buffer(0);
+    var start: uint64 = 0;
+    var written: uint64 = 0;
+    var previous_nonempty = false;
+    while start <= len(line) {
+        let span = rg_regex.find(borrow .scratch, .re, .line, .start);
+        if !span.found || span.start < start || span.end > len(line) || span.end < span.start {
+            break;
+        }
+        if span.start == span.end && previous_nonempty && span.start == written {
+            if span.end == len(line) {
+                break;
+            }
+            start = span.end + 1;
+            previous_nonempty = false;
+            continue;
+        }
+        assert(written <= span.start);
+        buffer_append(
+            output: borrow result,
+            data: array.section(line, start: written, end: span.start)
+        );
+        buffer_append(
+            output: borrow result,
+            data: rg_regex.expand_replacement(.re, .line, .span, .replacement)
+        );
+        written = span.end;
+        previous_nonempty = span.end > span.start;
+        if previous_nonempty {
+            start = span.end;
+        } else if span.end < len(line) {
+            start = span.end + 1;
+        } else {
+            break;
+        }
+    }
+    assert(written <= len(line));
+    buffer_append(output: borrow result, data: array.section(line, start: written));
+    return freeze(move result);
+}
+
+pub fn groups(data: bytes, spans: array.InternalArray<rg_regex.Span>) -> array.InternalArray<Group> {
+    var result: array.InternalArray<Group> = array.of();
+    for span in spans {
+        if span.start > span.end || span.end > len(data) {
+            continue;
+        }
+        var start = span.start;
+        while start > 0 {
+            assert(start <= len(data));
+            if array.at(data, start - 1) == '\n' {
+                break;
+            }
+            start -= 1;
+        }
+        var end = span.end;
+        assert(end <= len(data));
+        if end == 0 || array.at(data, end - 1) != '\n' {
+            let newline = byteops.find(.data, pattern: "\n", start: end);
+            if newline >= 0 {
+                end = uint64(newline) + 1;
+            } else {
+                end = len(data);
+            }
+        }
+        var number: int64 = 1;
+        assert(start <= len(data));
+        for i in uint64(0)..start {
+            if array.at(data, i) == '\n' {
+                number += 1;
+            }
+        }
+        var joins_next = false;
+        if span.end > 0 && span.end == end && array.at(data, span.end - 1) == '\n' {
+            joins_next = true;
+        }
+        if len(result) > 0 {
+            let index = len(result) - 1;
+            let previous = array.at(result, index);
+            if start < previous.end || start == previous.end && previous.joins_next {
+                if end > previous.end {
+                    array.at(result, index).end = end;
+                }
+                array.at(result, index).joins_next = joins_next;
+                continue;
+            }
+        }
+        grow.append(borrow result, new Group { .start, .end, .number, .joins_next });
+    }
+    return result;
+}

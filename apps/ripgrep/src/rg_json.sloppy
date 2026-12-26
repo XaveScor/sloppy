@@ -1,0 +1,422 @@
+module rg_json;
+import internal.array;
+import rg_args;
+import rg_regex;
+import rg_text;
+import std.byteops;
+import std.collections.grow;
+import std.io;
+import std.json;
+import std.time;
+
+#[derive(Copy)]
+struct Line {
+    raw: bytes,
+    offset: uint64,
+    spans: array.InternalArray<rg_regex.Span>,
+    matched: bool,
+}
+
+#[derive(Copy)]
+pub struct Stats {
+    searches: int64,
+    matched_files: int64,
+    matched_lines: int64,
+    matches: int64,
+    bytes_searched: uint64,
+    bytes_printed: uint64,
+    elapsed_ms: uint64,
+}
+
+fn base64(data: bytes) -> bytes {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var result = buffer(0);
+    var i: uint64 = 0;
+    while i < len(data) {
+        let first = uint64(array.at(data, i));
+        var second: uint64 = 0;
+        var third: uint64 = 0;
+        let has_second = i + 1 < len(data);
+        let has_third = i + 2 < len(data);
+        if i + 1 < len(data) {
+            second = uint64(array.at(data, i + 1));
+        }
+        if i + 2 < len(data) {
+            third = uint64(array.at(data, i + 2));
+        }
+        let a = first / 4;
+        let b = first % 4 * 16 + second / 16;
+        let c = second % 16 * 4 + third / 64;
+        let d = third % 64;
+        assert(a < len(alphabet) && b < len(alphabet) && c < len(alphabet) && d < len(alphabet));
+        buffer_append(
+            output: borrow result,
+            data: array.section(alphabet, start: a, end: a + 1)
+        );
+        buffer_append(
+            output: borrow result,
+            data: array.section(alphabet, start: b, end: b + 1)
+        );
+        if has_second {
+            buffer_append(
+                output: borrow result,
+                data: array.section(alphabet, start: c, end: c + 1)
+            );
+        } else {
+            buffer_append(output: borrow result, data: "=");
+        }
+        if has_third {
+            buffer_append(
+                output: borrow result,
+                data: array.section(alphabet, start: d, end: d + 1)
+            );
+        } else {
+            buffer_append(output: borrow result, data: "=");
+        }
+        i += 3;
+    }
+    return freeze(move result);
+}
+
+pub fn begin(path: bytes) -> bytes {
+    return event(
+        kind: "begin",
+        value: json.object(array.of(json.member(key: "path", value: data_value(path))))
+    );
+}
+
+fn data_value(data: bytes) -> json.Value {
+    let valid = try utf8(data) match {
+        (_: Utf8Error) => {
+            let encoded = base64(data);
+            let encoded_text = try utf8(encoded) match {
+                (_: Utf8Error) => {
+                    return json.null();
+                },
+            };
+            return json.object(
+                array.of(json.member(key: "bytes", value: json.string(encoded_text)))
+            );
+        },
+    };
+    return json.object(array.of(json.member(key: "text", value: json.string(valid))));
+}
+
+fn duration(milliseconds: uint64) -> json.Value {
+    let seconds = milliseconds / 1000;
+    let nanos = milliseconds % 1000 * 1000000;
+    let remainder = milliseconds % 1000;
+    var padding = b"";
+    if remainder < 100 {
+        padding = "0";
+    }
+    if remainder < 10 {
+        padding = "00";
+    }
+    let raw = bytes(text(seconds)) + "." + padding + bytes(text(remainder)) + "000s";
+    let human = try utf8(raw) match {
+        (_: Utf8Error) => {
+            return json.null();
+        },
+    };
+    return json.object(
+        array.of(
+            json.member(key: "secs", value: json.unsigned(seconds)),
+            json.member(key: "nanos", value: json.unsigned(nanos)),
+            json.member(key: "human", value: json.string(human))
+        )
+    );
+}
+
+pub fn end_event(path: bytes, stats: Stats) -> bytes {
+    return event(
+        kind: "end",
+        value: json.object(
+            array.of(
+                json.member(key: "path", value: data_value(path)),
+                json.member(key: "binary_offset", value: json.null()),
+                json.member(key: "stats", value: stats_value(stats))
+            )
+        )
+    );
+}
+
+fn event(kind: str, value: json.Value) -> bytes {
+    return json.encode(
+        json.object(
+            array.of(
+                json.member(key: "type", value: json.string(kind)),
+                json.member(key: "data", .value)
+            )
+        )
+    ) + "\n";
+}
+
+pub fn line(
+    path: bytes,
+    raw: bytes,
+    number: int64,
+    offset: uint64,
+    spans: array.InternalArray<rg_regex.Span>,
+    replacement: bytes,
+    replace: bool,
+    matching: bool
+) -> bytes {
+    var submatches: array.InternalArray<json.Value> = array.of();
+    for span in spans {
+        if span.start > span.end || span.end > len(raw) {
+            continue;
+        }
+        let matched = array.section(raw, start: span.start, end: span.end);
+        var members = array.of(json.member(key: "match", value: data_value(matched)));
+        if replace {
+            let changed = rg_text.replacement_text(.replacement, .matched);
+            grow.append(
+                borrow members,
+                json.member(key: "replacement", value: data_value(changed))
+            );
+        }
+        grow.append(
+            borrow members,
+            json.member(key: "start", value: json.unsigned(span.start))
+        );
+        grow.append(
+            borrow members,
+            json.member(key: "end", value: json.unsigned(span.end))
+        );
+        grow.append(borrow submatches, json.object(members));
+    }
+    let value = json.object(
+        array.of(
+            json.member(key: "path", value: data_value(path)),
+            json.member(key: "lines", value: data_value(raw)),
+            json.member(key: "line_number", value: json.signed(number)),
+            json.member(key: "absolute_offset", value: json.unsigned(offset)),
+            json.member(key: "submatches", value: json.array_value(submatches))
+        )
+    );
+    if matching {
+        return event(kind: "match", .value);
+    }
+    return event(kind: "context", .value);
+}
+
+pub fn scan(
+    scratch: borrow rg_regex.Scratch,
+    re: rg_regex.Regex,
+    path: bytes,
+    data: bytes,
+    opts: rg_args.Options
+) -> Result<Stats, io.WriteError> {
+    let started = time.monotonic_ms();
+    var all_spans: array.InternalArray<rg_regex.Span> = array.of();
+    if opts.multiline {
+        all_spans = spans_for(borrow .scratch, .re, .data);
+    }
+    var records: array.InternalArray<Line> = array.of();
+    var offset: uint64 = 0;
+    var matched_lines: int64 = 0;
+    var matches: int64 = 0;
+    while offset < len(data) {
+        var delimiter = b"\n";
+        if opts.null_data {
+            delimiter = b"\x00";
+        }
+        let found = byteops.find(.data, pattern: delimiter, start: offset);
+        var end = len(data);
+        var next = end;
+        if found >= 0 {
+            end = uint64(found);
+            next = end + 1;
+        }
+        if end < offset || end > len(data) || next > len(data) {
+            break;
+        }
+        var search_end = end;
+        if opts.crlf && !opts.null_data && end > offset && array.at(data, end - 1) == '\r' {
+            search_end -= 1;
+        }
+        assert(offset <= search_end && search_end <= len(data));
+        let content = array.section(data, start: offset, end: search_end);
+        assert(offset <= next && next <= len(data));
+        let raw = array.section(data, start: offset, end: next);
+        var line_spans: array.InternalArray<rg_regex.Span> = array.of();
+        if opts.multiline {
+            for whole in all_spans {
+                if whole.start >= next || whole.end < offset {
+                    continue;
+                }
+                if whole.end == offset && whole.end != whole.start {
+                    continue;
+                }
+                var a = whole.start;
+                var b = whole.end;
+                if a < offset {
+                    a = offset;
+                }
+                if b > next {
+                    b = next;
+                }
+                if b < a {
+                    continue;
+                }
+                grow.append(
+                    borrow line_spans,
+                    new rg_regex.Span { found: true, start: a - offset, end: b - offset }
+                );
+            }
+        } else {
+            line_spans = spans_for(borrow .scratch, .re, data: content);
+        }
+        let matched = len(line_spans) > 0 != opts.invert;
+        if matched {
+            matched_lines += 1;
+            if !opts.multiline {
+                matches += int64(len(line_spans));
+            }
+        }
+        grow.append(borrow records, new Line { .raw, .offset, spans: line_spans, .matched });
+        offset = next;
+    }
+    if opts.multiline {
+        matches = int64(len(all_spans));
+    }
+    var stats = new Stats {
+        searches: 1,
+        matched_files: 0,
+        .matched_lines,
+        .matches,
+        bytes_searched: len(data),
+        bytes_printed: 0,
+        elapsed_ms: time.monotonic_ms() - started,
+    };
+    if matched_lines == 0 {
+        return stats;
+    }
+    stats.matched_files = 1;
+    if opts.quiet {
+        return stats;
+    }
+    let header = begin(path);
+    try io.print(header);
+    stats.bytes_printed += len(header);
+    var i: uint64 = 0;
+    while i < len(records) {
+        let current = array.at(records, i);
+        var show = current.matched;
+        if !show {
+            for j in uint64(0)..len(records) {
+                if !array.at(records, j).matched {
+                    continue;
+                }
+                if j > i && j - i <= uint64(opts.before) || i > j && i - j <= uint64(opts.after) {
+                    show = true;
+                }
+            }
+        }
+        if !show {
+            i += 1;
+            continue;
+        }
+        var group_last = i;
+        var group_end = current.offset + len(current.raw);
+        var group_spans = current.spans;
+        var group_raw = current.raw;
+        if opts.multiline && current.matched {
+            while group_last + 1 < len(records) {
+                var crosses = false;
+                for crossing in all_spans {
+                    if crossing.start < group_end && crossing.end > group_end {
+                        crosses = true;
+                    }
+                }
+                if !crosses {
+                    break;
+                }
+                group_last += 1;
+                assert(group_last < len(records));
+                let extra = array.at(records, group_last);
+                group_end = extra.offset + len(extra.raw);
+            }
+            if group_last > i && group_end <= len(data) {
+                assert(current.offset <= group_end);
+                group_raw = array.section(data, start: current.offset, end: group_end);
+                group_spans = array.of();
+                for whole_group in all_spans {
+                    if whole_group.start >= current.offset && whole_group.start < group_end && whole_group.end <= group_end {
+                        grow.append(
+                            borrow group_spans,
+                            new rg_regex.Span {
+                                found: true,
+                                start: whole_group.start - current.offset,
+                                end: whole_group.end - current.offset,
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        let output = line(
+            .path,
+            raw: group_raw,
+            number: int64(i + 1),
+            offset: current.offset,
+            spans: group_spans,
+            replacement: opts.replacement,
+            replace: opts.replace,
+            matching: current.matched
+        );
+        try io.print(output);
+        stats.bytes_printed += len(output);
+        i = group_last + 1;
+    }
+    stats.elapsed_ms = time.monotonic_ms() - started;
+    try io.print(end_event(.path, .stats));
+    return stats;
+}
+
+fn spans_for(scratch: borrow rg_regex.Scratch, re: rg_regex.Regex, data: bytes) -> array.InternalArray<rg_regex.Span> {
+    var result: array.InternalArray<rg_regex.Span> = array.of();
+    var start: uint64 = 0;
+    while start <= len(data) {
+        let span = rg_regex.find(borrow .scratch, .re, line: data, .start);
+        if !span.found {
+            break;
+        }
+        grow.append(borrow result, span);
+        if span.end > span.start {
+            start = span.end;
+        } else if span.end < len(data) {
+            start = span.end + 1;
+        } else {
+            break;
+        }
+    }
+    return result;
+}
+
+fn stats_value(stats: Stats) -> json.Value {
+    return json.object(
+        array.of(
+            json.member(key: "elapsed", value: duration(stats.elapsed_ms)),
+            json.member(key: "searches", value: json.signed(stats.searches)),
+            json.member(key: "searches_with_match", value: json.signed(stats.matched_files)),
+            json.member(key: "bytes_searched", value: json.unsigned(stats.bytes_searched)),
+            json.member(key: "bytes_printed", value: json.unsigned(stats.bytes_printed)),
+            json.member(key: "matched_lines", value: json.signed(stats.matched_lines)),
+            json.member(key: "matches", value: json.signed(stats.matches))
+        )
+    );
+}
+
+pub fn summary(stats: Stats, elapsed_ms: uint64) -> bytes {
+    return event(
+        kind: "summary",
+        value: json.object(
+            array.of(
+                json.member(key: "elapsed_total", value: duration(elapsed_ms)),
+                json.member(key: "stats", value: stats_value(stats))
+            )
+        )
+    );
+}

@@ -1,0 +1,1345 @@
+module rg_args;
+import internal.array;
+import rg_color;
+import rg_text;
+import rg_types;
+import std.byteops;
+import std.collections.grow;
+import std.fs;
+import std.io;
+import std.lines;
+import std.process;
+
+#[derive(Copy)]
+pub struct ArgumentError {
+    message: bytes,
+}
+
+pub type FilenameMode = n: int8 satisfies n >= -1 && n <= 1;
+
+#[derive(Copy)]
+pub struct GlobRule {
+    pattern: bytes,
+    include: bool,
+    insensitive: bool,
+}
+
+#[derive(Copy)]
+pub struct Options {
+    pattern: bytes,
+    patterns: array.InternalArray<bytes>,
+    paths: array.InternalArray<bytes>,
+    numbers: bool,
+    insensitive: bool,
+    fixed: bool,
+    invert: bool,
+    count: bool,
+    files: bool,
+    files_without: bool,
+    list_files: bool,
+    quiet: bool,
+    null: bool,
+    before: int64,
+    after: int64,
+    context_separator: bytes,
+    show_context_separator: bool,
+    trim: bool,
+    smart_case: bool,
+    path_separator: bytes,
+    max_count: int64,
+    sort: int8,
+    max_depth: int64,
+    ignore_files: array.InternalArray<bytes>,
+    only_matching: bool,
+    column: bool,
+    count_matches: bool,
+    stdin_patterns: bool,
+    passthru: bool,
+    replace: bool,
+    replacement: bytes,
+    word: bool,
+    line_regexp: bool,
+    byte_offset: bool,
+    include_zero: bool,
+    max_filesize: int64,
+    max_bytes: int64,
+    unrestricted: uint8,
+    type_defs: array.InternalArray<TypeDef>,
+    type_filters: array.InternalArray<TypeFilter>,
+    type_list: bool,
+    vimgrep: bool,
+    stop_on_nonmatch: bool,
+    stats: bool,
+    heading: bool,
+    crlf: bool,
+    null_data: bool,
+    max_columns: int64,
+    max_columns_preview: bool,
+    multiline: bool,
+    dotall: bool,
+    json: bool,
+    search_zip: bool,
+    preprocessor: bytes,
+    pre_globs: array.InternalArray<bytes>,
+    encoding: bytes,
+    field_match_separator: bytes,
+    field_context_separator: bytes,
+    ignore_parent: bool,
+    require_git: bool,
+    ignore_exclude: bool,
+    ignore_files_enabled: bool,
+    no_messages: bool,
+    follow: bool,
+    ignore_case_insensitive: bool,
+    unicode: bool,
+    color: bool,
+    palette: rg_color.Palette,
+    text_mode: bool,
+    binary: bool,
+    hidden: bool,
+    no_ignore: bool,
+    no_ignore_vcs: bool,
+    no_ignore_dot: bool,
+    globs: array.InternalArray<GlobRule>,
+    glob_insensitive: bool,
+    filename: FilenameMode,
+    help: bool,
+}
+
+#[derive(Copy)]
+pub struct TypeDef {
+    name: bytes,
+    pattern: bytes,
+    include: bool,
+    clear: bool,
+}
+
+#[derive(Copy)]
+pub struct TypeFilter {
+    name: bytes,
+    include: bool,
+}
+
+fn add_input_paths(paths: array.InternalArray<bytes>, data: bytes, zero: bool) -> Result<array.InternalArray<bytes>, ArgumentError> {
+    if len(data) == 0 {
+        return err(new ArgumentError { message: "input list is empty" });
+    }
+    if !zero && contains_byte(.data, needle: 0) {
+        return err(new ArgumentError { message: "NUL in input list" });
+    }
+    var result = paths;
+    var start: uint64 = 0;
+    while start < len(data) {
+        if !zero {
+            let line = lines.next(.data, .start);
+            if len(line.data) > 0 {
+                grow.append(borrow result, line.data);
+            }
+            start = line.next;
+        } else {
+            var end = start;
+            while end < len(data) {
+                if array.at(data, end) == 0 {
+                    break;
+                }
+                end += 1;
+            }
+            assert(start <= end && end <= len(data));
+            if end > start {
+                grow.append(borrow result, array.section(data, .start, .end));
+            }
+            if end == len(data) {
+                break;
+            }
+            start = end + 1;
+        }
+    }
+    return result;
+}
+
+fn add_patterns(patterns: array.InternalArray<bytes>, data: bytes) -> array.InternalArray<bytes> {
+    var result = patterns;
+    var start: uint64 = 0;
+    while start < len(data) {
+        let line = lines.next(.data, .start);
+        grow.append(borrow result, line.data);
+        start = line.next;
+    }
+    return result;
+}
+
+fn color_mode(value: bytes) -> Result<bool, ArgumentError> {
+    if value == "never" || value == "auto" {
+        return false;
+    }
+    if value == "always" || value == "ansi" {
+        return true;
+    }
+    return err(new ArgumentError { message: "invalid color mode" });
+}
+
+fn config_arguments(argv: array.InternalArray<bytes>) -> Result<array.InternalArray<bytes>, ArgumentError> {
+    for arg in argv {
+        if arg == "--no-config" {
+            return argv;
+        }
+    }
+    let config = try process.env("RIPGREP_CONFIG_PATH") match {
+        (_: process.ProcessError) => {
+            return argv;
+        },
+    };
+    if len(config) == 0 {
+        return argv;
+    }
+    let data = try fs.read(config) match {
+        (e: fs.FileError) => {
+            return err(new ArgumentError { message: config + ": " + bytes(e.message) });
+        },
+    };
+    var result: array.InternalArray<bytes> = array.of();
+    var start: uint64 = 0;
+    while start < len(data) {
+        let entry = lines.next(.data, .start);
+        start = entry.next;
+        if len(entry.data) == 0 || array.at(entry.data, 0) == '#' {
+            continue;
+        }
+        grow.append(borrow result, entry.data);
+    }
+    for original in argv {
+        grow.append(borrow result, original);
+    }
+    return result;
+}
+
+fn context_number(arg: bytes) -> Result<int64, ArgumentError> {
+    if len(arg) == 0 {
+        return err(new ArgumentError { message: "expected context count" });
+    }
+    var value: int64 = 0;
+    for c in arg {
+        if c < '0' || c > '9' || value > 1000000 {
+            return err(new ArgumentError { message: "invalid context count" });
+        }
+        value = value * 10 + int64(c) - 48;
+    }
+    return value;
+}
+
+fn file_size_limit(arg: bytes) -> Result<int64, ArgumentError> {
+    if len(arg) == 0 {
+        return err(new ArgumentError { message: "invalid size" });
+    }
+    var end = len(arg);
+    var multiplier: int64 = 1;
+    let suffix = array.at(arg, end - 1);
+    if suffix == 'K' || suffix == 'M' || suffix == 'G' {
+        end -= 1;
+        multiplier = 1024;
+        if suffix == 'M' {
+            multiplier = 1048576;
+        }
+        if suffix == 'G' {
+            multiplier = 1073741824;
+        }
+    }
+    if end == 0 {
+        return err(new ArgumentError { message: "invalid size" });
+    }
+    assert(end <= len(arg));
+    let digits = array.section(arg, .end);
+    var value: int64 = 0;
+    for digit in digits {
+        if digit < '0' || digit > '9' || value > (9223372036854775807 / multiplier - 9) / 10 {
+            return err(new ArgumentError { message: "invalid size" });
+        }
+        value = value * 10 + int64(digit) - 48;
+    }
+    return value * multiplier;
+}
+
+fn glob_rule(pattern: bytes, invert: bool, insensitive: bool) -> GlobRule {
+    var value = pattern;
+    var include = !invert;
+    if len(value) > 0 && array.at(value, 0) == '!' {
+        value = array.section(value, start: 1);
+        include = !include;
+    }
+    return new GlobRule { pattern: value, .include, .insensitive };
+}
+
+fn known_type(name: bytes, definitions: array.InternalArray<TypeDef>) -> bool {
+    if name == "all" {
+        return true;
+    }
+    var known = len(rg_types.patterns(name)) > 0;
+    for definition in definitions {
+        if definition.name == name {
+            known = !definition.clear;
+        }
+    }
+    return known;
+}
+
+pub fn parse_args(argv: array.InternalArray<bytes>) -> Result<Options, ArgumentError> {
+    var opts = new Options {
+        pattern: "",
+        patterns: array.of(),
+        paths: array.of(),
+        numbers: false,
+        insensitive: false,
+        fixed: false,
+        invert: false,
+        count: false,
+        files: false,
+        files_without: false,
+        list_files: false,
+        quiet: false,
+        null: false,
+        before: 0,
+        after: 0,
+        context_separator: "--",
+        show_context_separator: true,
+        trim: false,
+        smart_case: false,
+        path_separator: "/",
+        max_count: -1,
+        sort: 0,
+        max_depth: -1,
+        ignore_files: array.of(),
+        only_matching: false,
+        column: false,
+        count_matches: false,
+        stdin_patterns: false,
+        passthru: false,
+        replace: false,
+        replacement: "",
+        word: false,
+        line_regexp: false,
+        byte_offset: false,
+        include_zero: false,
+        max_filesize: -1,
+        max_bytes: -1,
+        unrestricted: 0,
+        type_defs: array.of(),
+        type_filters: array.of(),
+        type_list: false,
+        vimgrep: false,
+        stop_on_nonmatch: false,
+        stats: false,
+        heading: false,
+        crlf: false,
+        null_data: false,
+        max_columns: -1,
+        max_columns_preview: false,
+        multiline: false,
+        dotall: false,
+        json: false,
+        search_zip: false,
+        preprocessor: "",
+        pre_globs: array.of(),
+        encoding: "auto",
+        field_match_separator: ":",
+        field_context_separator: "-",
+        ignore_parent: true,
+        require_git: true,
+        ignore_exclude: true,
+        ignore_files_enabled: true,
+        no_messages: false,
+        follow: false,
+        ignore_case_insensitive: false,
+        unicode: true,
+        color: false,
+        palette: rg_color.defaults(),
+        text_mode: false,
+        binary: false,
+        hidden: false,
+        no_ignore: false,
+        no_ignore_vcs: false,
+        no_ignore_dot: false,
+        globs: array.of(),
+        glob_insensitive: false,
+        filename: 0,
+        help: false,
+    };
+    var flags = true;
+    var have_pattern = false;
+    var path_separator = false;
+    var context_arg: byte = 0;
+    var separator_arg = false;
+    var threads_arg = false;
+    var glob_arg: byte = 0;
+    var max_count_arg = false;
+    var sort_arg: byte = 0;
+    var depth_arg = false;
+    var ignore_file_arg = false;
+    var pattern_arg: byte = 0;
+    var explicit_patterns = false;
+    var replacement_arg = false;
+    var filesize_arg = false;
+    var max_bytes_arg = false;
+    var type_arg: byte = 0;
+    var input_arg: byte = 0;
+    var columns_arg = false;
+    var pre_arg: byte = 0;
+    var encoding_arg = false;
+    var field_arg: byte = 0;
+    var size_limit_arg = false;
+    var color_arg = false;
+    var colors_arg = false;
+    var hyperlink_arg = false;
+    var threads_given = false;
+    var before_specified = false;
+    var after_specified = false;
+    let all_args = try config_arguments(argv);
+    for arg in all_args {
+        if color_arg {
+            opts.color = try color_mode(arg);
+            color_arg = false;
+            continue;
+        }
+        if colors_arg {
+            opts.palette = try rg_color.apply(palette: opts.palette, specification: arg) match {
+                (e: rg_color.ColorError) => {
+                    return err(new ArgumentError { message: e.message });
+                },
+            };
+            colors_arg = false;
+            continue;
+        }
+        if hyperlink_arg {
+            hyperlink_arg = false;
+            continue;
+        }
+        if size_limit_arg {
+            let size_limit = try file_size_limit(arg);
+            if size_limit < 0 {
+                return err(new ArgumentError { message: "invalid size limit" });
+            }
+            size_limit_arg = false;
+            continue;
+        }
+        if field_arg != 0 {
+            if field_arg == 'm' {
+                opts.field_match_separator = rg_text.unescape(arg);
+            } else {
+                opts.field_context_separator = rg_text.unescape(arg);
+            }
+            field_arg = 0;
+            continue;
+        }
+        if encoding_arg {
+            opts.encoding = arg;
+            encoding_arg = false;
+            continue;
+        }
+        if pre_arg != 0 {
+            if pre_arg == 'p' {
+                opts.preprocessor = arg;
+            } else {
+                grow.append(borrow opts.pre_globs, arg);
+            }
+            pre_arg = 0;
+            continue;
+        }
+        if columns_arg {
+            opts.max_columns = try context_number(arg);
+            columns_arg = false;
+            continue;
+        }
+        if input_arg != 0 {
+            if arg == "-" {
+                if opts.stdin_patterns {
+                    return err(new ArgumentError { message: "stdin already consumed" });
+                }
+                opts.stdin_patterns = true;
+            }
+            let input_data = try pattern_file(arg);
+            opts.paths = try add_input_paths(paths: opts.paths, data: input_data, zero: input_arg == '0');
+            input_arg = 0;
+            continue;
+        }
+        if max_bytes_arg {
+            opts.max_bytes = try file_size_limit(arg);
+            max_bytes_arg = false;
+            continue;
+        }
+        if type_arg != 0 {
+            if type_arg == 't' || type_arg == 'T' {
+                grow.append(
+                    borrow opts.type_filters,
+                    new TypeFilter { name: arg, include: type_arg == 't' }
+                );
+            } else if type_arg == 'c' {
+                grow.append(
+                    borrow opts.type_defs,
+                    new TypeDef { name: arg, pattern: "", include: false, clear: true }
+                );
+            } else {
+                let definition = try parse_type_def(arg);
+                grow.append(borrow opts.type_defs, definition);
+            }
+            type_arg = 0;
+            continue;
+        }
+        if filesize_arg {
+            opts.max_filesize = try file_size_limit(arg);
+            filesize_arg = false;
+            continue;
+        }
+        if replacement_arg {
+            opts.replace = true;
+            opts.replacement = arg;
+            replacement_arg = false;
+            continue;
+        }
+        if pattern_arg != 0 {
+            if pattern_arg == 'e' {
+                grow.append(borrow opts.patterns, arg);
+            } else {
+                if arg == "-" {
+                    if opts.stdin_patterns {
+                        return err(new ArgumentError { message: "stdin already consumed" });
+                    }
+                    opts.stdin_patterns = true;
+                }
+                let contents = try pattern_file(arg);
+                opts.patterns = add_patterns(patterns: opts.patterns, data: contents);
+            }
+            pattern_arg = 0;
+            continue;
+        }
+        if ignore_file_arg {
+            grow.append(borrow opts.ignore_files, arg);
+            ignore_file_arg = false;
+            continue;
+        }
+        if depth_arg {
+            opts.max_depth = try context_number(arg);
+            depth_arg = false;
+            continue;
+        }
+        if sort_arg != 0 {
+            let sort_value = try sort_kind(arg);
+            if sort_arg == 'a' {
+                opts.sort = sort_value;
+            } else {
+                opts.sort = 0 - sort_value;
+            }
+            sort_arg = 0;
+            continue;
+        }
+        if max_count_arg {
+            opts.max_count = try context_number(arg);
+            max_count_arg = false;
+            continue;
+        }
+        if glob_arg != 0 {
+            if !rg_text.valid_glob(arg) {
+                return err(new ArgumentError { message: "invalid glob" });
+            }
+            grow.append(
+                borrow opts.globs,
+                glob_rule(pattern: arg, invert: glob_arg == 'G', insensitive: glob_arg == 'i')
+            );
+            glob_arg = 0;
+            continue;
+        }
+        if separator_arg {
+            opts.context_separator = arg;
+            opts.show_context_separator = true;
+            separator_arg = false;
+            continue;
+        }
+        if threads_arg {
+            let threads = try context_number(arg);
+            if threads < 0 {
+                return err(new ArgumentError { message: "invalid thread count" });
+            }
+            threads_arg = false;
+            continue;
+        }
+        if context_arg != 0 {
+            let amount = try context_number(arg);
+            if context_arg == 'A' || context_arg == 'C' && !after_specified {
+                opts.after = amount;
+            }
+            if context_arg == 'B' || context_arg == 'C' && !before_specified {
+                opts.before = amount;
+            }
+            if context_arg == 'A' {
+                after_specified = true;
+            }
+            if context_arg == 'B' {
+                before_specified = true;
+            }
+            context_arg = 0;
+            continue;
+        }
+        if path_separator {
+            path_separator = false;
+            if len(arg) != 1 {
+                return err(new ArgumentError { message: "invalid path separator: " + arg });
+            }
+            opts.path_separator = arg;
+            continue;
+        }
+        if flags && len(arg) > 1 && array.at(arg, 0) == '-' {
+            if arg == "--" {
+                flags = false;
+                continue;
+            }
+            if arg == "--color" {
+                color_arg = true;
+                continue;
+            }
+            if len(arg) >= 8 && array.section(arg, end: 8) == "--color=" {
+                opts.color = try color_mode(array.section(arg, start: 8));
+                continue;
+            }
+            if arg == "--colors" {
+                colors_arg = true;
+                continue;
+            }
+            if len(arg) >= 9 && array.section(arg, end: 9) == "--colors=" {
+                opts.palette = try rg_color.apply(palette: opts.palette, specification: array.section(arg, start: 9)) match {
+                    (color_error: rg_color.ColorError) => {
+                        return err(new ArgumentError { message: color_error.message });
+                    },
+                };
+                continue;
+            }
+            if arg == "--hyperlink-format" {
+                hyperlink_arg = true;
+                continue;
+            }
+            if len(arg) >= 19 && array.section(arg, end: 19) == "--hyperlink-format=" {
+                continue;
+            }
+            if arg == "--no-config" {
+                continue;
+            }
+            if arg == "--ignore-file-case-insensitive" {
+                opts.ignore_case_insensitive = true;
+                continue;
+            }
+            if arg == "--no-ignore-file-case-insensitive" {
+                opts.ignore_case_insensitive = false;
+                continue;
+            }
+            if arg == "--no-unicode" {
+                opts.unicode = false;
+                continue;
+            }
+            if arg == "--unicode" {
+                opts.unicode = true;
+                continue;
+            }
+            if len(arg) >= 12 && array.section(arg, end: 12) == "--max-count=" {
+                opts.max_count = try context_number(array.section(arg, start: 12));
+                continue;
+            }
+            if len(arg) >= 10 && array.section(arg, end: 10) == "--replace=" {
+                opts.replace = true;
+                opts.replacement = array.section(arg, start: 10);
+                continue;
+            }
+            if arg == "--no-messages" {
+                opts.no_messages = true;
+                continue;
+            }
+            if arg == "--follow" {
+                opts.follow = true;
+                continue;
+            }
+            if arg == "--no-follow" {
+                opts.follow = false;
+                continue;
+            }
+            if arg == "--messages" {
+                opts.no_messages = false;
+                continue;
+            }
+            if arg == "--dfa-size-limit" {
+                size_limit_arg = true;
+                continue;
+            }
+            if arg == "--field-match-separator" {
+                field_arg = 'm';
+                continue;
+            }
+            if arg == "--field-context-separator" {
+                field_arg = 'c';
+                continue;
+            }
+            if arg == "-E" || arg == "--encoding" {
+                encoding_arg = true;
+                continue;
+            }
+            if len(arg) > 2 && array.at(arg, 1) == 'E' {
+                opts.encoding = array.section(arg, start: 2);
+                continue;
+            }
+            if arg == "--pre" {
+                pre_arg = 'p';
+                continue;
+            }
+            if arg == "--pre-glob" {
+                pre_arg = 'g';
+                continue;
+            }
+            if arg == "--search-zip" {
+                opts.search_zip = true;
+                continue;
+            }
+            if arg == "-M" || arg == "--max-columns" {
+                columns_arg = true;
+                continue;
+            }
+            if len(arg) > 2 && array.at(arg, 1) == 'M' {
+                opts.max_columns = try context_number(array.section(arg, start: 2));
+                continue;
+            }
+            if arg == "--max-columns-preview" {
+                opts.max_columns_preview = true;
+                continue;
+            }
+            if arg == "--no-max-columns-preview" {
+                opts.max_columns_preview = false;
+                continue;
+            }
+            if arg == "--in" {
+                input_arg = 'n';
+                continue;
+            }
+            if arg == "--in0" {
+                input_arg = '0';
+                continue;
+            }
+            if arg == "--type-list" {
+                opts.type_list = true;
+                continue;
+            }
+            if arg == "-t" || arg == "--type" {
+                type_arg = 't';
+                continue;
+            }
+            if arg == "-T" || arg == "--type-not" {
+                type_arg = 'T';
+                continue;
+            }
+            if arg == "--type-add" {
+                type_arg = 'a';
+                continue;
+            }
+            if arg == "--type-clear" {
+                type_arg = 'c';
+                continue;
+            }
+            if len(arg) > 2 && (array.at(arg, 1) == 't' || array.at(arg, 1) == 'T') {
+                grow.append(
+                    borrow opts.type_filters,
+                    new TypeFilter {
+                        name: array.section(arg, start: 2),
+                        include: array.at(arg, 1) == 't',
+                    }
+                );
+                continue;
+            }
+            if arg == "--max-filesize" {
+                filesize_arg = true;
+                continue;
+            }
+            if arg == "--max-bytes" {
+                max_bytes_arg = true;
+                continue;
+            }
+            if len(arg) > 12 && array.section(arg, end: 12) == "--max-bytes=" {
+                opts.max_bytes = try file_size_limit(array.section(arg, start: 12));
+                continue;
+            }
+            if arg == "-r" || arg == "--replace" {
+                replacement_arg = true;
+                continue;
+            }
+            if len(arg) > 2 && array.at(arg, 1) == 'r' {
+                opts.replace = true;
+                opts.replacement = array.section(arg, start: 2);
+                continue;
+            }
+            if arg == "-e" || arg == "--regexp" {
+                pattern_arg = 'e';
+                have_pattern = true;
+                explicit_patterns = true;
+                continue;
+            }
+            if arg == "-f" || arg == "--file" {
+                pattern_arg = 'f';
+                have_pattern = true;
+                explicit_patterns = true;
+                continue;
+            }
+            if len(arg) > 2 && (array.at(arg, 1) == 'e' || array.at(arg, 1) == 'f') {
+                let pattern_value = array.section(arg, start: 2);
+                if array.at(arg, 1) == 'e' {
+                    grow.append(borrow opts.patterns, pattern_value);
+                } else {
+                    if pattern_value == "-" {
+                        if opts.stdin_patterns {
+                            return err(new ArgumentError { message: "stdin already consumed" });
+                        }
+                        opts.stdin_patterns = true;
+                    }
+                    let file_data = try pattern_file(pattern_value);
+                    opts.patterns = add_patterns(patterns: opts.patterns, data: file_data);
+                }
+                have_pattern = true;
+                explicit_patterns = true;
+                continue;
+            }
+            if arg == "--ignore-file" {
+                ignore_file_arg = true;
+                continue;
+            }
+            if arg == "--max-depth" || arg == "--maxdepth" {
+                depth_arg = true;
+                continue;
+            }
+            if arg == "--sort-files" || arg == "--sort=path" {
+                opts.sort = 1;
+                continue;
+            }
+            if arg == "--sortr=path" {
+                opts.sort = -1;
+                continue;
+            }
+            if len(arg) > 7 && array.section(arg, end: 7) == "--sort=" {
+                opts.sort = try sort_kind(array.section(arg, start: 7));
+                continue;
+            }
+            if len(arg) > 8 && array.section(arg, end: 8) == "--sortr=" {
+                opts.sort = 0 - try sort_kind(array.section(arg, start: 8));
+                continue;
+            }
+            if arg == "--sort" {
+                sort_arg = 'a';
+                continue;
+            }
+            if arg == "--sortr" {
+                sort_arg = 'r';
+                continue;
+            }
+            if arg == "-m" || arg == "--max-count" {
+                max_count_arg = true;
+                continue;
+            }
+            if len(arg) > 2 && array.at(arg, 1) == 'm' {
+                opts.max_count = try context_number(array.section(arg, start: 2));
+                continue;
+            }
+            if arg == "-g" || arg == "--glob" {
+                glob_arg = 'g';
+                continue;
+            }
+            if arg == "-G" || arg == "--glob-not" {
+                glob_arg = 'G';
+                continue;
+            }
+            if arg == "--iglob" {
+                glob_arg = 'i';
+                continue;
+            }
+            if arg == "--glob-case-insensitive" {
+                opts.glob_insensitive = true;
+                continue;
+            }
+            if arg == "--no-glob-case-insensitive" {
+                opts.glob_insensitive = false;
+                continue;
+            }
+            if len(arg) > 2 && (array.at(arg, 1) == 'g' || array.at(arg, 1) == 'G') {
+                if !rg_text.valid_glob(array.section(arg, start: 2)) {
+                    return err(new ArgumentError { message: "invalid glob" });
+                }
+                grow.append(
+                    borrow opts.globs,
+                    glob_rule(
+                        pattern: array.section(arg, start: 2),
+                        invert: array.at(arg, 1) == 'G',
+                        insensitive: false
+                    )
+                );
+                continue;
+            }
+            if arg == "--context-separator" {
+                separator_arg = true;
+                continue;
+            }
+            if arg == "--no-context-separator" {
+                opts.show_context_separator = false;
+                continue;
+            }
+            if arg == "--trim" {
+                opts.trim = true;
+                continue;
+            }
+            if arg == "--passthru" {
+                opts.passthru = true;
+                continue;
+            }
+            if arg == "--stats" {
+                opts.stats = true;
+                continue;
+            }
+            if arg == "--json" {
+                opts.json = true;
+                continue;
+            }
+            if arg == "--heading" {
+                opts.heading = true;
+                continue;
+            }
+            if arg == "--no-heading" {
+                opts.heading = false;
+                continue;
+            }
+            if arg == "--crlf" {
+                opts.crlf = true;
+                continue;
+            }
+            if arg == "--no-crlf" {
+                opts.crlf = false;
+                continue;
+            }
+            if arg == "--null-data" {
+                opts.null_data = true;
+                continue;
+            }
+            if arg == "--binary" {
+                opts.binary = true;
+                opts.text_mode = false;
+                continue;
+            }
+            if arg == "--no-binary" {
+                opts.binary = false;
+                continue;
+            }
+            if arg == "--multiline" || arg == "-U" {
+                opts.multiline = true;
+                continue;
+            }
+            if arg == "--no-multiline" {
+                opts.multiline = false;
+                continue;
+            }
+            if arg == "--multiline-dotall" {
+                opts.dotall = true;
+                continue;
+            }
+            if arg == "--no-multiline-dotall" {
+                opts.dotall = false;
+                continue;
+            }
+            if arg == "--stop-on-nonmatch" {
+                opts.stop_on_nonmatch = true;
+                continue;
+            }
+            if arg == "--no-trim" {
+                opts.trim = false;
+                continue;
+            }
+            if arg == "--mmap" || arg == "--no-mmap" {
+                continue;
+            }
+            if arg == "--threads" || arg == "-j" {
+                threads_arg = true;
+                threads_given = true;
+                continue;
+            }
+            if len(arg) > 2 && array.at(arg, 1) == 'j' {
+                threads_given = true;
+                let thread_count = try context_number(array.section(arg, start: 2));
+                if thread_count < 0 {
+                    return err(new ArgumentError { message: "invalid thread count" });
+                }
+                continue;
+            }
+            if arg == "--case-sensitive" || arg == "-s" {
+                opts.insensitive = false;
+                opts.smart_case = false;
+                continue;
+            }
+            if arg == "--smart-case" || arg == "-S" {
+                opts.smart_case = true;
+                opts.insensitive = false;
+                continue;
+            }
+            if arg == "--no-line-number" || arg == "-N" {
+                opts.numbers = false;
+                continue;
+            }
+            if arg == "--column" {
+                opts.column = true;
+                opts.numbers = true;
+                continue;
+            }
+            if arg == "--no-column" {
+                opts.column = false;
+                continue;
+            }
+            if arg == "--only-matching" {
+                opts.only_matching = true;
+                continue;
+            }
+            if arg == "--vimgrep" {
+                opts.vimgrep = true;
+                opts.numbers = true;
+                opts.column = true;
+                opts.filename = 1;
+                continue;
+            }
+            if arg == "--byte-offset" {
+                opts.byte_offset = true;
+                continue;
+            }
+            if arg == "--include-zero" {
+                opts.include_zero = true;
+                continue;
+            }
+            if arg == "--no-include-zero" {
+                opts.include_zero = false;
+                continue;
+            }
+            if arg == "--word-regexp" {
+                opts.word = true;
+                continue;
+            }
+            if arg == "--line-regexp" {
+                opts.line_regexp = true;
+                continue;
+            }
+            if arg == "--count-matches" {
+                opts.count = true;
+                opts.count_matches = true;
+                continue;
+            }
+            if arg == "--after-context" || arg == "--before-context" || arg == "--context" {
+                opts.passthru = false;
+                context_arg = 'C';
+                if arg == "--after-context" {
+                    context_arg = 'A';
+                }
+                if arg == "--before-context" {
+                    context_arg = 'B';
+                }
+                continue;
+            }
+            if len(arg) >= 2 && (
+                array.at(arg, 1) == 'A' || array.at(arg, 1) == 'B' || array.at(arg, 1) == 'C'
+            ) {
+                opts.passthru = false;
+                context_arg = array.at(arg, 1);
+                if len(arg) > 2 {
+                    let attached_amount = try context_number(array.section(arg, start: 2));
+                    if context_arg == 'A' || context_arg == 'C' && !after_specified {
+                        opts.after = attached_amount;
+                    }
+                    if context_arg == 'B' || context_arg == 'C' && !before_specified {
+                        opts.before = attached_amount;
+                    }
+                    if context_arg == 'A' {
+                        after_specified = true;
+                    }
+                    if context_arg == 'B' {
+                        before_specified = true;
+                    }
+                    context_arg = 0;
+                }
+                continue;
+            }
+            if arg == "--help" || arg == "-h" {
+                opts.help = true;
+                return opts;
+            }
+            if arg == "--hidden" {
+                opts.hidden = true;
+                continue;
+            }
+            if arg == "--files" {
+                opts.list_files = true;
+                continue;
+            }
+            if arg == "--files-without-match" {
+                opts.files = false;
+                opts.files_without = true;
+                continue;
+            }
+            if arg == "--path-separator" {
+                path_separator = true;
+                continue;
+            }
+            if arg == "--no-ignore" {
+                opts.no_ignore = true;
+                continue;
+            }
+            if arg == "--no-ignore-vcs" {
+                opts.no_ignore_vcs = true;
+                continue;
+            }
+            if arg == "--no-ignore-dot" {
+                opts.no_ignore_dot = true;
+                continue;
+            }
+            if arg == "--no-ignore-parent" {
+                opts.ignore_parent = false;
+                continue;
+            }
+            if arg == "--ignore-parent" {
+                opts.ignore_parent = true;
+                continue;
+            }
+            if arg == "--no-require-git" {
+                opts.require_git = false;
+                continue;
+            }
+            if arg == "--require-git" {
+                opts.require_git = true;
+                continue;
+            }
+            if arg == "--no-ignore-exclude" {
+                opts.ignore_exclude = false;
+                continue;
+            }
+            if arg == "--ignore-exclude" {
+                opts.ignore_exclude = true;
+                continue;
+            }
+            if arg == "--no-ignore-files" {
+                opts.ignore_files_enabled = false;
+                continue;
+            }
+            if arg == "--ignore-files" {
+                opts.ignore_files_enabled = true;
+                continue;
+            }
+            let short = match arg {
+                "--line-number" => b"-n",
+                "--ignore-case" => "-i",
+                "--fixed-strings" => "-F",
+                "--invert-match" => "-v",
+                "--count" => "-c",
+                "--files-with-matches" => "-l",
+                "--text" => "-a",
+                "--quiet" => "-q",
+                "--null" => "-0",
+                "--with-filename" => "-H",
+                "--no-filename" => "-I",
+                else => arg,
+            };
+            assert(len(short) > 1);
+            for c in array.section(short, start: 1) {
+                if c == 'n' {
+                    opts.numbers = true;
+                } else if c == 'i' {
+                    opts.insensitive = true;
+                    opts.smart_case = false;
+                } else if c == 'F' {
+                    opts.fixed = true;
+                } else if c == 'v' {
+                    opts.invert = true;
+                } else if c == 'c' {
+                    opts.count = true;
+                    opts.count_matches = false;
+                } else if c == 'o' {
+                    opts.only_matching = true;
+                } else if c == 'b' {
+                    opts.byte_offset = true;
+                } else if c == 'L' {
+                    opts.follow = true;
+                } else if c == 'z' {
+                    opts.search_zip = true;
+                } else if c == 'u' {
+                    if opts.unrestricted < 3 {
+                        opts.unrestricted += 1;
+                    }
+                    opts.no_ignore = true;
+                    if opts.unrestricted >= 2 {
+                        opts.hidden = true;
+                    }
+                } else if c == 'f' || c == 'e' {
+                    pattern_arg = c;
+                    have_pattern = true;
+                    explicit_patterns = true;
+                } else if c == 'w' {
+                    opts.word = true;
+                } else if c == 'x' {
+                    opts.line_regexp = true;
+                } else if c == 'l' {
+                    opts.files = true;
+                    opts.files_without = false;
+                } else if c == 'a' {
+                    opts.text_mode = true;
+                    opts.binary = false;
+                } else if c == 'q' {
+                    opts.quiet = true;
+                } else if c == '0' {
+                    opts.null = true;
+                } else if c == 'H' {
+                    opts.filename = 1;
+                } else if c == 'I' {
+                    opts.filename = -1;
+                } else {
+                    return err(new ArgumentError { message: "unknown option: " + arg });
+                }
+            }
+        } else if !have_pattern && !opts.list_files {
+            opts.pattern = arg;
+            have_pattern = true;
+        } else {
+            grow.append(borrow opts.paths, arg);
+        }
+    }
+    if path_separator {
+        return err(new ArgumentError { message: "expected path separator" });
+    }
+    if context_arg != 0 {
+        return err(new ArgumentError { message: "expected context count" });
+    }
+    if separator_arg || threads_arg || glob_arg != 0 || max_count_arg || sort_arg != 0 || depth_arg || ignore_file_arg || pattern_arg != 0 || replacement_arg || filesize_arg || type_arg != 0 || max_bytes_arg || input_arg != 0 || columns_arg || pre_arg != 0 || encoding_arg || field_arg != 0 || size_limit_arg || color_arg || colors_arg || hyperlink_arg {
+        return err(new ArgumentError { message: "expected option value" });
+    }
+    if !threads_given {
+        let env_threads = try process.env("RIPGREP_THREADS") match {
+            (_: process.ProcessError) => "",
+        };
+        if len(env_threads) > 0 {
+            let parsed_threads = try context_number(env_threads);
+            if parsed_threads < 0 {
+                return err(new ArgumentError { message: "invalid thread count" });
+            }
+        }
+    }
+    var stdin_taken = opts.stdin_patterns;
+    for path in opts.paths {
+        if path == "-" {
+            if stdin_taken {
+                return err(new ArgumentError { message: "stdin already consumed" });
+            }
+            stdin_taken = true;
+        }
+    }
+    if !have_pattern && !opts.list_files && !opts.type_list {
+        return err(new ArgumentError { message: "expected PATTERN [PATH ...]" });
+    }
+    for type_filter in opts.type_filters {
+        if !known_type(name: type_filter.name, definitions: opts.type_defs) {
+            return err(new ArgumentError { message: "unknown file type: " + type_filter.name });
+        }
+    }
+    if explicit_patterns {
+        var has_empty = false;
+        for candidate in opts.patterns {
+            if len(candidate) == 0 {
+                has_empty = true;
+            }
+        }
+        if has_empty {
+            opts.pattern = "";
+            opts.fixed = true;
+        } else if len(opts.patterns) == 1 {
+            opts.pattern = array.at(opts.patterns, 0);
+            if !opts.fixed {
+                opts.pattern = "(?:" + opts.pattern + ")";
+            }
+        } else if len(opts.patterns) == 0 {
+            opts.pattern = "\\b\\B";
+            opts.fixed = false;
+        } else {
+            var branches: array.InternalArray<bytes> = array.of();
+            for pattern in opts.patterns {
+                var item = pattern;
+                if opts.fixed {
+                    item = rg_text.quote_pattern(pattern);
+                }
+                grow.append(borrow branches, "(?:" + item + ")");
+            }
+            opts.pattern = byteops.join(parts: branches, separator: "|");
+            opts.fixed = false;
+        }
+    }
+    if opts.word || opts.line_regexp {
+        if opts.fixed {
+            opts.pattern = rg_text.quote_pattern(opts.pattern);
+            opts.fixed = false;
+        }
+        if opts.line_regexp {
+            opts.pattern = "^(?:" + opts.pattern + ")$";
+        } else {
+            opts.pattern = "\\y(?:" + opts.pattern + ")\\Y";
+        }
+    }
+    if opts.smart_case {
+        opts.insensitive = true;
+        for letter in opts.pattern {
+            if letter >= 'A' && letter <= 'Z' {
+                opts.insensitive = false;
+            }
+        }
+    }
+    return opts;
+}
+
+fn parse_type_def(value: bytes) -> Result<TypeDef, ArgumentError> {
+    let position = byteops.find(data: value, pattern: ":", start: 0);
+    if position <= 0 {
+        return err(new ArgumentError { message: "invalid type definition" });
+    }
+    let index = uint64(position);
+    assert(index < len(value));
+    let name = array.section(value, end: index);
+    var pattern = array.section(value, start: index + 1);
+    var include = false;
+    if len(pattern) >= 8 && array.section(pattern, end: 8) == "include:" {
+        pattern = array.section(pattern, start: 8);
+        include = true;
+    }
+    if len(pattern) == 0 {
+        return err(new ArgumentError { message: "empty type definition" });
+    }
+    if !include && !rg_text.valid_glob(pattern) {
+        return err(new ArgumentError { message: "invalid type glob" });
+    }
+    return new TypeDef { .name, .pattern, .include, clear: false };
+}
+
+fn pattern_file(path: bytes) -> Result<bytes, ArgumentError> {
+    if path == "-" {
+        return try io.stdin() match {
+            (e: io.ReadError) => {
+                return err(new ArgumentError { message: bytes(e.message) });
+            },
+        };
+    }
+    return try fs.read(path) match {
+        (file_error: fs.FileError) => {
+            return err(new ArgumentError { message: path + ": " + bytes(file_error.message) });
+        },
+    };
+}
+
+fn sort_kind(name: bytes) -> Result<int8, ArgumentError> {
+    if name == "path" {
+        return 1;
+    }
+    if name == "accessed" {
+        return 2;
+    }
+    if name == "modified" {
+        return 3;
+    }
+    if name == "created" {
+        return 4;
+    }
+    return err(new ArgumentError { message: "unsupported sort key" });
+}

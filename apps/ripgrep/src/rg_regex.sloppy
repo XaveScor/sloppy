@@ -1,0 +1,1181 @@
+module rg_regex;
+import internal.array;
+import rg_unicode;
+import std.ascii;
+import std.byteops;
+import std.collections.grow;
+
+#[derive(Copy)]
+struct Atom {
+    op: byte,
+    arg: byte,
+    next: uint64,
+}
+
+#[derive(Copy)]
+struct ByteSet {
+    bits: array.InternalArray<bool>,
+    end: uint64,
+}
+
+#[derive(Copy)]
+struct CaptureEvent {
+    group: uint64,
+    offset: uint64,
+    open: bool,
+}
+
+#[derive(Copy)]
+struct CaptureThread {
+    pc: uint64,
+    events: array.InternalArray<CaptureEvent>,
+}
+
+interface Compiled {
+    fn create(program: Program) -> Self;
+    fn read(self: Self) -> Program;
+}
+
+#[derive(Copy)]
+struct Group {
+    start: uint64,
+    branch: uint64,
+    tail: uint64,
+    capture: uint64,
+    saved_insensitive: bool,
+    saved_dotall: bool,
+    saved_multiline: bool,
+}
+
+#[derive(Copy)]
+struct Inst {
+    op: byte,
+    arg: uint64,
+}
+
+const MAX_GENERATION: uint64 = 18446744073709551615;
+
+interface Matcher {
+    fn create() -> Self;
+    fn run(self: borrow Self, re: Program, line: bytes) -> bool;
+    fn find(self: borrow Self, re: Program, line: bytes, start: uint64) -> Span;
+}
+
+#[derive(Copy)]
+struct Program {
+    insensitive: bool,
+    unicode: bool,
+    multi: bool,
+    dotall: bool,
+    crlf: bool,
+    at_start: bool,
+    lazy: bool,
+    literal: bytes,
+    code: array.InternalArray<Inst>,
+    sets: array.InternalArray<array.InternalArray<bool>>,
+    names: array.InternalArray<bytes>,
+}
+
+#[derive(Copy)]
+pub struct Regex {
+    private program: Program,
+    impl Compiled {
+        fn create(program: Program) -> Self {
+            return new Self { .program };
+        }
+        fn read(self: Self) -> Program {
+            return self.program;
+        }
+    }
+}
+
+#[derive(Copy)]
+pub struct RegexError {
+    message: str,
+}
+
+#[derive(Copy)]
+struct Repetition {
+    minimum: uint64,
+    maximum: uint64,
+    unbounded: bool,
+    next: uint64,
+}
+
+#[derive(Copy)]
+pub struct Scratch {
+    private state: Workspace,
+    impl Matcher {
+        fn create() -> Self {
+            return new Self {
+                state: new Workspace { seen: array.of(), queue: array.of(), generation: 0 },
+            };
+        }
+        fn run(self: borrow Self, re: Program, line: bytes) -> bool {
+            return execute(.re, .line, scratch: borrow self.state);
+        }
+        fn find(self: borrow Self, re: Program, line: bytes, start: uint64) -> Span {
+            if re.insensitive {
+                if re.unicode {
+                    return find_program(.re, line: rg_unicode.fold(line), .start);
+                }
+                return find_program(.re, line: lower(line), .start);
+            }
+            return find_program(.re, .line, .start);
+        }
+    }
+}
+
+#[derive(Copy)]
+pub struct Span {
+    found: bool,
+    start: uint64,
+    end: uint64,
+}
+
+#[derive(Copy)]
+struct Thread {
+    pc: uint64,
+    start: uint64,
+}
+
+// One workspace per search worker. It can be reused with different patterns.
+#[derive(Copy)]
+struct Workspace {
+    seen: array.InternalArray<uint64>,
+    queue: array.InternalArray<uint64>,
+    generation: uint64,
+}
+
+fn accepts(
+    sets: array.InternalArray<array.InternalArray<bool>>,
+    ins: Inst,
+    b: byte,
+    dotall: bool
+) -> bool {
+    if ins.op == '=' {
+        return uint64(b) == ins.arg;
+    }
+    if ins.op == 'I' {
+        return uint64(ascii.to_lower(b)) == ins.arg;
+    }
+    if ins.op == '.' {
+        return dotall || b != '\n';
+    }
+    if ins.op == 'X' {
+        return true;
+    }
+    if ins.op == '[' {
+        if ins.arg >= len(sets) {
+            return false;
+        }
+        let bits = array.at(sets, ins.arg);
+        return uint64(b) < len(bits) && array.at(bits, b);
+    }
+    return category(op: ins.op, .b);
+}
+
+fn add_event(events: array.InternalArray<CaptureEvent>, value: CaptureEvent) -> array.InternalArray<CaptureEvent> {
+    var result: array.InternalArray<CaptureEvent> = array.of();
+    for event in events {
+        grow.append(borrow result, event);
+    }
+    grow.append(borrow result, value);
+    return result;
+}
+
+fn after_backslash(b: byte, next: uint64) -> Result<Atom, RegexError> {
+    if b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S' || b == 'b' || b == 'B' || b == 'y' || b == 'Y' || b == 'X' || b == 'A' || b == 'z' {
+        return new Atom { op: b, arg: 0, .next };
+    }
+    if b == 't' {
+        return new Atom { op: '=', arg: '\t', .next };
+    }
+    if b == 'r' {
+        return new Atom { op: '=', arg: '\r', .next };
+    }
+    if b == 'n' {
+        return new Atom { op: '=', arg: '\n', .next };
+    }
+    if ascii.is_alnum(b) {
+        return err(new RegexError { message: "unsupported backslash sequence" });
+    }
+    return new Atom { op: '=', arg: b, .next };
+}
+
+fn capture_events(re: Program, line: bytes, span: Span) -> array.InternalArray<CaptureEvent> {
+    if len(re.code) == 0 || span.start > span.end || span.end > len(line) {
+        return array.of();
+    }
+    var active = array.of(new CaptureThread { pc: 0, events: array.of() });
+    var i = span.start;
+    while i <= span.end {
+        assert(i <= len(line));
+        var seen = array.allocate<bool>(len(re.code));
+        while len(seen) < len(re.code) {
+            grow.append(borrow seen, false);
+        }
+        var next: array.InternalArray<CaptureThread> = array.of();
+        var j: uint64 = 0;
+        while j < len(active) {
+            let current = array.at(active, j);
+            j += 1;
+            var pc = current.pc;
+            var events = current.events;
+            while pc < len(re.code) && pc < len(seen) && !array.at(seen, pc) {
+                array.at(seen, pc) = true;
+                let instruction = array.at(re.code, pc);
+                let op = instruction.op;
+                if op == '#' {
+                    if i == span.end {
+                        return events;
+                    }
+                    break;
+                }
+                if op == '>' {
+                    pc = instruction.arg;
+                    continue;
+                }
+                if op == '|' || op == 'Q' || op == 'R' || op == 'q' || op == 'r' {
+                    grow.append(borrow active, new CaptureThread { pc: instruction.arg, .events });
+                } else if op == 'O' || op == 'C' {
+                    events = add_event(
+                        .events,
+                        value: new CaptureEvent { group: instruction.arg, offset: i, open: op == 'O' }
+                    );
+                } else if op == 'A' || op == 'z' {
+                    if op == 'A' && (i != 0 || !re.at_start) || op == 'z' && i != len(line) {
+                        break;
+                    }
+                } else if op == '^' || op == '$' {
+                    if op == '^' && i != 0 && !(re.multi && array.at(line, i - 1) == '\n') {
+                        break;
+                    }
+                    if op == '$' && !end_anchor(.re, .line, .i) {
+                        break;
+                    }
+                } else if op == 'y' || op == 'Y' {
+                    if op == 'y' && i > 0 && word(array.at(line, i - 1)) {
+                        break;
+                    }
+                    if op == 'Y' && i < len(line) && word(array.at(line, i)) {
+                        break;
+                    }
+                } else if op == 'b' || op == 'B' {
+                    let left = i > 0 && word(array.at(line, i - 1));
+                    let right = i < len(line) && word(array.at(line, i));
+                    if left != right != (op == 'b') {
+                        break;
+                    }
+                } else if op != ':' {
+                    if i < span.end && accepts(
+                        sets: re.sets,
+                        ins: instruction,
+                        b: array.at(line, i),
+                        dotall: re.dotall
+                    ) {
+                        grow.append(borrow next, new CaptureThread { pc: pc + 1, .events });
+                    }
+                    break;
+                }
+                pc += 1;
+            }
+        }
+        if i == span.end {
+            break;
+        }
+        active = next;
+        i += 1;
+    }
+    return array.of();
+}
+
+fn capture_index(names: array.InternalArray<bytes>, name: bytes) -> int64 {
+    if len(name) == 0 {
+        return -1;
+    }
+    var numeric = true;
+    var number: int64 = 0;
+    for c in name {
+        if !ascii.is_digit(c) {
+            numeric = false;
+            break;
+        }
+        if number > 1000000 {
+            return -1;
+        }
+        number = number * 10 + int64(c) - 48;
+    }
+    if numeric {
+        return number;
+    }
+    for index in uint64(1)..len(names) {
+        if array.at(names, index) == name {
+            return int64(index);
+        }
+    }
+    return -1;
+}
+
+fn capture_value(
+    line: bytes,
+    span: Span,
+    events: array.InternalArray<CaptureEvent>,
+    group: int64
+) -> bytes {
+    if group == 0 {
+        if span.start <= span.end && span.end <= len(line) {
+            return array.section(line, start: span.start, end: span.end);
+        }
+        return "";
+    }
+    if group < 0 {
+        return "";
+    }
+    var start: uint64 = 0;
+    var end: uint64 = 0;
+    var valid = false;
+    for event in events {
+        if event.group != uint64(group) {
+            continue;
+        }
+        if event.open {
+            start = event.offset;
+            valid = false;
+        } else {
+            end = event.offset;
+            valid = true;
+        }
+    }
+    if !valid || start > end || end > len(line) {
+        return "";
+    }
+    return array.section(line, .start, .end);
+}
+
+fn category(op: byte, b: byte) -> bool {
+    if op == 'd' || op == 'D' {
+        return ascii.is_digit(b) == (op == 'd');
+    }
+    if op == 'w' || op == 'W' {
+        return word(b) == (op == 'w');
+    }
+    return ascii.is_space(b) == (op == 's');
+}
+
+// '>' jumps, '|' forks to both the next instruction and arg, '#' accepts.
+// Reserve a jump before each atom so a later quantifier can skip it.
+// A group's unfinished branches form a linked list of jumps to patch.
+pub fn compile(pattern: bytes, fixed: bool, insensitive: bool, unicode: bool) -> Result<Regex, RegexError> {
+    if fixed || is_literal(pattern) {
+        var value = pattern;
+        if insensitive {
+            if unicode {
+                value = rg_unicode.fold(pattern);
+            } else {
+                value = lower(pattern);
+            }
+        }
+        return Regex.Compiled.create(
+            new Program {
+                .insensitive,
+                .unicode,
+                multi: false,
+                dotall: false,
+                crlf: false,
+                at_start: true,
+                lazy: false,
+                literal: value,
+                code: array.of(),
+                sets: array.of(),
+                names: array.of(b""),
+            }
+        );
+    }
+    // A ':' falls through. A quantifier or alternative can replace it
+    // with a fork once both targets are known. Slot zero belongs to the
+    // outer group, so zero also terminates the list of unfinished jumps.
+    let pass = inst(op: ':', arg: 0);
+    var code = array.of(pass);
+    var sets: array.InternalArray<array.InternalArray<bool>> = array.of();
+    var groups = array.of(
+        new Group {
+            start: 0,
+            branch: 0,
+            tail: 0,
+            capture: 0,
+            saved_insensitive: insensitive,
+            saved_dotall: false,
+            saved_multiline: true,
+        }
+    );
+    var names = array.of(b"");
+    var depth: uint64 = 0;
+    var atom: uint64 = 0;
+    var i: uint64 = 0;
+    let lazy = false;
+    var local_insensitive = insensitive;
+    var local_dotall = false;
+    var local_multiline = true;
+    var quant_entry: uint64 = 0;
+    var quant_loop: uint64 = 0;
+    while true {
+        if depth >= len(groups) {
+            return err(new RegexError { message: "unbalanced parentheses" });
+        }
+        let level: uint64 satisfies level < len(groups) = depth;
+        // End of input closes the implicit outer group.
+        if i >= len(pattern) || array.at(pattern, i) == ')' {
+            let group = array.at(groups, level);
+            var tail = group.tail;
+            while tail != 0 {
+                if tail >= len(code) {
+                    return err(new RegexError { message: "invalid alternation target" });
+                }
+                let next = array.at(code, tail).arg;
+                array.at(code, tail) = inst(op: '>', arg: len(code));
+                tail = next;
+            }
+            if i >= len(pattern) {
+                if depth != 0 {
+                    return err(new RegexError { message: "unbalanced parentheses" });
+                }
+                break;
+            }
+            if depth == 0 {
+                return err(new RegexError { message: "unbalanced parentheses" });
+            }
+            if group.capture > 0 {
+                grow.append(borrow code, inst(op: 'C', arg: group.capture));
+            }
+            local_insensitive = group.saved_insensitive;
+            local_dotall = group.saved_dotall;
+            local_multiline = group.saved_multiline;
+            depth = depth - 1;
+            atom = group.start;
+            i = i + 1;
+            continue;
+        }
+        let pos: uint64 satisfies pos < len(pattern) = i;
+        var c = array.at(pattern, pos);
+        i = pos + 1;
+        if c == '(' {
+            let saved_insensitive = local_insensitive;
+            let saved_dotall = local_dotall;
+            let saved_multiline = local_multiline;
+            var capture: uint64 = 0;
+            var name = b"";
+            var capturing = true;
+            if i < len(pattern) && array.at(pattern, i) == '?' {
+                i += 1;
+                if i < len(pattern) && array.at(pattern, i) == ':' {
+                    capturing = false;
+                    i += 1;
+                } else if i < len(pattern) && (
+                    array.at(pattern, i) == 'i' || array.at(pattern, i) == 'm' || array.at(pattern, i) == 's' || array.at(pattern, i) == '-'
+                ) {
+                    var enabled = true;
+                    while i < len(pattern) {
+                        let flag = array.at(pattern, i);
+                        if flag == '-' {
+                            enabled = false;
+                        } else if flag == 'i' {
+                            local_insensitive = enabled;
+                        } else if flag == 's' {
+                            local_dotall = enabled;
+                        } else if flag == 'm' {
+                            local_multiline = enabled;
+                        } else {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if i >= len(pattern) {
+                        return err(new RegexError { message: "invalid group flags" });
+                    }
+                    let end_flag = array.at(pattern, i);
+                    if end_flag == ')' {
+                        i += 1;
+                        continue;
+                    }
+                    if end_flag != ':' {
+                        return err(new RegexError { message: "invalid group flags" });
+                    }
+                    capturing = false;
+                    i += 1;
+                } else {
+                    if i < len(pattern) && array.at(pattern, i) == 'P' {
+                        i += 1;
+                    }
+                    if i >= len(pattern) || array.at(pattern, i) != '<' {
+                        return err(new RegexError { message: "unsupported group" });
+                    }
+                    i += 1;
+                    let name_start = i;
+                    while i < len(pattern) && array.at(pattern, i) != '>' {
+                        i += 1;
+                    }
+                    if i >= len(pattern) || i == name_start {
+                        return err(new RegexError { message: "invalid capture name" });
+                    }
+                    assert(name_start <= i && i <= len(pattern));
+                    name = array.section(pattern, start: name_start, end: i);
+                    i += 1;
+                }
+            }
+            let start = len(code);
+            grow.append(borrow code, pass);
+            if capturing {
+                capture = len(names);
+                grow.append(borrow names, name);
+                grow.append(borrow code, inst(op: 'O', arg: capture));
+            }
+            let branch = len(code);
+            grow.append(borrow code, pass);
+            let next_group = new Group {
+                .start,
+                .branch,
+                tail: 0,
+                .capture,
+                .saved_insensitive,
+                .saved_dotall,
+                .saved_multiline,
+            };
+            depth = level + 1;
+            if depth < len(groups) {
+                array.at(groups, depth) = next_group;
+            } else {
+                grow.append(borrow groups, next_group);
+            }
+            atom = 0;
+        } else if c == '|' {
+            let last_branch = array.at(groups, level).branch;
+            let next_tail = len(code);
+            grow.append(borrow code, inst(op: '>', arg: array.at(groups, level).tail));
+            if last_branch >= len(code) {
+                return err(new RegexError { message: "invalid alternation target" });
+            }
+            array.at(code, last_branch) = inst(op: '|', arg: len(code));
+            array.at(groups, level).tail = next_tail;
+            array.at(groups, level).branch = len(code);
+            grow.append(borrow code, pass);
+            atom = 0;
+        } else if c == '*' || c == '+' || c == '?' {
+            if c == '?' && atom == 0 && pos > 0 && (
+                array.at(pattern, pos - 1) == '*' || array.at(pattern, pos - 1) == '+' || array.at(pattern, pos - 1) == '?'
+            ) {
+                if quant_entry > 0 && quant_entry < len(code) {
+                    array.at(code, quant_entry).op = 'q';
+                }
+                if quant_loop > 0 && quant_loop < len(code) {
+                    array.at(code, quant_loop).op = 'r';
+                }
+                continue;
+            }
+            if atom == 0 || atom >= len(code) {
+                return err(new RegexError { message: "repetition needs a preceding atom" });
+            }
+            quant_entry = 0;
+            quant_loop = 0;
+            if c != '?' {
+                quant_loop = len(code);
+                grow.append(borrow code, inst(op: 'R', arg: atom + 1));
+            }
+            if c != '+' {
+                quant_entry = atom;
+                array.at(code, atom) = inst(op: 'Q', arg: len(code));
+            }
+            atom = 0;
+        } else if c == '{' {
+            if atom == 0 || atom >= len(code) {
+                return err(new RegexError { message: "repetition needs a preceding atom" });
+            }
+            let repetition = try parse_repetition(.pattern, start: pos);
+            try expand_repetition(borrow .code, .atom, .repetition);
+            i = repetition.next;
+            atom = 0;
+        } else {
+            atom = len(code);
+            grow.append(borrow code, pass);
+            if c == '[' {
+                let set = try parse_set(p: pattern, start: pos, insensitive: local_insensitive);
+                grow.append(borrow code, inst(op: '[', arg: len(sets)));
+                grow.append(borrow sets, set.bits);
+                i = set.end;
+                continue;
+            } else if c == '\\' {
+                if i >= len(pattern) {
+                    return err(new RegexError { message: "trailing backslash" });
+                }
+                if array.at(pattern, i) == 'x' && i + 2 < len(pattern) {
+                    assert(i + 1 < len(pattern));
+                    let high = hex_digit(array.at(pattern, i + 1));
+                    let low = hex_digit(array.at(pattern, i + 2));
+                    if high < 0 || low < 0 {
+                        return err(new RegexError { message: "invalid hexadecimal escape" });
+                    }
+                    grow.append(borrow code, inst(op: '=', arg: uint64(high * 16 + low)));
+                    i += 3;
+                    continue;
+                }
+                let op = try after_backslash(b: array.at(pattern, i), next: i + 1);
+                grow.append(borrow code, inst(op: op.op, arg: uint64(op.arg)));
+                i = op.next;
+            } else if c == '.' && local_dotall {
+                grow.append(borrow code, inst(op: 'X', arg: 0));
+            } else if c == '^' && !local_multiline {
+                grow.append(borrow code, inst(op: 'A', arg: 0));
+            } else if c == '$' && !local_multiline {
+                grow.append(borrow code, inst(op: 'z', arg: 0));
+            } else if c == '.' || c == '^' || c == '$' {
+                grow.append(borrow code, inst(op: c, arg: 0));
+            } else if c == '{' || c == '}' {
+                return err(new RegexError { message: "counted repetitions are unsupported" });
+            } else {
+                if local_insensitive {
+                    c = ascii.to_lower(c);
+                }
+                var literal_op: byte = '=';
+                if local_insensitive && !insensitive {
+                    literal_op = 'I';
+                }
+                grow.append(borrow code, inst(op: literal_op, arg: uint64(c)));
+            }
+        }
+    }
+    grow.append(borrow code, inst(op: '#', arg: 0));
+    return Regex.Compiled.create(
+        new Program {
+            .insensitive,
+            .unicode,
+            multi: false,
+            dotall: false,
+            crlf: false,
+            at_start: true,
+            .lazy,
+            literal: "",
+            .code,
+            .sets,
+            .names,
+        }
+    );
+}
+
+fn end_anchor(re: Program, line: bytes, i: uint64) -> bool {
+    if i == len(line) {
+        return true;
+    }
+    if i > len(line) {
+        return false;
+    }
+    assert(i < len(line));
+    if re.multi && array.at(line, i) == '\n' {
+        return true;
+    }
+    if re.crlf && array.at(line, i) == '\r' && i + 1 < len(line) && array.at(line, i + 1) == '\n' {
+        return true;
+    }
+    return false;
+}
+
+// Each instruction is visited at most once per byte, even with nested empty loops.
+fn execute(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
+    if re.insensitive {
+        if re.unicode {
+            return search(.re, line: rg_unicode.fold(line), borrow .scratch);
+        }
+        return search(.re, line: lower(line), borrow .scratch);
+    }
+    return search(.re, .line, borrow .scratch);
+}
+
+fn expand_repetition(
+    code: borrow array.InternalArray<Inst>,
+    atom: uint64,
+    repetition: Repetition
+) -> Result<void, RegexError> {
+    let end = len(code);
+    if atom >= end {
+        return err(new RegexError { message: "invalid repetition atom" });
+    }
+    var fragment: array.InternalArray<Inst> = array.of();
+    for pos in atom..end {
+        grow.append(borrow fragment, array.at(code, pos));
+    }
+    var total = repetition.maximum;
+    if repetition.unbounded {
+        total = repetition.minimum + 1;
+    }
+    if total == 0 {
+        code = array.section(code, end: atom);
+        return;
+    }
+    if repetition.minimum == 0 {
+        array.at(code, atom) = inst(op: 'Q', arg: end);
+    }
+    var index: uint64 = 1;
+    var last_start = atom;
+    while index < total {
+        let destination = len(code);
+        last_start = destination;
+        for ins in fragment {
+            var copied = ins;
+            if (copied.op == '>' || copied.op == '|' || copied.op == 'Q' || copied.op == 'R' || copied.op == 'q' || copied.op == 'r') && copied.arg >= atom && copied.arg <= end {
+                copied.arg = destination + copied.arg - atom;
+            }
+            grow.append(borrow code, copied);
+        }
+        if index >= repetition.minimum {
+            assert(destination < len(code));
+            array.at(code, destination) = inst(op: 'Q', arg: len(code));
+        }
+        index += 1;
+    }
+    if repetition.unbounded {
+        grow.append(borrow code, inst(op: '>', arg: last_start));
+        assert(last_start < len(code));
+        array.at(code, last_start) = inst(op: 'Q', arg: len(code));
+    }
+}
+
+pub fn expand_replacement(re: Regex, line: bytes, span: Span, replacement: bytes) -> bytes {
+    let program = re.Compiled.read();
+    var subject = line;
+    if program.insensitive {
+        if program.unicode {
+            subject = rg_unicode.fold(line);
+        } else {
+            subject = lower(line);
+        }
+    }
+    let events = capture_events(re: program, line: subject, .span);
+    var output = buffer(0);
+    var i: uint64 = 0;
+    while i < len(replacement) {
+        if array.at(replacement, i) != '$' || i + 1 >= len(replacement) {
+            buffer_append(borrow .output, data: array.section(replacement, start: i, end: i + 1));
+            i += 1;
+            continue;
+        }
+        let next = array.at(replacement, i + 1);
+        if next == '$' {
+            buffer_append(borrow .output, data: "$");
+            i += 2;
+            continue;
+        }
+        var name_start = i + 1;
+        var name_end = name_start;
+        var braced = false;
+        if next == '{' {
+            braced = true;
+            name_start += 1;
+            name_end = name_start;
+            while name_end < len(replacement) && array.at(replacement, name_end) != '}' {
+                name_end += 1;
+            }
+            if name_end == len(replacement) {
+                buffer_append(borrow .output, data: "$");
+                i += 1;
+                continue;
+            }
+        } else {
+            while name_end < len(replacement) {
+                let ch = array.at(replacement, name_end);
+                if !ascii.is_alnum(ch) && ch != '_' {
+                    break;
+                }
+                name_end += 1;
+            }
+            if name_end == name_start {
+                buffer_append(borrow .output, data: "$");
+                i += 1;
+                continue;
+            }
+        }
+        assert(name_start <= name_end && name_end <= len(replacement));
+        let name = array.section(replacement, start: name_start, end: name_end);
+        let group = capture_index(names: program.names, .name);
+        buffer_append(borrow .output, data: capture_value(.line, .span, .events, .group));
+        i = name_end;
+        if braced {
+            i += 1;
+        }
+    }
+    return freeze(move output);
+}
+
+pub fn find(re: Regex, line: bytes, start: uint64, scratch: borrow Scratch) -> Span {
+    return (borrow scratch).Matcher.find(re: re.Compiled.read(), .line, .start);
+}
+
+fn find_program(re: Program, line: bytes, start: uint64) -> Span {
+    var answer = new Span { found: false, start: 0, end: 0 };
+    if start > len(line) {
+        return answer;
+    }
+    if len(re.code) == 0 {
+        let position = byteops.find(data: line, pattern: re.literal, .start);
+        if position >= 0 {
+            answer.found = true;
+            answer.start = uint64(position);
+            answer.end = answer.start + len(re.literal);
+        }
+        return answer;
+    }
+    var active: array.InternalArray<Thread> = array.of();
+    var i = start;
+    while i <= len(line) {
+        if !answer.found {
+            grow.append(borrow active, new Thread { pc: 0, start: i });
+        }
+        var seen = array.allocate<bool>(len(re.code));
+        while len(seen) < len(re.code) {
+            grow.append(borrow seen, false);
+        }
+        var next: array.InternalArray<Thread> = array.of();
+        var accepted = false;
+        var j: uint64 = 0;
+        while j < len(active) && !accepted {
+            let thread = array.at(active, j);
+            j += 1;
+            var pending = array.of(thread);
+            while len(pending) > 0 && !accepted {
+                let last = len(pending) - 1;
+                let candidate = array.at(pending, last);
+                pending = array.section(pending, end: last);
+                var pc = candidate.pc;
+                while pc < len(re.code) && pc < len(seen) && !array.at(seen, pc) {
+                    array.at(seen, pc) = true;
+                    let ins = array.at(re.code, pc);
+                    if ins.op == '#' {
+                        answer = new Span { found: true, start: candidate.start, end: i };
+                        accepted = true;
+                        break;
+                    }
+                    if ins.op == '>' {
+                        pc = ins.arg;
+                        continue;
+                    }
+                    if ins.op == '|' || ins.op == 'Q' || ins.op == 'R' || ins.op == 'q' || ins.op == 'r' {
+                        let jump_first = ins.op == 'R' || ins.op == 'q';
+                        if jump_first {
+                            grow.append(borrow pending, new Thread { pc: pc + 1, start: candidate.start });
+                            pc = ins.arg;
+                            continue;
+                        }
+                        grow.append(borrow pending, new Thread { pc: ins.arg, start: candidate.start });
+                    } else if ins.op == 'A' || ins.op == 'z' {
+                        if ins.op == 'A' && (i != 0 || !re.at_start) || ins.op == 'z' && i != len(line) {
+                            break;
+                        }
+                    } else if ins.op == '^' || ins.op == '$' {
+                        if ins.op == '^' && i != 0 && !(re.multi && array.at(line, i - 1) == '\n') {
+                            break;
+                        }
+                        if ins.op == '$' && !end_anchor(.re, .line, .i) {
+                            break;
+                        }
+                    } else if ins.op == 'y' || ins.op == 'Y' {
+                        if ins.op == 'y' && i > 0 && word(array.at(line, i - 1)) {
+                            break;
+                        }
+                        if ins.op == 'Y' && i < len(line) && word(array.at(line, i)) {
+                            break;
+                        }
+                    } else if ins.op == 'b' || ins.op == 'B' {
+                        let left = i > 0 && word(array.at(line, i - 1));
+                        let right = i < len(line) && word(array.at(line, i));
+                        if left != right != (ins.op == 'b') {
+                            break;
+                        }
+                    } else if ins.op != ':' && ins.op != 'O' && ins.op != 'C' {
+                        if i < len(line) && accepts(sets: re.sets, .ins, b: array.at(line, i), dotall: re.dotall) {
+                            grow.append(borrow next, new Thread { pc: pc + 1, start: candidate.start });
+                        }
+                        break;
+                    }
+                    pc += 1;
+                }
+            }
+        }
+        if i == len(line) || answer.found && len(next) == 0 {
+            break;
+        }
+        active = next;
+        i += 1;
+    }
+    return answer;
+}
+
+fn hex_digit(c: byte) -> int64 {
+    if c >= '0' && c <= '9' {
+        return int64(c) - 48;
+    }
+    if c >= 'a' && c <= 'f' {
+        return int64(c) - 87;
+    }
+    if c >= 'A' && c <= 'F' {
+        return int64(c) - 55;
+    }
+    return -1;
+}
+
+fn inst(op: byte, arg: uint64) -> Inst {
+    return new Inst { .op, .arg };
+}
+
+fn is_literal(p: bytes) -> bool {
+    for b in p {
+        if contains_byte(data: "^$.|?*+()[]{}\\", needle: b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn line_start(re: Regex, first: bool) -> Regex {
+    var program = re.Compiled.read();
+    program.at_start = first;
+    return Regex.Compiled.create(program);
+}
+
+pub fn matches(re: Regex, line: bytes, scratch: borrow Scratch) -> bool {
+    return (borrow scratch).Matcher.run(re: re.Compiled.read(), .line);
+}
+
+pub fn multiline(re: Regex, dotall: bool, crlf: bool) -> Regex {
+    var program = re.Compiled.read();
+    program.multi = true;
+    program.dotall = dotall;
+    program.crlf = crlf;
+    return Regex.Compiled.create(program);
+}
+
+pub fn new_scratch() -> Scratch {
+    return Scratch.Matcher.create();
+}
+
+fn parse_repetition(pattern: bytes, start: uint64) -> Result<Repetition, RegexError> {
+    var i = start + 1;
+    var minimum: uint64 = 0;
+    var digits: uint64 = 0;
+    while i < len(pattern) {
+        let c = array.at(pattern, i);
+        if !ascii.is_digit(c) {
+            break;
+        }
+        if minimum > 10000 {
+            return err(new RegexError { message: "repetition too large" });
+        }
+        minimum = minimum * 10 + uint64(c) - 48;
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 || i >= len(pattern) {
+        return err(new RegexError { message: "invalid repetition" });
+    }
+    var maximum = minimum;
+    var unbounded = false;
+    if array.at(pattern, i) == ',' {
+        i += 1;
+        maximum = 0;
+        var upper_digits: uint64 = 0;
+        while i < len(pattern) {
+            let upper = array.at(pattern, i);
+            if !ascii.is_digit(upper) {
+                break;
+            }
+            if maximum > 10000 {
+                return err(new RegexError { message: "repetition too large" });
+            }
+            maximum = maximum * 10 + uint64(upper) - 48;
+            upper_digits += 1;
+            i += 1;
+        }
+        if upper_digits == 0 {
+            unbounded = true;
+            maximum = minimum;
+        }
+    }
+    if i >= len(pattern) || array.at(pattern, i) != '}' || maximum < minimum || maximum > 10000 {
+        return err(new RegexError { message: "invalid repetition" });
+    }
+    return new Repetition { .minimum, .maximum, .unbounded, next: i + 1 };
+}
+
+fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, RegexError>
+    satisfies start < len(p)
+{
+    var i = start + 1;
+    var negated = false;
+    if i < len(p) && array.at(p, i) == '^' {
+        negated = true;
+        i = i + 1;
+    }
+    if i >= len(p) || array.at(p, i) == ']' {
+        return err(new RegexError { message: "invalid character class" });
+    }
+    var bits: array.InternalArray<bool> = array.of();
+    while len(bits) < 256 {
+        grow.append(borrow bits, negated);
+    }
+    while i < len(p) {
+        if array.at(p, i) == ']' {
+            return new ByteSet { .bits, end: i + 1 };
+        }
+        let a = try set_atom(.p, .i);
+        if a.op == 'b' || a.op == 'B' {
+            return err(new RegexError { message: "invalid character class" });
+        }
+        i = a.next;
+        if a.op == '=' {
+            var last = a.arg;
+            if i < len(p) && array.at(p, i) == '-' && i + 1 < len(p) && array.at(p, i + 1) != ']' {
+                let b = try set_atom(.p, i: i + 1);
+                if b.op != '=' || b.arg < a.arg {
+                    return err(new RegexError { message: "invalid character class" });
+                }
+                last = b.arg;
+                i = b.next;
+            }
+            var j = uint64(a.arg);
+            while j <= uint64(last) {
+                array.at(bits, j) = !negated;
+                if insensitive {
+                    array.at(bits, ascii.to_lower(byte(j))) = !negated;
+                    array.at(bits, ascii.to_upper(byte(j))) = !negated;
+                }
+                j = j + 1;
+            }
+        } else {
+            for octet in 0..256 {
+                if category(op: a.op, b: byte(octet)) {
+                    array.at(bits, octet) = !negated;
+                }
+            }
+        }
+    }
+    return err(new RegexError { message: "invalid character class" });
+}
+
+fn search(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
+    let code = re.code;
+    if len(code) == 0 {
+        return byteops.contains(data: line, pattern: re.literal);
+    }
+    let sets = re.sets;
+    while len(scratch.seen) < len(code) {
+        grow.append(borrow scratch.seen, 0);
+    }
+    // Reserve distinct marks for every byte and EOF before any early return.
+    // Zero means unseen. Only a counter rollover requires clearing old marks.
+    let steps = len(line) + 1;
+    if scratch.generation > MAX_GENERATION - steps {
+        for k in 0..len(scratch.seen) {
+            array.at(scratch.seen, k) = 0;
+        }
+        scratch.generation = 0;
+    }
+    let first = scratch.generation + 1;
+    scratch.generation = scratch.generation + steps;
+    // Reuse queue slots across bytes. The front holds
+    // consuming edges for the next byte, the back grows during this step.
+    var count: uint64 = 0;
+    var i: uint64 = 0;
+    while i <= len(line) {
+        let mark = first + i;
+        if count < len(scratch.queue) {
+            array.at(scratch.queue, count) = 0;
+            count = count + 1;
+        } else {
+            grow.append(borrow scratch.queue, 0);
+            count = len(scratch.queue);
+        }
+        var next: uint64 = 0;
+        var j: uint64 = 0;
+        while j < count && j < len(scratch.queue) {
+            var pc = array.at(scratch.queue, j);
+            j = j + 1;
+            // Follow jumps and fall-through edges in place. Only forks
+            // need a second queue entry. Mark before following any cycle.
+            while pc < len(code) && pc < len(scratch.seen) && array.at(scratch.seen, pc) != mark {
+                array.at(scratch.seen, pc) = mark;
+                let ins = array.at(code, pc);
+                let op = ins.op;
+                if op == '#' {
+                    return true;
+                }
+                if op == '>' {
+                    pc = ins.arg;
+                    continue;
+                }
+                if op == '|' || op == 'Q' || op == 'R' || op == 'q' || op == 'r' {
+                    if count < len(scratch.queue) {
+                        array.at(scratch.queue, count) = ins.arg;
+                        count = count + 1;
+                    } else {
+                        grow.append(borrow scratch.queue, ins.arg);
+                        count = len(scratch.queue);
+                    }
+                } else if op == 'A' || op == 'z' {
+                    if op == 'A' && (i != 0 || !re.at_start) || op == 'z' && i != len(line) {
+                        break;
+                    }
+                } else if op == '^' || op == '$' {
+                    if op == '^' && i != 0 && !(re.multi && array.at(line, i - 1) == '\n') || op == '$' && !end_anchor(.re, .line, .i) {
+                        break;
+                    }
+                } else if op == 'y' || op == 'Y' {
+                    if op == 'y' && i > 0 && word(array.at(line, i - 1)) {
+                        break;
+                    }
+                    if op == 'Y' && i < len(line) && word(array.at(line, i)) {
+                        break;
+                    }
+                } else if op == 'b' || op == 'B' {
+                    let left = i > 0 && word(array.at(line, i - 1));
+                    let right = i < len(line) && word(array.at(line, i));
+                    if left != right != (op == 'b') {
+                        break;
+                    }
+                } else if op != ':' && op != 'O' && op != 'C' {
+                    if i < len(line) && accepts(.sets, .ins, b: array.at(line, i), dotall: re.dotall) {
+                        // One consuming edge at most per entry already read.
+                        if next < len(scratch.queue) {
+                            array.at(scratch.queue, next) = pc + 1;
+                            next = next + 1;
+                        } else {
+                            grow.append(borrow scratch.queue, pc + 1);
+                            next = len(scratch.queue);
+                        }
+                    }
+                    break;
+                }
+                pc = pc + 1;
+            }
+        }
+        if i >= len(line) {
+            break;
+        }
+        count = next;
+        i = i + 1;
+    }
+    return false;
+}
+
+fn set_atom(p: bytes, i: uint64) -> Result<Atom, RegexError>
+    satisfies i < len(p)
+{
+    let next = i + 1;
+    if array.at(p, i) != '\\' {
+        return new Atom { op: '=', arg: array.at(p, i), .next };
+    }
+    if next >= len(p) {
+        return err(new RegexError { message: "trailing backslash" });
+    }
+    return try after_backslash(b: array.at(p, next), next: next + 1);
+}
+
+fn word(b: byte) -> bool {
+    return ascii.is_alnum(b) || b == '_';
+}

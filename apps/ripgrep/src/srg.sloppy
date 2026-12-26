@@ -1,0 +1,1791 @@
+// srg PATTERN [PATH ...] — recursive, line-oriented byte search.
+module srg;
+import internal.array;
+import rg_args;
+import rg_color;
+import rg_fsutil;
+import rg_input;
+import rg_json;
+import rg_regex;
+import rg_replace;
+import rg_sort;
+import rg_text;
+import rg_types;
+import std.ascii;
+import std.byteops;
+import std.collections.algorithms;
+import std.collections.grow;
+import std.fs;
+import std.glob;
+import std.io;
+import std.lines;
+import std.time;
+
+const BLOCK: uint64 = 65536;
+
+#[derive(Copy)]
+struct ContextLine {
+    number: int64,
+    offset: uint64,
+    data: bytes,
+    terminator: bytes,
+    matches: int64,
+    spans: array.InternalArray<rg_regex.Span>,
+}
+
+#[derive(Copy)]
+struct Outcome {
+    matched: bool,
+    failed: bool,
+    searches: int64,
+    matched_files: int64,
+    matched_lines: int64,
+    matches: int64,
+    bytes_searched: uint64,
+    bytes_printed: uint64,
+    elapsed_ms: uint64,
+}
+
+// When printing lines, even a NUL in the final block must suppress all
+// output. Keep the first block so small files don't need a second pass.
+#[derive(Copy)]
+struct Probe {
+    first: bytes,
+    more: bool,
+    binary: bool,
+}
+
+#[derive(Copy)]
+struct Progress {
+    count: int64,
+    number: int64,
+    offset: uint64,
+    last_printed: int64,
+    after_left: int64,
+    history: array.InternalArray<ContextLine>,
+    stopped: bool,
+    matches: int64,
+    matched_lines: int64,
+}
+
+#[derive(Copy)]
+struct Record {
+    data: bytes,
+    next: uint64,
+    terminator: bytes,
+}
+
+#[derive(Copy)]
+struct Rule {
+    pattern: bytes,
+    offset: uint64,
+    directories: bool,
+    negate: bool,
+    relative: bool,
+    absolute_base: bytes,
+    cwd: bytes,
+}
+
+#[derive(Copy)]
+struct Search {
+    opts: rg_args.Options,
+    re: rg_regex.Regex,
+    path: bytes,
+    prefix: bytes,
+    previous_output: bool,
+    implicit: bool,
+}
+
+#[derive(Copy)]
+struct SearchSetup {
+    rules: array.InternalArray<Rule>,
+    cwd: bytes,
+    git_root: bytes,
+}
+
+fn add_rules(parent: array.InternalArray<Rule>, data: bytes, offset: uint64) -> array.InternalArray<Rule> {
+    var rules = parent;
+    var start: uint64 = 0;
+    while start < len(data) {
+        let line = lines.next(.data, .start);
+        start = line.next;
+        let rule = line.data;
+        if len(rule) == 0 || array.at(rule, 0) == '#' {
+            continue;
+        }
+        var i: uint64 = 0;
+        var end: uint64 satisfies end <= len(rule) = len(rule);
+        let negate = array.at(rule, 0) == '!';
+        if negate {
+            i = 1;
+        }
+        if i >= end {
+            continue;
+        }
+        let anchored = array.at(rule, i) == '/';
+        if anchored {
+            i = i + 1;
+        }
+        let directories = array.at(rule, end - 1) == '/';
+        if directories {
+            end = end - 1;
+            if end > i && array.at(rule, end - 1) == '\\' {
+                end -= 1;
+            }
+        }
+        if i >= end {
+            continue;
+        }
+        let pattern = byteops.copy(array.section(rule, start: i, .end));
+        grow.append(
+            borrow rules,
+            new Rule {
+                .pattern,
+                .offset,
+                .directories,
+                .negate,
+                relative: anchored || contains_byte(data: pattern, needle: '/'),
+                absolute_base: "",
+                cwd: "",
+            }
+        );
+    }
+    return rules;
+}
+
+fn allowed_by_globs(
+    rules: array.InternalArray<rg_args.GlobRule>,
+    path: bytes,
+    name: bytes,
+    insensitive: bool
+) -> bool {
+    var positive = false;
+    for rule in rules {
+        if rule.include {
+            positive = true;
+        }
+    }
+    var allowed = !positive;
+    for candidate in rules {
+        var pattern = candidate.pattern;
+        var file = name;
+        var full = path;
+        if insensitive || candidate.insensitive {
+            pattern = rg_text.lowercase(pattern);
+            file = rg_text.lowercase(name);
+            full = rg_text.lowercase(path);
+        }
+        if len(pattern) > 0 && array.at(pattern, 0) == '/' {
+            pattern = array.section(pattern, start: 1);
+        }
+        if rg_text.glob_match(.pattern, path: file) || rg_text.glob_match(.pattern, path: full) {
+            allowed = candidate.include;
+        }
+    }
+    return allowed;
+}
+
+fn allowed_by_types(opts: rg_args.Options, name: bytes) -> bool {
+    var has_positive = false;
+    for filter in opts.type_filters {
+        if filter.include {
+            has_positive = true;
+        }
+    }
+    var allowed = !has_positive;
+    for selection in opts.type_filters {
+        if type_matches(name: selection.name, file: name, definitions: opts.type_defs, depth: 0) {
+            allowed = selection.include;
+        }
+    }
+    return allowed;
+}
+
+fn combine(a: Outcome, b: Outcome) -> Outcome {
+    return new Outcome {
+        matched: a.matched || b.matched,
+        failed: a.failed || b.failed,
+        searches: a.searches + b.searches,
+        matched_files: a.matched_files + b.matched_files,
+        matched_lines: a.matched_lines + b.matched_lines,
+        matches: a.matches + b.matches,
+        bytes_searched: a.bytes_searched + b.bytes_searched,
+        bytes_printed: a.bytes_printed + b.bytes_printed,
+        elapsed_ms: a.elapsed_ms + b.elapsed_ms,
+    };
+}
+
+fn config_rules(file: bytes, parent: array.InternalArray<Rule>, offset: uint64) -> Result<array.InternalArray<Rule>, fs.FileError> {
+    let stat = try fs.info(file);
+    if !stat.file {
+        return parent;
+    }
+    var input = try fs.open_read(file);
+    let rules = try read_rules(file: borrow input, .parent, .offset);
+    fs.close(move input);
+    return rules;
+}
+
+fn count_extra_matches(scratch: borrow rg_regex.Scratch, re: rg_regex.Regex, line: bytes) -> int64 {
+    var start: uint64 = 0;
+    var count: int64 = -1;
+    while start <= len(line) {
+        let span = rg_regex.find(borrow .scratch, .re, .line, .start);
+        if !span.found {
+            break;
+        }
+        count += 1;
+        if span.end > span.start {
+            start = span.end;
+        } else if span.end < len(line) {
+            start = span.end + 1;
+        } else {
+            break;
+        }
+    }
+    if count < 0 {
+        return 0;
+    }
+    return count;
+}
+
+fn excluded_directory(rules: array.InternalArray<rg_args.GlobRule>, path: bytes, name: bytes) -> bool {
+    var excluded = false;
+    for rule in rules {
+        if rule.include || len(rule.pattern) == 0 {
+            continue;
+        }
+        var pattern = rule.pattern;
+        if array.at(pattern, len(pattern) - 1) != '/' {
+            continue;
+        }
+        pattern = array.section(pattern, end: len(pattern) - 1);
+        if len(pattern) > 0 && array.at(pattern, 0) == '/' {
+            pattern = array.section(pattern, start: 1);
+        }
+        if rg_text.glob_match(.pattern, path: name) || rg_text.glob_match(.pattern, .path) {
+            excluded = true;
+        }
+    }
+    return excluded;
+}
+
+fn execute() -> Result<uint8, io.WriteError> {
+    let opts = try rg_args.parse_args(args()) match {
+        (e: rg_args.ArgumentError) => {
+            if byteops.find(data: e.message, pattern: "error parsing flag --colors:", start: 0) == 0 {
+                try io.eprintln("rg: " + e.message);
+            } else {
+                try io.eprintln("srg: " + e.message);
+            }
+            return 2;
+        },
+    };
+    return try run(opts) match {
+        (regex_error: rg_regex.RegexError) => {
+            try io.eprintln("srg: " + bytes(regex_error.message));
+            return 2;
+        },
+    };
+}
+
+fn failure(path: bytes, message: bytes) -> Result<Outcome, io.WriteError> {
+    try io.eprintln("srg: " + path + ": " + message);
+    return outcome(matched: false, failed: true);
+}
+
+fn find_spans(scratch: borrow rg_regex.Scratch, re: rg_regex.Regex, data: bytes) -> array.InternalArray<rg_regex.Span> {
+    var result: array.InternalArray<rg_regex.Span> = array.of();
+    var start: uint64 = 0;
+    while start <= len(data) {
+        let span = rg_regex.find(borrow .scratch, .re, line: data, .start);
+        if !span.found {
+            break;
+        }
+        grow.append(borrow result, span);
+        if span.end > span.start {
+            start = span.end;
+        } else if span.end < len(data) {
+            start = span.end + 1;
+        } else {
+            break;
+        }
+    }
+    return result;
+}
+
+fn finish(job: Search, progress: Progress) -> Result<Outcome, io.WriteError> {
+    let selected = progress.count == 0 && job.opts.files_without || progress.count > 0 && !job.opts.files_without;
+    if (selected || job.opts.count && job.opts.include_zero) && !job.opts.quiet {
+        if job.opts.files || job.opts.files_without {
+            if job.opts.null {
+                try io.print(
+                    rg_text.display_path(path: job.path, separator: job.opts.path_separator) + b"\x00"
+                );
+            } else {
+                try io.println(
+                    rg_text.display_path(path: job.path, separator: job.opts.path_separator)
+                );
+            }
+        } else if job.opts.count {
+            try io.println(job.prefix + bytes(text(progress.count)));
+        }
+    }
+    var result = outcome(matched: selected, failed: false);
+    result.searches = 1;
+    if progress.matched_lines > 0 {
+        result.matched_files = 1;
+    }
+    result.matched_lines = progress.matched_lines;
+    result.matches = progress.matches;
+    result.bytes_searched = progress.offset;
+    return result;
+}
+
+fn ignore_decision(
+    rules: array.InternalArray<Rule>,
+    path: bytes,
+    name: bytes,
+    directory: bool,
+    insensitive: bool
+) -> int8 {
+    var decision: int8 = 0;
+    for rule in rules {
+        if rule.directories && !directory {
+            continue;
+        }
+        var target = name;
+        if rule.relative {
+            if len(rule.absolute_base) > 0 {
+                let absolute = rg_fsutil.absolute(cwd: rule.cwd, value: path);
+                target = rg_fsutil.relative(base: rule.absolute_base, value: absolute);
+            } else {
+                assert(rule.offset <= len(path));
+                target = array.section(path, start: rule.offset);
+            }
+        }
+        var pattern = rule.pattern;
+        if insensitive {
+            pattern = rg_text.lowercase(pattern);
+            target = rg_text.lowercase(target);
+        }
+        if glob.matches(.pattern, path: target) {
+            if rule.negate {
+                decision = 1;
+            } else {
+                decision = -1;
+            }
+        }
+    }
+    return decision;
+}
+
+fn main() -> uint8 {
+    return try execute() match {
+        (_: io.WriteError) => 2,
+    };
+}
+
+fn marked_rules(file: bytes, parent: array.InternalArray<Rule>, base: bytes, cwd: bytes) -> array.InternalArray<Rule> {
+    let previous = len(parent);
+    var result = try config_rules(.file, .parent, offset: 0) match {
+        (_: fs.FileError) => {
+            return parent;
+        },
+    };
+    for index in previous..len(result) {
+        array.at(result, index).absolute_base = base;
+        array.at(result, index).cwd = cwd;
+    }
+    return result;
+}
+
+fn next_record(data: bytes, start: uint64, null_data: bool, crlf: bool) -> Record
+    satisfies start < len(data)
+{
+    var delimiter = b"\n";
+    if null_data {
+        delimiter = b"\x00";
+    }
+    let found = byteops.find(.data, pattern: delimiter, .start);
+    var end = len(data);
+    var next = end;
+    if found >= 0 {
+        end = uint64(found);
+        next = end + 1;
+    }
+    var terminator = delimiter;
+    if end < start || end > len(data) {
+        return new Record { data: "", next: len(data), .terminator };
+    }
+    if crlf && !null_data && found >= 0 && end > start && array.at(data, end - 1) == '\r' {
+        end -= 1;
+        terminator = "\r\n";
+    }
+    assert(end >= start && end <= len(data));
+    let part = array.section(data, .start, .end);
+    return new Record { data: part, .next, .terminator };
+}
+
+fn outcome(matched: bool, failed: bool) -> Outcome {
+    return new Outcome {
+        .matched,
+        .failed,
+        searches: 0,
+        matched_files: 0,
+        matched_lines: 0,
+        matches: 0,
+        bytes_searched: 0,
+        bytes_printed: 0,
+        elapsed_ms: 0,
+    };
+}
+
+fn path_before(a: bytes, b: bytes) -> bool {
+    var i: uint64 = 0;
+    while i < len(a) && i < len(b) {
+        let left = array.at(a, i);
+        let right = array.at(b, i);
+        if left < right {
+            return true;
+        }
+        if left > right {
+            return false;
+        }
+        i += 1;
+    }
+    return len(a) < len(b);
+}
+
+fn print_context_line(job: Search, old: ContextLine, matching: bool, last: int64, column: uint64) -> Result<void, io.WriteError> {
+    if (job.opts.before > 0 || job.opts.after > 0) && job.opts.show_context_separator && last > 0 && old.number > last + 1 {
+        try io.println(job.opts.context_separator);
+    }
+    var separator = job.opts.field_match_separator;
+    if !matching {
+        separator = job.opts.field_context_separator;
+    }
+    if len(job.prefix) > 0 && !job.opts.heading {
+        var filename = rg_text.display_path(path: job.path, separator: job.opts.path_separator);
+        if job.opts.color {
+            filename = rg_color.paint(data: filename, style: job.opts.palette.path);
+        }
+        if job.opts.null {
+            try io.print(filename + b"\x00");
+        } else {
+            try io.print(filename + separator);
+        }
+    }
+    if job.opts.numbers {
+        var number_text = bytes(text(old.number));
+        if job.opts.color {
+            number_text = rg_color.paint(data: number_text, style: job.opts.palette.line);
+        }
+        try io.print(number_text + separator);
+    }
+    if job.opts.column && matching && column > 0 {
+        var column_text = bytes(text(column));
+        if job.opts.color {
+            column_text = rg_color.paint(data: column_text, style: job.opts.palette.column);
+        }
+        try io.print(column_text + separator);
+    }
+    if job.opts.byte_offset {
+        try io.print(bytes(text(old.offset)) + separator);
+    }
+    var output = old.data;
+    var skipped: uint64 = 0;
+    if job.opts.trim {
+        var pos: uint64 = 0;
+        while pos < len(output) {
+            if !ascii.is_space(array.at(output, pos)) {
+                break;
+            }
+            pos += 1;
+        }
+        assert(pos <= len(output));
+        skipped = pos;
+        output = array.section(output, start: pos);
+    }
+    var suffix = b"";
+    var highlight = matching && job.opts.color && !job.opts.replace;
+    if job.opts.max_columns >= 0 && len(output) > uint64(job.opts.max_columns) {
+        if job.opts.max_columns_preview {
+            let limit = uint64(job.opts.max_columns);
+            assert(limit <= len(output));
+            output = array.section(output, end: limit);
+            if job.opts.color || job.opts.replace || job.opts.only_matching || job.opts.vimgrep {
+                var remaining: int64 = 0;
+                for span in old.spans {
+                    if span.start >= skipped + limit {
+                        remaining += 1;
+                    }
+                }
+                suffix = " [... " + bytes(text(remaining)) + " more matches]";
+                if remaining == 1 {
+                    suffix = " [... 1 more match]";
+                }
+            } else {
+                suffix = " [... omitted end of long line]";
+            }
+        } else if matching {
+            highlight = false;
+            if job.opts.replace {
+                var count_suffix = b" matches]";
+                if old.matches == 1 {
+                    count_suffix = " match]";
+                }
+                output = "[Omitted long line with " + bytes(text(old.matches)) + count_suffix;
+            } else {
+                output = "[Omitted long matching line]";
+            }
+        } else {
+            output = "[Omitted long context line]";
+        }
+    }
+    if highlight {
+        output = rg_color.highlight(
+            data: output,
+            spans: old.spans,
+            style: job.opts.palette.matched,
+            skip: skipped
+        );
+    }
+    if matching && job.opts.color && job.opts.palette.matched.background >= 0 {
+        suffix = suffix + b"\x1b[K";
+    }
+    try io.print(output + suffix + old.terminator);
+}
+
+fn print_matches(
+    scratch: borrow rg_regex.Scratch,
+    job: Search,
+    line: bytes,
+    number: int64,
+    offset: uint64,
+    terminator: bytes
+) -> Result<void, io.WriteError> {
+    var start: uint64 = 0;
+    while start <= len(line) {
+        let span = rg_regex.find(borrow .scratch, re: job.re, .line, .start);
+        if !span.found {
+            break;
+        }
+        if (span.end > span.start || job.opts.word) && span.end <= len(line) {
+            assert(span.start <= span.end);
+            var piece = array.section(line, start: span.start, end: span.end);
+            if job.opts.vimgrep && !job.opts.only_matching {
+                piece = line;
+            }
+            if job.opts.replace {
+                piece = rg_regex.expand_replacement(re: job.re, .line, .span, replacement: job.opts.replacement);
+            }
+            var match_spans = array.of(new rg_regex.Span { found: true, start: 0, end: len(piece) });
+            if job.opts.vimgrep && !job.opts.only_matching {
+                match_spans = array.of(span);
+            }
+            let match_line = new ContextLine {
+                .number,
+                offset: offset + span.start,
+                data: piece,
+                .terminator,
+                matches: 1,
+                spans: match_spans,
+            };
+            try print_context_line(.job, old: match_line, matching: true, last: 0, column: span.start + 1);
+        }
+        if span.end > span.start {
+            start = span.end;
+        } else if span.end < len(line) {
+            start = span.end + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn print_multiline_matches(
+    job: Search,
+    spans: array.InternalArray<rg_regex.Span>,
+    record: Record,
+    start: uint64,
+    number: int64,
+    offset: uint64
+) -> Result<void, io.WriteError> {
+    let end = start + len(record.data);
+    for span in spans {
+        if span.start >= record.next || span.end <= start {
+            continue;
+        }
+        if job.opts.vimgrep && span.start < start {
+            continue;
+        }
+        var begin = span.start;
+        var stop = span.end;
+        if begin < start {
+            begin = start;
+        }
+        if stop > end {
+            stop = end;
+        }
+        if stop <= begin || begin < start || stop > end {
+            continue;
+        }
+        let local_start = begin - start;
+        let local_end = stop - start;
+        assert(local_start <= local_end && local_end <= len(record.data));
+        var piece = array.section(record.data, start: local_start, end: local_end);
+        if job.opts.vimgrep && !job.opts.only_matching {
+            piece = record.data;
+        }
+        if job.opts.replace {
+            piece = rg_text.replacement_text(replacement: job.opts.replacement, matched: piece);
+        }
+        var match_spans = array.of(new rg_regex.Span { found: true, start: 0, end: len(piece) });
+        if job.opts.vimgrep && !job.opts.only_matching {
+            match_spans = array.of(new rg_regex.Span { found: true, start: local_start, end: local_end });
+        }
+        let matched_line = new ContextLine {
+            .number,
+            offset: offset + local_start,
+            data: piece,
+            terminator: record.terminator,
+            matches: 1,
+            spans: match_spans,
+        };
+        try print_context_line(.job, old: matched_line, matching: true, last: 0, column: local_start + 1);
+    }
+}
+
+fn probe(file: borrow fs.File) -> Result<Probe, fs.FileError> {
+    var first = b"";
+    var more = false;
+    while true {
+        let chunk = try fs.read_chunk(borrow .file, limit: BLOCK);
+        if chunk.eof {
+            break;
+        }
+        if contains_byte(data: chunk.data, needle: 0) {
+            return new Probe { first: "", more: false, binary: true };
+        }
+        if len(first) == 0 {
+            first = chunk.data;
+        } else {
+            more = true;
+        }
+    }
+    return new Probe { .first, .more, binary: false };
+}
+
+fn progress_start() -> Progress {
+    return new Progress {
+        count: 0,
+        number: 1,
+        offset: 0,
+        last_printed: 0,
+        after_left: 0,
+        history: array.of(),
+        stopped: false,
+        matches: 0,
+        matched_lines: 0,
+    };
+}
+
+fn read_rules(file: borrow fs.File, parent: array.InternalArray<Rule>, offset: uint64) -> Result<array.InternalArray<Rule>, fs.FileError> {
+    var rules = parent;
+    var tail = b"";
+    while true {
+        let block = try lines.read_batch(borrow .file, .tail, limit: BLOCK);
+        if block.eof {
+            break;
+        }
+        tail = block.tail;
+        rules = add_rules(parent: rules, data: block.data, .offset);
+    }
+    return rules;
+}
+
+fn run(opts: rg_args.Options) -> Result<uint8, io.WriteError | rg_regex.RegexError> {
+    let started = time.monotonic_ms();
+    if opts.type_list {
+        for name in rg_types.names() {
+            try io.println(name + ": " + byteops.join(parts: rg_types.patterns(name), separator: ", "));
+        }
+        return 0;
+    }
+    if opts.help {
+        try io.println("Usage: srg [OPTIONS] PATTERN [PATH ...]");
+        try io.println("Search directories recursively. Use - as a path to read stdin.");
+        try io.println("  -n line numbers    -i ASCII ignore case    -F fixed strings");
+        try io.println("  -v invert          -c count matching lines -l list matching files");
+        try io.println("  -H show filenames  -I hide filenames       -a search binary data");
+        try io.println("  --hidden           --no-ignore             -- end of options");
+        return 0;
+    }
+    var pattern = opts.pattern;
+    if !opts.fixed {
+        pattern = rg_text.expand_any(pattern);
+    }
+    if !opts.text_mode && !opts.null_data && (
+        contains_byte(data: pattern, needle: 0) || byteops.find(data: pattern, pattern: "\\x00", start: 0) >= 0
+    ) {
+        return err(new rg_regex.RegexError { message: "NUL in pattern requires text or null-data mode" });
+    }
+    var re = try rg_regex.compile(
+        .pattern,
+        fixed: opts.fixed,
+        insensitive: opts.insensitive,
+        unicode: opts.unicode
+    );
+    if opts.multiline {
+        re = rg_regex.multiline(.re, dotall: opts.dotall, crlf: opts.crlf);
+    }
+    var outcome_value = outcome(matched: false, failed: false);
+    var scratch = rg_regex.new_scratch();
+    var work: array.InternalArray<rg_sort.Work> = array.of();
+    let cwd = rg_fsutil.get_cwd();
+    var initial_rules: array.InternalArray<Rule> = array.of();
+    for ignore_file in opts.ignore_files {
+        if !opts.ignore_files_enabled {
+            continue;
+        }
+        let first_rule = len(initial_rules);
+        initial_rules = try config_rules(file: ignore_file, parent: initial_rules, offset: 0) match {
+            (e: fs.FileError) => {
+                try io.eprintln("srg: " + ignore_file + ": " + bytes(e.message));
+                return 2;
+            },
+        };
+        for rule_index in first_rule..len(initial_rules) {
+            array.at(initial_rules, rule_index).absolute_base = cwd;
+            array.at(initial_rules, rule_index).cwd = cwd;
+        }
+    }
+    let multiple = len(opts.paths) > 1;
+    if len(opts.paths) == 0 {
+        if io.piped() && !opts.stdin_patterns {
+            outcome_value = try scan_stdin(borrow .scratch, .opts, .re, multiple: false, previous_output: false);
+        } else {
+            let first_setup = search_setup(.opts, .cwd, root: "", initial: initial_rules);
+            outcome_value = try walk(
+                borrow .scratch,
+                .opts,
+                .re,
+                path: "",
+                inherited: first_setup.rules,
+                git_root: first_setup.git_root,
+                visited: array.of(),
+                borrow .work,
+                depth: 0,
+                previous_output: false,
+                multiple: true
+            );
+        }
+    }
+    for path in opts.paths {
+        if path == "-" {
+            if opts.stdin_patterns {
+                try io.eprintln("srg: stdin already consumed");
+                return 2;
+            }
+            outcome_value = combine(
+                a: outcome_value,
+                b: try scan_stdin(
+                    borrow .scratch,
+                    .opts,
+                    .re,
+                    .multiple,
+                    previous_output: outcome_value.matched
+                )
+            );
+        } else if path == "" {
+            outcome_value = combine(a: outcome_value, b: try failure(.path, message: "empty path"));
+        } else {
+            let next_setup = search_setup(.opts, .cwd, root: path, initial: initial_rules);
+            outcome_value = combine(
+                a: outcome_value,
+                b: try walk(
+                    borrow .scratch,
+                    .opts,
+                    .re,
+                    .path,
+                    inherited: next_setup.rules,
+                    git_root: next_setup.git_root,
+                    visited: array.of(),
+                    borrow .work,
+                    depth: 0,
+                    previous_output: outcome_value.matched,
+                    .multiple
+                )
+            );
+        }
+    }
+    if opts.sort >= 2 || opts.sort <= -2 {
+        algorithms.sort<rg_sort.Work, rg_sort.before>(borrow work);
+        if opts.sort < 0 {
+            algorithms.reverse<rg_sort.Work>(borrow work);
+        }
+        for item in work {
+            if opts.list_files {
+                if !opts.quiet {
+                    let shown = rg_text.display_path(path: item.path, separator: opts.path_separator);
+                    if opts.null {
+                        try io.print(shown + b"\x00");
+                    } else {
+                        try io.println(shown);
+                    }
+                }
+                outcome_value.matched = true;
+            } else {
+                outcome_value = combine(
+                    a: outcome_value,
+                    b: try scan_file(
+                        borrow .scratch,
+                        .opts,
+                        .re,
+                        path: item.path,
+                        multiple: item.multiple,
+                        previous_output: outcome_value.matched,
+                        implicit: item.implicit
+                    )
+                );
+            }
+        }
+    }
+    if !outcome_value.matched && !outcome_value.failed && outcome_value.searches == 0 && len(opts.paths) == 0 && !opts.list_files && !opts.no_messages && !io.piped() {
+        try io.eprintln("rg: No files were searched, which means ripgrep probably applied a filter you didn't expect.");
+        try io.eprintln("Running with --debug will show why files are being skipped.");
+    }
+    if opts.json {
+        let stats = new rg_json.Stats {
+            searches: outcome_value.searches,
+            matched_files: outcome_value.matched_files,
+            matched_lines: outcome_value.matched_lines,
+            matches: outcome_value.matches,
+            bytes_searched: outcome_value.bytes_searched,
+            bytes_printed: outcome_value.bytes_printed,
+            elapsed_ms: outcome_value.elapsed_ms,
+        };
+        try io.print(rg_json.summary(.stats, elapsed_ms: time.monotonic_ms() - started));
+    } else if opts.stats {
+        let elapsed = time.monotonic_ms() - started;
+        try io.println("");
+        try io.println(bytes(text(outcome_value.matches)) + " matches");
+        try io.println(bytes(text(outcome_value.matched_lines)) + " matched lines");
+        try io.println(bytes(text(outcome_value.matched_files)) + " files contained matches");
+        try io.println(bytes(text(outcome_value.searches)) + " files searched");
+        try io.println(bytes(text(outcome_value.bytes_searched)) + " bytes searched");
+        let fraction = elapsed % 1000;
+        var padding = b"";
+        if fraction < 100 {
+            padding = "0";
+        }
+        if fraction < 10 {
+            padding = "00";
+        }
+        try io.println(bytes(text(elapsed / 1000)) + "." + padding + bytes(text(fraction)) + " seconds elapsed");
+    }
+    if outcome_value.matched && opts.quiet {
+        return 0;
+    }
+    if outcome_value.failed {
+        return 2;
+    }
+    if outcome_value.matched {
+        return 0;
+    }
+    return 1;
+}
+
+fn scan_buffer(scratch: borrow rg_regex.Scratch, job: Search, data: bytes) -> Result<Outcome, io.WriteError> {
+    if job.opts.max_count == 0 {
+        return outcome(matched: false, failed: false);
+    }
+    if job.opts.json {
+        let stats = try rg_json.scan(borrow .scratch, re: job.re, path: job.path, .data, opts: job.opts);
+        return new Outcome {
+            matched: stats.matched_lines > 0,
+            failed: false,
+            searches: stats.searches,
+            matched_files: stats.matched_files,
+            matched_lines: stats.matched_lines,
+            matches: stats.matches,
+            bytes_searched: stats.bytes_searched,
+            bytes_printed: stats.bytes_printed,
+            elapsed_ms: stats.elapsed_ms,
+        };
+    }
+    let initial = progress_start();
+    var spans: array.InternalArray<rg_regex.Span> = array.of();
+    if job.opts.multiline {
+        spans = find_spans(borrow .scratch, re: job.re, .data);
+    }
+    if job.opts.multiline && job.opts.replace && job.opts.only_matching && !job.opts.count && !job.opts.files && !job.opts.files_without && !job.opts.quiet {
+        return try scan_multiline_only_replacement(.job, .data, .spans);
+    }
+    if job.opts.multiline && job.opts.replace && !job.opts.only_matching && !job.opts.vimgrep && !job.opts.count && !job.opts.files && !job.opts.files_without && !job.opts.quiet && !job.opts.passthru {
+        return try scan_multiline_replacement(borrow .scratch, .job, .data, .spans);
+    }
+    let progress = try scan_lines(borrow .scratch, .job, previous: initial, .data, .spans);
+    return try finish(.job, .progress);
+}
+
+fn scan_chunks(scratch: borrow rg_regex.Scratch, job: Search, file: borrow fs.File) -> Result<Outcome, io.WriteError | fs.FileError> {
+    if job.opts.max_count == 0 {
+        return outcome(matched: false, failed: false);
+    }
+    var tail = b"";
+    var progress = progress_start();
+    var stop: byte = 0;
+    if job.opts.text_mode {
+        stop = '\n';
+    }
+    while true {
+        let block = try lines.read_batch_until(borrow .file, .tail, limit: BLOCK, .stop);
+        if block.eof {
+            break;
+        }
+        let combined = block.data + block.tail;
+        let nul = byteops.find(data: combined, pattern: b"\x00", start: 0);
+        if !job.opts.text_mode && nul >= 0 {
+            let binary_offset = progress.offset + uint64(nul);
+            var notice_prefix = job.prefix;
+            if len(notice_prefix) > 0 {
+                notice_prefix = notice_prefix + " ";
+            }
+            if job.implicit && !job.opts.binary && job.opts.unrestricted < 3 {
+                if progress.count == 0 || job.opts.count {
+                    return outcome(matched: false, failed: false);
+                }
+                if !job.opts.files && !job.opts.quiet {
+                    try io.println(notice_prefix + "WARNING: stopped searching binary file after match (found \"\\0\" byte around offset " + bytes(text(binary_offset)) + ")");
+                }
+                return try finish(.job, .progress);
+            }
+            let rest = try fs.read_all(borrow file);
+            let clean = rg_text.nul_to_newline(data: combined + rest);
+            var count_job = job;
+            count_job.opts.count = true;
+            count_job.opts.count_matches = false;
+            count_job.opts.quiet = false;
+            count_job.opts.files = false;
+            count_job.opts.files_without = false;
+            count_job.opts.stats = false;
+            progress = try scan_lines(
+                borrow .scratch,
+                job: count_job,
+                previous: progress,
+                data: clean,
+                spans: array.of()
+            );
+            if progress.count > 0 && !job.opts.count && !job.opts.files && !job.opts.quiet {
+                try io.println(notice_prefix + "binary file matches (found \"\\0\" byte around offset " + bytes(text(binary_offset)) + ")");
+            }
+            return try finish(.job, .progress);
+        }
+        tail = block.tail;
+        progress = try scan_lines(
+            borrow .scratch,
+            .job,
+            previous: progress,
+            data: block.data,
+            spans: array.of()
+        );
+        if progress.stopped {
+            break;
+        }
+        if job.opts.max_count >= 0 && progress.count >= job.opts.max_count && progress.after_left == 0 && !job.opts.passthru {
+            break;
+        }
+        if (job.opts.files || job.opts.files_without || job.opts.quiet && !job.opts.stats) && progress.count > 0 {
+            break;
+        }
+    }
+    return try finish(.job, .progress);
+}
+
+fn scan_file(
+    scratch: borrow rg_regex.Scratch,
+    opts: rg_args.Options,
+    re: rg_regex.Regex,
+    path: bytes,
+    multiple: bool,
+    previous_output: bool,
+    implicit: bool
+) -> Result<Outcome, io.WriteError> {
+    return try scan_path(
+        borrow .scratch,
+        .opts,
+        .re,
+        .path,
+        .multiple,
+        .previous_output,
+        .implicit
+    ) match {
+        (e: fs.FileError) => {
+            return try failure(.path, message: bytes(e.message));
+        },
+    };
+}
+
+fn scan_lines(
+    scratch: borrow rg_regex.Scratch,
+    job: Search,
+    previous: Progress,
+    data: bytes,
+    spans: array.InternalArray<rg_regex.Span>
+) -> Result<Progress, io.WriteError> {
+    let opts = job.opts;
+    let re = job.re;
+    var state = previous;
+    var start: uint64 = 0;
+    while start < len(data) {
+        if opts.max_count >= 0 && state.count >= opts.max_count && state.after_left == 0 && !opts.passthru {
+            break;
+        }
+        let line = next_record(.data, .start, null_data: opts.null_data, crlf: opts.crlf);
+        var matched = false;
+        if opts.multiline {
+            for match_span in spans {
+                if match_span.start < line.next && (match_span.end > start || match_span.start == match_span.end && match_span.start >= start) {
+                    matched = true;
+                }
+            }
+        } else {
+            let line_re = rg_regex.line_start(.re, first: state.offset == 0);
+            matched = rg_regex.matches(borrow .scratch, re: line_re, line: line.data);
+        }
+        matched = matched != opts.invert;
+        if opts.stop_on_nonmatch && !matched && state.count > 0 {
+            state.stopped = true;
+            break;
+        }
+        if matched && (opts.max_count < 0 || state.count < opts.max_count) {
+            state.count += 1;
+            state.matched_lines += 1;
+            if opts.stats {
+                state.matches += 1 + count_extra_matches(borrow .scratch, .re, line: line.data);
+            }
+            if opts.files || opts.files_without || opts.quiet && !opts.stats {
+                break;
+            }
+            if opts.count_matches || opts.count && opts.only_matching {
+                state.count += count_extra_matches(borrow .scratch, .re, line: line.data);
+            }
+            if opts.heading && !opts.count && !opts.quiet && state.last_printed == 0 && len(job.prefix) > 0 {
+                if job.previous_output {
+                    try io.println("");
+                }
+                try io.println(rg_text.display_path(path: job.path, separator: opts.path_separator));
+            }
+            if !opts.count && !opts.quiet && (opts.only_matching || opts.vimgrep) {
+                if opts.multiline {
+                    try print_multiline_matches(
+                        .job,
+                        .spans,
+                        record: line,
+                        .start,
+                        number: state.number,
+                        offset: state.offset
+                    );
+                } else {
+                    try print_matches(
+                        borrow .scratch,
+                        .job,
+                        line: line.data,
+                        number: state.number,
+                        offset: state.offset,
+                        terminator: line.terminator
+                    );
+                }
+                state.last_printed = state.number;
+            } else if !opts.count && !opts.quiet {
+                for old in state.history {
+                    if old.number > state.last_printed && old.number >= state.number - opts.before {
+                        try print_context_line(.job, .old, matching: false, last: state.last_printed, column: 0);
+                        state.last_printed = old.number;
+                    }
+                }
+                var shown = line.data;
+                if opts.replace {
+                    shown = rg_replace.apply(borrow .scratch, .re, line: line.data, replacement: opts.replacement);
+                }
+                var line_matches: int64 = 1;
+                if opts.replace && opts.max_columns >= 0 {
+                    line_matches += count_extra_matches(borrow .scratch, .re, line: line.data);
+                }
+                var line_spans: array.InternalArray<rg_regex.Span> = array.of();
+                if opts.color || opts.replace && opts.max_columns >= 0 {
+                    if opts.multiline {
+                        for global_span in spans {
+                            if global_span.start >= start && global_span.end <= line.next {
+                                grow.append(
+                                    borrow line_spans,
+                                    new rg_regex.Span {
+                                        found: true,
+                                        start: global_span.start - start,
+                                        end: global_span.end - start,
+                                    }
+                                );
+                            }
+                        }
+                    } else {
+                        line_spans = find_spans(borrow .scratch, .re, data: line.data);
+                    }
+                }
+                let current = new ContextLine {
+                    number: state.number,
+                    offset: state.offset,
+                    data: shown,
+                    terminator: line.terminator,
+                    matches: line_matches,
+                    spans: line_spans,
+                };
+                var column: uint64 = 0;
+                if opts.column {
+                    let span = rg_regex.find(borrow .scratch, .re, line: line.data, start: 0);
+                    if span.found {
+                        column = span.start + 1;
+                    }
+                }
+                try print_context_line(.job, old: current, matching: true, last: state.last_printed, .column);
+                state.last_printed = state.number;
+                state.after_left = opts.after;
+            }
+        } else if (state.after_left > 0 || opts.passthru) && !opts.count && !opts.files && !opts.files_without && !opts.quiet {
+            let after_line = new ContextLine {
+                number: state.number,
+                offset: state.offset,
+                data: line.data,
+                terminator: line.terminator,
+                matches: 0,
+                spans: array.of(),
+            };
+            try print_context_line(
+                .job,
+                old: after_line,
+                matching: false,
+                last: state.last_printed,
+                column: 0
+            );
+            state.last_printed = state.number;
+            if state.after_left > 0 {
+                state.after_left -= 1;
+            }
+        }
+        if opts.before > 0 {
+            var history: array.InternalArray<ContextLine> = array.of();
+            for saved in state.history {
+                if saved.number > state.number - opts.before {
+                    grow.append(borrow history, saved);
+                }
+            }
+            grow.append(
+                borrow history,
+                new ContextLine {
+                    number: state.number,
+                    offset: state.offset,
+                    data: line.data,
+                    terminator: line.terminator,
+                    matches: 0,
+                    spans: array.of(),
+                }
+            );
+            state.history = history;
+        }
+        state.number += 1;
+        state.offset += line.next - start;
+        start = line.next;
+    }
+    return state;
+}
+
+fn scan_multiline_only_replacement(job: Search, data: bytes, spans: array.InternalArray<rg_regex.Span>) -> Result<Outcome, io.WriteError> {
+    var previous: int64 = 0;
+    for span in spans {
+        if span.start > span.end || span.end > len(data) {
+            continue;
+        }
+        var number: int64 = 1;
+        for index in uint64(0)..span.start {
+            if array.at(data, index) == '\n' {
+                number += 1;
+            }
+        }
+        let replaced = rg_regex.expand_replacement(re: job.re, line: data, .span, replacement: job.opts.replacement);
+        var start: uint64 = 0;
+        while start < len(replaced) {
+            let part = lines.next(data: replaced, .start);
+            let rendered = new ContextLine {
+                .number,
+                offset: span.start,
+                data: part.data,
+                terminator: "\n",
+                matches: 1,
+                spans: array.of(),
+            };
+            try print_context_line(.job, old: rendered, matching: true, last: previous, column: 0);
+            previous = number;
+            number += 1;
+            start = part.next;
+        }
+    }
+    var result = outcome(matched: len(spans) > 0, failed: false);
+    result.searches = 1;
+    if result.matched {
+        result.matched_files = 1;
+    }
+    result.matches = int64(len(spans));
+    result.bytes_searched = len(data);
+    return result;
+}
+
+fn scan_multiline_replacement(
+    scratch: borrow rg_regex.Scratch,
+    job: Search,
+    data: bytes,
+    spans: array.InternalArray<rg_regex.Span>
+) -> Result<Outcome, io.WriteError> {
+    let groups = rg_replace.groups(.data, .spans);
+    var previous: int64 = 0;
+    for group in groups {
+        if group.start > group.end || group.end > len(data) {
+            continue;
+        }
+        let original = array.section(data, start: group.start, end: group.end);
+        let local_re = rg_regex.line_start(re: job.re, first: group.start == 0);
+        var replaced = rg_replace.apply(
+            borrow .scratch,
+            re: local_re,
+            line: original,
+            replacement: job.opts.replacement
+        );
+        if len(replaced) > 0 && array.at(replaced, len(replaced) - 1) == '\n' {
+            replaced = array.section(replaced, end: len(replaced) - 1);
+        }
+        let line = new ContextLine {
+            number: group.number,
+            offset: group.start,
+            data: replaced,
+            terminator: "\n",
+            matches: 1,
+            spans: array.of(),
+        };
+        try print_context_line(.job, old: line, matching: true, last: previous, column: 0);
+        previous = group.number;
+    }
+    var result = outcome(matched: len(spans) > 0, failed: false);
+    result.searches = 1;
+    if result.matched {
+        result.matched_files = 1;
+    }
+    result.matched_lines = int64(len(groups));
+    result.matches = int64(len(spans));
+    result.bytes_searched = len(data);
+    return result;
+}
+
+fn scan_path(
+    scratch: borrow rg_regex.Scratch,
+    opts: rg_args.Options,
+    re: rg_regex.Regex,
+    path: bytes,
+    multiple: bool,
+    previous_output: bool,
+    implicit: bool
+) -> Result<Outcome, io.WriteError | fs.FileError> {
+    let job = search(.opts, .re, .path, .multiple, .previous_output, .implicit);
+    if opts.search_zip || len(opts.preprocessor) > 0 {
+        let input_data = try rg_input.read(.path, .opts) match {
+            (input_error: rg_input.InputError) => {
+                return try failure(.path, message: input_error.message);
+            },
+        };
+        let decoded = try rg_input.decode(data: input_data.data, encoding: opts.encoding) match {
+            (decode_error: rg_input.InputError) => {
+                return try failure(.path, message: decode_error.message);
+            },
+        };
+        let scanned = try scan_buffer(borrow .scratch, .job, data: decoded);
+        if input_data.failed {
+            return combine(a: scanned, b: try failure(.path, message: input_data.error));
+        }
+        return scanned;
+    }
+    var input = try fs.open_read(path);
+    if opts.encoding != "none" {
+        let peek = try fs.read_chunk(file: borrow input, limit: 4);
+        try fs.seek(file: borrow input, offset: 0);
+        if opts.encoding != "auto" || rg_input.has_bom(peek.data) {
+            let encoded = try fs.read_all(borrow input);
+            fs.close(move input);
+            let decoded_file = try rg_input.decode(data: encoded, encoding: opts.encoding) match {
+                (decode_file_error: rg_input.InputError) => {
+                    return try failure(.path, message: decode_file_error.message);
+                },
+            };
+            return try scan_buffer(borrow .scratch, .job, data: decoded_file);
+        }
+    }
+    if opts.max_bytes >= 0 {
+        if opts.max_bytes == 0 {
+            fs.close(move input);
+            return try scan_buffer(borrow .scratch, .job, data: "");
+        }
+        let capped = try fs.read_chunk(file: borrow input, limit: uint64(opts.max_bytes));
+        fs.close(move input);
+        return try scan_buffer(borrow .scratch, .job, data: capped.data);
+    }
+    if opts.null_data || opts.multiline || opts.json {
+        let all = try fs.read_all(borrow input);
+        fs.close(move input);
+        return try scan_buffer(borrow .scratch, .job, data: all);
+    }
+    let found = try scan_chunks(borrow .scratch, .job, file: borrow input);
+    fs.close(move input);
+    return found;
+}
+
+fn scan_stdin(
+    scratch: borrow rg_regex.Scratch,
+    opts: rg_args.Options,
+    re: rg_regex.Regex,
+    multiple: bool,
+    previous_output: bool
+) -> Result<Outcome, io.WriteError> {
+    var input = try io.stdin() match {
+        (e: io.ReadError) => {
+            return try failure(path: "<stdin>", message: bytes(e.message));
+        },
+    };
+    input = try rg_input.decode(data: input, encoding: opts.encoding) match {
+        (decode_stdin_error: rg_input.InputError) => {
+            return try failure(path: "<stdin>", message: decode_stdin_error.message);
+        },
+    };
+    if opts.max_bytes >= 0 && uint64(opts.max_bytes) < len(input) {
+        input = array.section(input, end: uint64(opts.max_bytes));
+    }
+    let job = search(.opts, .re, path: "<stdin>", .multiple, .previous_output, implicit: false);
+    let nul = byteops.find(data: input, pattern: b"\x00", start: 0);
+    if !opts.text_mode && !opts.null_data && !opts.json && nul >= 0 {
+        var progress = progress_start();
+        let boundary = uint64(nul) / BLOCK * BLOCK;
+        var consumed: uint64 = 0;
+        if boundary > 0 && boundary <= len(input) {
+            consumed = lines.complete_prefix(array.section(input, end: boundary));
+            assert(consumed <= len(input));
+            let first = array.section(input, end: consumed);
+            progress = try scan_lines(
+                borrow .scratch,
+                .job,
+                previous: progress,
+                data: first,
+                spans: array.of()
+            );
+        }
+        if consumed > len(input) {
+            consumed = len(input);
+        }
+        assert(consumed <= len(input));
+        let rest = rg_text.nul_to_newline(array.section(input, start: consumed));
+        var count_job = job;
+        count_job.opts.count = true;
+        count_job.opts.count_matches = false;
+        count_job.opts.quiet = false;
+        count_job.opts.files = false;
+        count_job.opts.files_without = false;
+        count_job.opts.stats = false;
+        progress = try scan_lines(
+            borrow .scratch,
+            job: count_job,
+            previous: progress,
+            data: rest,
+            spans: array.of()
+        );
+        if progress.count > 0 && !opts.count && !opts.files && !opts.quiet {
+            var notice_prefix = job.prefix;
+            if len(notice_prefix) > 0 {
+                notice_prefix = notice_prefix + " ";
+            }
+            try io.println(notice_prefix + "binary file matches (found \"\\0\" byte around offset " + bytes(text(nul)) + ")");
+        }
+        return try finish(.job, .progress);
+    }
+    return try scan_buffer(borrow .scratch, .job, data: input);
+}
+
+fn search(
+    opts: rg_args.Options,
+    re: rg_regex.Regex,
+    path: bytes,
+    multiple: bool,
+    previous_output: bool,
+    implicit: bool
+) -> Search {
+    var prefix = b"";
+    if opts.filename == 1 || multiple && opts.filename == 0 {
+        if opts.null {
+            prefix = rg_text.display_path(.path, separator: opts.path_separator) + b"\x00";
+        } else {
+            prefix = rg_text.display_path(.path, separator: opts.path_separator) + opts.field_match_separator;
+        }
+    }
+    return new Search { .opts, .re, .path, .prefix, .previous_output, .implicit };
+}
+
+fn search_setup(
+    opts: rg_args.Options,
+    cwd: bytes,
+    root: bytes,
+    initial: array.InternalArray<Rule>
+) -> SearchSetup {
+    let absolute_root = rg_fsutil.absolute(.cwd, value: root);
+    let git_root = rg_fsutil.git_root(absolute_root);
+    var rules = initial;
+    if opts.no_ignore {
+        return new SearchSetup { .rules, .cwd, .git_root };
+    }
+    if len(git_root) > 0 && opts.ignore_exclude && !opts.no_ignore_vcs {
+        let global = rg_fsutil.global_exclude();
+        if len(global) > 0 {
+            rules = marked_rules(file: global, parent: rules, base: git_root, .cwd);
+        }
+        let exclude = rg_fsutil.git_exclude(root: git_root, .cwd);
+        if len(exclude) > 0 {
+            rules = marked_rules(file: exclude, parent: rules, base: git_root, .cwd);
+        }
+    }
+    if !opts.ignore_parent {
+        return new SearchSetup { .rules, .cwd, .git_root };
+    }
+    var ancestors: array.InternalArray<bytes> = array.of();
+    var current = rg_fsutil.parent(absolute_root);
+    while len(current) > 0 {
+        grow.append(borrow ancestors, current);
+        if current == "/" {
+            break;
+        }
+        current = rg_fsutil.parent(current);
+    }
+    algorithms.reverse<bytes>(borrow ancestors);
+    for ancestor in ancestors {
+        let configs = array.of(b".gitignore", ".ignore", ".rgignore");
+        for config in configs {
+            if config == ".gitignore" {
+                if opts.no_ignore_vcs {
+                    continue;
+                }
+                if opts.require_git && (len(git_root) == 0 || !rg_fsutil.within(base: git_root, value: ancestor)) {
+                    continue;
+                }
+                if len(git_root) > 0 && !rg_fsutil.within(base: git_root, value: ancestor) {
+                    continue;
+                }
+            } else if opts.no_ignore_dot {
+                continue;
+            }
+            rules = marked_rules(
+                file: rg_fsutil.join(base: ancestor, name: config),
+                parent: rules,
+                base: ancestor,
+                .cwd
+            );
+        }
+    }
+    return new SearchSetup { .rules, .cwd, .git_root };
+}
+
+fn type_matches(
+    name: bytes,
+    file: bytes,
+    definitions: array.InternalArray<rg_args.TypeDef>,
+    depth: uint64
+) -> bool {
+    if depth > 10 {
+        return false;
+    }
+    if name == "all" {
+        for builtin in rg_types.names() {
+            if type_matches(name: builtin, .file, .definitions, depth: depth + 1) {
+                return true;
+            }
+        }
+        for custom in definitions {
+            if !custom.clear && type_matches(name: custom.name, .file, .definitions, depth: depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    var matched = false;
+    for pattern in rg_types.patterns(name) {
+        if glob.matches(.pattern, path: file) {
+            matched = true;
+        }
+    }
+    for definition in definitions {
+        if definition.name != name {
+            continue;
+        }
+        if definition.clear {
+            matched = false;
+        } else if definition.include {
+            var start: uint64 = 0;
+            while start < len(definition.pattern) {
+                let rest = array.section(definition.pattern, .start);
+                let comma = byteops.find(data: rest, pattern: ",", start: 0);
+                var end = len(definition.pattern);
+                if comma >= 0 {
+                    end = start + uint64(comma);
+                }
+                assert(start <= end && end <= len(definition.pattern));
+                let nested = array.section(definition.pattern, .start, .end);
+                if type_matches(name: nested, .file, .definitions, depth: depth + 1) {
+                    matched = true;
+                }
+                if end == len(definition.pattern) {
+                    break;
+                }
+                start = end + 1;
+            }
+        } else if glob.matches(pattern: definition.pattern, path: file) {
+            matched = true;
+        }
+    }
+    return matched;
+}
+
+fn walk(
+    scratch: borrow rg_regex.Scratch,
+    opts: rg_args.Options,
+    re: rg_regex.Regex,
+    path: bytes,
+    inherited: array.InternalArray<Rule>,
+    git_root: bytes,
+    visited: array.InternalArray<bytes>,
+    work: borrow array.InternalArray<rg_sort.Work>,
+    depth: int64,
+    previous_output: bool,
+    multiple: bool
+) -> Result<Outcome, io.WriteError> {
+    var root = path;
+    if root == "" {
+        root = ".";
+    }
+    var meta = try fs.info(root) match {
+        (e: fs.FileError) => {
+            return try failure(path: root, message: bytes(e.message));
+        },
+    };
+    if meta.link {
+        if depth > 0 && !opts.follow {
+            return outcome(matched: false, failed: false);
+        }
+        let target = rg_fsutil.resolve(root);
+        if len(target) == 0 {
+            return try failure(path: root, message: "cannot follow symbolic link");
+        }
+        meta = try fs.info(target) match {
+            (link_error: fs.FileError) => {
+                return try failure(path: root, message: bytes(link_error.message));
+            },
+        };
+    }
+    if meta.file {
+        if opts.max_filesize >= 0 {
+            var sized = try fs.open_read(root) match {
+                (open_error: fs.FileError) => {
+                    return try failure(path: root, message: bytes(open_error.message));
+                },
+            };
+            let size = try fs.file_size(borrow sized) match {
+                (size_error: fs.FileError) => {
+                    fs.close(move sized);
+                    return try failure(path: root, message: bytes(size_error.message));
+                },
+            };
+            fs.close(move sized);
+            if size > opts.max_filesize {
+                return outcome(matched: false, failed: false);
+            }
+        }
+        if opts.sort >= 2 || opts.sort <= -2 {
+            let stamp = rg_sort.timestamp(path: root, kind: opts.sort);
+            grow.append(
+                borrow work,
+                new rg_sort.Work { path: root, implicit: depth > 0, .multiple, .stamp }
+            );
+            return outcome(matched: false, failed: false);
+        }
+        if opts.list_files {
+            if !opts.quiet {
+                if opts.null {
+                    try io.print(rg_text.display_path(path: root, separator: opts.path_separator) + b"\x00");
+                } else {
+                    try io.println(rg_text.display_path(path: root, separator: opts.path_separator));
+                }
+            }
+            return outcome(matched: true, failed: false);
+        }
+        return try scan_file(
+            borrow .scratch,
+            .opts,
+            .re,
+            path: root,
+            .multiple,
+            .previous_output,
+            implicit: depth > 0
+        );
+    }
+    if !meta.dir {
+        return outcome(matched: false, failed: false);
+    }
+    var descendants = visited;
+    if opts.follow {
+        let physical = rg_fsutil.resolve(root);
+        if len(physical) > 0 {
+            for ancestor in visited {
+                if ancestor == physical {
+                    return try failure(path: root, message: "symbolic link cycle");
+                }
+            }
+            grow.append(borrow descendants, physical);
+        }
+    }
+    if opts.max_depth >= 0 && depth >= opts.max_depth {
+        return outcome(matched: false, failed: false);
+    }
+    var dir = try fs.list_dir(root) match {
+        (list_error: fs.FileError) => {
+            return try failure(path: root, message: bytes(list_error.message));
+        },
+    };
+    if opts.sort == 1 || opts.sort == -1 {
+        algorithms.sort<bytes, path_before>(borrow dir);
+        if opts.sort < 0 {
+            algorithms.reverse<bytes>(borrow dir);
+        }
+    }
+    var prefix = path;
+    if len(path) > 0 && array.at(path, len(path) - 1) != '/' {
+        prefix = path + "/";
+    }
+    var outcome_value = outcome(matched: false, failed: false);
+    var rules = inherited;
+    if !opts.no_ignore {
+        let ignore_files = array.of(b".gitignore", ".ignore", ".rgignore");
+        for config in ignore_files {
+            if opts.no_ignore_vcs && config == ".gitignore" {
+                continue;
+            }
+            if config == ".gitignore" && opts.require_git && len(git_root) == 0 {
+                continue;
+            }
+            if opts.no_ignore_dot && (config == ".ignore" || config == ".rgignore") {
+                continue;
+            }
+            let file = prefix + config;
+            rules = try config_rules(.file, parent: rules, offset: len(prefix)) match {
+                (entry_error: fs.FileError) => {
+                    if !entry_error.missing {
+                        outcome_value = combine(
+                            a: outcome_value,
+                            b: try failure(path: file, message: bytes(entry_error.message))
+                        );
+                    }
+                    continue;
+                },
+            };
+        }
+    }
+    for name in dir {
+        let child = prefix + name;
+        let entry = try fs.info(child) match {
+            (read_error: fs.FileError) => {
+                outcome_value = combine(
+                    a: outcome_value,
+                    b: try failure(path: child, message: bytes(read_error.message))
+                );
+                continue;
+            },
+        };
+        let decision = ignore_decision(
+            .rules,
+            path: child,
+            .name,
+            directory: entry.dir,
+            insensitive: opts.ignore_case_insensitive
+        );
+        if decision < 0 || !opts.hidden && len(name) > 0 && array.at(name, 0) == '.' && decision != 1 {
+            continue;
+        }
+        if entry.dir && excluded_directory(rules: opts.globs, path: child, .name) {
+            continue;
+        }
+        if entry.link {
+            if opts.follow {
+                outcome_value = combine(
+                    a: outcome_value,
+                    b: try walk(
+                        borrow .scratch,
+                        .opts,
+                        .re,
+                        path: child,
+                        inherited: rules,
+                        .git_root,
+                        visited: descendants,
+                        borrow .work,
+                        depth: depth + 1,
+                        previous_output: previous_output || outcome_value.matched,
+                        multiple: true
+                    )
+                );
+            }
+            continue;
+        }
+        if entry.dir {
+            outcome_value = combine(
+                a: outcome_value,
+                b: try walk(
+                    borrow .scratch,
+                    .opts,
+                    .re,
+                    path: child,
+                    inherited: rules,
+                    .git_root,
+                    visited: descendants,
+                    borrow .work,
+                    depth: depth + 1,
+                    previous_output: previous_output || outcome_value.matched,
+                    multiple: true
+                )
+            );
+        }
+        if entry.file {
+            if !allowed_by_globs(rules: opts.globs, path: child, .name, insensitive: opts.glob_insensitive) {
+                continue;
+            }
+            if !allowed_by_types(.opts, .name) {
+                continue;
+            }
+            outcome_value = combine(
+                a: outcome_value,
+                b: try walk(
+                    borrow .scratch,
+                    .opts,
+                    .re,
+                    path: child,
+                    inherited: rules,
+                    .git_root,
+                    visited: descendants,
+                    borrow .work,
+                    depth: depth + 1,
+                    previous_output: previous_output || outcome_value.matched,
+                    multiple: true
+                )
+            );
+        }
+    }
+    return outcome_value;
+}

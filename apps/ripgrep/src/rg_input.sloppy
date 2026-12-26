@@ -1,0 +1,157 @@
+module rg_input;
+import internal.array;
+import rg_args;
+import std.fs;
+import std.glob;
+import std.process;
+
+#[derive(Copy)]
+pub struct Input {
+    data: bytes,
+    failed: bool,
+    error: bytes,
+}
+
+#[derive(Copy)]
+pub struct InputError {
+    message: bytes,
+}
+
+pub fn decode(data: bytes, encoding: bytes) -> Result<bytes, InputError> {
+    if encoding == "none" {
+        return data;
+    }
+    var input = data;
+    var codec = encoding;
+    if len(input) >= 3 && starts(data: input, prefix: b"﻿") {
+        input = array.section(input, start: 3);
+        if codec == "auto" || codec == "utf-8" {
+            return input;
+        }
+    }
+    if len(input) >= 2 && starts(data: input, prefix: b"\xff\xfe") {
+        input = array.section(input, start: 2);
+        if codec == "auto" || codec == "utf-16le" {
+            codec = "UTF-16LE";
+        }
+    } else if len(input) >= 2 && starts(data: input, prefix: b"\xfe\xff") {
+        input = array.section(input, start: 2);
+        if codec == "auto" || codec == "utf-16be" {
+            codec = "UTF-16BE";
+        }
+    }
+    if codec == "auto" || codec == "utf-8" {
+        return input;
+    }
+    if codec == "sjis" {
+        codec = "SHIFT_JIS";
+    }
+    if codec == "euc-jp" {
+        codec = "EUC-JP";
+    }
+    let converted = try process.execute(
+        program: "iconv",
+        arguments: array.of(b"-f", codec, "-t", "UTF-8"),
+        .input,
+        environment: array.of()
+    ) match {
+        (e: process.ProcessError) => {
+            return err(new InputError { message: bytes(e.message) });
+        },
+    };
+    if converted.status.code != 0 {
+        return err(new InputError { message: converted.stderr });
+    }
+    return converted.stdout;
+}
+
+fn ends(data: bytes, suffix: bytes) -> bool {
+    if len(data) < len(suffix) {
+        return false;
+    }
+    let start = len(data) - len(suffix);
+    assert(start <= len(data));
+    return array.section(data, .start) == suffix;
+}
+
+pub fn has_bom(data: bytes) -> bool {
+    return starts(.data, prefix: b"﻿") || starts(.data, prefix: b"\xff\xfe") || starts(.data, prefix: b"\xfe\xff");
+}
+
+pub fn read(path: bytes, opts: rg_args.Options) -> Result<Input, InputError> {
+    var preprocess = len(opts.preprocessor) > 0;
+    if len(opts.pre_globs) > 0 {
+        preprocess = false;
+        for rule in opts.pre_globs {
+            if glob.matches(pattern: rule, .path) {
+                preprocess = true;
+            }
+        }
+    }
+    if preprocess {
+        let output = try process.execute(
+            program: opts.preprocessor,
+            arguments: array.of(path),
+            input: "",
+            environment: array.of()
+        ) match {
+            (e: process.ProcessError) => {
+                return err(new InputError { message: bytes(e.message) });
+            },
+        };
+        return new Input {
+            data: output.stdout,
+            failed: output.status.code != 0,
+            error: output.stderr,
+        };
+    }
+    let input = try fs.read(path) match {
+        (file_error: fs.FileError) => {
+            return err(new InputError { message: bytes(file_error.message) });
+        },
+    };
+    if !opts.search_zip {
+        return new Input { data: input, failed: false, error: "" };
+    }
+    var program = b"";
+    if starts(data: input, prefix: b"\x1f\x8b") || ends(data: path, suffix: ".gz") {
+        program = "gzip";
+    } else if starts(data: input, prefix: "BZh") || ends(data: path, suffix: ".bz2") {
+        program = "bzip2";
+    } else if starts(data: input, prefix: b"\xfd7zXZ\x00") || ends(data: path, suffix: ".xz") || ends(data: path, suffix: ".lzma") {
+        program = "xz";
+    } else if starts(data: input, prefix: b"\x04\"M\x18") || ends(data: path, suffix: ".lz4") {
+        program = "lz4";
+    } else if starts(data: input, prefix: b"(\xb5/\xfd") || ends(data: path, suffix: ".zst") {
+        program = "zstd";
+    } else if ends(data: path, suffix: ".br") {
+        program = "brotli";
+    } else if ends(data: path, suffix: ".Z") {
+        program = "uncompress";
+    }
+    if len(program) == 0 {
+        return new Input { data: input, failed: false, error: "" };
+    }
+    let unpacked = try process.execute(
+        .program,
+        arguments: array.of(b"-dc"),
+        .input,
+        environment: array.of()
+    ) match {
+        (process_error: process.ProcessError) => {
+            return err(new InputError { message: bytes(process_error.message) });
+        },
+    };
+    return new Input {
+        data: unpacked.stdout,
+        failed: unpacked.status.code != 0,
+        error: unpacked.stderr,
+    };
+}
+
+fn starts(data: bytes, prefix: bytes) -> bool {
+    if len(data) < len(prefix) {
+        return false;
+    }
+    return array.section(data, end: len(prefix)) == prefix;
+}
