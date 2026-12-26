@@ -47,9 +47,10 @@ Use a named type such as `type Small = n: uint8 satisfies n < 5;` to restrict
 each element of `array.InternalArray<Small>`.
 A binder in a result, including `Result<port: uint16, Error>` or
 `(lo: int64, hi: int64)`, names a successful result only in contracts.
-All clauses follow the complete signature. A clause referencing a named output or a
-primed parameter is a postcondition. Other clauses are preconditions. Output names share the function's
-namespace with parameters and local bindings. Each name
+All clauses follow the complete signature. A clause referencing a named
+output or a primed parameter is a postcondition. Other clauses are
+preconditions. Output names share the function's namespace with
+parameters and local bindings. Each name
 can be declared only once, including in disjoint branches. This rule does
 not extend the lexical scope of a binding. The discard pattern `_` does
 not declare a name.
@@ -80,8 +81,8 @@ The proof uses symbolic input observations, with no runtime copies or guards.
 
 A call invalidates facts about each borrowed place unless explicit
 guarantees or type invariants preserve them. For example, a function
-that writes an element can declare `satisfies len(xs') == len(xs)`. Passing a field does not invalidate its
-siblings. For arguments with nested writes or snapshots of the same root
+that writes an element can declare `satisfies len(xs') == len(xs)`.
+Passing a field does not invalidate its siblings. For arguments with nested writes or snapshots of the same root
 the checker may conservatively discard postconditions. Within a function,
 direct element writes still preserve the container length.
 
@@ -95,6 +96,9 @@ length when `i` stays fixed, while `n == len(xs)` requires unchanged
 length. A shrinking array can invalidate both facts. A local refinement
 must hold on entry and on every assignment. Changes to its bound must
 preserve the comparison for the refinement to remain available.
+
+After a `break`, the checker cannot rely on the final evaluation of a
+mutating condition. The body may have overwritten its effects.
 
 A loop can execute zero times, so incrementing a counter in its body
 alone does not establish strict growth at exit. A checked constant step
