@@ -1579,18 +1579,32 @@ fn guarded(scope: borrow Scope, s: borrow State, at: lexer.Cursor, g: ast.Guard)
         };
     }
     let value = try expr(.scope, borrow .s, item: g.value, hint: ir.absent());
-    let narrow = try patterns.narrow(table: scope.table, .at, source: value.ty, target: ty);
+    let (narrow, payload) = try patterns.binding(
+        only_variant: false,
+        table: scope.table,
+        .at,
+        file: scope.file,
+        source: value.ty,
+        item: g.binding.ty
+    );
     let failure = try failure_block(.scope, borrow .s, .at, body: g.failure);
-    let binding = try capture(borrow .scope, borrow .s, .at, .name, .ty);
+    let binding = try capture(borrow .scope, borrow .s, .at, .name, ty: payload);
     return new ir.Guard { .value, .binding, .narrow, .failure };
 }
 
 fn if_let(scope: Scope, s: borrow State, item: ast.IfLet) -> Result<ir.IfLet, predicate.Problem> {
     let value = try expr(.scope, borrow .s, item: item.value, hint: ir.absent());
     let arm = item.yes;
-    let ty = symbols.resolve(table: scope.table, item: arm.ty, file: scope.file);
+    let (mode, ty) = try patterns.binding(
+        only_variant: false,
+        table: scope.table,
+        at: arm.at,
+        file: scope.file,
+        source: value.ty,
+        item: arm.ty
+    );
     let entry = s.proof;
-    var narrow = try patterns.narrow(table: scope.table, at: arm.at, source: value.ty, target: ty);
+    var narrow = mode;
     if let _: ir.Numeric = narrow {
         if let _: ir.Refined = ty {
             var evidence = s;
@@ -1714,6 +1728,35 @@ fn invoke(
     hint: ir.Type,
     handled: bool
 ) -> Result<ir.Node, predicate.Problem> {
+    if ast.variant(original.name) {
+        var owner = hint;
+        if len(original.types) == 1 {
+            owner = symbols.resolve(
+                table: scope.table,
+                item: array.at(original.types, 0),
+                file: scope.file
+            );
+        }
+        let payload_args = original.arguments_list;
+        let (variant, payload) = try patterns.labeled(
+            table: scope.table,
+            .at,
+            source: owner,
+            label: original.name,
+            arity: len(payload_args)
+        );
+        var input = ir.node(
+            .at,
+            ty: payload,
+            op: ir.Operation(new ir.Tuple {}),
+            inputs: array.of()
+        );
+        if len(payload_args) == 1 {
+            input = try typed(.scope, borrow .s, item: array.at(payload_args, 0).value, ty: payload);
+        }
+        let injection = new ir.Inject { tag: variant.tag, indirect: variant.indirect };
+        return ir.node(.at, ty: owner, op: ir.Operation(injection), inputs: array.of(input));
+    }
     let call = try method_call(.scope, borrow .s, .at, call: original);
     let name = call.name;
     if scope.pure_fn {

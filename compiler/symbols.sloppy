@@ -16,6 +16,7 @@ import std.set;
 
 #[derive(Copy)]
 pub struct Alternative {
+    label: bytes,
     ty: ir.Type,
     indirect: bool,
 }
@@ -86,7 +87,7 @@ pub fn aggregate(table: Table, ty: ir.Type) -> bool {
     }
     if let sum: optional.Some<Sum> = map.get<Sum>(m: table.sums, key: n.name) {
         let items = sum.value.variants;
-        if len(items) == 1 {
+        if len(items) == 1 && array.at(items, 0).label == "" {
             return aggregate(.table, ty: array.at(items, 0).ty);
         }
         return true;
@@ -364,9 +365,19 @@ pub fn prepare(
         }
         var variants: array.InternalArray<Alternative> = array.of();
         for item in n.variants {
+            var label = b"";
+            if let named_variant: ast.Named = item {
+                if ast.variant(named_variant.name) {
+                    label = named_variant.name;
+                }
+            }
             grow.append(
                 borrow variants,
-                new Alternative { ty: resolve(.table, .item, .file), indirect: false }
+                new Alternative {
+                    .label,
+                    ty: resolve(.table, .item, .file),
+                    indirect: false,
+                }
             );
         }
         for edge in indirect {
@@ -438,6 +449,13 @@ pub fn resolve(table: Table, item: ast.Type, file: bytes) -> ir.Type {
             if ast.is_array(n) {
                 return ir.array_type(resolve(.table, item: ast.element(n), .file));
             }
+            if ast.variant(n.name) {
+                if len(n.arguments_list) == 1 {
+                    return resolve(.table, item: array.at(n.arguments_list, 0), .file);
+                }
+                let unit: array.InternalArray<ir.Type> = array.of();
+                return ir.Type(unit);
+            }
             if n.name == "$tuple" {
                 var parts = array.allocate<ir.Type>(len(n.arguments_list));
                 for part in n.arguments_list {
@@ -463,7 +481,7 @@ pub fn scalar(table: Table, ty: ir.Type) -> ir.Type {
         if !n.parameter {
             if let sum: optional.Some<Sum> = map.get<Sum>(m: table.sums, key: n.name) {
                 let items = sum.value.variants;
-                if len(items) == 1 {
+                if len(items) == 1 && array.at(items, 0).label == "" {
                     let t = array.at(items, 0).ty;
                     if ir.numeric(t) || ir.string(t) || ir.is(ty: t, name: "bool") {
                         return t;
@@ -520,11 +538,14 @@ fn statuses(table: borrow Table, failures: array.InternalArray<bytes>) -> void {
         if group {
             grow.append(
                 borrow variants,
-                new Alternative { ty: ir.named("Success"), indirect: false }
+                new Alternative { label: "", ty: ir.named("Success"), indirect: false }
             );
         }
         for leaf in failures {
-            grow.append(borrow variants, new Alternative { ty: ir.named(leaf), indirect: false });
+            grow.append(
+                borrow variants,
+                new Alternative { label: "", ty: ir.named(leaf), indirect: false }
+            );
         }
         assert(
             map.put<Sum>(m: borrow table.sums, key: name, value: new Sum { .name, .variants })

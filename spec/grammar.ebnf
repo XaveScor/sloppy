@@ -18,6 +18,7 @@
 %checkpoint uint64 save {{ s.user.count }} restore {{ s.user.count = checkpoint; }} ;
 %rank {{ syntax.rank(.key, .context) }} ;
 
+%terminal capital first ( ?identifier? ) {{ actions.capital(borrow s) }} ;
 %terminal angle first ( '>' | '>>' | '>=' ) {{ actions.angle(borrow s) }} ;
 %terminal c_abi first ( ?string? ) {{ actions.c_abi(borrow s) }} ;
 
@@ -63,8 +64,13 @@ constant : ast.Constant = 'const' @id name ':' @base integer_type '=' @value end
 nominal : ast.Nominal = 'type' @id name {{ var params: array.InternalArray<ast.Generic> = array.of(); }}
     [ @p type_params {{ params = p; }} ] '=' {{ var variants: array.InternalArray<ast.Type> = array.of(); var binder = b""; var conditions: array.InternalArray<ast.Expr> = array.of(); }}
     ( @b binding @cs restrictions {{ binder = b.name; grow.append(borrow variants, b.ty); conditions = cs; }}
+    | '|' @first alternative_type {{ grow.append(borrow variants, first); }} { '|' @more alternative_type {{ grow.append(borrow variants, more); }} }
     | @head type {{ grow.append(borrow variants, head); }} { '|' @v type {{ grow.append(borrow variants, v); }} } ) ';'
     {{ = new ast.Nominal { documentation: array.of(), at: peg.location(borrow .s, pos: m.pos), public: false, name: id, generics: params, .binder, .conditions, .variants } }} ;
+alternative_type : ast.Type =
+      '.' @id name {{ var payload: array.InternalArray<ast.Type> = array.of(); }}
+      [ '(' @item type ')' {{ grow.append(borrow payload, item); }} ] {{ = actions.variant_type(.id, .payload) }}
+    | @existing type {{ = existing }} ;
 protocol : ast.Protocol = 'interface' @id name '{' {{ var methods: array.InternalArray<ast.Function> = array.of(); }}
     { @method operation ';' {{ grow.append(borrow methods, method); }} }
     '}' {{ = new ast.Protocol { at: peg.location(borrow .s, pos: m.pos), name: id, public: false, .methods } }} ;
@@ -162,6 +168,8 @@ statement_kind : ast.Statement =
     | 'for' @id name {{ var second = b""; }} [ ',' @n name {{ second = n; }} ] 'in' @bounds pattern @body block
       {{ = actions.loop_stmt(.id, .second, .bounds, .body) }}
     | @choice match_expr {{ = ast.Statement(choice) }}
+    | 'let' @variant variant_binding '=' @subject expr 'else' @bad block
+      {{ = ast.Statement(new ast.Guard { conditions: array.of(), binding: variant, value: subject, failure: bad }) }}
     | 'let' @record_type named '{' {{ var members: array.InternalArray<bytes> = array.of(); }}
       [ @first_member name {{ grow.append(borrow members, first_member); }} { ',' @member name {{ grow.append(borrow members, member); }} } [ ',' ] ]
       '}' '=' @source expr ';'
@@ -176,7 +184,7 @@ statement_kind : ast.Statement =
 unpack : array.InternalArray<bytes> = '(' @a name ',' @b name {{ var ids = array.of(a, b); }}
     { ',' @id name {{ grow.append(borrow ids, id); }} } [ ',' ] ')' {{ = ids }} ;
 conditional : ast.Statement = 'if' {{ var bindings: array.InternalArray<ast.Binding> = array.of(); var no: array.InternalArray<ast.Stmt> = array.of(); }}
-    [ 'let' @b binding '=' {{ grow.append(borrow bindings, b); }} ] @value expr @yes block
+    [ 'let' @b conditional_binding '=' {{ grow.append(borrow bindings, b); }} ] @value expr @yes block
     [ 'else' ( @nested else_if {{ grow.append(borrow no, nested); }} | @other block {{ no = other; }} ) ]
     {{ = actions.conditional(.bindings, .value, .yes, .no) }} ;
 else_if : ast.Stmt = @kind conditional {{ = new ast.Stmt { at: peg.location(borrow .s, pos: m.pos), .kind } }} ;
@@ -202,7 +210,11 @@ case : ast.Case = @key case_key '=>' @action consequence
 consequence : ast.Consequence = @body block {{ = ast.Consequence(body) }}
     | @ret returning {{ let returned_body = array.of(new ast.Stmt { at: peg.location(borrow .s, pos: m.pos), kind: ret }); }} {{ = ast.Consequence(returned_body) }}
     | @value expr {{ = ast.Consequence(value) }} ;
-case_key : ast.Selector = @p product {{ = p }} | @b typed {{ = ast.Selector(b) }} | @key selector {{ = key }} ;
+conditional_binding : ast.Binding = @v variant_binding {{ = v }} | @b binding {{ = b }} ;
+variant_binding : ast.Binding = '.' @id name {{ var capture = b"_"; var payload: array.InternalArray<ast.Type> = array.of(); }}
+    [ '(' @local name ')' {{ capture = local; grow.append(borrow payload, actions.primitive("void")); }} ]
+    {{ = new ast.Binding { documentation: array.of(), at: peg.location(borrow .s, pos: m.pos), name: capture, ty: actions.variant_type(.id, .payload), hidden: false } }} ;
+case_key : ast.Selector = @v variant_binding {{ = ast.Selector(v) }} | @p product {{ = p }} | @b typed {{ = ast.Selector(b) }} | @key selector {{ = key }} ;
 product : ast.Selector = '(' @a element ',' @b element {{ var items = array.of(a, b); }}
     { ',' @p element {{ grow.append(borrow items, p); }} } [ ',' ] ')' {{ = ast.Selector(new ast.Product { .items }) }} ;
 element : ast.Selector = @p product {{ = p }} | @b typed {{ = ast.Selector(b) }}
@@ -253,8 +265,20 @@ prefix : ast.Expr =
           {{ current = actions.operation(borrow .s,.at, receiver: current, protocol: trait, .method, call: op_call); }}
         | '.' @id name ! call_start {{ current = new ast.Expr { .at, kind: ast.Expression(new ast.Field { base: current, name: id }) }; }} ) } {{ = current }} ;
 unary = 'move' | 'borrow' | '-' | '!' | '~' ;
+capital_id = ?capital? ;
+variant_owner : ast.Type =
+    {{ var path = b""; }} [ ! capital_id @prefix name '.' {{ path = prefix + "."; }} ]
+    @id capital_id {{ var arguments_list: array.InternalArray<ast.Type> = array.of(); }}
+    [ @params type_args {{ arguments_list = params; }} ]
+    {{ = ast.Type(new ast.Named { name: path + id, .arguments_list, parameter: false }) }} ;
+variant_expr : ast.Expr =
+    {{ var owner: array.InternalArray<ast.Type> = array.of(); var payload_args: array.InternalArray<ast.Arg> = array.of(); }}
+    [ @ty variant_owner {{ grow.append(borrow owner, ty); }} ] '.' @id capital_id ! '.'
+    [ '(' @value expr ')' {{ grow.append(borrow payload_args, new ast.Arg { label: "", .value }); }} ]
+    {{ = actions.variant_expr(at: peg.location(borrow .s, pos: m.pos), .owner, .id, .payload_args) }} ;
 primary : ast.Expr =
-      @choice match_expr {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(choice) } }}
+      @variant variant_expr {{ = variant }}
+    | @choice match_expr {{ = new ast.Expr { at: peg.location(borrow .s, pos: m.pos), kind: ast.Expression(choice) } }}
     | @computed attempt {{ = computed }}
     | 'await' @awaited_name qualified @awaited_call call {{ = actions.invoke(at: peg.location(borrow .s, pos: m.pos), id: awaited_name, call: awaited_call, propagate: false, awaited: true) }}
     | @parts tuple {{ = actions.product(at: peg.location(borrow .s, pos: m.pos), name: "$tuple", arguments_list: parts) }}
@@ -299,7 +323,7 @@ argument : ast.Arg = @init initializer {{ = init }}
       {{ = new ast.Arg { label: id, value: actions.unary(at: peg.location(borrow .s, pos: m.pos), .op, value: place) } }}
     | @value expr {{ = new ast.Arg { label: "", .value } }} ;
 transfer = 'borrow' | 'move' ;
-initializer : ast.Arg = '.' @id name {{ = new ast.Arg { label: id, value: actions.variable(at: peg.location(borrow .s, pos: m.pos), .id) } }}
+initializer : ast.Arg = '.' ! capital_id @id name {{ = new ast.Arg { label: id, value: actions.variable(at: peg.location(borrow .s, pos: m.pos), .id) } }}
     | @label name ':' @value expr {{ = new ast.Arg { .label, .value } }} ;
 conversion = integer_type | 'bytes' | 'str' | 'bool' ;
 

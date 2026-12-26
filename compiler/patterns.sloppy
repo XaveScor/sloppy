@@ -29,6 +29,27 @@ struct Row {
     axes: array.InternalArray<integer.Interval>,
 }
 
+pub fn binding(
+    only_variant: bool,
+    table: symbols.Table,
+    at: lexer.Cursor,
+    file: bytes,
+    source: ir.Type,
+    item: ast.Type
+) -> Result<(ir.Narrow, ir.Type), predicate.Problem> {
+    if let n: ast.Named = item {
+        if ast.variant(n.name) {
+            let (selected, payload) = try labeled(.table, .at, .source, label: n.name, arity: len(n.arguments_list));
+            return (ir.Narrow(selected), payload);
+        }
+    }
+    let target = symbols.resolve(.table, .item, .file);
+    if only_variant {
+        return (ir.Narrow(try variant(.table, .at, .source, .target)), target);
+    }
+    return (try narrow(.table, .at, .source, .target), target);
+}
+
 pub fn check(
     table: symbols.Table,
     file: bytes,
@@ -168,6 +189,36 @@ fn extent(last: uint128) -> integer.Interval {
     return new integer.Interval { lo: integer.natural(0), hi: integer.natural(last) };
 }
 
+// Labels are scoped to the concrete sum, even for equal payload types.
+pub fn labeled(
+    table: symbols.Table,
+    at: lexer.Cursor,
+    source: ir.Type,
+    label: bytes,
+    arity: uint64
+) -> Result<(ir.Variant, ir.Type), predicate.Problem> {
+    let n: ir.Name = source else {
+        return err(symbols.error(.at, message: b"expected a sum type for " + label));
+    }
+    if let hit: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: n.name) {
+        for i, alt in hit.value.variants {
+            if alt.label == label {
+                var unit = false;
+                if let parts: array.InternalArray<ir.Type> = alt.ty {
+                    unit = len(parts) == 0;
+                }
+                if unit != (arity == 0) {
+                    return err(symbols.error(.at, message: b"wrong payload arity for " + label));
+                }
+                return (new ir.Variant { owner: source, tag: i, indirect: alt.indirect }, alt.ty);
+            }
+        }
+    }
+    return err(
+        symbols.error(.at, message: b"unknown variant '" + label + "' of '" + n.name + "'")
+    );
+}
+
 fn literal(m: borrow Matrix, ty: ir.Type, p: ast.Pattern) -> Result<(ir.Literal, integer.Interval), predicate.Problem> {
     let at = p.start.at;
     if ir.numeric(ty) {
@@ -295,8 +346,17 @@ fn pattern(
             return ir.Pattern(children);
         },
         (b: ast.Binding) => {
-            let target = symbols.resolve(table: m.table, item: b.ty, file: m.file);
-            let tag = try variant(table: m.table, .at, source: ty, .target);
+            let (mode, target) = try binding(
+                only_variant: true,
+                table: m.table,
+                .at,
+                file: m.file,
+                source: ty,
+                item: b.ty
+            );
+            let tag: ir.Variant = mode else {
+                return err(symbols.error(.at, message: "expected a sum pattern"));
+            }
             grow.append(borrow row.axes, integer.point(integer.natural(uint128(tag.tag))));
             return ir.Pattern(new ir.Alternative { name: b.name, ty: target, variant: tag });
         },
@@ -371,7 +431,7 @@ pub fn variant(
     if let n: ir.Name = source {
         if let sum: optional.Some<symbols.Sum> = map.get<symbols.Sum>(m: table.sums, key: n.name) {
             for i, item in sum.value.variants {
-                if ir.same(a: item.ty, b: target) {
+                if item.label == "" && ir.same(a: item.ty, b: target) {
                     return new ir.Variant { owner: source, tag: i, indirect: item.indirect };
                 }
             }
