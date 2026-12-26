@@ -975,3 +975,90 @@ grow:
   store %fixed %new, ptr %slot
   ret ptr %fresh
 }
+
+; A collect sink has a single owner. The root is installed while the slot
+; is still empty and follows the current allocation through every growth.
+define internal void @sl.collect.init(ptr %slot, i64 %iterations, i64 %width, i64 %stride, ptr %visit, i1 %exact) {
+  %product = call {i64,i1} @llvm.umul.with.overflow.i64(i64 %iterations, i64 %width)
+  %n = extractvalue {i64,i1} %product, 0
+  %overflow = extractvalue {i64,i1} %product, 1
+  %failed = and i1 %exact, %overflow
+  br i1 %failed, label %bad, label %reserve
+bad:
+  call void @sl.oom()
+  unreachable
+reserve:
+  ; Limit speculative allocation for sparse filters to 64 KiB.
+  %zero = icmp eq i64 %stride, 0
+  %unit = select i1 %zero, i64 1, i64 %stride
+  %budget = udiv i64 65536, %unit
+  %large = icmp ugt i64 %n, %budget
+  %cap = select i1 %large, i64 %budget, i64 %n
+  %size = select i1 %exact, i64 %n, i64 %cap
+  %out = call %fixed @sl.fixed.owned(i64 %size, i64 %stride, ptr %visit)
+  store %fixed %out, ptr %slot
+  ret void
+}
+
+define internal ptr @sl.collect.reserve(ptr %slot, i64 %add, i64 %stride, ptr %visit) {
+  %a = load %fixed, ptr %slot
+  %old = extractvalue %fixed %a, 0
+  %n = extractvalue %fixed %a, 1
+  %cap = extractvalue %fixed %a, 2
+  %room = sub i64 %cap, %n
+  %fits = icmp ule i64 %add, %room
+  br i1 %fits, label %use, label %grow
+use:
+  ret ptr %old
+grow:
+  %need = add i64 %n, %add
+  %wrapped = icmp ult i64 %need, %n
+  br i1 %wrapped, label %bad, label %allocate
+bad:
+  call void @sl.oom()
+  unreachable
+allocate:
+  %small = icmp ult i64 %cap, 8
+  %twice = shl i64 %cap, 1
+  %target = select i1 %small, i64 8, i64 %twice
+  %more = icmp ugt i64 %need, %target
+  ; A large spread should leave room for a separator or another small yield.
+  %extra = add i64 %need, 8
+  %overflow = icmp ult i64 %extra, %need
+  %minimum = select i1 %overflow, i64 %need, i64 %extra
+  %next = select i1 %more, i64 %minimum, i64 %target
+  %new = call %fixed @sl.fixed.owned(i64 %next, i64 %stride, ptr %visit)
+  %fresh = extractvalue %fixed %new, 0
+  %empty = icmp eq ptr %old, null
+  br i1 %empty, label %done, label %move
+move:
+  ; Unlike a user-visible array, a sink cannot have snapshots. Move the
+  ; prefix with its references intact, without visiting or dropping them.
+  %bytes = mul i64 %n, %stride
+  call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %old, i64 %bytes, i1 false)
+  call void @sl.discard(ptr %old)
+  br label %done
+done:
+  store %fixed %new, ptr %slot
+  call void @sl.fixed.length(ptr %slot, i64 %n)
+  ret ptr %fresh
+}
+
+define internal void @sl.collect.extend(ptr %slot, ptr %source, i64 %count, i64 %stride, ptr %visit) {
+  %empty = icmp eq i64 %count, 0
+  br i1 %empty, label %done, label %copy
+copy:
+  %data = call ptr @sl.collect.reserve(ptr %slot, i64 %count, i64 %stride, ptr %visit)
+  %len = getelementptr %fixed, ptr %slot, i32 0, i32 1
+  %start = load i64, ptr %len
+  %offset = mul i64 %start, %stride
+  %dest = getelementptr i8, ptr %data, i64 %offset
+  %bytes = mul i64 %count, %stride
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %source, i64 %bytes, i1 false)
+  %end = add i64 %start, %count
+  call void @sl.fixed.length(ptr %slot, i64 %end)
+  call void @sl.visit(ptr %data, i64 %start, i8 1)
+  br label %done
+done:
+  ret void
+}

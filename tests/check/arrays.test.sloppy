@@ -129,6 +129,84 @@ test byte_storage_reserves_without_exposing_uninitialized_bytes {
     assert(array.take_last(borrow other) == 'b' && other == b"a");
 }
 
+test collect_and_yield_are_reserved_everywhere {
+    for word in array.of(b"collect", "yield") {
+        check.rejects(src: b"fn " + word + "()->void{}", message: "E0001");
+        check.rejects(src: b"fn f(" + word + ":bytes)->void{}", message: "E0001");
+        check.rejects(src: b"fn f()->void{let " + word + "=1;}", message: "E0001");
+        check.rejects(src: b"struct S{" + word + ":bytes,}", message: "E0001");
+        check.rejects(src: b"fn f()->void{" + word + "();}", message: "E0001");
+    }
+}
+
+test collect_checks_context_spread_and_moves {
+    check.accepts("fn f()->bytes{return collect{};}");
+    check.accepts("fn f()->bytes{let xs=collect{yield 'a';yield ..b\"bc\";};return xs;}");
+    check.rejects(src: "fn f()->void{yield 1;}", message: "yield outside collect");
+    check.rejects(
+        src: "fn f()->void{let xs=collect{};}",
+        message: "cannot infer collect element type"
+    );
+    check.rejects(src: "fn f()->bytes{return collect{yield true;};}", message: "expected uint8");
+    check.rejects(
+        src: "fn f()->void{let xs=collect{yield 1;yield true;};}",
+        message: "expected int64"
+    );
+    check.rejects(src: "fn f()->void{let xs=collect{yield ..1;};}", message: "requires an array");
+    check.rejects(src: "fn f()->void{let b=buffer(0);let xs=collect{yield b;};}", message: "E0703");
+    check.rejects(
+        src: "fn f()->void{let a=collect{yield buffer(0);};let xs=collect{yield ..move a;};}",
+        message: "requires Copy"
+    );
+}
+
+test collect_proves_only_sound_length_bounds {
+    check.accepts("fn f(n:uint64)->out:bytes satisfies len(out)==n{return collect{for i in 0..n{yield byte(i);}};}");
+    check.accepts("fn f(xs:bytes)->out:bytes satisfies len(out)==len(xs){return collect{yield ..xs;};}");
+    check.accepts("fn f()->out:bytes satisfies len(out)==6{return collect{for i in 0..3{yield byte(i);yield 0;}};}");
+    check.accepts("fn f(xs:bytes)->out:bytes satisfies len(out)>=len(xs){return collect{for c in xs{yield c;yield c;}};}");
+    let prefix = b"fn f(xs:bytes)->out:bytes satisfies len(out)";
+    check.accepts(prefix + "==len(xs){return collect{for c in xs{if c==0{yield 1;}else{yield c;}}};}");
+    check.accepts(prefix + "<=len(xs){return collect{for c in xs{if c!=0{yield c;}}};}");
+    check.accepts(prefix + "==len(xs){return collect{for i in 0..len(xs){yield byte(i);}};}");
+    check.accepts("import internal.array;fn f(xs:bytes,i:uint64)->byte satisfies i<len(xs){let ys=collect{for c in xs{yield c;}};return array.at(ys,i);}");
+    check.accepts("fn f()->out:bytes satisfies len(out)==2{return collect{yield 1;yield 2;};}");
+    for body in array.of(
+        b"if c!=0{yield c;}",
+        b"if c==0{break;}yield c;",
+        b"if c==0{continue;}yield c;",
+        b"yield c;yield c;",
+        b"yield ..xs;"
+    ) {
+        check.rejects(
+            src: prefix + "==len(xs){return collect{for c in xs{" + body + "}};}",
+            message: "E0501"
+        );
+    }
+    check.rejects(
+        src: "fn f(xs:borrow bytes)->out:bytes satisfies len(out)==len(xs'){return collect{for c in xs{xs=b\"\";yield c;}};}",
+        message: "E0501"
+    );
+}
+
+test collect_unwinds_initialized_resources_on_try_and_moves_on_success {
+    check.put(
+        name: "app.sloppy",
+        src: check.source(
+            array.of(
+                "import std.io;import internal.array;",
+                ticket(),
+                "struct Bad{} fn fail()->Result<Ticket,Bad>{return err(new Bad{});}",
+                "fn attempt()->Result<array.InternalArray<Ticket>,Bad>{",
+                "return collect{for i in uint64(1)..uint64(4){let v=new Ticket{id:i};yield move v;}yield try fail();};}",
+                "fn ok()->array.InternalArray<Ticket>{return collect{for j in uint64(0)..uint64(2){yield new Ticket{id:j};}};}",
+                "fn main()->uint8{let a=try attempt() match {(_:Bad)=>ok()};assert(len(a)==2);return 0;}"
+            )
+        )
+    );
+    assert(cli.success(array.of("run", "app.sloppy", "--no-cache")) == "32110");
+}
+
 test collection_edits_compose_without_runtime_guards {
     check.accepts(
         check.source(

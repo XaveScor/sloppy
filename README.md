@@ -36,12 +36,12 @@ Sloppy генерирует LLVM IR и собирает программы че�
 Для сборки нужны Clang, заголовки POSIX и компилятор C11.
 Для `std.http` нужен `/usr/bin/curl`.
 
-Для первой сборки скачайте [Sloppy v0.19.0](https://github.com/XaveScor/sloppy/releases/tag/v0.19.0)
+Для первой сборки скачайте [Sloppy v0.20.0](https://github.com/XaveScor/sloppy/releases/tag/v0.20.0)
 и установите исполняемый файл в `bootstrap/sloppy`. На macOS arm64 из корня
 репозитория выполните
 
 ```sh
-install -m 755 /path/to/sloppy-0.19.0-macos-arm64 bootstrap/sloppy
+install -m 755 /path/to/sloppy-0.20.0-macos-arm64 bootstrap/sloppy
 ./bootstrap/llvm.sh
 ./target/llvm/sloppy check examples/bytes.sloppy
 ./target/llvm/sloppy run examples/bytes.sloppy -- Ada

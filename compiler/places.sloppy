@@ -3,10 +3,21 @@ import ast;
 import internal.array;
 import std.collections.grow;
 
+// A bound counts elements per iteration for a single outer for, otherwise
+// for the whole block. A zero inexact bound means dynamic growth.
+#[derive(Copy)]
+pub struct Cardinality {
+    count: uint64,
+    exact: bool,
+    loop_bound: bool,
+    sites: uint64,
+}
+
 // Compute effects on the original tree, including the statements in expression
 // arms. A break only leaves the loop whose body is being scanned.
 #[derive(Copy)]
 pub struct Effects {
+    emissions: uint64,
     track: bool,
     origins: array.InternalArray<Origin>,
     writes: array.InternalArray<ast.Expr>,
@@ -32,6 +43,35 @@ pub fn block(body: array.InternalArray<ast.Stmt>) -> Effects {
     return out;
 }
 
+pub fn cardinality(body: array.InternalArray<ast.Stmt>) -> Cardinality {
+    var items = body;
+    var loop_bound = false;
+    var header_sites: uint64 = 0;
+    if len(body) == 1 {
+        if let f: ast.For = array.at(body, 0).kind {
+            items = f.body;
+            header_sites = expression(f.value).emissions;
+            if let end: ast.Expr = f.end {
+                header_sites += expression(end).emissions;
+            }
+            loop_bound = true;
+        }
+    }
+    let changes = block(items);
+    var result = count_block(items);
+    result.loop_bound = loop_bound;
+    // A yield hidden in an expression handler, another loop or a spread
+    // invalidates the structural bound. Nested collects have their own sink.
+    if result.sites != changes.emissions || header_sites != 0 {
+        result.count = 0;
+        result.exact = false;
+    }
+    if changes.exits || changes.skips {
+        result.exact = false;
+    }
+    return result;
+}
+
 fn choice(out: borrow Effects, item: ast.Choice) -> void {
     visit(borrow .out, item: item.value);
     for branch in item.cases {
@@ -46,8 +86,32 @@ fn choice(out: borrow Effects, item: ast.Choice) -> void {
     }
 }
 
+fn count_block(body: array.InternalArray<ast.Stmt>) -> Cardinality {
+    var out = new Cardinality { count: 0, exact: true, loop_bound: false, sites: 0 };
+    for stmt in body {
+        if let emit: ast.Yield = stmt.kind {
+            if !emit.spread {
+                out.count += 1;
+                out.sites += 1;
+            }
+        } else if let branch: ast.If = stmt.kind {
+            let left = count_block(branch.yes);
+            let right = count_block(branch.no);
+            out.sites += left.sites + right.sites;
+            out.exact = out.exact && left.exact && right.exact && left.count == right.count;
+            if left.count > right.count {
+                out.count += left.count;
+            } else {
+                out.count += right.count;
+            }
+        }
+    }
+    return out;
+}
+
 fn empty() -> Effects {
     return new Effects {
+        emissions: 0,
         track: false,
         origins: array.of(),
         writes: array.of(),
@@ -135,6 +199,10 @@ fn statements(out: borrow Effects, body: array.InternalArray<ast.Stmt>) -> void 
         match stmt.kind {
             (failure: ast.ReturnError) => {
                 visit(borrow .out, item: failure.value);
+            },
+            (emit: ast.Yield) => {
+                out.emissions += 1;
+                visit(borrow .out, item: emit.value);
             },
             (bind: ast.Bind) => {
                 visit(borrow .out, item: bind.value);
@@ -261,6 +329,11 @@ fn visit(out: borrow Effects, item: ast.Expr) -> void {
             visit(borrow .out, item: s.base);
             maybe(borrow .out, value: s.start);
             maybe(borrow .out, value: s.end);
+        },
+        (build: ast.Collect) => {
+            let previous = out.emissions;
+            statements(borrow .out, body: build.body);
+            out.emissions = previous;
         },
         (cases: ast.Choice) => {
             choice(borrow .out, item: cases);

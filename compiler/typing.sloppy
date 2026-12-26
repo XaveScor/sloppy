@@ -51,6 +51,8 @@ pub struct State {
     unpacked: array.InternalArray<flow.Unpack>,
     inferred: array.InternalArray<query.Inferred>,
     output: ir.Type,
+    collecting: bool,
+    emitted: ir.Type,
     depth: uint64,
 }
 
@@ -895,6 +897,58 @@ pub fn clause(scope: Scope, s: borrow State, item: contracts.Check) -> Result<vo
     try contracts.accept(s: borrow s.proof, check: item);
 }
 
+fn collection(
+    scope: Scope,
+    s: borrow State,
+    at: lexer.Cursor,
+    build: ast.Collect,
+    hint: ir.Type
+) -> Result<ir.Node, predicate.Problem> {
+    let outer = s.collecting;
+    let previous = s.emitted;
+    let depth = s.depth;
+    s.depth = 0;
+    s.collecting = true;
+    s.emitted = ir.absent();
+    if let expected: ir.ArrayType = hint {
+        s.emitted = expected.item;
+    }
+    let body = try statements(.scope, borrow .s, body: build.body);
+    let element = s.emitted;
+    s.collecting = outer;
+    s.emitted = previous;
+    s.depth = depth;
+    if !body.falls {
+        return err(symbols.error(.at, message: "collect has no fallthrough path"));
+    }
+    if let _: ast.Absent = element {
+        return err(symbols.error(.at, message: "cannot infer collect element type"));
+    }
+    let ty = ir.array_type(element);
+    try symbols.validate(table: scope.table, .at, .ty);
+    var bound = places.cardinality(build.body);
+    if bound.loop_bound && len(body.statements) == 1 && len(build.body) == 1 {
+        if let loop_item: ir.For = array.at(body.statements, 0).kind {
+            if let range: ir.Range = loop_item.iteration {
+                let f: ast.For = array.at(build.body, 0).kind else {
+                    return err(symbols.error(.at, message: "expected for loop"));
+                }
+                if range.inclusive || ir.width(loop_item.item.ty) > 64 || !keys.same(a: keys.key(f.value), b: keys.Key(integer.natural(0))) {
+                    bound.count = 0;
+                    bound.exact = false;
+                }
+            }
+        }
+    }
+    let op = new ir.Collect {
+        .body,
+        count: bound.count,
+        exact: bound.exact,
+        loop_bound: bound.loop_bound,
+    };
+    return ir.leaf(.at, .ty, op: ir.Operation(op));
+}
+
 fn compound(
     scope: Scope,
     s: borrow State,
@@ -1190,6 +1244,9 @@ fn dispatch(
 ) -> Result<ir.Node, predicate.Problem> {
     let at = item.at;
     match item.kind {
+        (build: ast.Collect) => {
+            return try collection(.scope, borrow .s, .at, .build, .hint);
+        },
         (lit: ast.Literal) => {
             return try operators.literal(.at, .lit, expected: hint);
         },
@@ -1254,6 +1311,43 @@ fn dispatch(
             return try branch(.scope, borrow .s, .at, .choice, .hint, .destination);
         },
     }
+}
+
+fn emission(scope: Scope, s: borrow State, at: lexer.Cursor, emit: ast.Yield) -> Result<ir.Statement, predicate.Problem> {
+    if !s.collecting {
+        return err(symbols.error(.at, message: "yield outside collect"));
+    }
+    let expected = s.emitted;
+    let value = try emitted_value(.scope, borrow .s, .emit, .expected);
+    var element = value.ty;
+    if emit.spread {
+        let sequence: ir.ArrayType = ir.base(value.ty) else {
+            return err(symbols.error(.at, message: "yield .. requires an array"));
+        }
+        element = sequence.item;
+        if !symbols.copyable(table: scope.table, ty: element, proofs: scope.proofs) {
+            return err(symbols.error(.at, message: "yield .. requires Copy elements"));
+        }
+    }
+    if ir.is(ty: element, name: "void") {
+        return err(symbols.error(.at, message: "cannot yield void"));
+    }
+    if let _: ast.Absent = s.emitted {
+        s.emitted = element;
+    } else {
+        try operators.expect(.at, actual: element, expected: s.emitted);
+    }
+    return ir.Statement(new ir.Yield { .value, spread: emit.spread });
+}
+
+fn emitted_value(scope: Scope, s: borrow State, emit: ast.Yield, expected: ir.Type) -> Result<ir.Node, predicate.Problem> {
+    if let _: ast.Absent = expected {
+        return try inferred(.scope, borrow .s, item: emit.value);
+    }
+    if emit.spread {
+        return try typed(.scope, borrow .s, item: emit.value, ty: ir.array_type(expected));
+    }
+    return try typed(.scope, borrow .s, item: emit.value, ty: expected);
 }
 
 fn endpoints(scope: Scope, s: borrow State, first: ast.Expr, last: ast.Expr) -> Result<(ir.Node, ir.Node), predicate.Problem> {
@@ -2587,6 +2681,8 @@ pub fn state(routes: effects.Flow, output: ir.Type) -> State {
         unpacked: array.of(),
         inferred: array.of(),
         .output,
+        collecting: false,
+        emitted: ir.absent(),
         depth: 0,
     };
 }
@@ -2594,6 +2690,9 @@ pub fn state(routes: effects.Flow, output: ir.Type) -> State {
 fn statement(scope: borrow Scope, s: borrow State, stmt: ast.Stmt) -> Result<(ir.Statement, bool), predicate.Problem> {
     let at = stmt.at;
     match stmt.kind {
+        (emit: ast.Yield) => {
+            return (try emission(.scope, borrow .s, .at, .emit), true);
+        },
         (b: ast.Bind) => {
             let ty = annotation(.scope, item: b.ty, conditions: b.conditions, binder: b.name);
             return (

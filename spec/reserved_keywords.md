@@ -9,7 +9,7 @@ excludes the following words wherever an ordinary identifier is required.
 | Declarations | `const`, `type`, `struct`, `fn`, `extern`, `test` |
 | Contracts and asynchronous calls | `pure`, `satisfies`, `async`, `await` |
 | Bindings and operations | `let`, `var`, `new`, `move`, `borrow` |
-| Control flow | `if`, `else`, `for`, `in`, `while`, `break`, `continue`, `return`, `match`, `try` |
+| Control flow | `if`, `else`, `for`, `in`, `while`, `break`, `continue`, `return`, `match`, `try`, `collect`, `yield` |
 | [Base types](base_types.md) and Boolean literals | `bool`, `true`, `false`, `byte`, `bytes`, `str`, `Buffer`, `void` |
 | [Integers](base_types.md#integers) | `int8`, `int16`, `int32`, `int64`, `int128`, `uint8`, `uint16`, `uint32`, `uint64`, `uint128` |
 | [Function results](base_types.md#function-results-and-built-in-structs) | `Result` |

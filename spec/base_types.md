@@ -193,6 +193,45 @@ See the tests for [array storage](../tests/check/arrays.test.sloppy),
 [dynamic arrays](../std/collections/array.test.sloppy), [copying and mutation](../tests/check/aliases.test.sloppy)
 and [tuples](../tests/results/tuples.test.sloppy).
 
+### Building arrays with collect
+
+A `collect` expression runs its block immediately and returns an array.
+`yield x;` adds one element to the innermost collection. `yield ..xs;`
+evaluates an array once and appends its elements in order. Spreading
+requires `Copy` elements. Use individual `yield move x;` statements for
+owned resources. The expected array type determines the element type.
+Without one, the first yield determines it. An empty block requires
+a type context.
+
+```sloppy
+fn nonzero(xs: bytes) -> out: bytes
+    satisfies len(out) <= len(xs)
+{
+    return collect {
+        for c in xs {
+            if c != 0 {
+                yield c;
+            }
+        }
+    };
+}
+```
+
+A block must have a path to its closing brace. `return` exits the function
+and `try` propagates errors as usual. Both release the initialized prefix.
+`break` and `continue` can only target loops inside this collection.
+
+For a single array loop, one yield on every iteration proves equality
+of lengths. A conditional yield proves an upper bound. The checker
+also recognizes zero-based exclusive ranges with a nonnegative end.
+A write to the source can invalidate a length relation. The emitter
+uses the original iteration count even when the body changes the source.
+Other loops and spreads can grow the result dynamically. The capacity
+of the returned array is unspecified.
+
+See the [checking tests](../tests/check/arrays.test.sloppy) and
+[LLVM tests](../tests/codegen/arrays.test.sloppy).
+
 ## Bytes and text
 
 | Literal | Type | Rule |

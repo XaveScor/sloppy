@@ -218,6 +218,10 @@ pub fn bind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) -> v
 }
 
 fn bind_lengths(s: borrow State, name: bytes, value: ast.Expr) -> void {
+    if let build: ast.Collect = value.kind {
+        collect_length(borrow .s, .name, .build);
+        return;
+    }
     if let call: ast.Call = value.kind {
         if call.name == "internal.array.allocate" && len(call.arguments_list) == 1 {
             add(
@@ -369,6 +373,70 @@ pub fn checked_offset(s: borrow State, a: keys.Key, b: keys.Key, limit: integer.
         let upper = integer.offset(a: limit, delta: integer.opposite(delta));
         add(borrow .s, .a, op: "<=", b: keys.Key(upper));
     }
+}
+
+fn collect_length(s: borrow State, name: bytes, build: ast.Collect) -> void {
+    if len(build.body) == 1 {
+        if let emit: ast.Yield = array.at(build.body, 0).kind {
+            if emit.spread && !places.has_borrow(emit.value) && places.expression(emit.value).emissions == 0 {
+                add(
+                    borrow .s,
+                    a: keys.size(name),
+                    op: "==",
+                    b: keys.length(emit.value)
+                );
+                return;
+            }
+        }
+    }
+    let estimate = places.cardinality(build.body);
+    if estimate.count == 0 && !estimate.exact {
+        return;
+    }
+    var limit = keys.Key(integer.natural(uint128(estimate.count)));
+    if estimate.loop_bound {
+        if len(build.body) != 1 || len(places.block(build.body).writes) != 0 {
+            return;
+        }
+        let loop_item: ast.For = array.at(build.body, 0).kind else {
+            return;
+        }
+        if let end: ast.Expr = loop_item.end {
+            if loop_item.inclusive || !keys.same(a: keys.key(loop_item.value), b: keys.Key(integer.natural(0))) {
+                return;
+            }
+            limit = keys.key(end);
+            if bounds(.s, k: limit).lo.negative {
+                return;
+            }
+        } else {
+            limit = keys.length(loop_item.value);
+        }
+        if !keys.valid(limit) {
+            return;
+        }
+        if estimate.count != 1 {
+            if let fixed: integer.Int = limit {
+                let product = try integer.constant(a: fixed, op: '*', b: integer.natural(uint128(estimate.count))) match {
+                    (_: integer.Undefined) => {
+                        return;
+                    },
+                };
+                limit = keys.Key(product);
+            } else {
+                // Contracts cannot spell a product of symbolic lengths.
+                if estimate.exact && estimate.count > 1 {
+                    add(borrow .s, a: keys.size(name), op: ">=", b: limit);
+                }
+                return;
+            }
+        }
+    }
+    let relation = match estimate.exact {
+        true => b"==",
+        false => b"<=",
+    };
+    add(borrow .s, a: keys.size(name), op: relation, b: limit);
 }
 
 // A strict comparison on one path and equality on the other still give
