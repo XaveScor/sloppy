@@ -5,7 +5,12 @@ import std.byteops;
 // mutable globals and helpers. Other modules call them through declarations.
 import std.collections.grow;
 import std.fs;
+import std.io;
 import std.lines;
+
+struct Invalid {
+    message: bytes,
+}
 
 fn distribute(
     parts: borrow array.InternalArray<bytes>,
@@ -52,17 +57,17 @@ fn function(line: bytes, body: bytes) -> (bytes, bytes) {
     );
 }
 
-fn global(line: bytes) -> (bytes, bytes) {
+fn global(line: bytes) -> Result<(bytes, bytes), Invalid> {
     let marker = b" = internal global ";
     let pos: uint64 satisfies pos < len(line) = byteops.find(data: line, pattern: marker, start: 0) else {
-        panic("expected a runtime global");
+        return err(new Invalid { message: "expected a runtime global" });
     }
     let from = pos + len(marker);
     assert(from <= len(line));
     let name = array.section(line, end: pos);
     let value = array.section(line, start: from);
     let end: uint64 satisfies end < len(value) = find_byte(data: value, needle: ' ', start: 0) else {
-        panic("missing global initializer");
+        return err(new Invalid { message: "missing global initializer" });
     }
     return (
         name + " = hidden global " + value + "\n",
@@ -71,21 +76,18 @@ fn global(line: bytes) -> (bytes, bytes) {
 }
 
 fn main() -> uint8 {
-    let argv = args();
-    assert(len(argv) >= 3);
-    let data = try fs.read(array.at(argv, 0)) match {
-        (e: fs.FileError) => panic(e.message),
+    try run() match {
+        (e: fs.FileError) => {
+            return report(bytes(e.message));
+        },
+        (bad: Invalid) => {
+            return report(bad.message);
+        },
     };
-    for i, part in partition(.data, count: len(argv) - 1) {
-        assert(i + 1 < len(argv));
-        try fs.write(path: array.at(argv, i + 1), data: part) match {
-            (failure: fs.FileError) => panic(failure.message),
-        };
-    }
     return 0;
 }
 
-fn partition(data: bytes, count: uint64) -> array.InternalArray<bytes> {
+fn partition(data: bytes, count: uint64) -> Result<array.InternalArray<bytes>, Invalid> {
     assert(count >= 2);
     var parts: array.InternalArray<bytes> = array.of();
     while len(parts) < count {
@@ -105,7 +107,7 @@ fn partition(data: bytes, count: uint64) -> array.InternalArray<bytes> {
         if starts(.line, prefix: "define ") {
             assert(pos <= len(data));
             let end: uint64 satisfies end < len(data) = byteops.find(.data, pattern: "\n}\n", start: pos) else {
-                panic("unterminated LLVM function");
+                return err(new Invalid { message: "unterminated LLVM function" });
             }
             pos = end + 3;
             assert(start <= pos && pos <= len(data));
@@ -121,7 +123,7 @@ fn partition(data: bytes, count: uint64) -> array.InternalArray<bytes> {
             }
             distribute(borrow .parts, shared: common, .owner, .definition, .declaration);
         } else if starts(.line, prefix: "@sl.") && byteops.contains(data: line, pattern: " = internal global ") {
-            let (variable, reference) = global(line);
+            let (variable, reference) = try global(line);
             distribute(
                 borrow .parts,
                 shared: common,
@@ -141,6 +143,28 @@ fn partition(data: bytes, count: uint64) -> array.InternalArray<bytes> {
         array.at(parts, tail) += array.section(data, start: shared);
     }
     return parts;
+}
+
+fn report(message: bytes) -> uint8 {
+    try io.stderr(message + "\n") match {
+        (_: io.WriteError) => {
+            return 1;
+        },
+    };
+    return 1;
+}
+
+fn run() -> Result<void, fs.FileError | Invalid> {
+    let argv = args();
+    if len(argv) < 3 {
+        return err(new Invalid { message: "expected input and at least two output paths" });
+    }
+    let data = try fs.read(array.at(argv, 0));
+    let parts = try partition(.data, count: len(argv) - 1);
+    for i, part in parts {
+        assert(i + 1 < len(argv));
+        try fs.write(path: array.at(argv, i + 1), data: part);
+    }
 }
 
 fn starts(line: bytes, prefix: bytes) -> bool {

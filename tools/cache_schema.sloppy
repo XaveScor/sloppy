@@ -10,7 +10,11 @@ import std.io;
 import std.optional;
 import std.set;
 
-fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError> {
+struct Unsupported {
+    message: bytes,
+}
+
+fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError | Unsupported> {
     let source = try fs.read("compiler/ast.sloppy");
     let parsed = try parser.parse(.source, tests: false, has_module: false, formatting: false);
     let schema = parsed.file;
@@ -29,7 +33,7 @@ fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError> 
             code += "if w.semantic && v.op == \"satisfies\" { cache.refinement(borrow .w, expr: v.right); }\n";
         }
         for field in r.fields {
-            let line = write_value(ty: field.ty, expr: b"v." + field.name);
+            let line = try write_value(ty: field.ty, expr: b"v." + field.name);
             if field.name == "documentation" {
                 code += "if !w.semantic { " + line + " }\n";
             } else {
@@ -38,7 +42,7 @@ fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError> 
         }
         code += "}\n" + reader(r.name) + "return new ast." + r.name + " {\n";
         for member in r.fields {
-            code += member.name + ": " + read_value(member.ty) + ",\n";
+            code += member.name + ": " + try read_value(member.ty) + ",\n";
         }
         code += "};\n}\n";
     }
@@ -49,14 +53,14 @@ fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError> 
             let tag = bytes(text(i));
             var binding = b"part_" + tag;
             var put = b"";
-            var get = b"new " + spelling(ty) + " {}";
-            if set.contains(s: empty, key: spelling(ty)) {
+            var get = b"new " + try spelling(ty) + " {}";
+            if set.contains(s: empty, key: try spelling(ty)) {
                 binding = "_";
             } else {
-                put = write_value(.ty, expr: binding);
-                get = read_value(ty);
+                put = try write_value(.ty, expr: binding);
+                get = try read_value(ty);
             }
-            code += b"(" + binding + ": " + spelling(ty) + ") => { grow.append(borrow w.data," + tag + "); " + put + " },\n";
+            code += b"(" + binding + ": " + try spelling(ty) + ") => { grow.append(borrow w.data," + tag + "); " + put + " },\n";
             decode += b"if tag == " + tag + " { return ast." + t.name + "(" + get + "); }\n";
         }
         code += "}\n}\n" + decode + "return err(new cache.Invalid {});\n}\n";
@@ -66,8 +70,15 @@ fn generate() -> Result<void, parser.ParseError | fs.FileError | io.WriteError> 
 
 fn main() -> uint8 {
     try generate() match {
-        (e: parser.ParseError) => panic(e.message),
-        (file_error: fs.FileError) => panic(file_error.message),
+        (e: parser.ParseError) => {
+            return report(e.message);
+        },
+        (file_error: fs.FileError) => {
+            return report(bytes(file_error.message));
+        },
+        (bad: Unsupported) => {
+            return report(bad.message);
+        },
         (_: io.WriteError) => {
             return 1;
         },
@@ -75,12 +86,12 @@ fn main() -> uint8 {
     return 0;
 }
 
-fn operation(ty: ast.Type, verb: bytes) -> bytes {
+fn operation(ty: ast.Type, verb: bytes) -> Result<bytes, Unsupported> {
     if let p: ast.Primitive = ty {
         return b"cache." + verb + p.name;
     }
     let n: ast.Named = ty else {
-        panic("unsupported AST field");
+        return err(new Unsupported { message: "unsupported AST field" });
     }
     if n.name == "lexer.Cursor" {
         return b"cache." + verb + "cursor";
@@ -88,15 +99,24 @@ fn operation(ty: ast.Type, verb: bytes) -> bytes {
     return verb + snake(n.name);
 }
 
-fn read_value(ty: ast.Type) -> bytes {
+fn read_value(ty: ast.Type) -> Result<bytes, Unsupported> {
     if let l: optional.Some<ast.Type> = ast.schema_element(ty) {
-        return b"try cache.read_array<" + spelling(l.value) + "," + operation(ty: l.value, verb: "read_") + ">(borrow r)";
+        return b"try cache.read_array<" + try spelling(l.value) + "," + try operation(ty: l.value, verb: "read_") + ">(borrow r)";
     }
-    return b"try " + operation(.ty, verb: "read_") + "(borrow r)";
+    return b"try " + try operation(.ty, verb: "read_") + "(borrow r)";
 }
 
 fn reader(name: bytes) -> bytes {
     return b"pub fn read_" + snake(name) + "(r: borrow cache.Reader) -> Result<ast." + name + ",cache.Invalid> {\n";
+}
+
+fn report(message: bytes) -> uint8 {
+    try io.stderr(message + "\n") match {
+        (_: io.WriteError) => {
+            return 1;
+        },
+    };
+    return 1;
 }
 
 fn snake(name: bytes) -> bytes {
@@ -110,24 +130,24 @@ fn snake(name: bytes) -> bytes {
     return out;
 }
 
-fn spelling(ty: ast.Type) -> bytes {
+fn spelling(ty: ast.Type) -> Result<bytes, Unsupported> {
     if let p: ast.Primitive = ty {
         return p.name;
     }
     if let l: optional.Some<ast.Type> = ast.schema_element(ty) {
-        return b"array.InternalArray<" + spelling(l.value) + ">";
+        return b"array.InternalArray<" + try spelling(l.value) + ">";
     }
     let n: ast.Named = ty else {
-        panic("unsupported AST type");
+        return err(new Unsupported { message: "unsupported AST type" });
     }
     return b"ast." + n.name;
 }
 
-fn write_value(ty: ast.Type, expr: bytes) -> bytes {
+fn write_value(ty: ast.Type, expr: bytes) -> Result<bytes, Unsupported> {
     if let l: optional.Some<ast.Type> = ast.schema_element(ty) {
-        return b"cache.write_array<" + spelling(l.value) + "," + operation(ty: l.value, verb: "write_") + ">(borrow .w, items: " + expr + ");\n";
+        return b"cache.write_array<" + try spelling(l.value) + "," + try operation(ty: l.value, verb: "write_") + ">(borrow .w, items: " + expr + ");\n";
     }
-    return operation(.ty, verb: "write_") + "(borrow .w, v: " + expr + ");\n";
+    return try operation(.ty, verb: "write_") + "(borrow .w, v: " + expr + ");\n";
 }
 
 fn writer(name: bytes) -> bytes {

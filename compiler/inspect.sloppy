@@ -10,6 +10,10 @@ import std.json;
 import std.set;
 import types;
 
+pub struct Problem {
+    message: bytes,
+}
+
 fn constant(value: ast.Literal) -> bytes {
     match value {
         (v: bool) => {
@@ -30,7 +34,7 @@ fn constant(value: ast.Literal) -> bytes {
     }
 }
 
-fn contract(expr: ast.Expr) -> bytes {
+fn contract(expr: ast.Expr) -> Result<bytes, Problem> {
     if let v: ast.Literal = expr.kind {
         return constant(v);
     }
@@ -41,13 +45,13 @@ fn contract(expr: ast.Expr) -> bytes {
         return variable.name;
     }
     if let field: ast.Field = expr.kind {
-        return contract(field.base) + "." + field.name;
+        return try contract(field.base) + "." + field.name;
     }
     if let unary: ast.Unary = expr.kind {
-        return unary.op + "(" + contract(unary.value) + ")";
+        return unary.op + "(" + try contract(unary.value) + ")";
     }
     if let binary: ast.Binary = expr.kind {
-        return b"(" + contract(binary.left) + " " + binary.op + " " + contract(binary.right) + ")";
+        return b"(" + try contract(binary.left) + " " + binary.op + " " + try contract(binary.right) + ")";
     }
     if let call: ast.Call = expr.kind {
         var parts: array.InternalArray<bytes> = array.of();
@@ -56,19 +60,19 @@ fn contract(expr: ast.Expr) -> bytes {
             if len(label) > 0 {
                 label += ": ";
             }
-            grow.append(borrow parts, label + contract(arg.value));
+            grow.append(borrow parts, label + try contract(arg.value));
         }
         return call.name + "(" + byteops.join(.parts, separator: ", ") + ")";
     }
-    panic("invalid checked contract");
+    return err(new Problem { message: "invalid checked contract" });
 }
 
-fn contracts(items: array.InternalArray<ast.Expr>) -> json.Value {
+fn contracts(items: array.InternalArray<ast.Expr>) -> Result<json.Value, Problem> {
     var values = array.allocate<bytes>(len(items));
     for item in items {
-        grow.append(borrow values, contract(item));
+        grow.append(borrow values, try contract(item));
     }
-    return strings(values);
+    return try strings(values);
 }
 
 // Dependencies precede the root source and its optional adjacent test file.
@@ -77,11 +81,11 @@ pub fn encode(
     files: array.InternalArray<ast.File>,
     root: uint64,
     registry: types.Registry
-) -> bytes {
+) -> Result<bytes, Problem> {
     assert(root < len(files));
     var name = json.null();
     if let h: ast.Header = array.at(files, root).header {
-        name = json.string(string(h.name));
+        name = json.string(try string(h.name));
     }
     var imports: array.InternalArray<bytes> = array.of();
     var declarations: array.InternalArray<json.Value> = array.of();
@@ -101,13 +105,13 @@ pub fn encode(
             } else {
                 var ops = array.allocate<json.Value>(len(protocol.methods));
                 for op in protocol.methods {
-                    grow.append(borrow ops, function(f: op, .registry));
+                    grow.append(borrow ops, try function(f: op, .registry));
                 }
                 grow.append(
                     borrow declarations,
                     json.object(
                         array.of(
-                            json.member(key: "name", value: json.string(string(protocol.name))),
+                            json.member(key: "name", value: json.string(try string(protocol.name))),
                             json.member(key: "interface", value: json.boolean(true)),
                             json.member(key: "methods", value: json.array_value(ops))
                         )
@@ -117,12 +121,12 @@ pub fn encode(
         }
         for n in file.nominal {
             if visible(name: n.name, exported: n.public) {
-                grow.append(borrow declarations, nominal(.n, .registry));
+                grow.append(borrow declarations, try nominal(.n, .registry));
             }
         }
         for f in file.functions {
             if !f.testing && !f.external && !contains_byte(data: f.name, needle: '$') && visible(name: f.name, exported: f.public) {
-                grow.append(borrow functions, function(.f, .registry));
+                grow.append(borrow functions, try function(.f, .registry));
             }
         }
         for c in file.constants {
@@ -133,8 +137,8 @@ pub fn encode(
                     borrow constants,
                     json.object(
                         array.of(
-                            json.member(key: "name", value: json.string(string(c.name))),
-                            json.member(key: "type", value: json.string(string(ty))),
+                            json.member(key: "name", value: json.string(try string(c.name))),
+                            json.member(key: "type", value: json.string(try string(ty))),
                             json.member(key: "value", value: json.decimal_integer(actions.decimal(c.value)))
                         )
                     )
@@ -145,13 +149,13 @@ pub fn encode(
     for source in files {
         for r in source.records {
             if visible(name: r.name, exported: r.public) {
-                grow.append(borrow declarations, record(.r, .registry, .hidden));
+                grow.append(borrow declarations, try record(.r, .registry, .hidden));
             }
         }
     }
     var members = array.of(
         json.member(key: "module", value: name),
-        json.member(key: "imports", value: strings(imports)),
+        json.member(key: "imports", value: try strings(imports)),
         json.member(key: "types", value: json.array_value(declarations)),
         json.member(key: "functions", value: json.array_value(functions))
     );
@@ -164,7 +168,7 @@ pub fn encode(
     return json.encode(json.object(members));
 }
 
-fn fields(items: array.InternalArray<ast.Binding>, registry: types.Registry) -> json.Value {
+fn fields(items: array.InternalArray<ast.Binding>, registry: types.Registry) -> Result<json.Value, Problem> {
     var entries: array.InternalArray<json.Value> = array.of();
     for p in items {
         if p.hidden {
@@ -177,8 +181,8 @@ fn fields(items: array.InternalArray<ast.Binding>, registry: types.Registry) -> 
             borrowed = true;
         }
         var members = array.of(
-            json.member(key: "name", value: json.string(string(p.name))),
-            json.member(key: "type", value: json.string(string(spelling(ty))))
+            json.member(key: "name", value: json.string(try string(p.name))),
+            json.member(key: "type", value: json.string(try string(spelling(ty))))
         );
         if types.needs_drop(.registry, item: ty) {
             grow.append(
@@ -196,8 +200,8 @@ fn fields(items: array.InternalArray<ast.Binding>, registry: types.Registry) -> 
     return json.array_value(entries);
 }
 
-fn function(f: ast.Function, registry: types.Registry) -> json.Value {
-    var item = header(
+fn function(f: ast.Function, registry: types.Registry) -> Result<json.Value, Problem> {
+    var item = try header(
         name: f.name,
         exported: f.public,
         asynchronous: f.asynchronous,
@@ -206,11 +210,11 @@ fn function(f: ast.Function, registry: types.Registry) -> json.Value {
     );
     grow.append(
         borrow item,
-        json.member(key: "params", value: fields(items: f.params, .registry))
+        json.member(key: "params", value: try fields(items: f.params, .registry))
     );
     grow.append(
         borrow item,
-        json.member(key: "return", value: result(output: f.output, failures: f.failures))
+        json.member(key: "return", value: try result(output: f.output, failures: f.failures))
     );
     if types.needs_drop(.registry, item: f.output) {
         grow.append(
@@ -222,7 +226,7 @@ fn function(f: ast.Function, registry: types.Registry) -> json.Value {
         grow.append(borrow item, json.member(key: "pure", value: json.boolean(true)));
     }
     if len(f.outputs) > 0 {
-        grow.append(borrow item, json.member(key: "outputs", value: strings(f.outputs)));
+        grow.append(borrow item, json.member(key: "outputs", value: try strings(f.outputs)));
     }
     var restrictions = f.pre;
     for condition in f.post {
@@ -230,7 +234,7 @@ fn function(f: ast.Function, registry: types.Registry) -> json.Value {
     }
     grow.append(
         borrow item,
-        json.member(key: "satisfies", value: contracts(restrictions))
+        json.member(key: "satisfies", value: try contracts(restrictions))
     );
     return json.object(item);
 }
@@ -241,9 +245,9 @@ fn header(
     asynchronous: bool,
     params: array.InternalArray<ast.Generic>,
     registry: types.Registry
-) -> array.InternalArray<json.Member> {
+) -> Result<array.InternalArray<json.Member>, Problem> {
     var members = array.of(
-        json.member(key: "name", value: json.string(string(name))),
+        json.member(key: "name", value: json.string(try string(name))),
         json.member(key: "public", value: json.boolean(exported))
     );
     if asynchronous {
@@ -252,18 +256,21 @@ fn header(
     if len(params) > 0 {
         var entries: array.InternalArray<json.Value> = array.of();
         for p in params {
-            var item = array.of(json.member(key: "name", value: json.string(string(p.name))));
+            var item = array.of(json.member(key: "name", value: json.string(try string(p.name))));
             if len(p.bounds) > 0 {
-                grow.append(borrow item, json.member(key: "bounds", value: strings(p.bounds)));
+                grow.append(borrow item, json.member(key: "bounds", value: try strings(p.bounds)));
             }
             if let cb: ast.Prototype = p.callback {
                 grow.append(
                     borrow item,
-                    json.member(key: "params", value: fields(items: cb.params, .registry))
+                    json.member(key: "params", value: try fields(items: cb.params, .registry))
                 );
                 grow.append(
                     borrow item,
-                    json.member(key: "return", value: result(output: cb.output, failures: cb.failures))
+                    json.member(
+                        key: "return",
+                        value: try result(output: cb.output, failures: cb.failures)
+                    )
                 );
             }
             grow.append(borrow entries, json.object(item));
@@ -296,8 +303,8 @@ fn literal(data: bytes, delim: byte) -> bytes {
     return computed;
 }
 
-fn nominal(n: ast.Nominal, registry: types.Registry) -> json.Value {
-    var item = header(
+fn nominal(n: ast.Nominal, registry: types.Registry) -> Result<json.Value, Problem> {
+    var item = try header(
         name: n.name,
         exported: n.public,
         asynchronous: false,
@@ -307,11 +314,11 @@ fn nominal(n: ast.Nominal, registry: types.Registry) -> json.Value {
     if len(n.conditions) > 0 {
         grow.append(
             borrow item,
-            json.member(key: "binder", value: json.string(string(n.binder)))
+            json.member(key: "binder", value: json.string(try string(n.binder)))
         );
         grow.append(
             borrow item,
-            json.member(key: "satisfies", value: contracts(n.conditions))
+            json.member(key: "satisfies", value: try contracts(n.conditions))
         );
     }
     if len(n.variants) == 1 {
@@ -319,7 +326,7 @@ fn nominal(n: ast.Nominal, registry: types.Registry) -> json.Value {
             borrow item,
             json.member(
                 key: "base",
-                value: json.string(string(spelling(array.at(n.variants, 0))))
+                value: json.string(try string(spelling(array.at(n.variants, 0))))
             )
         );
     } else {
@@ -327,13 +334,13 @@ fn nominal(n: ast.Nominal, registry: types.Registry) -> json.Value {
         for v in n.variants {
             grow.append(borrow variants, spelling(v));
         }
-        grow.append(borrow item, json.member(key: "variants", value: strings(variants)));
+        grow.append(borrow item, json.member(key: "variants", value: try strings(variants)));
     }
     return json.object(item);
 }
 
-fn record(r: ast.Record, registry: types.Registry, hidden: set.Set) -> json.Value {
-    var members = header(
+fn record(r: ast.Record, registry: types.Registry, hidden: set.Set) -> Result<json.Value, Problem> {
+    var members = try header(
         name: r.name,
         exported: r.public,
         asynchronous: false,
@@ -348,13 +355,13 @@ fn record(r: ast.Record, registry: types.Registry, hidden: set.Set) -> json.Valu
             }
             var methods: array.InternalArray<json.Value> = array.of();
             for f in p.methods {
-                grow.append(borrow methods, function(.f, .registry));
+                grow.append(borrow methods, try function(.f, .registry));
             }
             grow.append(
                 borrow impls,
                 json.object(
                     array.of(
-                        json.member(key: "name", value: json.string(string(p.name))),
+                        json.member(key: "name", value: json.string(try string(p.name))),
                         json.member(key: "methods", value: json.array_value(methods))
                     )
                 )
@@ -381,22 +388,22 @@ fn record(r: ast.Record, registry: types.Registry, hidden: set.Set) -> json.Valu
     }
     grow.append(
         borrow members,
-        json.member(key: "fields", value: fields(items: r.fields, .registry))
+        json.member(key: "fields", value: try fields(items: r.fields, .registry))
     );
     return json.object(members);
 }
 
-fn result(output: ast.Type, failures: array.InternalArray<ast.ErrorType>) -> json.Value {
+fn result(output: ast.Type, failures: array.InternalArray<ast.ErrorType>) -> Result<json.Value, Problem> {
     let value = spelling(output);
     if len(failures) == 0 {
-        return json.string(string(value));
+        return json.string(try string(value));
     }
     var names = array.allocate<bytes>(len(failures));
     for f in failures {
         grow.append(borrow names, spelling(f.ty));
     }
     return json.string(
-        string(
+        try string(
             b"Result<" + value + ", " + byteops.join(parts: names, separator: " | ") + ">"
         )
     );
@@ -422,18 +429,18 @@ fn spelling(item: ast.Type) -> bytes {
 
 // The parser has already checked identifiers, and literals are escaped
 // before they reach JSON. Raw binary data never goes through this conversion.
-fn string(data: bytes) -> str {
+fn string(data: bytes) -> Result<str, Problem> {
     return try utf8(data) match {
         (_: Utf8Error) => {
-            panic("invalid declaration spelling");
+            return err(new Problem { message: "invalid declaration spelling" });
         },
     };
 }
 
-fn strings(items: array.InternalArray<bytes>) -> json.Value {
+fn strings(items: array.InternalArray<bytes>) -> Result<json.Value, Problem> {
     var values = array.allocate<str>(len(items));
     for item in items {
-        grow.append(borrow values, string(item));
+        grow.append(borrow values, try string(item));
     }
     return json.strings(values);
 }

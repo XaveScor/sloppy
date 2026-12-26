@@ -1,11 +1,11 @@
-test functions_share_signatures_but_keep_bodies_and_coroutine_attributes_local {
+test functions_share_signatures_but_keep_bodies_and_coroutine_attributes_local -> Result<void, Invalid> {
     let a = b"void @\"sl.fn.worker\"(ptr %driver)";
     let b = b"{ i32, ptr } @\"sl.fn.lookup<T, U>\"()";
     let task = b" presplitcoroutine {\n  ret void\n}\n";
     let result = b" {\n  ret { i32, ptr } zeroinitializer\n}\n";
     let literal = b"@v1 = private unnamed_addr constant [25 x i8] c\"@sl.x = internal global \\00\"\n";
     let data = b"define internal " + a + task + literal + "define internal " + b + result;
-    let parts = partition(.data, count: 3);
+    let parts = try partition(.data, count: 3);
     assert(len(parts) == 3);
     let first = b"declare hidden " + a + "\n";
     let second = b"declare hidden " + b + "\n";
@@ -14,24 +14,41 @@ test functions_share_signatures_but_keep_bodies_and_coroutine_attributes_local {
     assert(array.at(parts, 2) == first + literal + "define hidden " + b + result);
 }
 
-test inline_runtime_helpers_are_visible_to_every_unit {
+test inline_runtime_helpers_are_visible_to_every_unit -> Result<void, Invalid> {
     let fast = b"define internal void @sl.drain(i64 %mark) alwaysinline {\n  call void @sl.drain.slow(i64 %mark)\n  ret void\n}\n";
     let slow = b"void @sl.drain.slow(i64 %mark)";
     let body = b" noinline {\n  ret void\n}\n";
-    let parts = partition(data: fast + "define internal " + slow + body, count: 2);
+    let parts = try partition(data: fast + "define internal " + slow + body, count: 2);
     assert(len(parts) == 2);
     assert(array.at(parts, 0) == fast + "define hidden " + slow + body);
     assert(array.at(parts, 1) == fast + "declare hidden " + slow + "\n");
 }
 
-test runtime_state_and_entry_point_have_one_definition {
+test malformed_input_returns_a_diagnostic {
+    let cases = array.of(b"define internal void @sl.bad() {\n", b"@sl.x = internal global i64\n");
+    for i, data in cases {
+        let parts = try partition(.data, count: 2) match {
+            (e: Invalid) => {
+                if i == 0 {
+                    assert(e.message == "unterminated LLVM function");
+                } else {
+                    assert(e.message == "missing global initializer");
+                }
+                continue;
+            },
+        };
+        assert(len(parts) == 0);
+    }
+}
+
+test runtime_state_and_entry_point_have_one_definition -> Result<void, Invalid> {
     let header = b"%fixed = type {ptr, i64, i64}\n";
     let state = b"@sl.arguments = internal global %fixed zeroinitializer\n";
     let helper = b"void @sl.init()";
     let body = b" {\n  ret void\n}\n";
     let entry = b"define i32 @main() {\n  call void @sl.init()\n  ret i32 0\n}\n";
     let data = header + state + "define internal " + helper + " noinline" + body + entry;
-    let parts = partition(.data, count: 2);
+    let parts = try partition(.data, count: 2);
     assert(len(parts) == 2);
     assert(
         array.at(parts, 0) == header + "@sl.arguments = hidden global %fixed zeroinitializer\ndefine hidden " + helper + " noinline" + body + entry

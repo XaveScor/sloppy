@@ -208,12 +208,8 @@ fn bind(
     for param in params {
         if let proto: ast.Prototype = param.callback {
             let expected = try prototype(borrow .s, at: param.at, item: proto, .env, .file);
-            try resolve_callback(
-                borrow .s,
-                .at,
-                name: lookup<bytes>(m: env.functions, key: param.name),
-                .expected
-            );
+            let callback_name = try lookup<bytes>(m: env.functions, key: param.name, at: param.at);
+            try resolve_callback(borrow .s, .at, name: callback_name, .expected);
         }
     }
     return env;
@@ -392,7 +388,7 @@ fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Cal
                 assert(
                     map.put<ast.Type>(m: borrow args_env.types, key: "Self", value: receiver)
                 );
-                let abstract_name = instance(
+                let abstract_name = try instance(
                     env: args_env,
                     name: b"@{" + s.caller + "}" + owner.name + parts,
                     params: op.generics
@@ -606,7 +602,7 @@ fn function(
     def: Located<ast.Function>,
     env: Bindings
 ) -> Result<bytes, parser.ParseError> {
-    let name = instance(.env, name: def.item.name, params: def.item.generics);
+    let name = try instance(.env, name: def.item.name, params: def.item.generics);
     if !try enter(borrow .s, .at, base: def.item.name, .name) {
         return name;
     }
@@ -622,7 +618,7 @@ fn function(
             if !protocols.known(all: s.protocols, name: bound) {
                 return err(issue(at: param.at, message: b"unknown interface '" + bound + "'"));
             }
-            let actual = lookup<ast.Type>(m: env.types, key: param.name);
+            let actual = try lookup<ast.Type>(m: env.types, key: param.name, at: param.at);
             grow.append(
                 borrow v.requirements,
                 new ast.Requirement { at: param.at, ty: actual, .bound }
@@ -662,7 +658,7 @@ fn functions(s: borrow State, file: uint64, unit: ast.File) -> Result<void, pars
         for p in item.generics {
             if let original: ast.Prototype = p.callback {
                 let proto = try prototype(borrow .s, at: p.at, item: original, .env, .file);
-                let callback_name = lookup<bytes>(m: env.functions, key: p.name);
+                let callback_name = try lookup<bytes>(m: env.functions, key: p.name, at: p.at);
                 assert(
                     map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: callback_name, value: proto)
                 );
@@ -754,18 +750,24 @@ fn index(files: array.InternalArray<ast.File>) -> State {
     return s;
 }
 
-fn instance(env: Bindings, name: bytes, params: array.InternalArray<ast.Generic>) -> bytes {
+fn instance(env: Bindings, name: bytes, params: array.InternalArray<ast.Generic>) -> Result<bytes, parser.ParseError> {
     if len(params) == 0 {
         return name;
     }
     var parts: array.InternalArray<bytes> = array.of();
     for p in params {
         if let _: ast.Prototype = p.callback {
-            grow.append(borrow parts, lookup<bytes>(m: env.functions, key: p.name));
+            grow.append(
+                borrow parts,
+                try lookup<bytes>(m: env.functions, key: p.name, at: p.at)
+            );
         } else {
             grow.append(
                 borrow parts,
-                spelling(item: lookup<ast.Type>(m: env.types, key: p.name), key: true)
+                spelling(
+                    item: try lookup<ast.Type>(m: env.types, key: p.name, at: p.at),
+                    key: true
+                )
             );
         }
     }
@@ -776,9 +778,9 @@ fn issue(at: lexer.Cursor, message: bytes) -> parser.ParseError {
     return new parser.ParseError { .at, code: "E0901", .message };
 }
 
-fn lookup<T: Copy>(m: map.Map<T>, key: bytes) -> T {
+fn lookup<T: Copy>(m: map.Map<T>, key: bytes, at: lexer.Cursor) -> Result<T, parser.ParseError> {
     let hit: optional.Some<T> = map.get<T>(.m, .key) else {
-        panic("missing specialization argument");
+        return err(issue(.at, message: b"missing specialization argument " + key));
     }
     return hit.value;
 }
@@ -803,7 +805,7 @@ fn nominal(
     def: Located<ast.Nominal>,
     env: Bindings
 ) -> Result<bytes, parser.ParseError> {
-    let name = instance(.env, name: def.item.name, params: def.item.generics);
+    let name = try instance(.env, name: def.item.name, params: def.item.generics);
     if !try enter(borrow .s, .at, base: def.item.name, .name) {
         return name;
     }
@@ -963,7 +965,7 @@ fn record(
     def: Located<ast.Record>,
     env: Bindings
 ) -> Result<bytes, parser.ParseError> {
-    let name = instance(.env, name: def.item.name, params: def.item.generics);
+    let name = try instance(.env, name: def.item.name, params: def.item.generics);
     if !try enter(borrow .s, .at, base: def.item.name, .name) {
         return name;
     }
@@ -979,7 +981,8 @@ fn record(
         for implementation in v.implementations {
             for op in implementation.methods {
                 if len(op.generics) == len(def.item.generics) {
-                    let target_fn = lookup<Located<ast.Function>>(
+                    let target_fn = try lookup<Located<ast.Function>>(
+                        .at,
                         m: s.functions,
                         key: def.item.name + "$" + implementation.name + "$" + op.name
                     );
@@ -1118,7 +1121,18 @@ fn target(env: Bindings, at: lexer.Cursor, name: bytes, item: ast.Type) -> Resul
 }
 
 pub fn template(name: bytes, params: array.InternalArray<ast.Generic>) -> bytes {
-    return instance(env: opaque(.name, .params), .name, .params);
+    if len(params) == 0 {
+        return name;
+    }
+    var parts = array.allocate<bytes>(len(params));
+    for p in params {
+        if let _: ast.Prototype = p.callback {
+            grow.append(borrow parts, b"@{" + name + "}" + p.name);
+        } else {
+            grow.append(borrow parts, b"@{}" + p.name);
+        }
+    }
+    return name + "<" + byteops.join(.parts, separator: ", ") + ">";
 }
 
 fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, parser.ParseError> {

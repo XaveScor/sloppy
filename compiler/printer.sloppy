@@ -2,6 +2,8 @@ module printer;
 import actions;
 import ast;
 import internal.array;
+import lexer;
+import parser;
 import std.byteops;
 import std.collections.algorithms;
 import std.collections.grow;
@@ -210,15 +212,15 @@ fn expression(x: ast.Expr) -> bytes {
     }
 }
 
-fn function(f: ast.Function) -> bytes {
-    let head = signature(f);
+fn function(f: ast.Function) -> Result<bytes, parser.ParseError> {
+    let head = try signature(f);
     if f.external {
         return head + ";";
     }
     return head + block(f.body);
 }
 
-fn generics(xs: array.InternalArray<ast.Generic>) -> bytes {
+fn generics(xs: array.InternalArray<ast.Generic>) -> Result<bytes, parser.ParseError> {
     if len(xs) == 0 {
         return "";
     }
@@ -229,7 +231,7 @@ fn generics(xs: array.InternalArray<ast.Generic>) -> bytes {
             value += b": " + byteops.join(parts: x.bounds, separator: " & ");
         }
         if let p: ast.Prototype = x.callback {
-            value += ": fn(" + bindings(p.params) + ")" + output(t: p.output, names: array.of(), failures: p.failures);
+            value += ": fn(" + bindings(p.params) + ")" + try output(at: x.at, t: p.output, names: array.of(), failures: p.failures);
         }
         grow.append(borrow parts, value);
     }
@@ -308,17 +310,18 @@ fn optional_expr(x: ast.OptionalExpr) -> bytes {
 }
 
 fn output(
+    at: lexer.Cursor,
     t: ast.Type,
     names: array.InternalArray<bytes>,
     failures: array.InternalArray<ast.ErrorType>
-) -> bytes {
+) -> Result<bytes, parser.ParseError> {
     var value = ty(t);
     if len(names) == 1 {
         value = label(array.at(names, 0)) + value;
     }
     if len(names) > 1 {
         let tuple: ast.Named = t else {
-            panic("tuple output");
+            return err(new parser.ParseError { .at, code: "E0001", message: "expected tuple output" });
         }
         var parts = array.allocate<bytes>(len(tuple.arguments_list));
         for i, part in tuple.arguments_list {
@@ -424,20 +427,20 @@ fn selector(s: ast.Selector) -> bytes {
     }
 }
 
-pub fn signature(f: ast.Function) -> bytes {
+pub fn signature(f: ast.Function) -> Result<bytes, parser.ParseError> {
     var head = when(flag: f.public, value: "pub ") + when(flag: f.external, value: "extern \"C\" ") + when(flag: f.is_pure, value: "pure ") + when(flag: f.asynchronous, value: "async ");
     if f.testing {
         head += "test " + f.name;
     } else {
-        head += "fn " + f.name + generics(f.generics) + "(" + bindings(f.params) + ")";
+        head += "fn " + f.name + try generics(f.generics) + "(" + bindings(f.params) + ")";
     }
     if !f.testing || len(f.failures) > 0 {
-        head += output(t: f.output, names: f.outputs, failures: f.failures);
+        head += try output(at: f.at, t: f.output, names: f.outputs, failures: f.failures);
     }
     return head + restrictions(f.pre) + restrictions(f.post);
 }
 
-pub fn source(file: ast.File) -> bytes {
+pub fn source(file: ast.File) -> Result<bytes, parser.ParseError> {
     var items: array.InternalArray<Item> = array.of();
     if let h: ast.Header = file.header {
         grow.append(
@@ -475,14 +478,14 @@ pub fn source(file: ast.File) -> bytes {
             new Item {
                 key: b"2" + n.name,
                 at: n.at.offset,
-                data: when(flag: n.public, value: "pub ") + "type " + n.name + generics(n.generics) + " = " + label(n.binder) + byteops.join(parts: variant_parts, separator: " | ") + restrictions(n.conditions) + ";",
+                data: when(flag: n.public, value: "pub ") + "type " + n.name + try generics(n.generics) + " = " + label(n.binder) + byteops.join(parts: variant_parts, separator: " | ") + restrictions(n.conditions) + ";",
             }
         );
     }
     for proto in file.protocols {
         var declaration = when(flag: proto.public, value: "pub ") + "interface " + proto.name + "{";
         for method in proto.methods {
-            declaration += signature(method) + ";";
+            declaration += try signature(method) + ";";
         }
         grow.append(
             borrow items,
@@ -501,7 +504,7 @@ pub fn source(file: ast.File) -> bytes {
             impls = array.section(impls, start: 1);
         }
         head += when(flag: r.public, value: "pub ") + "struct ";
-        head += r.name + generics(r.generics);
+        head += r.name + try generics(r.generics);
         head += "{" + bindings(r.fields);
         if len(r.fields) > 0 && len(impls) > 0 {
             head += ",";
@@ -509,7 +512,7 @@ pub fn source(file: ast.File) -> bytes {
         for implementation in impls {
             head += b"impl " + implementation.name + "{";
             for op in implementation.methods {
-                head += function(op);
+                head += try function(op);
             }
             head += "}";
         }
@@ -524,7 +527,7 @@ pub fn source(file: ast.File) -> bytes {
             new Item {
                 key: when(flag: !f.testing, value: "2") + when(flag: f.testing, value: "3") + f.name,
                 at: f.at.offset,
-                data: function(f),
+                data: try function(f),
             }
         );
     }

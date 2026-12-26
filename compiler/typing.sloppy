@@ -222,7 +222,7 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         let dest = array.at(args_list, 1).value;
         grow.append(borrow inputs, try parameter(.scope, borrow .s, item: dest, target: ref));
         let other: ast.Borrow = dest.kind else {
-            panic("expected borrow");
+            return err(symbols.error(.at, message: "expected borrow"));
         }
         try array_bound(s: s.proof, .at, a: keys.length(other.value), op: "<=", b: zero);
         try array_bound(
@@ -604,7 +604,7 @@ fn branch(
     if len(coverage.missing) > 0 {
         assert(len(inputs) == 1);
         let call: ir.Invoke = array.at(inputs, 0).op else {
-            panic("expected call");
+            return err(symbols.error(.at, message: "expected call"));
         }
         for tag in coverage.missing {
             assert(tag < len(call.failures));
@@ -641,61 +641,61 @@ fn branch(
             header: array.at(coverage.arms, index_in_cases)
         );
         let action = action_body(arm.action);
-        if let body: array.InternalArray<ast.Stmt> = action {
-            let block = try statements(scope: inner, borrow .s, .body);
-            if block.falls && !subject.handled {
-                return err(symbols.error(at: arm.at, message: "match expression block must exit"));
-            }
-            if block.falls && !ir.is(ty: output, name: "void") {
-                return err(symbols.error(at: arm.at, message: "handler must yield a value or exit"));
-            }
-            grow.append(
-                borrow inputs,
-                ir.leaf(at: arm.at, ty: ir.primitive("void"), op: ir.Operation(block))
-            );
-            if !block.falls {
+        match action {
+            (body: array.InternalArray<ast.Stmt>) => {
+                let block = try statements(scope: inner, borrow .s, .body);
+                if block.falls && !subject.handled {
+                    return err(symbols.error(at: arm.at, message: "match expression block must exit"));
+                }
+                if block.falls && !ir.is(ty: output, name: "void") {
+                    return err(symbols.error(at: arm.at, message: "handler must yield a value or exit"));
+                }
+                grow.append(
+                    borrow inputs,
+                    ir.leaf(at: arm.at, ty: ir.primitive("void"), op: ir.Operation(block))
+                );
+                if !block.falls {
+                    if subject.handled {
+                        escape(borrow .s, at: arm.at);
+                    }
+                    continue;
+                }
+            },
+            (item: ast.Expr) => {
+                var expected = hint;
+                if let _: ast.Absent = expected {
+                    expected = output;
+                }
                 if subject.handled {
-                    escape(borrow .s, at: arm.at);
+                    expected = output;
                 }
-                continue;
-            }
-        } else {
-            let item: ast.Expr = action else {
-                panic("expression arm");
-            }
-            var expected = hint;
-            if let _: ast.Absent = expected {
-                expected = output;
-            }
-            if subject.handled {
-                expected = output;
-            }
-            let value = try check(
-                scope: inner,
-                borrow .s,
-                .item,
-                .expected,
-                destination: subject.handled || destination
-            );
-            grow.append(borrow inputs, value);
-            if !subject.handled {
-                if let _: ast.Absent = output {
-                    output = ir.base(value.ty);
-                } else {
-                    try operators.expect(at: item.at, actual: value.ty, expected: output);
-                }
-                if value.range.known {
-                    if !range.known {
-                        range = value.range;
+                let value = try check(
+                    scope: inner,
+                    borrow .s,
+                    .item,
+                    .expected,
+                    destination: subject.handled || destination
+                );
+                grow.append(borrow inputs, value);
+                if !subject.handled {
+                    if let _: ast.Absent = output {
+                        output = ir.base(value.ty);
+                    } else {
+                        try operators.expect(at: item.at, actual: value.ty, expected: output);
                     }
-                    if integer.less(a: value.range.bounds.lo, b: range.bounds.lo) {
-                        range.bounds.lo = value.range.bounds.lo;
-                    }
-                    if integer.less(a: range.bounds.hi, b: value.range.bounds.hi) {
-                        range.bounds.hi = value.range.bounds.hi;
+                    if value.range.known {
+                        if !range.known {
+                            range = value.range;
+                        }
+                        if integer.less(a: value.range.bounds.lo, b: range.bounds.lo) {
+                            range.bounds.lo = value.range.bounds.lo;
+                        }
+                        if integer.less(a: range.bounds.hi, b: value.range.bounds.hi) {
+                            range.bounds.hi = value.range.bounds.hi;
+                        }
                     }
                 }
-            }
+            },
         }
         forget(borrow .s, locals: inner.locals, start: len(scope.locals));
         if falls {
@@ -930,11 +930,9 @@ fn compound(
         wrapping: false,
         strict: scope.strict
     );
-    let computed = predicate.binary(.at, left: lhs, .op, right: item);
+    let operation = new ast.Binary { left: lhs, .op, right: item };
+    let computed = new ast.Expr { .at, kind: ast.Expression(operation) };
     if ir.numeric(ty) && !places.has_borrow(item) {
-        let operation: ast.Binary = computed.kind else {
-            panic("missing compound operation");
-        }
         value = checked_arithmetic(s: borrow s.proof, b: operation, .value);
     }
     return try operators.fit(
@@ -1038,7 +1036,7 @@ fn data_operation(
         }
     }
     let limit: facts.Bound = length else {
-        panic("missing collection");
+        return err(symbols.error(.at, message: "missing collection"));
     }
     if let lo: facts.Bound = start {
         var upper = limit;

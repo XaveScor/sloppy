@@ -3,6 +3,7 @@ import ast;
 import flow;
 import internal.array;
 import lexer;
+import places;
 import std.collections.grow;
 import std.optional;
 import std.set;
@@ -58,7 +59,7 @@ fn access(s: borrow State, place: ast.Expr, at: lexer.Cursor, moving: bool) -> R
     } else {
         try expr(borrow .s, item: place);
     }
-    let name = flow.root(place);
+    let name = places.root(place);
     for i, slot in s.slots {
         if slot.name == name {
             try available(.slot, .at);
@@ -70,7 +71,14 @@ fn access(s: borrow State, place: ast.Expr, at: lexer.Cursor, moving: bool) -> R
             return;
         }
     }
-    panic("missing owner");
+    return err(
+        new Problem {
+            .at,
+            code: "E0701",
+            message: b"missing owner " + name,
+            related: array.of(),
+        }
+    );
 }
 
 fn available(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
@@ -124,7 +132,18 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
         match stmt.kind {
             (v: ast.Unpack) => {
                 try expr(borrow .s, item: v.value);
-                let kinds = flow.inferred(input: s.input, .at);
+                let kinds = try flow.inferred(input: s.input, .at) match {
+                    (_: flow.Missing) => {
+                        return err(
+                            new Problem {
+                                .at,
+                                code: "E0701",
+                                message: "missing inferred bindings",
+                                related: array.of(),
+                            }
+                        );
+                    },
+                };
                 for i, name in v.names {
                     if name != "_" {
                         assert(i < len(kinds));
@@ -134,7 +153,18 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
             },
             (variable: ast.InferredVar) => {
                 try expr(borrow .s, item: variable.value);
-                let inferred = flow.inferred(input: s.input, .at);
+                let inferred = try flow.inferred(input: s.input, .at) match {
+                    (_: flow.Missing) => {
+                        return err(
+                            new Problem {
+                                .at,
+                                code: "E0701",
+                                message: "missing inferred bindings",
+                                related: array.of(),
+                            }
+                        );
+                    },
+                };
                 assert(len(inferred) == 1);
                 bind(borrow .s, .at, name: variable.name, kind: array.at(inferred, 0));
             },
@@ -144,7 +174,7 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                 bind(borrow .s, .at, name: bound.name, .kind);
             },
             (assignment: ast.Assign) => {
-                write(borrow .s, place: assignment.target);
+                try write(borrow .s, place: assignment.target);
                 if assignment.op == "=" {
                     if let local: ast.Variable = assignment.target.kind {
                         try expr(borrow .s, item: assignment.value);
@@ -342,18 +372,18 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
             }
         }
         pattern(borrow .s, at: arm.at, item: arm.selector);
-        if let body: array.InternalArray<ast.Stmt> = arm.action {
-            if !try block(borrow .s, .body) {
-                continue;
-            }
-        } else {
-            let e: ast.Expr = arm.action else {
-                panic("invalid arm");
-            }
-            try expr(borrow .s, item: e);
-            if flow.calls(item: e, name: "panic") {
-                continue;
-            }
+        match arm.action {
+            (body: array.InternalArray<ast.Stmt>) => {
+                if !try block(borrow .s, .body) {
+                    continue;
+                }
+            },
+            (e: ast.Expr) => {
+                try expr(borrow .s, item: e);
+                if flow.calls(item: e, name: "panic") {
+                    continue;
+                }
+            },
         }
         try truncate(borrow .s, offset: len(before), at: arm.at);
         if falls {
@@ -427,7 +457,7 @@ fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
             try access(borrow .s, place: moved.value, at: item.at, moving: true);
         },
         (loan: ast.Borrow) => {
-            write(borrow .s, place: loan.value);
+            try write(borrow .s, place: loan.value);
             try access(borrow .s, place: loan.value, at: item.at, moving: false);
         },
         (call: ast.Call) => {
@@ -437,7 +467,7 @@ fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
             }
             for argument in call.arguments_list {
                 if let argument_loan: ast.Borrow = argument.value.kind {
-                    let name = flow.root(argument_loan.value);
+                    let name = places.root(argument_loan.value);
                     for i, active_slot in s.slots {
                         if active_slot.name == name {
                             array.at(s.slots, i).loan = optional.none<lexer.Cursor>();
@@ -606,8 +636,18 @@ fn truncate(s: borrow State, offset: uint64, at: lexer.Cursor) -> Result<void, P
 
 // Record writes through aggregate parameters during the forward walk.
 // The backward pass observes these paths on normal and error returns.
-fn write(s: borrow State, place: ast.Expr) -> void {
-    let name = flow.root(place);
+fn write(s: borrow State, place: ast.Expr) -> Result<void, Problem> {
+    let name = places.root(place);
+    if name == "" {
+        return err(
+            new Problem {
+                at: place.at,
+                code: "E0701",
+                message: "invalid assignment or borrow target",
+                related: array.of(),
+            }
+        );
+    }
     if set.contains(s: s.loans, key: name) {
         let path = flow.local_path(place);
         if path == "" {

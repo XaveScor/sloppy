@@ -4,6 +4,7 @@ import flow;
 import internal.array;
 import lexer;
 import ownership;
+import places;
 import std.collections.grow;
 import std.set;
 
@@ -36,16 +37,16 @@ pub struct Problem {
 
 fn arm_live(a: borrow Analysis, arm: ast.Case, after: Live, statement: bool) -> Live {
     var state = empty();
-    if let body: array.InternalArray<ast.Stmt> = arm.action {
-        state = block(borrow .a, .body, .after);
-    } else {
-        let value: ast.Expr = arm.action else {
-            panic("invalid arm");
-        }
-        if statement && !flow.calls(item: value, name: "panic") {
-            state = after;
-        }
-        expr(borrow .a, live: borrow state, item: value);
+    match arm.action {
+        (body: array.InternalArray<ast.Stmt>) => {
+            state = block(borrow .a, .body, .after);
+        },
+        (value: ast.Expr) => {
+            if statement && !flow.calls(item: value, name: "panic") {
+                state = after;
+            }
+            expr(borrow .a, live: borrow state, item: value);
+        },
     }
     pattern(borrow .a, live: borrow state, at: arm.at, item: arm.selector);
     return state;
@@ -59,7 +60,7 @@ fn assign(
     value: ast.Expr,
     replace: bool
 ) -> void {
-    let name = flow.root(target);
+    let name = places.root(target);
     let path = flow.local_path(target);
     var key = name;
     if path != "" {
@@ -128,7 +129,12 @@ fn block(a: borrow Analysis, body: array.InternalArray<ast.Stmt>, after: Live) -
         let at = stmt.at;
         match stmt.kind {
             (v: ast.Unpack) => {
-                let kinds = flow.inferred(input: a.input, .at);
+                let kinds = try flow.inferred(input: a.input, .at) match {
+                    (_: flow.Missing) => {
+                        grow.append(borrow a.errors, new Problem { .at, message: "missing inferred bindings" });
+                        continue;
+                    },
+                };
                 for j, name in v.names {
                     if name != "_" {
                         assert(j < len(kinds));
@@ -147,7 +153,12 @@ fn block(a: borrow Analysis, body: array.InternalArray<ast.Stmt>, after: Live) -
                 expr(borrow .a, borrow .live, item: v.value);
             },
             (variable: ast.InferredVar) => {
-                let inferred = flow.inferred(input: a.input, .at);
+                let inferred = try flow.inferred(input: a.input, .at) match {
+                    (_: flow.Missing) => {
+                        grow.append(borrow a.errors, new Problem { .at, message: "missing inferred bindings" });
+                        continue;
+                    },
+                };
                 assert(len(inferred) == 1);
                 binding(
                     borrow .a,
@@ -334,18 +345,13 @@ fn empty() -> Live {
 }
 
 fn expr(a: borrow Analysis, live: borrow Live, item: ast.Expr) -> void {
-    let path = flow.local_path(item);
-    if path != "" {
-        flow.add(s: borrow live.reads, key: path);
-        return;
-    }
     match item.kind {
         (_: ast.Literal) => {
         },
         (_: ast.Constant) => {
         },
-        (_: ast.Variable) => {
-            panic("missing path");
+        (variable: ast.Variable) => {
+            flow.add(s: borrow live.reads, key: variable.name);
         },
         (v: ast.Slice) => {
             expr(borrow .a, borrow .live, item: v.base);
@@ -378,11 +384,16 @@ fn expr(a: borrow Analysis, live: borrow Live, item: ast.Expr) -> void {
             }
         },
         (loan: ast.Borrow) => {
-            flow.add(s: borrow live.mutations, key: flow.root(loan.value));
+            flow.add(s: borrow live.mutations, key: places.root(loan.value));
             expr(borrow .a, borrow .live, item: loan.value);
         },
         (accessed: ast.Field) => {
-            expr(borrow .a, borrow .live, item: accessed.base);
+            let path = flow.local_path(item);
+            if path != "" {
+                flow.add(s: borrow live.reads, key: path);
+            } else {
+                expr(borrow .a, borrow .live, item: accessed.base);
+            }
         },
         (unary: ast.Unary) => {
             expr(borrow .a, borrow .live, item: unary.value);

@@ -64,7 +64,7 @@ fn bindings(input: Input, f: ast.Function) -> Result<array.InternalArray<Entry>,
         var item = f.output;
         if len(f.outputs) > 1 {
             let tuple: ast.Named = f.output else {
-                panic("tuple output");
+                return err(new Problem { message: "expected tuple output" });
             }
             assert(i < len(tuple.arguments_list));
             item = array.at(tuple.arguments_list, i);
@@ -138,12 +138,12 @@ fn describe(input: Input, local: walk.Local) -> Result<Entry, Problem> {
     }
 }
 
-fn encode(entry: Entry) -> json.Value {
+fn encode(entry: Entry) -> Result<json.Value, Problem> {
     return json.object(
         array.of(
-            json.member(key: "name", value: string(entry.name)),
-            json.member(key: "kind", value: string(entry.kind)),
-            json.member(key: "type", value: string(generics.source_names(entry.ty))),
+            json.member(key: "name", value: try string(entry.name)),
+            json.member(key: "kind", value: try string(entry.kind)),
+            json.member(key: "type", value: try string(generics.source_names(entry.ty))),
             json.member(key: "mutable", value: json.boolean(entry.kind == "var")),
             json.member(key: "inferred", value: json.boolean(entry.inferred)),
             json.member(key: "needs_drop", value: json.boolean(entry.needs_drop))
@@ -178,7 +178,7 @@ fn fields(input: Input, root: Entry, path: array.InternalArray<bytes>) -> Result
         }
     }
     if input.machine {
-        return json.encode(encode(current));
+        return json.encode(try encode(current));
     }
     return line(current);
 }
@@ -189,7 +189,11 @@ fn function(
     f: ast.Function,
     path: array.InternalArray<bytes>
 ) -> Result<bytes, Problem> {
-    let signature = printer.signature(source);
+    let signature = try printer.signature(source) match {
+        (invalid: parser.ParseError) => {
+            return err(new Problem { message: invalid.message });
+        },
+    };
     if len(path) == 0 && !input.locals && !input.machine {
         return signature;
     }
@@ -212,9 +216,9 @@ fn function(
     for value in entries {
         if input.machine {
             if value.kind == "param" {
-                grow.append(borrow params, encode(value));
+                grow.append(borrow params, try encode(value));
             } else {
-                grow.append(borrow locals, encode(value));
+                grow.append(borrow locals, try encode(value));
             }
         } else {
             grow.append(borrow lines, line(value));
@@ -224,13 +228,13 @@ fn function(
         return byteops.join(parts: lines, separator: "\n");
     }
     var members = array.of(
-        json.member(key: "name", value: string(source.name)),
+        json.member(key: "name", value: try string(source.name)),
         json.member(key: "kind", value: json.string("function")),
-        json.member(key: "type", value: string(signature)),
+        json.member(key: "type", value: try string(signature)),
         json.member(key: "params", value: json.array_value(params)),
         json.member(
             key: "return",
-            value: string(
+            value: try string(
                 generics.source_names(generics.result_type(item: f.output, errors: f.failures))
             )
         )
@@ -385,10 +389,10 @@ fn spelling(item: ast.Type) -> bytes {
     return generics.spelling(.item, key: true);
 }
 
-fn string(data: bytes) -> json.Value {
+fn string(data: bytes) -> Result<json.Value, Problem> {
     return json.string(try utf8(data) match {
         (_: Utf8Error) => {
-            panic("invalid symbol spelling");
+            return err(new Problem { message: "invalid symbol spelling" });
         },
     });
 }
