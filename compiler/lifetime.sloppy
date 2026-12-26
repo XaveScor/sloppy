@@ -6,6 +6,7 @@ import std.collections.grow;
 import std.map;
 import std.optional;
 import std.set;
+import symbols;
 
 #[derive(Copy)]
 pub struct Plan {
@@ -19,6 +20,7 @@ pub struct Plan {
 #[derive(Copy)]
 pub struct Step {
     retire: array.InternalArray<bytes>,
+    shared: bool,
     may_defer: bool,
     condition: bool,
     iteration: bool,
@@ -28,6 +30,9 @@ pub struct Step {
 // entire statement, including all iterations and all handler exits.
 #[derive(Copy)]
 struct Uses {
+    table: symbols.Table,
+    shared: array.InternalArray<ir.Binding>,
+    escapes: set.Set,
     balanced_calls: set.Set,
     at: uint64,
     last: map.Map<uint64>,
@@ -37,14 +42,20 @@ struct Uses {
 }
 
 fn block(s: borrow Uses, body: ir.Block) -> void {
-    for item in body.statements {
-        statement(borrow .s, value: item.kind);
+    // Nested bindings need the same last-use order as top-level ones.
+    var remaining = len(body.statements);
+    while remaining > 0 {
+        remaining -= 1;
+        assert(remaining < len(body.statements));
+        let item = array.at(body.statements, remaining).kind;
+        let alias = shared_row(.s, .item);
+        statement(borrow .s, value: item, shared: alias);
     }
 }
 
 // The last-use walk checks operands separately, including those of
 // immediate reads. A scalar result alone never proves a clean expression.
-fn clean_operation(value: ir.Node, immediate: bool, balanced: bool) -> bool {
+fn clean_operation(table: symbols.Table, value: ir.Node, immediate: bool, balanced: bool) -> bool {
     if immediate {
         if let _: ir.Read = value.op {
             return true;
@@ -56,7 +67,7 @@ fn clean_operation(value: ir.Node, immediate: bool, balanced: bool) -> bool {
             return true;
         }
     }
-    if !scalar_type(value.ty) {
+    if !plain(.table, ty: value.ty) {
         return false;
     }
     return match value.op {
@@ -96,11 +107,16 @@ pub fn direct_read(value: ir.Node) -> bool {
 // Only schedule bindings introduced in this block. A loan uses its
 // caller's lifetime. Drop follows ownership transfers and scope exits.
 pub fn endings(
+    table: symbols.Table,
     body: ir.Block,
     params: array.InternalArray<ir.Binding>,
+    shared: array.InternalArray<ir.Binding>,
     balanced_calls: set.Set
 ) -> Plan {
     var s = new Uses {
+        .table,
+        .shared,
+        escapes: set.empty(),
         .balanced_calls,
         at: 0,
         last: map.empty<uint64>(),
@@ -118,11 +134,14 @@ pub fn endings(
         s.may_defer = false;
         s.condition = false;
         s.iteration = false;
-        statement(borrow .s, value: array.at(body.statements, remaining).kind);
+        let current = array.at(body.statements, remaining).kind;
+        let alias = shared_row(.s, item: current);
+        statement(borrow .s, value: current, shared: alias);
         grow.append(
             borrow out,
             new Step {
                 retire: array.of(),
+                shared: alias,
                 may_defer: s.may_defer,
                 condition: s.condition,
                 iteration: s.iteration,
@@ -132,12 +151,18 @@ pub fn endings(
     }
     for param in params {
         // Even an unused, owned parameter can be retired by the final pop.
-        cleanup = cleanup || param.needs_drop || !scalar_type(param.ty);
+        cleanup = cleanup || param.needs_drop || !plain(.table, ty: param.ty);
         schedule(borrow .out, .s, binding: param);
     }
-    for stmt in body.statements {
+    for i, step in out {
+        assert(i < len(body.statements));
+        let pos = len(body.statements) - 1 - i;
+        assert(pos < len(body.statements));
+        let stmt = array.at(body.statements, pos);
         if let b: ir.Bind = stmt.kind {
-            schedule(borrow .out, .s, binding: b.binding);
+            if !step.shared {
+                schedule(borrow .out, .s, binding: b.binding);
+            }
         } else if let u: ir.Unpack = stmt.kind {
             for item in u.bindings {
                 schedule(borrow .out, .s, binding: item);
@@ -147,6 +172,12 @@ pub fn endings(
         }
     }
     return new Plan { reversed: out, may_defer: cleanup };
+}
+
+fn escape(s: borrow Uses, name: bytes) -> void {
+    if len(s.shared) > 0 && !set.contains(s: s.escapes, key: name) {
+        assert(set.insert(s: borrow s.escapes, key: name));
+    }
 }
 
 // Classify the same direct reads as the emitter. Their source stays live
@@ -184,13 +215,20 @@ fn operand(s: borrow Uses, value: ir.Node, immediate: bool) -> void {
         if let call: ir.Invoke = value.op {
             balanced = set.contains(s: s.balanced_calls, key: call.name);
         }
-        s.may_defer = !clean_operation(.value, .immediate, .balanced);
+        s.may_defer = !clean_operation(table: s.table, .value, .immediate, .balanced);
     }
     if let r: ir.Read = value.op {
+        if !immediate {
+            if let _: ir.ArrayType = value.ty {
+                escape(borrow .s, name: r.name);
+            }
+        }
         touch(borrow .s, name: r.name);
     } else if let t: ir.Take = value.op {
+        escape(borrow .s, name: t.name);
         touch(borrow .s, name: t.name);
     } else if let p: ir.Place = value.op {
+        escape(borrow .s, name: p.root);
         touch(borrow .s, name: p.root);
     } else if let field: ir.Field = value.op {
         touch(borrow .s, name: field.root);
@@ -207,12 +245,30 @@ fn operand(s: borrow Uses, value: ir.Node, immediate: bool) -> void {
     }
 }
 
+fn plain(table: symbols.Table, ty: ir.Type) -> bool {
+    let n: ir.Name = ir.base(ty) else {
+        return scalar_type(.ty);
+    }
+    let record: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: n.name) else {
+        return false;
+    }
+    if record.value.drop_fn != "" {
+        return false;
+    }
+    for field in record.value.fields {
+        if !scalar_type(field.ty) {
+            return false;
+        }
+    }
+    return true;
+}
+
 pub fn scalar_type(ty: ir.Type) -> bool {
     return ir.numeric(ty) || ir.is(.ty, name: "bool") || ir.is(.ty, name: "void");
 }
 
 fn schedule(out: borrow array.InternalArray<Step>, s: Uses, binding: ir.Binding) -> void {
-    if binding.name == "_" || binding.needs_drop || scalar_type(binding.ty) {
+    if binding.name == "_" || binding.needs_drop || plain(table: s.table, ty: binding.ty) {
         return;
     }
     if let _: ir.Loan = binding.ty {
@@ -226,6 +282,39 @@ fn schedule(out: borrow array.InternalArray<Step>, s: Uses, binding: ir.Binding)
     }
 }
 
+// Only an immutable parameter with a caller-owned lifetime can supply
+// a row without pinning it. The backwards walk has seen every use.
+fn shared_row(s: Uses, item: ir.Statement) -> bool {
+    if len(s.shared) == 0 {
+        return false;
+    }
+    let b: ir.Bind = item else {
+        return false;
+    }
+    if b.binding.mutable || b.binding.needs_drop || set.contains(s: s.escapes, key: b.binding.name) {
+        return false;
+    }
+    let _: ir.ArrayType = b.binding.ty else {
+        return false;
+    }
+    let _: ir.Index = b.value.op else {
+        return false;
+    }
+    assert(len(b.value.inputs) == 2);
+    let source: ir.Read = array.at(b.value.inputs, 0).op else {
+        return false;
+    }
+    if !stable_input(array.at(b.value.inputs, 1)) {
+        return false;
+    }
+    for param in s.shared {
+        if param.name == source.name {
+            return true;
+        }
+    }
+    return false;
+}
+
 // No call or write can invalidate an earlier descriptor during evaluation.
 fn stable_input(value: ir.Node) -> bool {
     if let _: ast.Literal = value.op {
@@ -233,6 +322,9 @@ fn stable_input(value: ir.Node) -> bool {
     }
     if let _: ir.Read = value.op {
         return true;
+    }
+    if let _: ir.Field = value.op {
+        return stable_inputs(value.inputs);
     }
     if let _: ir.Binary = value.op {
         return stable_inputs(value.inputs);
@@ -250,13 +342,13 @@ pub fn stable_inputs(inputs: array.InternalArray<ir.Node>) -> bool {
     return true;
 }
 
-fn statement(s: borrow Uses, value: ir.Statement) -> void {
+fn statement(s: borrow Uses, value: ir.Statement, shared: bool) -> void {
     match value {
         (b: ir.Bind) => {
-            if b.binding.needs_drop || !scalar_type(b.binding.ty) {
+            if !shared && (b.binding.needs_drop || !plain(table: s.table, ty: b.binding.ty)) {
                 s.may_defer = true;
             }
-            node(borrow .s, value: b.value);
+            operand(borrow .s, value: b.value, immediate: shared);
         },
         (u: ir.Unpack) => {
             s.may_defer = true;

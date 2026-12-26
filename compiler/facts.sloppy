@@ -149,7 +149,11 @@ pub fn bind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) -> v
             }
         }
     }
-    add(borrow .s, a: dest, op: "==", b: keys.key(value));
+    let key = keys.key(value);
+    add(borrow .s, a: dest, op: "==", b: key);
+    if let offset: keys.Offset = key {
+        shift_capacity(borrow .s, .dest, .offset);
+    }
     if aggregate {
         bind_lengths(borrow .s, .name, .value);
     }
@@ -248,6 +252,18 @@ pub fn bounds(s: State, k: keys.Key) -> integer.Interval {
     return range;
 }
 
+// A checked addition that returned successfully constrains the original
+// operand. Subsequent writes invalidate this bound like any other guard.
+pub fn checked_offset(s: borrow State, a: keys.Key, b: keys.Key, limit: integer.Int) -> void {
+    let delta: integer.Int = b else {
+        return;
+    }
+    if !delta.negative && delta.magnitude > 0 {
+        let upper = integer.offset(a: limit, delta: integer.opposite(delta));
+        add(borrow .s, .a, op: "<=", b: keys.Key(upper));
+    }
+}
+
 pub fn compare(s: State, a: keys.Key, op: bytes, b: keys.Key) -> Truth {
     if let _: keys.Unknown = a {
         return unknown();
@@ -290,6 +306,42 @@ fn contains(edges: array.InternalArray<Edge>, op: bytes, b: keys.Key) -> bool {
 
 pub fn empty() -> State {
     return new State { rows: array.of() };
+}
+
+// A reset to zero also satisfies the capacity check on the other path.
+fn fits_remaining(other: State, a: keys.Key, edge: Edge) -> bool {
+    if edge.op != "<=" {
+        return false;
+    }
+    let _: keys.Difference = edge.right else {
+        return false;
+    }
+    return intervals(
+        a: bounds(s: other, k: a),
+        op: "<=",
+        b: bounds(s: other, k: edge.right)
+    );
+}
+
+// The operands are nonnegative. A <= limit - B implies A + B <= limit,
+// including when the saved capacity was computed for a larger increment.
+fn fits_sum(s: State, a: keys.Key, b: keys.Key, limit: integer.Int, follow: bool) -> bool {
+    for edge in outgoing(.s, k: a) {
+        if edge.op != "<=" && edge.op != "<" && edge.op != "==" {
+            continue;
+        }
+        let remaining: keys.Difference = edge.right else {
+            // A range index can be bounded by the reserved width.
+            if follow && !numeric(edge.right) && fits_sum(.s, a: edge.right, .b, .limit, follow: false) {
+                return true;
+            }
+            continue;
+        }
+        if !integer.less(a: limit, b: bounds(.s, k: remaining.left).hi) && proves(.s, a: b, op: "<=", b: remaining.right, paths: true) {
+            return true;
+        }
+    }
+    return false;
 }
 
 pub fn forget(s: borrow State, name: bytes) -> void {
@@ -354,7 +406,7 @@ pub fn intersect(s: borrow State, other: State) -> void {
         let candidates = outgoing(s: other, k: row.left);
         var edges: array.InternalArray<Edge> = array.of();
         for edge in row.edges {
-            if contains(edges: candidates, op: edge.op, b: edge.right) {
+            if contains(edges: candidates, op: edge.op, b: edge.right) || fits_remaining(.other, a: row.left, .edge) {
                 grow.append(borrow edges, edge);
             }
         }
@@ -634,6 +686,10 @@ pub fn read(s: borrow State, item: ast.Expr, declared: integer.Interval) -> inte
     if let _: keys.Unknown = k {
         return declared;
     }
+    if let _: keys.Difference = k {
+        // The evaluated subtraction has already passed its own checks.
+        infer(borrow .s, a: k, op: "==", range: declared);
+    }
     if let p: keys.Path = k {
         if let _: ast.Variable = item.kind {
             restrict(borrow .s, name: p.name, range: declared);
@@ -699,6 +755,13 @@ fn row_index(s: State, k: keys.Key) -> uint64 {
     return len(s.rows);
 }
 
+pub fn safe_arithmetic(s: State, op: bytes, a: keys.Key, b: keys.Key, limit: integer.Int) -> bool {
+    if op == "-" {
+        return proves(.s, a: b, op: "<=", b: a, paths: true);
+    }
+    return fits_sum(.s, .a, .b, .limit, follow: true) || fits_sum(.s, a: b, b: a, .limit, follow: true);
+}
+
 fn seen(work: array.InternalArray<Step>, step: Step) -> bool {
     for prior in work {
         if step.enough == prior.enough && keys.same(a: step.from, b: prior.from) {
@@ -706,6 +769,34 @@ fn seen(work: array.InternalArray<Step>, step: Step) -> bool {
         }
     }
     return false;
+}
+
+// If base <= limit - steps and steps == n + 1, the saved base + 1
+// is bounded by limit - n even after base itself gets reassigned.
+fn shift_capacity(s: borrow State, dest: keys.Key, offset: keys.Offset) -> void {
+    if offset.delta.negative || offset.delta.magnitude == 0 {
+        return;
+    }
+    for edge in outgoing(.s, k: offset.base) {
+        if edge.op != "<=" {
+            continue;
+        }
+        let remaining: keys.Difference = edge.right else {
+            continue;
+        }
+        for alias in outgoing(.s, k: remaining.right) {
+            if alias.op != "==" {
+                continue;
+            }
+            let shifted: keys.Offset = alias.right else {
+                continue;
+            }
+            if integer.same(a: shifted.delta, b: offset.delta) {
+                let capacity = keys.Key(new keys.Difference { left: remaining.left, right: shifted.base });
+                add(borrow .s, a: dest, op: "<=", b: capacity);
+            }
+        }
+    }
 }
 
 // Shrinking invalidates the old last index and the facts about its value.

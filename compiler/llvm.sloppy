@@ -33,6 +33,7 @@ struct State {
     table: symbols.Table,
     external: set.Set,
     balanced_calls: set.Set,
+    shared: array.InternalArray<ir.Binding>,
     queued: set.Set,
     queue: array.InternalArray<bytes>,
     declared: set.Set,
@@ -809,7 +810,9 @@ fn data_op(
         } else if label == "needle" {
             needle = array.at(values, i);
         } else {
-            let idx = offset64(
+            // Typing proves each endpoint is nonnegative and within the
+            // collection length, including for signed and wide operands.
+            let idx = index64(
                 borrow .s,
                 node: array.at(node.inputs, i),
                 value: array.at(values, i)
@@ -825,10 +828,7 @@ fn data_op(
     if op.name == "slice" {
         container = layout(node.ty);
     }
-    let size = extract(borrow .s, t: container, value: data, index: 1);
     if op.name != "slice" {
-        let valid = temp(borrow .s, rhs: b"icmp ule i64 " + first + ", " + size);
-        require(borrow .s, at: node.at, cond: valid, message: "start out of bounds");
         let found = temp(
             borrow .s,
             rhs: b"call i64 @sl.find(%seq " + data + ", i8 " + needle + ", i64 " + first + ")"
@@ -839,16 +839,8 @@ fn data_op(
         return temp(borrow .s, rhs: b"icmp ne i64 " + found + ", -1");
     }
     if last == "" {
-        last = size;
+        last = extract(borrow .s, t: container, value: data, index: 1);
     }
-    let pred = match op.inclusive {
-        true => b"ult",
-        false => b"ule",
-    };
-    let ordered = temp(borrow .s, rhs: b"icmp ule i64 " + first + ", " + last);
-    let fits = temp(borrow .s, rhs: b"icmp " + pred + " i64 " + last + ", " + size);
-    let ok = temp(borrow .s, rhs: b"and i1 " + ordered + ", " + fits);
-    require(borrow .s, at: node.at, cond: ok, message: "slice out of bounds");
     if op.inclusive {
         last = temp(borrow .s, rhs: b"add i64 " + last + ", 1");
     }
@@ -1628,7 +1620,23 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     if !shared {
         owned = f.params;
     }
-    let plan = lifetime.endings(body: f.body, params: owned, balanced_calls: s.balanced_calls);
+    s.shared = array.of();
+    if shared && !f.asynchronous {
+        for param in f.params {
+            if let outer: ir.ArrayType = param.ty {
+                if let _: ir.ArrayType = outer.item {
+                    grow.append(borrow s.shared, param);
+                }
+            }
+        }
+    }
+    let plan = lifetime.endings(
+        table: s.table,
+        body: f.body,
+        params: owned,
+        shared: s.shared,
+        balanced_calls: s.balanced_calls
+    );
     s.cleanup = plan.may_defer || f.asynchronous || len(f.failures) > 0 || !lifetime.scalar_type(f.output);
     enter_region(borrow s);
     s.scratch = map.empty<bytes>();
@@ -1779,6 +1787,7 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         .table,
         .external,
         balanced_calls: set.empty(),
+        shared: array.of(),
         queued: set.empty(),
         queue: array.of(),
         declared: set.empty(),
@@ -2185,15 +2194,6 @@ fn num(n: uint64) -> bytes {
     return bytes(text(n));
 }
 
-fn offset64(s: borrow State, node: ir.Node, value: bytes) -> bytes {
-    let ty = ir.primitive("uint64");
-    if ir.width(node.ty) > 64 || signed(node.ty) {
-        let ok = in_range(borrow .s, ty: node.ty, .value, limits: ir.limits(ty));
-        require(borrow .s, at: node.at, cond: ok, message: "index out of bounds");
-    }
-    return cast(borrow .s, .value, source: node.ty, target: ty);
-}
-
 // A distinct helper per concrete type, registered before descending through
 // arrays and boxed alternatives so recursive types refer to the same helper.
 fn owner_visitor(s: borrow State, ty: ir.Type) -> bytes {
@@ -2575,7 +2575,13 @@ fn schedule(s: borrow State, name: bytes) -> void {
 }
 
 fn scoped_block(s: borrow State, body: ir.Block) -> void {
-    let plan = lifetime.endings(.body, params: array.of(), balanced_calls: s.balanced_calls);
+    let plan = lifetime.endings(
+        table: s.table,
+        .body,
+        params: array.of(),
+        shared: s.shared,
+        balanced_calls: s.balanced_calls
+    );
     statements(borrow .s, .body, reversed: plan.reversed);
 }
 
@@ -2666,7 +2672,23 @@ fn start(s: borrow State, label: bytes) -> void {
 fn statement(s: borrow State, item: ir.Statement, step: lifetime.Step) -> void {
     match item {
         (b: ir.Bind) => {
-            let init = expr(borrow .s, node: b.value);
+            let init = evaluate(borrow .s, node: b.value, immediate: step.shared);
+            if step.shared {
+                let t = layout(b.binding.ty);
+                let address = slot(borrow .s, .t);
+                store_value(borrow .s, .t, value: init, .address);
+                grow.append(
+                    borrow s.locals,
+                    new Local {
+                        token: active_region(s),
+                        name: b.binding.name,
+                        ty: b.binding.ty,
+                        .address,
+                        root: "",
+                    }
+                );
+                return;
+            }
             bind(borrow .s, name: b.binding.name, ty: b.binding.ty, value: init);
         },
         (u: ir.Unpack) => {

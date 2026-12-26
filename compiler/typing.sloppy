@@ -477,7 +477,7 @@ fn binary(
         s.proof = saved;
         facts.forget_borrows(s: borrow s.proof, item: b.right);
     }
-    return try operators.binary(
+    let result = try operators.binary(
         table: scope.table,
         .at,
         .op,
@@ -487,6 +487,7 @@ fn binary(
         .wrapping,
         strict: scope.strict
     );
+    return checked_arithmetic(s: borrow s.proof, .b, value: result);
 }
 
 fn bind(
@@ -831,11 +832,45 @@ fn check_discard(at: lexer.Cursor, ty: ir.Type) -> Result<void, predicate.Proble
     }
 }
 
+fn checked_arithmetic(s: borrow facts.State, b: ast.Binary, value: ir.Node) -> ir.Node {
+    if b.op != "+" && b.op != "-" {
+        return value;
+    }
+    let original: ir.Binary = value.op else {
+        return value;
+    }
+    if !original.guard_overflow {
+        return value;
+    }
+    assert(len(value.inputs) == 2);
+    if array.at(value.inputs, 0).range.bounds.lo.negative || array.at(value.inputs, 1).range.bounds.lo.negative {
+        return value;
+    }
+    let left = keys.key(b.left);
+    let right = keys.key(b.right);
+    let limit = ir.limits(value.ty).hi;
+    if facts.safe_arithmetic(.s, op: b.op, a: left, b: right, .limit) {
+        var operation = original;
+        operation.guard_overflow = false;
+        var result = value;
+        result.op = ir.Operation(operation);
+        return result;
+    }
+    if b.op == "+" {
+        facts.checked_offset(borrow .s, a: left, b: right, .limit);
+    }
+    return value;
+}
+
 // Check both the source clause and its expanded proof. Strict arithmetic
 // applies to the latter so a proof cannot rely on a runtime trap.
 pub fn clause(scope: Scope, s: borrow State, item: contracts.Check) -> Result<void, predicate.Problem> {
     let ty = ir.primitive("bool");
+    // Both trees describe the same evaluation. A successful runtime
+    // guard in the source cannot justify the expanded proof.
+    let entry = s.proof;
     let source = try typed(.scope, borrow .s, item: item.original, .ty);
+    s.proof = entry;
     var strict = scope;
     strict.strict = true;
     let expanded = try typed(scope: strict, borrow .s, item: item.expanded, .ty);
@@ -866,7 +901,7 @@ fn compound(
             symbols.error(.at, message: b"invalid compound assignment for " + ir.display(target))
         );
     }
-    let value = try operators.binary(
+    var value = try operators.binary(
         table: scope.table,
         .at,
         .op,
@@ -877,6 +912,12 @@ fn compound(
         strict: scope.strict
     );
     let computed = predicate.binary(.at, left: lhs, .op, right: item);
+    if ir.numeric(ty) && !places.has_borrow(item) {
+        let operation: ast.Binary = computed.kind else {
+            panic("missing compound operation");
+        }
+        value = checked_arithmetic(s: borrow s.proof, b: operation, .value);
+    }
     return try operators.fit(
         table: scope.table,
         ctx: scope.ctx,

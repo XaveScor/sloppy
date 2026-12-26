@@ -5,7 +5,13 @@ import integer;
 import internal.array;
 import places;
 
-pub type Key = Unknown | integer.Int | Path | Length | Offset | Remainder | Logical;
+#[derive(Copy)]
+pub struct Difference {
+    left: Key,
+    right: Key,
+}
+
+pub type Key = Unknown | integer.Int | Path | Length | Offset | Difference | Remainder | Logical;
 
 #[derive(Copy)]
 pub struct Length {
@@ -52,7 +58,15 @@ fn affected(candidate: bytes, name: bytes) -> bool {
 }
 
 fn binary(expr: ast.Binary) -> Key {
-    let right: integer.Int = key(expr.right) else {
+    let rhs = key(expr.right);
+    let right: integer.Int = rhs else {
+        if expr.op == "-" {
+            let lhs = key(expr.left);
+            if !valid(lhs) || !valid(rhs) {
+                return unknown();
+            }
+            return Key(new Difference { left: lhs, right: rhs });
+        }
         return unknown();
     }
     let base = key(expr.left);
@@ -109,6 +123,25 @@ pub fn changes(item: ast.Expr, base: ast.Expr) -> bool {
     return false;
 }
 
+fn comparison(item: ast.Expr, parameter: bytes) -> bool {
+    let bin: ast.Binary = item.kind else {
+        return false;
+    }
+    if bin.op == "&&" || bin.op == "||" {
+        return comparison(item: bin.left, .parameter) && comparison(item: bin.right, .parameter);
+    }
+    if bin.op != "==" && bin.op != "!=" && bin.op != "<" && bin.op != ">" && bin.op != "<=" && bin.op != ">=" {
+        return false;
+    }
+    let input: ast.Variable = bin.left.kind else {
+        return false;
+    }
+    if let _: integer.Int = key(bin.right) {
+        return input.name == parameter;
+    }
+    return false;
+}
+
 fn decimal(n: integer.Int) -> bytes {
     if n.negative {
         return b"-" + bytes(text(n.magnitude));
@@ -140,6 +173,9 @@ pub fn depends(k: Key, name: bytes, length_only: bool) -> bool {
         },
         (x: Offset) => {
             return depends(k: x.base, .name, .length_only);
+        },
+        (d: Difference) => {
+            return depends(k: d.left, .name, .length_only) || depends(k: d.right, .name, .length_only);
         },
         (r: Remainder) => {
             return depends(k: r.base, .name, .length_only);
@@ -328,6 +364,12 @@ pub fn same(a: Key, b: Key) -> bool {
             }
             return integer.same(a: x.delta, b: y.delta) && same(a: x.base, b: y.base);
         },
+        (d: Difference) => {
+            let diff: Difference = b else {
+                return false;
+            }
+            return same(a: d.left, b: diff.left) && same(a: d.right, b: diff.right);
+        },
         (r: Remainder) => {
             let s: Remainder = b else {
                 return false;
@@ -343,12 +385,49 @@ pub fn same(a: Key, b: Key) -> bool {
     }
 }
 
+// These comparisons can refine a branch without making an ordinary
+// function callable from satisfies. Only the parameter and constants
+// are observed, and evaluating the predicate has no side effects.
+pub fn simple_predicate(f: ast.Function) -> ast.OptionalExpr {
+    let absent = ast.OptionalExpr(new ast.Absent {});
+    if len(f.params) != 1 || len(f.body) != 1 || f.asynchronous || len(f.failures) != 0 {
+        return absent;
+    }
+    let output: ast.Primitive = f.output else {
+        return absent;
+    }
+    if output.name != "bool" {
+        return absent;
+    }
+    let param = array.at(f.params, 0);
+    let _: ast.Primitive = param.ty else {
+        return absent;
+    }
+    let result: ast.Return = array.at(f.body, 0).kind else {
+        return absent;
+    }
+    let condition: ast.Expr = result.value else {
+        return absent;
+    }
+    if comparison(item: condition, parameter: param.name) {
+        return result.value;
+    }
+    return absent;
+}
+
 pub fn size(name: bytes) -> Key {
     return Key(new Length { .name });
 }
 
 pub fn unknown() -> Key {
     return Key(new Unknown {});
+}
+
+fn valid(k: Key) -> bool {
+    if let _: Unknown = k {
+        return false;
+    }
+    return true;
 }
 
 pub fn variable(name: bytes) -> Key {

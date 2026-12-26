@@ -23,8 +23,15 @@ pub struct Check {
 }
 
 #[derive(Copy)]
+pub struct Comparison {
+    parameter: bytes,
+    test_expr: ast.Expr,
+}
+
+#[derive(Copy)]
 pub struct Context {
     templates: map.Map<predicate.Template>,
+    comparisons: map.Map<Comparison>,
     signatures: map.Map<Signature>,
     refinements: map.Map<array.InternalArray<Layer>>,
 }
@@ -142,6 +149,16 @@ pub fn assume(ctx: Context, s: borrow facts.State, item: ast.Expr, value: bool) 
         }
     }
     if let call: ast.Call = item.kind {
+        if keys.plain(call) && len(call.arguments_list) == 1 {
+            let actual = array.at(call.arguments_list, 0).value;
+            if let _: ast.Variable = actual.kind {
+                if let hit: optional.Some<Comparison> = map.get<Comparison>(m: ctx.comparisons, key: call.name) {
+                    let condition = try predicate.substitute(item: hit.value.test_expr, binder: hit.value.parameter, .actual);
+                    facts.assume(borrow .s, item: condition, .value);
+                    return;
+                }
+            }
+        }
         if map.contains<predicate.Template>(m: ctx.templates, key: call.name) {
             let expanded = try proof(.ctx, .item) match {
                 (_: predicate.Problem) => {
@@ -336,6 +353,7 @@ pub fn operation(at: lexer.Cursor, string: bool) -> Result<void, predicate.Probl
 pub fn prepare(program: generics.Output, paths: array.InternalArray<bytes>) -> Result<Context, predicate.Problem> {
     var ctx = new Context {
         templates: map.empty<predicate.Template>(),
+        comparisons: map.empty<Comparison>(),
         signatures: map.empty<Signature>(),
         refinements: map.empty<array.InternalArray<Layer>>(),
     };
@@ -349,6 +367,15 @@ pub fn prepare(program: generics.Output, paths: array.InternalArray<bytes>) -> R
             };
             assert(
                 map.put<predicate.Template>(m: borrow ctx.templates, key: p.item.name, value: template)
+            );
+        } else if let condition: ast.Expr = keys.simple_predicate(p.item) {
+            assert(len(p.item.params) == 1);
+            let summary = new Comparison {
+                parameter: array.at(p.item.params, 0).name,
+                test_expr: condition,
+            };
+            assert(
+                map.put<Comparison>(m: borrow ctx.comparisons, key: p.item.name, value: summary)
             );
         }
     }
