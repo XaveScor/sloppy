@@ -216,12 +216,9 @@ pub fn plan(
         let next = b"refs/heads/" + target;
         try quiet(.repo, argv: array.of("check-ref-format", next));
         let existing = try gitwork.pointer(.repo, ref: next);
-        let sha = try objects.lookup(borrow .db, key: b"B" + rev);
-        if len(sha) == 0 {
-            return err(store.error("no Git commit for branch target"));
-        }
+        var sha = try objects.lookup(borrow .db, key: b"B" + rev);
         if op == "switch" {
-            if existing != sha {
+            if len(sha) == 0 || existing != sha {
                 return err(store.error("bare target branch differs from Astik"));
             }
             if current == next {
@@ -232,66 +229,19 @@ pub fn plan(
         if len(existing) > 0 {
             return err(store.error("Git branch already exists"));
         }
+        if len(sha) == 0 {
+            sha = try publish_history(borrow .db, .repo, .rev);
+        }
         try bind(borrow .db, branch: target, .rev, .sha);
         return new Change { ref: next, old: "", fresh: sha };
     }
-    let known = try objects.lookup(borrow .db, key: b"B" + rev);
-    if len(known) > 0 {
-        try quiet(.repo, argv: array.of("merge-base", "--is-ancestor", old, known));
-        try bind(borrow .db, .branch, .rev, sha: known);
-        return new Change { .ref, .old, fresh: known };
+    var next_sha = try objects.lookup(borrow .db, key: b"B" + rev);
+    if len(next_sha) == 0 {
+        next_sha = try write_commit(borrow .db, .repo, .rev, .sources);
     }
-    let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
-    var parent_ids: array.InternalArray<bytes> = array.of();
-    var parents: array.InternalArray<bytes> = array.of();
-    for i, parent in snapshots.parents(c) {
-        let parent_sha = try objects.lookup(borrow .db, key: b"B" + parent);
-        if len(parent_sha) == 0 || i == 0 && parent_sha != old {
-            return err(store.error("missing or mismatched Git parent"));
-        }
-        grow.append(borrow parents, parent_sha);
-        let original = try objects.lookup(borrow .db, key: b"u" + parent_sha);
-        if len(original) > 0 {
-            grow.append(borrow parent_ids, original);
-        } else {
-            grow.append(borrow parent_ids, parent);
-        }
-    }
-    // A converted Git prefix can give the same parent different local IDs.
-    // Keep the portable graph in the IDs declared by the published snapshots.
-    var record = c;
-    wire.set(
-        t: borrow record,
-        k: "parents",
-        v: byteops.join(parts: parent_ids, separator: " ")
-    );
-    let published = try objects.put(borrow .db, kind: "commit", data: wire.encode(record), base: "");
-    let metadata = try portable.render(borrow .db, rev: published, .sources);
-    if published != rev {
-        try objects.update(borrow .db, key: b"v" + rev, value: portable.digest(files: metadata));
-    }
-    var entries = sources;
-    for f in metadata {
-        grow.append(borrow entries, f);
-    }
-    let tree = try write_tree(.repo, previous: old, files: entries);
-    var argv = array.of(b"commit-tree", tree);
-    for ancestor in parents {
-        grow.append(borrow argv, "-p");
-        grow.append(borrow argv, ancestor);
-    }
-    let fresh = try gitwork.run(
-        .repo,
-        .argv,
-        input: wire.get(t: c, k: "message") + "\n",
-        env: array.of()
-    );
-    try bind(borrow .db, .branch, .rev, sha: fresh);
-    try objects.update(borrow .db, key: b"g" + fresh, value: rev);
-    try objects.update(borrow .db, key: b"u" + fresh, value: published);
-    let raw = try git.command(.repo, argv: array.of("cat-file", "commit", fresh));
-    try objects.update(borrow .db, key: b"G" + fresh, value: raw + "\n");
-    return new Change { .ref, .old, .fresh };
+    try quiet(.repo, argv: array.of("merge-base", "--is-ancestor", old, next_sha));
+    try bind(borrow .db, .branch, .rev, sha: next_sha);
+    return new Change { .ref, .old, fresh: next_sha };
 }
 
 pub fn publish(dir: bytes, generation: bytes, change: Change) -> Result<void, vault.Error> {
@@ -310,6 +260,34 @@ pub fn publish(dir: bytes, generation: bytes, change: Change) -> Result<void, va
             argv: array.of("update-ref", change.ref, change.fresh, change.old)
         );
     }
+}
+
+// A task writes only native objects. Materialize its unpublished ancestry
+// when a real branch first needs it, without creating intermediate Git refs.
+fn publish_history(db: borrow sqlite.Database, repo: bytes, rev: bytes) -> Result<bytes, objects.Failure> {
+    let known = try objects.lookup(borrow .db, key: b"B" + rev);
+    if len(known) > 0 {
+        return known;
+    }
+    // Converted ancestors may predate the first bare branch binding.
+    for prefix in array.of(b"p", "h") {
+        let sha = try objects.lookup(borrow .db, key: prefix + rev);
+        if len(sha) > 0 && try objects.lookup(borrow .db, key: b"g" + sha) == rev {
+            let info = try gitwork.run(
+                .repo,
+                argv: array.of("cat-file", "--batch-check"),
+                input: sha + "\n",
+                env: array.of()
+            );
+            let fields = store.split(data: info, sep: ' ');
+            if len(fields) == 3 && array.at(fields, 1) == "commit" {
+                try objects.update(borrow .db, key: b"B" + rev, value: sha);
+                return sha;
+            }
+        }
+    }
+    let files = try snapshots.materialize(borrow .db, .rev);
+    return try write_commit(borrow .db, .repo, .rev, sources: files);
 }
 
 fn quiet(repo: bytes, argv: array.InternalArray<bytes>) -> Result<void, vault.Error> {
@@ -449,6 +427,65 @@ pub fn verify(db: borrow sqlite.Database, root: bytes, branch: bytes, rev: bytes
             return;
         }
     }
+}
+
+fn write_commit(
+    db: borrow sqlite.Database,
+    repo: bytes,
+    rev: bytes,
+    sources: array.InternalArray<checkout.File>
+) -> Result<bytes, objects.Failure> {
+    let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
+    var parent_ids: array.InternalArray<bytes> = array.of();
+    var parents: array.InternalArray<bytes> = array.of();
+    for parent in snapshots.parents(c) {
+        let parent_sha = try publish_history(borrow .db, .repo, rev: parent);
+        grow.append(borrow parents, parent_sha);
+        let original = try objects.lookup(borrow .db, key: b"u" + parent_sha);
+        if len(original) > 0 {
+            grow.append(borrow parent_ids, original);
+        } else {
+            grow.append(borrow parent_ids, parent);
+        }
+    }
+    // A converted Git prefix can give the same parent different local IDs.
+    // Keep the portable graph in the IDs declared by the published snapshots.
+    var record = c;
+    wire.set(
+        t: borrow record,
+        k: "parents",
+        v: byteops.join(parts: parent_ids, separator: " ")
+    );
+    let published = try objects.put(borrow .db, kind: "commit", data: wire.encode(record), base: "");
+    let metadata = try portable.render(borrow .db, rev: published, .sources);
+    if published != rev {
+        try objects.update(borrow .db, key: b"v" + rev, value: portable.digest(files: metadata));
+    }
+    var entries = sources;
+    for f in metadata {
+        grow.append(borrow entries, f);
+    }
+    if len(parents) == 0 {
+        return err(store.error("no Git base for local history"));
+    }
+    let tree = try write_tree(.repo, previous: array.at(parents, 0), files: entries);
+    var argv = array.of(b"commit-tree", tree);
+    for ancestor in parents {
+        grow.append(borrow argv, "-p");
+        grow.append(borrow argv, ancestor);
+    }
+    let fresh = try gitwork.run(
+        .repo,
+        .argv,
+        input: wire.get(t: c, k: "message") + "\n",
+        env: array.of()
+    );
+    try objects.update(borrow .db, key: b"B" + rev, value: fresh);
+    try objects.update(borrow .db, key: b"g" + fresh, value: rev);
+    try objects.update(borrow .db, key: b"u" + fresh, value: published);
+    let raw = try git.command(.repo, argv: array.of("cat-file", "commit", fresh));
+    try objects.update(borrow .db, key: b"G" + fresh, value: raw + "\n");
+    return fresh;
 }
 
 // Hash only new blobs. The previous tree supplies the content-to-Git-ID map

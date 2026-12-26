@@ -47,6 +47,13 @@ int32_t sl_lstat(const uint8_t *path, size_t length) {
 
 int32_t sl_enoent(void) { return -ENOENT; }
 
+int32_t sl_same_entry(const char *p, size_t n, const char *q, size_t m) {
+    if (strlen(p) != n || strlen(q) != m) return -EINVAL;
+    struct stat a, b;
+    if (lstat(p, &a) || lstat(q, &b)) return -errno;
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
 int64_t sl_opendir(const uint8_t *path, size_t length) {
     (void)length;
     DIR *dir = opendir((const char *)path);

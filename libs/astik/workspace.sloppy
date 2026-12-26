@@ -20,6 +20,7 @@ import store;
 import transaction;
 import version;
 import wire;
+import worktree;
 
 pub type Failure = objects.Failure | io.WriteError;
 
@@ -140,7 +141,12 @@ fn convert(db: borrow sqlite.Database, root: bytes) -> Result<bytes, objects.Fai
     return current;
 }
 
-fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<bytes>) -> Result<void, Failure> {
+fn execute(
+    db: borrow sqlite.Database,
+    root: bytes,
+    context: worktree.Context,
+    argv: array.InternalArray<bytes>
+) -> Result<void, Failure> {
     assert(len(argv) > 0);
     let op = array.at(argv, 0);
     let count = len(argv);
@@ -166,10 +172,24 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
     if len(branch) == 0 {
         return err(store.error("no active branch"));
     }
-    let ref = b"r" + branch;
-    let tip = try objects.lookup(borrow .db, key: ref);
+    let task = context.name;
+    let linked = len(task) > 0;
+    let repository = context.repository;
+    var ref = b"r" + branch;
+    var tip = try objects.lookup(borrow .db, key: ref);
+    if linked {
+        ref = b"w" + task;
+        tip = try worktree.tip(borrow .db, .context);
+        if op != "worktree" && op != "status" && op != "diff" && op != "commit" && op != "merge" && op != "rename" && op != "restore" && !(op == "branch" && count == 1) {
+            return err(store.error("this command requires the main working tree"));
+        }
+    }
     if len(tip) == 0 {
         return err(store.error("missing branch tip"));
+    }
+    if op == "worktree" {
+        try worktree.run(borrow .db, .context, .argv, .branch);
+        return;
     }
     if op == "rebuild-git" && count == 1 {
         try bare.rebuild(borrow .db, .root, .branch);
@@ -179,7 +199,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
         try bare.adopt(borrow .db, .root, .branch, .tip);
         return;
     }
-    let internal = try bare.enabled(borrow .db, .root);
+    let internal = !linked && try bare.enabled(borrow .db, .root);
     if op == "remote" || op == "push" || op == "pull" {
         if !internal {
             return err(store.error("run astik adopt before using remotes"));
@@ -208,8 +228,8 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
     }
     if op == "diff" && count == 3 {
         assert(len(argv) == 3);
-        let a = try revision(borrow .db, name: array.at(argv, 1));
-        let b = try revision(borrow .db, name: array.at(argv, 2));
+        let a = try worktree.revision(borrow .db, .repository, name: array.at(argv, 1));
+        let b = try worktree.revision(borrow .db, .repository, name: array.at(argv, 2));
         try changes(borrow .db, .a, .b);
         return;
     }
@@ -220,7 +240,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
             params: array.of()
         );
         for name in names {
-            if name == branch {
+            if !linked && name == branch {
                 try io.println(b"* " + name);
             } else {
                 try io.println(b"  " + name);
@@ -228,16 +248,52 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
         }
         return;
     }
+    // Promoting a task only attaches a branch to an existing snapshot. The
+    // main working files can even contain unfinished syntax at this point.
+    if op == "branch" && (len(argv) == 2 || len(argv) == 3) {
+        assert(len(argv) >= 2);
+        let branch_name = array.at(argv, 1);
+        if len(branch_name) == 0 || try worktree.exists(.repository, name: branch_name) || contains_byte(data: branch_name, needle: '\n') || len(try objects.lookup(borrow .db, key: b"r" + branch_name)) > 0 {
+            return err(store.error("invalid or existing branch"));
+        }
+        var start = tip;
+        if len(argv) == 3 {
+            start = try worktree.revision(borrow .db, .repository, name: array.at(argv, 2));
+        }
+        try objects.update(borrow .db, key: b"r" + branch_name, value: start);
+        var branch_change = bare.none();
+        if internal {
+            branch_change = try bare.plan(
+                borrow .db,
+                .root,
+                .branch,
+                .op,
+                target: branch_name,
+                rev: start,
+                sources: array.of()
+            );
+        }
+        try transaction.install(
+            borrow .db,
+            .root,
+            old: array.of(),
+            files: array.of(),
+            message: "",
+            change: branch_change
+        );
+        try io.println(branch_name);
+        return;
+    }
     let entries = try snapshots.snapshot(borrow .db, rev: tip);
     var tracked = set.empty();
     for id in wire.keys(entries) {
         let entry = try wire.decode(wire.get(t: entries, k: id));
-        track(names: borrow tracked, name: wire.get(t: entry, k: "key"));
+        checkout.track(names: borrow tracked, name: wire.get(t: entry, k: "key"));
     }
     if op == "convert" {
         let paths = try git.command(repo: root, argv: array.of("ls-files", "-z"));
         for path_name in store.split(data: paths, sep: 0) {
-            track(names: borrow tracked, name: path_name);
+            checkout.track(names: borrow tracked, name: path_name);
         }
     }
     let disk = try checkout.working(.root, .tracked);
@@ -295,7 +351,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
     // rolled back when the read command closes its database.
     let working = try snapshots.ingest(borrow .db, files: disk, .meta, archive: op == "status");
     if op == "status" {
-        try status.show(borrow .db, .argv, .branch, .tip, .entries, .working);
+        try status.show(borrow .db, .argv, .branch, .tip, .entries, .working, .task);
         return;
     }
     let before = try snapshots.load(borrow .db, kind: "commit", id: tip);
@@ -305,7 +361,6 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
         try changes(borrow .db, a: tip, b: working);
         return;
     }
-    var start_rev = tip;
     var rev = working;
     var outcome = branch;
     if !dirty || op == "switch" || op == "merge" || op == "rename" {
@@ -314,24 +369,10 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
     }
     if op == "commit" {
         if dirty {
-            try objects.update(borrow .db, key: ref, value: rev);
             outcome = rev;
         } else {
             outcome = "clean";
         }
-    } else if op == "branch" && (len(argv) == 2 || len(argv) == 3) {
-        assert(len(argv) >= 2);
-        let branch_name = array.at(argv, 1);
-        if len(branch_name) == 0 || contains_byte(data: branch_name, needle: '\n') || len(try objects.lookup(borrow .db, key: b"r" + branch_name)) > 0 {
-            return err(store.error("invalid or existing branch"));
-        }
-        var start = tip;
-        if len(argv) == 3 {
-            start = try revision(borrow .db, name: array.at(argv, 2));
-        }
-        start_rev = start;
-        try objects.update(borrow .db, key: b"r" + branch_name, value: start);
-        outcome = branch_name;
     } else if !creating {
         if dirty {
             return err(store.error("uncommitted changes"));
@@ -344,9 +385,8 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
             try objects.update(borrow .db, key: "HEAD", value: array.at(argv, 1));
             outcome = array.at(argv, 1);
         } else if op == "merge" && len(argv) == 2 {
-            let other = try revision(borrow .db, name: array.at(argv, 1));
+            let other = try worktree.revision(borrow .db, .repository, name: array.at(argv, 1));
             rev = try snapshots.merge(borrow .db, left: tip, right: other);
-            try objects.update(borrow .db, key: ref, value: rev);
             outcome = rev;
         } else if op == "rename" && len(argv) == 3 {
             let rename_base = try snapshots.materialize(borrow .db, rev: tip);
@@ -363,27 +403,25 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
                 v: b"rename " + array.at(argv, 1) + " -> " + array.at(argv, 2)
             );
             rev = try snapshots.ingest(borrow .db, files: renamed, .meta, archive: false);
-            try objects.update(borrow .db, key: ref, value: rev);
             outcome = rev;
         } else {
             return err(store.error("invalid command or arguments"));
         }
     }
     var restored_files = try snapshots.materialize(borrow .db, .rev);
+    if linked {
+        try objects.promote(borrow .db, root: repository);
+        if try worktree.tip(borrow .db, .context) != tip {
+            return err(store.error("worktree changed while preparing the snapshot"));
+        }
+    }
+    if rev != tip && (op == "commit" || op == "merge" || op == "rename") {
+        try objects.update(borrow .db, key: ref, value: rev);
+    }
     var prior_files = disk;
-    if internal {
+    if internal || linked {
         var change = bare.none();
-        if op == "branch" {
-            change = try bare.plan(
-                borrow .db,
-                .root,
-                .branch,
-                .op,
-                target: outcome,
-                rev: start_rev,
-                sources: array.of()
-            );
-        } else if rev != tip || op == "switch" {
+        if internal && (rev != tip || op == "switch") {
             change = try bare.plan(
                 borrow .db,
                 .root,
@@ -417,7 +455,7 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
         grow.append(borrow prior_files, f);
     }
     var snapshot = rev;
-    if creating || op == "branch" {
+    if creating {
         snapshot = tip;
     }
     var sources = restored_files;
@@ -446,18 +484,6 @@ fn execute(db: borrow sqlite.Database, root: bytes, argv: array.InternalArray<by
     try io.println(outcome);
 }
 
-fn revision(db: borrow sqlite.Database, name: bytes) -> Result<bytes, objects.Failure> {
-    let rev = try objects.lookup(borrow .db, key: b"r" + name);
-    if len(rev) > 0 {
-        return rev;
-    }
-    if store.hash(name) {
-        try objects.check(borrow .db, kind: "commit", id: name);
-        return name;
-    }
-    return err(store.error("unknown revision"));
-}
-
 pub fn run(argv: array.InternalArray<bytes>) -> Result<void, Failure> {
     assert(len(argv) > 0);
     var root = b".";
@@ -476,23 +502,26 @@ pub fn run(argv: array.InternalArray<bytes>) -> Result<void, Failure> {
     if array.at(argv, 0) == "convert" && !try store.exists(path.join(base: root, name: ".git")) {
         return err(store.error("expected Git working tree root"));
     }
-    var db = try objects.open(.root, create: creating);
+    let context = try worktree.locate(.root);
+    if creating && len(context.name) > 0 {
+        return err(store.error("cannot initialize an Astik worktree"));
+    }
+    let op = array.at(argv, 0);
+    let reading = op == "status" || op == "diff" || op == "branch" && len(argv) == 1 || op == "worktree" && len(argv) == 2 && array.at(argv, 1) == "list";
+    let staging = len(context.name) > 0 && (op == "commit" || op == "merge" || op == "rename");
+    var db = try objects.start(root: context.repository, create: creating, preview: reading || staging);
     let guard = try fs.lock(path.join(base: root, name: ".astik"));
-    if array.at(argv, 0) == "status" || array.at(argv, 0) == "diff" || array.at(argv, 0) == "branch" && len(argv) == 1 {
+    if len(context.name) > 0 && !reading && try store.exists(context.repository + "/.astik/local/pending/git") {
+        return err(store.error("recover the main working tree before writing a task"));
+    }
+    if reading {
         if try store.exists(path.join(base: root, name: ".astik/local/pending")) {
             return err(store.error("interrupted checkout, run a working tree write command to recover"));
         }
     } else {
         try transaction.recover(borrow .db, .root);
     }
-    try execute(borrow .db, .root, .argv);
+    try execute(borrow .db, .root, .context, .argv);
     sqlite.close(move db);
     fs.unlock(move guard);
-}
-
-fn track(names: borrow set.Set, name: bytes) -> void {
-    var p = name;
-    while len(p) > 0 && set.insert(s: borrow names, key: p) {
-        p = path.parent(p);
-    }
 }

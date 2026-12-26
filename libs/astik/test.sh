@@ -7,6 +7,7 @@ portable_tests="$PWD/libs/astik/portable.test.sh"
 commit_tests="$PWD/libs/astik/commit.test.sh"
 bare_tests="$PWD/libs/astik/bare.test.sh"
 remote_tests="$PWD/libs/astik/remote.test.sh"
+worktree_tests="$PWD/libs/astik/worktree.test.sh"
 sloppy=${SLOPPY:-"$PWD/target/llvm/sloppy"}
 SLOPPY_STD="$PWD/std" "$sloppy" test "$PWD/libs/sha256/sha256.test.sloppy"
 for lib in sqlite zlib; do
@@ -33,6 +34,15 @@ fail() {
     printf 'test first {assert(answer()==1);} test other {assert(true);}' >app.test.sloppy
     "$a" commit original
     before=$("$a" log)
+    task=$("$a" worktree add test-cache)
+    (
+        cd "$task"
+        "$a" test app.sloppy | grep -F '2 passed'
+        test -d .astik/local/cache/sloppy
+        test -z "$("$a" status --porcelain)"
+    )
+    test ! -d .astik/local/cache/sloppy
+    "$a" worktree remove test-cache
     "$a" test app.sloppy | grep -F '2 passed'
     # A complete hit needs neither the Astik executable nor a native compiler.
     PATH=/nonexistent "$sloppy" test --cache-stats >"$tmp/run" 2>&1
@@ -256,3 +266,4 @@ sh "$portable_tests"
 sh "$commit_tests"
 sh "$bare_tests"
 sh "$remote_tests"
+sh "$worktree_tests"

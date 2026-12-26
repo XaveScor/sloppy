@@ -19,6 +19,7 @@ import store;
 import vault;
 import wire;
 import workspace;
+import worktree;
 
 type Failure = objects.Failure | io.WriteError;
 
@@ -57,7 +58,16 @@ fn command(argv: array.InternalArray<bytes>) -> Result<void, Failure> {
         }
     }
     var a = try options(tail);
-    var db = try objects.open(root: a.root, create: a.op == "import" || a.op == "git-import");
+    let context = try worktree.locate(root: a.root);
+    if len(context.name) > 0 && (plumbing || a.op != "log" && a.op != "export" && a.op != "verify") {
+        return err(store.error("this command requires the main working tree"));
+    }
+    let reading = a.op == "log" || a.op == "export" || a.op == "verify" || a.op == "status";
+    var db = try objects.start(
+        root: context.repository,
+        create: a.op == "import" || a.op == "git-import",
+        preview: reading
+    );
     let active = try objects.lookup(borrow .db, key: "HEAD");
     if !plumbing {
         a.branch = active;
@@ -65,8 +75,8 @@ fn command(argv: array.InternalArray<bytes>) -> Result<void, Failure> {
     if len(active) > 0 && (a.op == "import" || a.op == "git-import" || a.op == "merge" || a.op == "branch") {
         return err(store.error("use working tree commands in an active repository"));
     }
-    try run(borrow .db, .a);
-    if a.op != "status" {
+    try run(borrow .db, .a, .context);
+    if !reading {
         try objects.finish(borrow db);
     }
     if a.op == "pack" {
@@ -112,6 +122,29 @@ pub fn dispatch(argv: array.InternalArray<bytes>) -> uint8 {
         },
     };
     return 0;
+}
+
+fn invoke_tests(argv: array.InternalArray<bytes>, repository: bytes) -> Result<uint8, store.Failure> {
+    var program = try process.env("SLOPPY") match {
+        (_: process.ProcessError) => b"",
+    };
+    if len(program) == 0 {
+        program = "sloppy";
+        if try store.exists("target/llvm/sloppy") {
+            program = "target/llvm/sloppy";
+        } else if repository != "." && try store.exists(repository + "/target/llvm/sloppy") {
+            program = repository + "/target/llvm/sloppy";
+        }
+    }
+    let out = try process.run(.program, arguments: argv) match {
+        (e: process.ProcessError) => {
+            return err(store.error(program + ": " + bytes(e.message)));
+        },
+    };
+    if out.code < 0 {
+        return err(store.error("sloppy terminated by signal " + bytes(text(out.signal))));
+    }
+    return uint8(out.code);
 }
 
 fn options(argv: array.InternalArray<bytes>) -> Result<Options, vault.Error> {
@@ -202,9 +235,13 @@ fn report(message: bytes) -> uint8 {
     return 1;
 }
 
-fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
+fn run(db: borrow sqlite.Database, a: Options, context: worktree.Context) -> Result<void, Failure> {
     let ref = b"r" + a.branch;
-    let tip = try objects.lookup(borrow .db, key: ref);
+    var tip = try objects.lookup(borrow .db, key: ref);
+    let linked = len(context.name) > 0;
+    if linked {
+        tip = try worktree.tip(borrow .db, .context);
+    }
     if a.op == "pack" {
         let count = try objects.compact(borrow db);
         try io.println(bytes(text(count)) + " objects packed");
@@ -213,11 +250,17 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
     if a.op == "verify" {
         let verified = try objects.verify(borrow db);
         if len(try objects.lookup(borrow .db, key: "HEAD")) > 0 {
-            let internal = try bare.enabled(borrow .db, root: a.root);
+            let internal = !linked && try bare.enabled(borrow .db, root: a.root);
             if internal {
                 try bare.verify(borrow .db, root: a.root, branch: a.branch, rev: tip);
             }
-            let clean = try portable.verify(borrow .db, root: a.root, rev: tip, deep: a.deep, mirror: !internal);
+            let clean = try portable.verify(
+                borrow .db,
+                root: a.root,
+                rev: tip,
+                deep: a.deep,
+                mirror: !linked && !internal
+            );
             if try store.exists(a.root + "/.git") {
                 try git.verify_head(repo: a.root);
             }
@@ -306,10 +349,7 @@ fn run(db: borrow sqlite.Database, a: Options) -> Result<void, Failure> {
         rev = try snapshots.merge(borrow .db, left: tip, right: other);
     } else if a.op == "export" {
         if len(a.rev) > 0 {
-            rev = try objects.lookup(borrow .db, key: b"r" + a.rev);
-            if len(rev) == 0 {
-                rev = a.rev;
-            }
+            rev = try worktree.revision(borrow .db, repository: context.repository, name: a.rev);
         }
         let restored_files = try snapshots.materialize(borrow .db, .rev);
         try checkout.export_files(destination: name, files: restored_files);
@@ -330,26 +370,16 @@ fn run_tests(argv: array.InternalArray<bytes>) -> Result<uint8, store.Failure> {
     if try store.exists(".astik/local/pending") {
         return err(store.error("interrupted checkout, run a working tree write command to recover"));
     }
-    var program = try process.env("SLOPPY") match {
-        (_: process.ProcessError) => b"",
-    };
-    if len(program) == 0 {
-        program = "sloppy";
-        if try store.exists("target/llvm/sloppy") {
-            program = "target/llvm/sloppy";
-        }
+    let context = try worktree.locate(root: ".");
+    if len(context.name) > 0 {
+        let guard = try fs.lock(".astik/local");
+        let code = try invoke_tests(.argv, repository: context.repository);
+        fs.unlock(move guard);
+        return code;
     }
-    let out = try process.run(.program, arguments: argv) match {
-        (e: process.ProcessError) => {
-            return err(store.error(program + ": " + bytes(e.message)));
-        },
-    };
-    if out.code < 0 {
-        return err(store.error("sloppy terminated by signal " + bytes(text(out.signal))));
-    }
-    return uint8(out.code);
+    return try invoke_tests(.argv, repository: ".");
 }
 
 fn usage() -> vault.Error {
-    return store.error("usage: astik init | convert PATH | adopt | remote [add NAME URL] | push [REMOTE] | pull [REMOTE] | rebuild-git | commit MESSAGE | status [-s | --short | --porcelain] [-b | --branch] | diff [A B] | restore [PATH] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | bundle create FILE [--since BASE] | bundle verify FILE... | clone FILE... DIR | pack | verify [--deep] | repair | git-export REPO BRANCH [--native]\nastik test [FILE | DIRECTORY] [--no-cache] [--cache-stats]\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
+    return store.error("usage: astik init | convert PATH | adopt | remote [add NAME URL] | push [REMOTE] | pull [REMOTE] | rebuild-git | commit MESSAGE | status [-s | --short | --porcelain] [-b | --branch] | diff [A B] | restore [PATH] | worktree add NAME [REV] | worktree list | worktree remove NAME [--force] | branch [NAME [REV]] | switch NAME | merge NAME | rename MODULE.FUNCTION NAME | log | export DIR [--rev REV] | bundle create FILE [--since BASE] | bundle verify FILE... | clone FILE... DIR | pack | verify [--deep] | repair | git-export REPO BRANCH [--native]\nastik test [FILE | DIRECTORY] [--no-cache] [--cache-stats]\nastik project [-C DIR] [-b BRANCH] import DIR -m MESSAGE | status DIR | export DIR [--rev REV] | branch NAME | merge NAME | log | pack | verify | git-import REPO [REF] [--archive-legacy] | git-export REPO BRANCH");
 }

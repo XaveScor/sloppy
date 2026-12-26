@@ -35,6 +35,24 @@ pub fn export_files(destination: bytes, files: array.InternalArray<File>) -> Res
     try stage(.destination, .files);
 }
 
+// Deleting a task must also account for ignored files and nested repositories.
+// Reject unknown paths before reading potentially large build outputs.
+pub fn inspect(root: bytes, tracked: set.Set, strict: bool) -> Result<array.InternalArray<File>, store.Failure> {
+    var files: array.InternalArray<File> = array.of();
+    try walk(
+        .root,
+        prefix: "",
+        excluded: set.empty(),
+        inherited: array.of(),
+        working_tree: !strict,
+        .strict,
+        ignored_parent: false,
+        .tracked,
+        borrow .files
+    );
+    return files;
+}
+
 pub fn populate(root: bytes, files: array.InternalArray<File>) -> Result<void, store.Failure> {
     for item in files {
         try validate_stage(item.name);
@@ -63,6 +81,7 @@ pub fn scan(
         .excluded,
         inherited: array.of(),
         working_tree: false,
+        strict: false,
         ignored_parent: false,
         tracked: set.empty(),
         borrow .files
@@ -86,6 +105,13 @@ pub fn stage(destination: bytes, files: array.InternalArray<File>) -> Result<voi
             return err(vault_error);
         },
     };
+}
+
+pub fn track(names: borrow set.Set, name: bytes) -> void {
+    var p = name;
+    while len(p) > 0 && set.insert(s: borrow names, key: p) {
+        p = path.parent(p);
+    }
 }
 
 pub fn validate(name: bytes) -> Result<void, vault.Error> {
@@ -117,6 +143,7 @@ fn walk(
     excluded: set.Set,
     inherited: array.InternalArray<rules.Rule>,
     working_tree: bool,
+    strict: bool,
     ignored_parent: bool,
     tracked: set.Set,
     files: borrow array.InternalArray<File>
@@ -144,6 +171,9 @@ fn walk(
     }
     for item in items {
         let name = path.join(base: prefix, name: item);
+        if strict && name != ".astik" && !set.contains(s: tracked, key: name) {
+            return err(store.error(b"unexpected worktree path: " + name));
+        }
         if item == ".git" || item == ".astik" || set.contains(s: excluded, key: name) {
             continue;
         }
@@ -162,6 +192,7 @@ fn walk(
                 .excluded,
                 inherited: ignore,
                 .working_tree,
+                .strict,
                 ignored_parent: ignored,
                 .tracked,
                 borrow .files
@@ -179,18 +210,7 @@ fn walk(
 }
 
 pub fn working(root: bytes, tracked: set.Set) -> Result<array.InternalArray<File>, store.Failure> {
-    var files: array.InternalArray<File> = array.of();
-    try walk(
-        .root,
-        prefix: "",
-        excluded: set.empty(),
-        inherited: array.of(),
-        working_tree: true,
-        ignored_parent: false,
-        .tracked,
-        borrow .files
-    );
-    return files;
+    return try inspect(.root, .tracked, strict: false);
 }
 
 fn write_files(root: bytes, files: array.InternalArray<File>, destination: bytes) -> Result<void, store.Failure> {

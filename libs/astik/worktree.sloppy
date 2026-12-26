@@ -1,0 +1,316 @@
+module worktree;
+import checkout;
+import internal.array;
+import objects;
+import snapshots;
+import status;
+import std.ascii;
+import std.fs;
+import std.io;
+import std.path;
+import std.set;
+import std.sqlite;
+import store;
+import vault;
+import wire;
+
+#[derive(Copy)]
+pub struct Context {
+    repository: bytes,
+    name: bytes,
+    token: bytes,
+}
+
+pub type Failure = objects.Failure | io.WriteError;
+
+// Install the directory last. Only a visible marker with a matching token
+// can resolve a local tip, even if a previous add was interrupted.
+fn add(db: borrow sqlite.Database, repository: bytes, name: bytes, rev: bytes) -> Result<void, Failure> {
+    if !valid(name) || len(try objects.lookup(borrow .db, key: b"r" + name)) > 0 || try exists(.repository, .name) {
+        return err(store.error("invalid or existing worktree or branch"));
+    }
+    let parent = folder(repository);
+    try fs.mkdir_all(parent);
+    let token = try vault.unique();
+    let stage = path.parent(parent) + "/create-" + token;
+    let destination = path.join(base: parent, .name);
+    let files = try snapshots.materialize(borrow .db, .rev);
+    try checkout.export_files(destination: stage, .files);
+    try fs.mkdir_all(stage + "/.astik/local");
+    try vault.write(path: stage + "/.astik/local/worktree", data: name + "\n" + token);
+    try objects.update(borrow .db, key: b"W" + name, value: token);
+    try objects.update(borrow .db, key: b"w" + name, value: rev);
+    try objects.finish(borrow db);
+    try fs.rename_new(source: stage, target: destination);
+    try io.println(destination);
+}
+
+// Only a managed child can use its parent's store. Never take a store path
+// from a checkout or follow a link in the managed directory hierarchy.
+fn child(repository: bytes, name: bytes) -> Result<Context, store.Failure> {
+    if !valid(name) {
+        return err(store.error("invalid worktree name"));
+    }
+    let parent = folder(repository);
+    let root = path.join(base: parent, .name);
+    try directory(parent);
+    try directory(root);
+    try directory(root + "/.astik");
+    try directory(root + "/.astik/local");
+    let marker = try store.read(root + "/.astik/local/worktree");
+    let fields = store.split(data: marker, sep: '\n');
+    if len(fields) != 2 || array.at(fields, 0) != name || !store.hash(array.at(fields, 1)) {
+        return err(store.error("invalid worktree marker"));
+    }
+    return new Context { .repository, .name, token: array.at(fields, 1) };
+}
+
+// Snapshot entries already carry the exact projected source ID. Comparing
+// those IDs avoids loading, expanding and printing every AST in every task.
+fn clean(db: borrow sqlite.Database, root: bytes, rev: bytes, strict: bool) -> Result<bool, objects.Failure> {
+    let entries = try snapshots.snapshot(borrow .db, .rev);
+    let ids = wire.keys(entries);
+    var tracked = set.empty();
+    var expected = wire.empty();
+    for id in ids {
+        let entry = try wire.decode(wire.get(t: entries, k: id));
+        let name = wire.get(t: entry, k: "key");
+        checkout.track(names: borrow tracked, .name);
+        wire.set(t: borrow expected, k: name, v: wire.get(t: entries, k: id));
+    }
+    let files = try checkout.inspect(.root, .tracked, .strict);
+    if len(ids) != len(files) {
+        return false;
+    }
+    for file in files {
+        let saved = try wire.decode(wire.get(t: expected, k: file.name));
+        if file.mode != wire.get(t: saved, k: "mode") {
+            return false;
+        }
+        var kind = wire.get(t: saved, k: "kind");
+        var hash = wire.get(t: saved, k: "content");
+        if kind == "module" || kind == "tests" {
+            kind = "source";
+            hash = wire.get(t: saved, k: "source");
+        }
+        if vault.digest(kind + b"\x00" + file.data) != hash {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn directory(root: bytes) -> Result<void, store.Failure> {
+    if !try fs.info(root).dir {
+        return err(store.error(b"unsafe worktree directory " + root));
+    }
+}
+
+pub fn exists(repository: bytes, name: bytes) -> Result<bool, store.Failure> {
+    let parent = folder(repository);
+    if !valid(name) || !try store.exists(parent) {
+        return false;
+    }
+    try directory(parent);
+    return try store.exists(path.join(base: parent, .name));
+}
+
+fn folder(repository: bytes) -> bytes {
+    return path.join(base: repository, name: ".astik/local/worktrees");
+}
+
+fn integrated(db: borrow sqlite.Database, rev: bytes) -> Result<bool, objects.Failure> {
+    let branches = try sqlite.query(
+        borrow .db,
+        sql: "SELECT DISTINCT v FROM kv WHERE k>=x'72' AND k<x'73'",
+        params: array.of()
+    );
+    for branch in branches {
+        if branch == rev {
+            return true;
+        }
+        for ancestor in try snapshots.history(borrow .db, rev: branch) {
+            if ancestor == rev {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn locate(root: bytes) -> Result<Context, store.Failure> {
+    let marker = root + "/.astik/local/worktree";
+    if !try store.exists(marker) {
+        return new Context { repository: root, name: "", token: "" };
+    }
+    let data = try store.read(marker);
+    let fields = store.split(.data, sep: '\n');
+    if len(fields) != 2 || try store.exists(root + "/.git") || try store.exists(root + "/.astik/local/state") {
+        return err(store.error("invalid worktree"));
+    }
+    let context = try child(repository: root + "/../../../..", name: array.at(fields, 0));
+    let registered = path.join(base: folder(context.repository), name: context.name);
+    if context.token != array.at(fields, 1) || !try fs.same_entry(left: root, right: registered) {
+        return err(store.error("worktree identity mismatch"));
+    }
+    return context;
+}
+
+fn remove(db: borrow sqlite.Database, repository: bytes, name: bytes, force: bool) -> Result<void, objects.Failure> {
+    let context = try child(.repository, .name);
+    let root = path.join(base: folder(repository), .name);
+    let guard = try fs.lock(root + "/.astik");
+    let tests = try fs.lock(root + "/.astik/local");
+    let rev = try tip(borrow .db, .context);
+    if try store.exists(root + "/.astik/local/pending") {
+        return err(store.error("interrupted worktree checkout"));
+    }
+    if !force {
+        if !try integrated(borrow .db, .rev) {
+            return err(store.error("unmerged worktree commits"));
+        }
+        if !try clean(borrow .db, .root, .rev, strict: true) {
+            return err(store.error("worktree has modified, untracked or ignored files"));
+        }
+    }
+    let retired = path.parent(folder(repository)) + "/remove-" + context.token;
+    try fs.rename_new(source: root, target: retired);
+    try objects.update(borrow .db, key: b"W" + name, value: "");
+    try objects.update(borrow .db, key: b"w" + name, value: "");
+    try objects.finish(borrow db);
+    try checkout.discard(retired);
+    fs.unlock(move tests);
+    fs.unlock(move guard);
+}
+
+pub fn revision(db: borrow sqlite.Database, repository: bytes, name: bytes) -> Result<bytes, objects.Failure> {
+    let rev = try objects.lookup(borrow .db, key: b"r" + name);
+    if len(rev) > 0 {
+        return rev;
+    }
+    if store.hash(name) {
+        try objects.check(borrow .db, kind: "commit", id: name);
+        return name;
+    }
+    if try exists(.repository, .name) {
+        let context = try child(.repository, .name);
+        return try tip(borrow .db, .context);
+    }
+    return err(store.error("unknown revision"));
+}
+
+fn row(
+    db: borrow sqlite.Database,
+    root: bytes,
+    name: bytes,
+    rev: bytes,
+    current: bool,
+    base: array.InternalArray<bytes>
+) -> Result<void, Failure> {
+    var mark = b"  ";
+    if current {
+        mark = "* ";
+    }
+    var state = b"pending";
+    if !try store.exists(root + "/.astik/local/pending") {
+        state = "modified";
+        if try clean(borrow .db, .root, .rev, strict: false) {
+            state = "clean";
+        }
+    }
+    let history = try snapshots.history(borrow .db, .rev);
+    let ahead = status.unique_count(left: history, right: base);
+    let behind = status.unique_count(left: base, right: history);
+    if len(rev) < 12 {
+        return err(store.error("invalid worktree revision"));
+    }
+    try io.println(
+        mark + name + "\t" + array.section(rev, end: 12) + "\t" + state + "\t+" + bytes(text(ahead)) + " -" + bytes(text(behind)) + "\t" + root
+    );
+}
+
+pub fn run(
+    db: borrow sqlite.Database,
+    context: Context,
+    argv: array.InternalArray<bytes>,
+    branch: bytes
+) -> Result<void, Failure> {
+    let repository = context.repository;
+    let base_rev = try objects.lookup(borrow .db, key: b"r" + branch);
+    if len(argv) == 2 && array.at(argv, 1) == "list" {
+        let base = try snapshots.history(borrow .db, rev: base_rev);
+        try row(
+            borrow .db,
+            root: repository,
+            name: branch,
+            rev: base_rev,
+            current: len(context.name) == 0,
+            .base
+        );
+        let parent = folder(repository);
+        if try store.exists(parent) {
+            try directory(parent);
+            let names = try sqlite.query(
+                borrow .db,
+                sql: "SELECT substr(k,2) FROM kv WHERE k>=x'77' AND k<x'78' AND length(v)>0 ORDER BY k",
+                params: array.of()
+            );
+            for name in names {
+                if !try exists(.repository, .name) {
+                    continue;
+                }
+                let item = try child(.repository, .name);
+                let rev = try tip(borrow .db, context: item);
+                try row(
+                    borrow .db,
+                    root: path.join(base: parent, .name),
+                    .name,
+                    .rev,
+                    current: name == context.name,
+                    .base
+                );
+            }
+        }
+        return;
+    }
+    if len(context.name) > 0 {
+        return err(store.error("manage worktrees from the main working tree"));
+    }
+    if len(argv) >= 3 && len(argv) <= 4 {
+        let op = array.at(argv, 1);
+        let target = array.at(argv, 2);
+        if op == "add" {
+            var start = base_rev;
+            if len(argv) == 4 {
+                start = try revision(borrow .db, .repository, name: array.at(argv, 3));
+            }
+            try add(borrow .db, .repository, name: target, rev: start);
+            return;
+        }
+        if op == "remove" && (len(argv) == 3 || len(argv) == 4 && array.at(argv, 3) == "--force") {
+            try remove(borrow .db, .repository, name: target, force: len(argv) == 4);
+            return;
+        }
+    }
+    return err(store.error("expected worktree add NAME [REV] | list | remove NAME [--force]"));
+}
+
+pub fn tip(db: borrow sqlite.Database, context: Context) -> Result<bytes, sqlite.Error | vault.Error> {
+    let rev = try objects.lookup(borrow .db, key: b"w" + context.name);
+    if !store.hash(rev) || context.token != try objects.lookup(borrow .db, key: b"W" + context.name) {
+        return err(store.error("unregistered worktree"));
+    }
+    return rev;
+}
+
+fn valid(name: bytes) -> bool {
+    if len(name) == 0 || len(name) > 128 || store.hash(name) {
+        return false;
+    }
+    for i, c in name {
+        if !ascii.is_alnum(c) && (i == 0 || c != '-' && c != '_' && c != '.') {
+            return false;
+        }
+    }
+    return true;
+}

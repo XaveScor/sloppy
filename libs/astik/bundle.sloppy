@@ -3,10 +3,12 @@ import checkout;
 import internal.array;
 import objects;
 import portable;
+import reader;
 import snapshots;
 import std.collections.grow;
 import std.fs;
 import std.path;
+import std.set;
 import std.sqlite;
 import std.zlib;
 import store;
@@ -15,6 +17,7 @@ import wire;
 
 fn create(name: bytes, base: bytes) -> Result<void, objects.Failure> {
     var db = try objects.open(root: ".", create: false);
+    let included = try reachable(borrow db);
     var prior = wire.empty();
     var records = wire.empty();
     if len(base) > 0 {
@@ -25,6 +28,9 @@ fn create(name: bytes, base: bytes) -> Result<void, objects.Failure> {
         if key == "HEAD" || len(key) > 1 && array.at(key, 0) == 'r' {
             wire.set(t: borrow records, k: key, v: try objects.lookup(borrow .db, .key));
         } else if len(key) == 65 && array.at(key, 0) == 'o' {
+            if !set.contains(s: included, key: array.section(key, start: 1)) {
+                continue;
+            }
             if len(wire.get(t: prior, k: key)) > 0 {
                 wire.set(t: borrow records, k: key, v: "=");
             } else {
@@ -120,6 +126,44 @@ fn load(db: borrow sqlite.Database, records: wire.Table, previous: bytes) -> Res
             return err(store.error("unknown bundle record"));
         }
     }
+}
+
+// A bundle shares branch history. Local task commits, even discarded ones,
+// live in the same pack but must not leak into exported archives.
+fn reachable(db: borrow sqlite.Database) -> Result<set.Set, objects.Failure> {
+    let tips = try sqlite.query(
+        borrow .db,
+        sql: "SELECT DISTINCT v FROM kv WHERE k>=x'72' AND k<x'73'",
+        params: array.of()
+    );
+    var seen = set.empty();
+    for tip in tips {
+        for rev in try snapshots.history(borrow .db, rev: tip) {
+            if !set.insert(s: borrow seen, key: rev) {
+                continue;
+            }
+            let commit = try snapshots.load(borrow .db, kind: "commit", id: rev);
+            let snapshot = wire.get(t: commit, k: "snapshot");
+            if !set.insert(s: borrow seen, key: snapshot) {
+                continue;
+            }
+            let entries = try snapshots.load(borrow .db, kind: "snapshot", id: snapshot);
+            for id in wire.keys(entries) {
+                let entry = try wire.decode(wire.get(t: entries, k: id));
+                let tree = wire.get(t: entry, k: "tree");
+                if len(tree) > 0 {
+                    try reader.collect(borrow .db, id: tree, borrow .seen);
+                }
+                for field in array.of(b"content", "source", "comments") {
+                    let object = wire.get(t: entry, k: field);
+                    if len(object) > 0 && !set.insert(s: borrow seen, key: object) {
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+    return seen;
 }
 
 pub fn run(argv: array.InternalArray<bytes>) -> Result<void, objects.Failure> {

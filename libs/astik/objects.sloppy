@@ -125,81 +125,7 @@ pub fn lookup(db: borrow sqlite.Database, key: bytes) -> Result<bytes, sqlite.Er
 }
 
 pub fn open(root: bytes, create: bool) -> Result<sqlite.Database, sqlite.Error | store.Failure> {
-    let parent = path.join(base: root, name: ".astik");
-    if try store.exists(parent + "/index.sqlite") {
-        return err(store.error("unsupported project database, migrate into .astik/local first"));
-    }
-    if try store.exists(parent) && !try fs.info(parent).dir {
-        return err(store.error("invalid .astik directory"));
-    }
-    let dir = parent + "/local";
-    if try store.exists(dir + "/git") && try store.exists(root + "/.git") {
-        return err(store.error("ambiguous Git repositories: both .git and .astik/local/git exist"));
-    }
-    let file = dir + "/index.sqlite";
-    if !try store.exists(file) {
-        if !create && !try store.exists(dir + "/state") {
-            return err(store.error("no project store"));
-        }
-        try fs.mkdir_all(parent);
-        if !try store.exists(dir) {
-            try fs.mkdir(dir);
-        }
-    }
-    if !try fs.info(dir).dir {
-        return err(store.error("expected project directory"));
-    }
-    if !try store.exists(dir + "/.gitignore") {
-        try fs.write_atomic(path: dir + "/.gitignore", data: "*\n");
-    }
-    var db = try sqlite.open(file);
-    try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: array.of());
-    let old = try sqlite.query(
-        borrow .db,
-        sql: "SELECT name FROM sqlite_master WHERE type='table' AND name!='kv'",
-        params: array.of()
-    );
-    if len(old) > 0 {
-        return err(store.error("unsupported project database, export with the previous Astik first"));
-    }
-    try sqlite.execute(
-        borrow .db,
-        sql: "CREATE TABLE IF NOT EXISTS kv(k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID",
-        params: array.of()
-    );
-    let state = dir + "/state";
-    if try store.exists(dir + "/adopting") && !try store.exists(root + "/.git") {
-        try gitwork.finish_adopt(.dir);
-    }
-    if try store.exists(dir + "/pending/git") {
-        try gitwork.complete(repo: root, .dir);
-    }
-    let indexed = try lookup(borrow .db, key: "generation");
-    if try store.exists(state) {
-        let head = try store.read(state);
-        if indexed != head {
-            try sqlite.execute(borrow .db, sql: "DELETE FROM kv", params: array.of());
-            try replay(borrow .db, .dir, .head, rebuild: true);
-            try sqlite.execute(
-                borrow .db,
-                sql: "INSERT INTO kv VALUES (?,?)",
-                params: array.of("generation", head)
-            );
-            try sqlite.execute(borrow .db, sql: "COMMIT", params: array.of());
-            try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: array.of());
-        }
-    } else if len(indexed) > 0 {
-        return err(store.error("missing pack state"));
-    }
-    try sqlite.execute(
-        borrow .db,
-        sql: "CREATE TEMP TABLE changes(k BLOB PRIMARY KEY) WITHOUT ROWID",
-        params: array.of()
-    );
-    if !try store.exists(state) {
-        try sqlite.execute(borrow .db, sql: "INSERT INTO changes SELECT k FROM kv", params: array.of());
-    }
-    return move db;
+    return try start(.root, .create, preview: false);
 }
 
 fn pack_path(db: borrow sqlite.Database) -> Result<bytes, sqlite.Error | vault.Error> {
@@ -239,6 +165,24 @@ pub fn prepare(db: borrow sqlite.Database) -> Result<bytes, Failure> {
         return id;
     }
     return "";
+}
+
+// Release the read snapshot before waiting for the writer. Only immutable
+// objects and node interning keys may be copied across generations. Another
+// writer may already have packed the same object at a different offset.
+pub fn promote(db: borrow sqlite.Database, root: bytes) -> Result<void, sqlite.Error | store.Failure> {
+    try sqlite.execute(borrow .db, sql: "COMMIT", params: array.of());
+    try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: array.of());
+    try sqlite.execute(borrow .db, sql: "DROP VIEW temp.kv", params: array.of());
+    let dir = root + "/.astik/local";
+    if try lookup(borrow .db, key: "generation") != try store.read(dir + "/state") || try store.exists(dir + "/pending/git") {
+        return err(store.error("interrupted repository write, recover in the main working tree"));
+    }
+    try sqlite.execute(
+        borrow .db,
+        sql: "INSERT OR IGNORE INTO kv SELECT k,v FROM draft WHERE k>=x'6e' AND k<x'70'",
+        params: array.of()
+    );
 }
 
 pub fn publish(db: borrow sqlite.Database) -> Result<void, Failure> {
@@ -300,6 +244,46 @@ pub fn raw(db: borrow sqlite.Database, id: bytes, child: bool) -> Result<bytes, 
     return decoded;
 }
 
+fn refresh(db: borrow sqlite.Database, root: bytes, dir: bytes, state: bytes) -> Result<void, sqlite.Error | store.Failure> {
+    try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: array.of());
+    let old = try sqlite.query(
+        borrow .db,
+        sql: "SELECT name FROM sqlite_master WHERE type='table' AND name!='kv'",
+        params: array.of()
+    );
+    if len(old) > 0 {
+        return err(store.error("unsupported project database, export with the previous Astik first"));
+    }
+    try sqlite.execute(
+        borrow .db,
+        sql: "CREATE TABLE IF NOT EXISTS kv(k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID",
+        params: array.of()
+    );
+    if try store.exists(dir + "/adopting") && !try store.exists(root + "/.git") {
+        try gitwork.finish_adopt(.dir);
+    }
+    if try store.exists(dir + "/pending/git") {
+        try gitwork.complete(repo: root, .dir);
+    }
+    let indexed = try lookup(borrow .db, key: "generation");
+    if try store.exists(state) {
+        let head = try store.read(state);
+        if indexed != head {
+            try sqlite.execute(borrow .db, sql: "DELETE FROM kv", params: array.of());
+            try replay(borrow .db, .dir, .head, rebuild: true);
+            try sqlite.execute(
+                borrow .db,
+                sql: "INSERT INTO kv VALUES (?,?)",
+                params: array.of("generation", head)
+            );
+            try sqlite.execute(borrow .db, sql: "COMMIT", params: array.of());
+            try sqlite.execute(borrow .db, sql: "BEGIN IMMEDIATE", params: array.of());
+        }
+    } else if len(indexed) > 0 {
+        return err(store.error("missing pack state"));
+    }
+}
+
 // Each immutable segment describes just the new ranges of the append-only
 // pack and changed refs. The single state pointer publishes the transaction.
 // Replay newest first, so a later ref update always wins.
@@ -330,6 +314,87 @@ fn replay(db: borrow sqlite.Database, dir: bytes, head: bytes, rebuild: bool) ->
         }
         id = wire.get(t: segment, k: "previous");
     }
+}
+
+// Parsing a working copy builds immutable objects in a private SQLite overlay.
+// Readers need no writer reservation, even when the sources are unfinished.
+pub fn start(root: bytes, create: bool, preview: bool) -> Result<sqlite.Database, sqlite.Error | store.Failure> {
+    let parent = path.join(base: root, name: ".astik");
+    if try store.exists(parent + "/index.sqlite") {
+        return err(store.error("unsupported project database, migrate into .astik/local first"));
+    }
+    if try store.exists(parent) && !try fs.info(parent).dir {
+        return err(store.error("invalid .astik directory"));
+    }
+    let dir = parent + "/local";
+    if try store.exists(dir + "/git") && try store.exists(root + "/.git") {
+        return err(store.error("ambiguous Git repositories: both .git and .astik/local/git exist"));
+    }
+    let file = dir + "/index.sqlite";
+    if !try store.exists(file) {
+        if !create && !try store.exists(dir + "/state") {
+            return err(store.error("no project store"));
+        }
+        try fs.mkdir_all(parent);
+        if !try store.exists(dir) {
+            try fs.mkdir(dir);
+        }
+    }
+    if !try fs.info(dir).dir {
+        return err(store.error("expected project directory"));
+    }
+    if !try store.exists(dir + "/.gitignore") {
+        try fs.write_atomic(path: dir + "/.gitignore", data: "*\n");
+    }
+    var db = try sqlite.open(file);
+    if len(
+        try sqlite.query(borrow .db, sql: "PRAGMA busy_timeout=30000", params: array.of())
+    ) != 1 {
+        return err(store.error("cannot configure SQLite busy timeout"));
+    }
+    let state = dir + "/state";
+    var ready = false;
+    if preview && try store.exists(state) {
+        try sqlite.execute(borrow .db, sql: "BEGIN", params: array.of());
+        let schema = try sqlite.query(
+            borrow .db,
+            sql: "SELECT name FROM sqlite_master WHERE type='table' AND name='kv'",
+            params: array.of()
+        );
+        ready = len(schema) == 1 && try lookup(borrow .db, key: "generation") == try store.read(state) && !try store.exists(dir + "/pending/git") && !try store.exists(dir + "/adopting");
+        if !ready {
+            try sqlite.execute(borrow .db, sql: "ROLLBACK", params: array.of());
+        }
+    }
+    if !ready {
+        try refresh(borrow .db, .root, .dir, .state);
+    }
+    try sqlite.execute(
+        borrow .db,
+        sql: "CREATE TEMP TABLE changes(k BLOB PRIMARY KEY) WITHOUT ROWID",
+        params: array.of()
+    );
+    if !try store.exists(state) {
+        try sqlite.execute(borrow .db, sql: "INSERT INTO changes SELECT k FROM kv", params: array.of());
+    }
+    if preview {
+        try sqlite.execute(
+            borrow .db,
+            sql: "CREATE TEMP TABLE draft(k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID",
+            params: array.of()
+        );
+        try sqlite.execute(
+            borrow .db,
+            sql: "CREATE TEMP VIEW kv AS SELECT k,v FROM draft UNION ALL SELECT k,v FROM main.kv",
+            params: array.of()
+        );
+        try sqlite.execute(
+            borrow .db,
+            sql: "CREATE TEMP TRIGGER stage INSTEAD OF INSERT ON kv BEGIN INSERT OR REPLACE INTO draft VALUES(NEW.k,NEW.v); END",
+            params: array.of()
+        );
+    }
+    return move db;
 }
 
 fn unpack(record: wire.Table, data: bytes, original: bytes, limit: uint64) -> Result<bytes, vault.Error | zlib.Error> {
