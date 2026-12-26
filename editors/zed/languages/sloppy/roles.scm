@@ -36,6 +36,7 @@
 ; Qualified names keep the module and the referenced symbol separate.
 (qualified id: (name) @title member: (name))
 (named (qualified (name) @type .))
+(derive id: (name) @type.builtin)
 (implementation (qualified (name) @type .))
 (generic (qualified (name) @type .))
 (module_base id: (name) @title)

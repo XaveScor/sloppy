@@ -77,6 +77,58 @@ test conditional_copy_and_drop_are_independent_properties {
     );
 }
 
+test derive_accepts_only_builtin_copy {
+    for marker in array.of(b"Drop", b"Tag", b"Unknown") {
+        check.rejects(
+            src: b"interface Tag{}#[derive(" + marker + ")]struct S{}",
+            message: "derive supports only the built-in Copy"
+        );
+    }
+    check.rejects(
+        src: "#[derive(Copy)]struct S{}interface Copy{}",
+        message: "derive requires the built-in Copy"
+    );
+    check.rejects(src: "#[derive(Copy)]struct S{impl Copy{}}", message: "duplicate implementation");
+    check.rejects(
+        src: "#[derive(Copy)]struct S{impl Drop{fn drop(self:borrow Self)->void{}}}",
+        message: "Copy and Drop are incompatible"
+    );
+    check.rejects(
+        src: "#[derive(Copy)]struct S{private data:Buffer}",
+        message: "field 'data' prevents Copy"
+    );
+}
+
+test derive_copy_preserves_generic_bounds_and_nested_methods {
+    let src = b"#[derive(Copy)]struct Box<T>{value:T}fn dup<T:Copy>(x:T)->T{return x;}";
+    check.accepts(src + "fn f(x:Box<byte>)->Box<byte>{return dup<Box<byte>>(x);}");
+    check.accepts(src + "fn f(x:Box<Buffer>)->Box<Buffer>{return move x;}");
+    check.rejects(
+        src: src + "fn f(x:Box<Buffer>)->Box<Buffer>{return dup<Box<Buffer>>(move x);}",
+        message: "does not implement"
+    );
+    check.put(
+        name: "point.sloppy",
+        src: check.source(
+            array.of(
+                "module point;",
+                "interface Get{fn get(self:Self)->byte;}",
+                "interface Make{fn make()->Self;}",
+                "#[derive(Copy)]pub struct Point{private x:byte,",
+                "impl Get{fn get(self:Self)->byte{return self.x;}}",
+                "impl Make{fn make()->Self{return new Self{x:7};}}}",
+                "pub fn derive()->Point{return Point.Make.make();}",
+                "pub fn read(p:Point)->byte{return p.Get.get();}"
+            )
+        )
+    );
+    check.put(
+        name: "app.sloppy",
+        src: "import point;fn main()->uint8{let p=point.derive();let q=p;assert(point.read(p)==7&&point.read(q)==7);return 0;}"
+    );
+    assert(cli.success(array.of("run", "app.sloppy", "--no-cache")) == "");
+}
+
 test destructuring_requires_all_fields_and_disallows_partial_moves {
     let src = tickets() + "struct Pair{a:Ticket,b:Ticket}";
     check.accepts(src + "fn f(p:Pair)->Ticket{let Pair{b,a}=move p;return move b;}");

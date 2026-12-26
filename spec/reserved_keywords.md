@@ -31,6 +31,7 @@ The following names are reserved for specific contexts.
 
 - `main` names the entry point. See `function` in the [grammar](grammar.ebnf).
 - `interface` introduces an interface declaration. Inside a struct, `impl` starts an implementation. See the [object model](object.md).
+- `derive` introduces the [`#[derive(Copy)]` attribute](object.md#явная-реализация-copy) before `struct` or `pub struct`. Elsewhere it remains an ordinary identifier.
 - `err` appears in [`return err(...)`](grammar.ebnf). A named output in a [constraint](constraints.md) can use any ordinary identifier, including `result`.
 - `std` may start an import path such as `std.map`.
 - `_` discards a value, for example in `let (_, b) = (false, true);`.
