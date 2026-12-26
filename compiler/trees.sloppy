@@ -4,6 +4,7 @@ import cache;
 import codec;
 import internal.array;
 import keys;
+import places;
 import std.collections.grow;
 
 // An expanded body needs both a position-independent comparison key and
@@ -11,6 +12,7 @@ import std.collections.grow;
 // in the function itself because callers can use them as proof templates.
 #[derive(Copy)]
 pub struct Body {
+    stable_lengths: array.InternalArray<uint64>,
     statements: bytes,
     key: bytes,
     references: array.InternalArray<bytes>,
@@ -44,6 +46,59 @@ pub fn complete(tree: Tree) -> Result<ast.File, cache.Invalid> {
         return err(new cache.Invalid {});
     }
     return file;
+}
+
+// At the expanded-tree boundary every borrow, including one nested inside
+// an expression arm, is a possible write. Only indexed writes are local to
+// the elements. Keep the parameter indices with the deferred body.
+pub fn infer_lengths(f: ast.Function) -> array.InternalArray<uint64> {
+    var stable: array.InternalArray<uint64> = array.of();
+    if f.external || len(f.body) == 0 {
+        return stable;
+    }
+    var scanned = false;
+    var writes: array.InternalArray<ast.Expr> = array.of();
+    for i, param in f.params {
+        let loan: ast.Loan = param.ty else {
+            continue;
+        }
+        if let named: ast.Named = loan.target {
+            if !ast.is_array(named) {
+                continue;
+            }
+        } else if let primitive: ast.Primitive = loan.target {
+            if primitive.name != "bytes" {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        if !scanned {
+            writes = places.block(f.body).writes;
+            scanned = true;
+        }
+        var preserves = true;
+        for target in writes {
+            if places.root(target) == param.name {
+                if let _: ast.Subscript = target.kind {
+                    continue;
+                }
+                preserves = false;
+                break;
+            }
+        }
+        if preserves {
+            grow.append(borrow stable, i);
+        }
+    }
+    return stable;
+}
+
+pub fn lengths(f: ast.Function, bodies: array.InternalArray<Body>, index: uint64) -> array.InternalArray<uint64> {
+    if index < len(bodies) {
+        return array.at(bodies, index).stable_lengths;
+    }
+    return infer_lengths(f);
 }
 
 pub fn load(data: bytes) -> Result<Tree, cache.Invalid> {
@@ -89,7 +144,18 @@ pub fn proof_body(f: ast.Function) -> bool {
 
 pub fn read_body(r: borrow cache.Reader, f: ast.Function) -> Result<Body, cache.Invalid> {
     if proof_body(f) {
-        return new Body { statements: "", key: "", references: array.of() };
+        return new Body {
+            statements: "",
+            key: "",
+            references: array.of(),
+            stable_lengths: array.of(),
+        };
+    }
+    let stable_lengths = try cache.read_array<uint64, cache.read_number>(borrow r);
+    for index in stable_lengths {
+        if index >= len(f.params) {
+            return err(new cache.Invalid {});
+        }
     }
     let statements = try cache.read_bytes(borrow r);
     let key = try cache.read_bytes(borrow r);
@@ -97,7 +163,7 @@ pub fn read_body(r: borrow cache.Reader, f: ast.Function) -> Result<Body, cache.
     if len(statements) == 0 || len(key) == 0 {
         return err(new cache.Invalid {});
     }
-    return new Body { .statements, .key, .references };
+    return new Body { .statements, .key, .references, .stable_lengths };
 }
 
 pub fn restore(body: Body) -> Result<array.InternalArray<ast.Stmt>, cache.Invalid> {
@@ -141,11 +207,18 @@ pub fn unpack(data: bytes) -> Result<array.InternalArray<Tree>, cache.Invalid> {
 pub fn write_expanded(w: borrow cache.Writer, f: ast.Function) -> Body {
     if proof_body(f) {
         codec.write_function(borrow .w, v: f);
-        return new Body { statements: "", key: "", references: array.of() };
+        return new Body {
+            statements: "",
+            key: "",
+            references: array.of(),
+            stable_lengths: array.of(),
+        };
     }
     var header = f;
     header.body = array.of();
     codec.write_function(borrow .w, v: header);
+    let preserved = infer_lengths(f);
+    cache.write_array<uint64, cache.write_number>(borrow .w, items: preserved);
     var exact = cache.writer(false);
     var semantic = cache.writer(true);
     cache.write_array<ast.Stmt, codec.write_stmt>(w: borrow exact, items: f.body);
@@ -155,6 +228,7 @@ pub fn write_expanded(w: borrow cache.Writer, f: ast.Function) -> Body {
     cache.write_array<bytes, cache.write_bytes>(borrow .w, items: semantic.references);
     // Code retained by a daemon also depends on the exact runtime locations.
     return new Body {
+        stable_lengths: preserved,
         statements: exact.data,
         key: semantic.data,
         references: semantic.references,

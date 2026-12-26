@@ -18,6 +18,7 @@ import symbols;
 #[derive(Copy)]
 struct Local {
     token: bytes,
+    exclusive: bytes,
     name: bytes,
     ty: ir.Type,
     address: bytes,
@@ -55,6 +56,7 @@ struct State {
     leave: bytes,
     again: bytes,
     saved: bytes,
+    reserved: bytes,
     asynchronous: bool,
 }
 
@@ -63,11 +65,20 @@ pub struct Unsupported {
     message: bytes,
 }
 
-fn active_region(s: State) -> bytes {
-    if len(s.regions) > 0 {
-        return array.at(s.regions, len(s.regions) - 1);
+// Reference cleanup and ownership of destructible resources are independent.
+// Only a binding or result that can adopt a resource needs a region token.
+fn active_region(s: borrow State) -> bytes {
+    if len(s.regions) == 0 {
+        return b"null";
     }
-    return b"null";
+    let i = len(s.regions) - 1;
+    if array.at(s.regions, i) == "" {
+        let token = slot(borrow .s, t: "i8");
+        assert(i < len(s.regions));
+        array.at(s.regions, i) = token;
+        return token;
+    }
+    return array.at(s.regions, i);
 }
 
 fn address_at(s: borrow State, t: bytes, seq: bytes, index: bytes, container: bytes) -> bytes {
@@ -272,7 +283,9 @@ fn array_builtin(
     let adding = name == "internal.array.initialize_next";
     let taking = name == "internal.array.take_last";
     let position = array_position(borrow .s, .node, .values, .adding, .taking);
-    let data = temp(borrow .s, rhs: b"call ptr @sl.fixed.unique(ptr " + first + ")");
+    let flag = array_flag(.s, node: array.at(node.inputs, 0));
+    ensure_unique(borrow .s, address: first, .flag);
+    let data = load(borrow .s, t: "ptr", address: first);
     let address = pointer(borrow .s, .t, .data, index: position);
     var result = b"0";
     if !adding {
@@ -308,6 +321,18 @@ fn array_builtin(
         line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + first + ")");
     }
     return result;
+}
+
+// A flag describes one storage slot, never an indexed child. A single-field
+// wrapper can pass the same proof to a procedure borrowing its array.
+fn array_flag(s: State, node: ir.Node) -> bytes {
+    let p: ir.Place = node.op else {
+        panic("expected writable array");
+    }
+    if len(node.inputs) > 0 {
+        return b"";
+    }
+    return local(items: s.locals, name: p.root).exclusive;
 }
 
 fn array_literal(s: borrow State, ty: ir.Type, values: array.InternalArray<bytes>) -> bytes {
@@ -534,10 +559,15 @@ fn binary(
 
 fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
     if let loan: ir.Loan = ty {
+        var scope = b"";
+        if symbols.drops(table: s.table, ty: loan.target) {
+            scope = active_region(borrow s);
+        }
         grow.append(
             borrow s.locals,
             new Local {
-                token: active_region(s),
+                token: scope,
+                exclusive: "",
                 .name,
                 ty: loan.target,
                 address: value,
@@ -553,8 +583,9 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
     let t = layout(ty);
     let address = slot(borrow .s, .t);
     store_value(borrow .s, .t, .value, .address);
+    var token = b"";
     if symbols.drops(table: s.table, .ty) {
-        let token = active_region(s);
+        token = active_region(borrow s);
         adopt(borrow .s, .ty, .address, region: token);
     }
     let visit = visitor(borrow .s, .ty);
@@ -568,13 +599,7 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> void {
     }
     grow.append(
         borrow s.locals,
-        new Local {
-            token: active_region(s),
-            .name,
-            .ty,
-            .address,
-            root: entry,
-        }
+        new Local { .token, exclusive: "", .name, .ty, .address, root: entry }
     );
 }
 
@@ -719,9 +744,12 @@ fn choose(s: borrow State, node: ir.Node, choice: ir.Branch) -> bytes {
     if let _: ast.Absent = ty {
         ty = array.at(node.inputs, 0).ty;
     }
+    var outer_scope = b"";
+    if symbols.drops(table: s.table, ty: node.ty) {
+        outer_scope = active_region(borrow s);
+    }
     for i, arm in choice.cases {
         let prior = len(s.regions);
-        let outer_scope = active_region(s);
         enter_region(borrow s);
         let reject = fresh(borrow s);
         pattern(borrow .s, .ty, value: subject, item: arm.pattern, .reject);
@@ -1047,13 +1075,27 @@ fn end_iteration(s: borrow State) -> void {
     drain(borrow .s, .depth);
 }
 
-fn enter_region(s: borrow State) -> void {
-    if !s.cleanup {
-        grow.append(borrow s.regions, "null");
+// The first write is conditional. Eagerly detaching at loop entry would
+// copy even on paths that do not write. Promote local flags to SSA in LLVM.
+fn ensure_unique(s: borrow State, address: bytes, flag: bytes) -> void {
+    let check = b"call ptr @sl.fixed.unique(ptr " + address + ")";
+    if flag == "" {
+        line(borrow .s, code: check);
         return;
     }
-    let token = slot(borrow .s, t: "i8");
-    grow.append(borrow s.regions, token);
+    let known = load(borrow .s, t: "i1", address: flag);
+    let slow = fresh(borrow s);
+    let ready = fresh(borrow s);
+    branch(borrow .s, cond: known, yes: ready, no: slow);
+    start(borrow .s, label: slow);
+    line(borrow .s, code: check);
+    store_value(borrow .s, t: "i1", value: "true", address: flag);
+    jump(borrow .s, to: ready);
+    start(borrow .s, label: ready);
+}
+
+fn enter_region(s: borrow State) -> void {
+    grow.append(borrow s.regions, b"");
 }
 
 // Both main and each test are roots. A child writes through a result
@@ -1164,12 +1206,14 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
         (r: ir.Read) => {
             let source = local(items: s.locals, name: r.name);
             if !immediate {
+                sharing(borrow .s, flag: source.exclusive);
                 protect(borrow .s, .ty, address: source.address);
             }
             return load(borrow .s, .t, address: source.address);
         },
         (taken: ir.Take) => {
             let owned = local(items: s.locals, name: taken.name);
+            sharing(borrow .s, flag: owned.exclusive);
             protect(borrow .s, .ty, address: owned.address);
             let moved = load(borrow .s, .t, address: owned.address);
             if symbols.drops(table: s.table, .ty) {
@@ -1257,6 +1301,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
                     rhs: b"getelementptr " + record_layout + ", ptr " + storage_ptr + ", i32 0, i32 " + num(field_pos)
                 );
                 if !immediate {
+                    sharing(borrow .s, flag: root.exclusive);
                     protect(borrow .s, .ty, address: field_ptr);
                 }
                 return load(borrow .s, .t, address: field_ptr);
@@ -1372,6 +1417,10 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> bytes {
             return invoke_call(borrow .s, .node, op: call, inputs: values);
         },
         (special: ir.Builtin) => {
+            // The operand was evaluated above, including calls and traps.
+            if special.name == "proved_assert" {
+                return b"0";
+            }
             if resolve.array_op(special.name) {
                 return array_builtin(borrow .s, .node, name: special.name, .values);
             }
@@ -1480,6 +1529,19 @@ fn for_loop(s: borrow State, item: ir.For, iteration: bool) -> void {
     }
     let t = layout(ty);
     let counter = slot(borrow .s, .t);
+    let prior_reserve = s.reserved;
+    s.reserved = "";
+    // The only write in this loop appends at most one element. When the
+    // reservation depends on runtime input, test it once before the loop.
+    if item.reserve != "" {
+        let dest = local(items: s.locals, name: item.reserve);
+        let allocated = load(borrow .s, t: layout(dest.ty), address: dest.address);
+        let capacity = match ir.raw(dest.ty) {
+            true => temp(borrow .s, rhs: b"call i64 @sl.bytes.capacity(%seq " + allocated + ")"),
+            false => extract(borrow .s, t: "%fixed", value: allocated, index: 2),
+        };
+        s.reserved = temp(borrow .s, rhs: b"icmp ule i64 " + limit + ", " + capacity);
+    }
     store_value(borrow .s, .t, value: first, address: counter);
     let head = fresh(borrow s);
     let body_label = fresh(borrow s);
@@ -1517,6 +1579,7 @@ fn for_loop(s: borrow State, item: ir.For, iteration: bool) -> void {
         leave: finish,
         again: step
     );
+    s.reserved = prior_reserve;
     start(borrow .s, label: step);
     if inclusive {
         // Never increment the maximum value of an inclusive range.
@@ -1623,8 +1686,8 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     s.shared = array.of();
     if shared && !f.asynchronous {
         for param in f.params {
-            if let outer: ir.ArrayType = param.ty {
-                if let _: ir.ArrayType = outer.item {
+            if let outer: ir.ArrayType = ir.base(param.ty) {
+                if let _: ir.ArrayType = ir.base(outer.item) {
                     grow.append(borrow s.shared, param);
                 }
             }
@@ -1667,6 +1730,26 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
     for i, p in f.params {
         let value = b"%arg" + num(i);
         let t = layout(p.ty);
+        if proof_argument(table: s.table, name: f.name, ty: p.ty) {
+            let borrowed: ir.Loan = p.ty else {
+                panic("expected array parameter");
+            }
+            let flag = b"%unique" + num(i);
+            grow.append(borrow params, b"ptr " + value);
+            grow.append(borrow params, b"ptr " + flag);
+            grow.append(
+                borrow s.locals,
+                new Local {
+                    name: p.name,
+                    ty: borrowed.target,
+                    address: value,
+                    root: "",
+                    token: "",
+                    exclusive: flag,
+                }
+            );
+            continue;
+        }
         if region_argument(table: s.table, name: f.name, ty: p.ty) {
             let ref: ir.Loan = p.ty else {
                 panic("loan");
@@ -1681,6 +1764,7 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
                     ty: ref.target,
                     address: value,
                     root: "",
+                    exclusive: "",
                     .token,
                 }
             );
@@ -1692,7 +1776,8 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
                 grow.append(
                     borrow s.locals,
                     new Local {
-                        token: active_region(s),
+                        token: "",
+                        exclusive: "",
                         name: p.name,
                         ty: p.ty,
                         address: value,
@@ -1712,7 +1797,8 @@ fn function(s: borrow State, f: ir.Function) -> bytes {
             grow.append(
                 borrow s.locals,
                 new Local {
-                    token: active_region(s),
+                    token: "",
+                    exclusive: "",
                     name: p.name,
                     ty: p.ty,
                     .address,
@@ -1809,6 +1895,7 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         leave: "",
         again: "",
         saved: "",
+        reserved: "",
         asynchronous: false,
     };
 }
@@ -1948,6 +2035,19 @@ fn invoke_raw(
     for i, ty in sig.value.params {
         assert(i < len(values));
         let arg_type = layout(ty);
+        if proof_argument(table: s.table, .name, .ty) {
+            assert(i < len(op.order));
+            let pos = array.at(op.order, i);
+            assert(pos < len(node.inputs));
+            var flag = array_flag(.s, node: array.at(node.inputs, pos));
+            if flag == "" {
+                flag = slot(borrow .s, t: "i1");
+                sharing(borrow .s, .flag);
+            }
+            grow.append(borrow params, b"ptr " + array.at(values, i));
+            grow.append(borrow params, b"ptr " + flag);
+            continue;
+        }
         if region_argument(table: s.table, .name, .ty) {
             assert(i < len(op.order));
             let index = array.at(op.order, i);
@@ -2026,15 +2126,14 @@ fn layout(ty: ir.Type) -> bytes {
 }
 
 fn leave_regions(s: borrow State, offset: uint64) -> void {
-    if !s.cleanup {
-        return;
-    }
     var i = len(s.regions);
     while i > offset {
         i -= 1;
         assert(i < len(s.regions));
         let token = array.at(s.regions, i);
-        line(borrow .s, code: b"call void @sl.leave(ptr " + token + ")");
+        if token != "" {
+            line(borrow .s, code: b"call void @sl.leave(ptr " + token + ")");
+        }
     }
 }
 
@@ -2363,7 +2462,11 @@ fn place(
                 if container == "%seq" {
                     line(borrow .s, code: b"call void @sl.bytes.prepare(ptr " + address + ")");
                 }
-                line(borrow .s, code: b"call ptr @sl.fixed.unique(ptr " + address + ")");
+                let flag = match j {
+                    1 => root.exclusive,
+                    else => b"",
+                };
+                ensure_unique(borrow .s, .address, .flag);
                 if container == "%seq" {
                     line(borrow .s, code: b"call void @sl.bytes.finish(ptr " + address + ")");
                 }
@@ -2383,6 +2486,13 @@ fn pointer(s: borrow State, t: bytes, data: bytes, index: bytes) -> bytes {
 fn pop(s: borrow State, roots: bytes) -> void {
     assert(roots != "");
     line(borrow .s, code: b"call void @sl.pop(ptr " + roots + ")");
+}
+
+fn proof_argument(table: symbols.Table, name: bytes, ty: ir.Type) -> bool {
+    let loan: ir.Loan = ty else {
+        return false;
+    }
+    return single_array(.table, ty: loan.target) && !symbols.drops(.table, ty: loan.target) && !set.contains(s: table.drop_fn, key: name);
 }
 
 fn propagate(
@@ -2630,6 +2740,12 @@ fn shared_parameters(params: array.InternalArray<ir.Binding>) -> bool {
     return true;
 }
 
+fn sharing(s: borrow State, flag: bytes) -> void {
+    if flag != "" {
+        store_value(borrow .s, t: "i1", value: "false", address: flag);
+    }
+}
+
 fn sign(ty: ir.Type) -> bytes {
     return match signed(ty) {
         true => b"s",
@@ -2642,6 +2758,26 @@ fn signed(ty: ir.Type) -> bool {
         return false;
     }
     return len(p.name) > 0 && array.at(p.name, 0) == 'i';
+}
+
+fn single_array(table: symbols.Table, ty: ir.Type) -> bool {
+    let base = ir.base(ty);
+    if let _: ir.ArrayType = base {
+        return true;
+    }
+    let n: ir.Name = base else {
+        return false;
+    }
+    let record: optional.Some<symbols.Record> = map.get<symbols.Record>(m: table.records, key: n.name) else {
+        return false;
+    }
+    let fields = record.value.fields;
+    if len(fields) == 1 && record.value.drop_fn == "" {
+        if let _: ir.ArrayType = ir.base(array.at(fields, 0).ty) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn site(file: bytes, at: lexer.Cursor, paths: map.Map<bytes>) -> bytes {
@@ -2680,7 +2816,8 @@ fn statement(s: borrow State, item: ir.Statement, step: lifetime.Step) -> void {
                 grow.append(
                     borrow s.locals,
                     new Local {
-                        token: active_region(s),
+                        token: "",
+                        exclusive: "",
                         name: b.binding.name,
                         ty: b.binding.ty,
                         .address,
@@ -2690,6 +2827,18 @@ fn statement(s: borrow State, item: ir.Statement, step: lifetime.Step) -> void {
                 return;
             }
             bind(borrow .s, name: b.binding.name, ty: b.binding.ty, value: init);
+            if b.binding.mutable && single_array(table: s.table, ty: b.binding.ty) {
+                let storage_flag = slot(borrow .s, t: "i1");
+                var fresh_storage = false;
+                if let alloc: ir.Builtin = b.value.op {
+                    fresh_storage = alloc.name == "internal.array.allocate";
+                } else if let _: ir.Array = b.value.op {
+                    fresh_storage = true;
+                }
+                store_value(borrow .s, t: "i1", value: bit(fresh_storage), address: storage_flag);
+                assert(len(s.locals) > 0);
+                array.at(s.locals, len(s.locals) - 1).exclusive = storage_flag;
+            }
         },
         (u: ir.Unpack) => {
             let tuple = expr(borrow .s, node: u.value);
@@ -3098,11 +3247,27 @@ fn write(s: borrow State, item: ir.Store) -> void {
         references(borrow .s, ty: target.ty, value: snapshot, mode: "2");
         s.saved = snapshot;
     }
-    var value = expr(borrow .s, node: item.value);
+    // A direct array assignment can retain the value for its destination
+    // before releasing the old contents. This also handles self-assignment.
+    var retained = false;
+    if let _: ir.Replace = item.write {
+        if let src: ir.Read = item.value.op {
+            if let _: ir.ArrayType = ir.base(target.ty) {
+                if !symbols.drops(table: s.table, ty: target.ty) {
+                    let source = local(items: s.locals, name: src.name);
+                    sharing(borrow .s, flag: source.exclusive);
+                    retained = true;
+                }
+            }
+        }
+    }
+    var value = evaluate(borrow .s, node: item.value, immediate: retained);
+    if retained {
+        references(borrow .s, ty: target.ty, .value, mode: "1");
+    }
     s.saved = previous;
     let address = place(borrow .s, node: target, .indices, detach: true);
-    if let _: ir.AppendElement = item.write {
-        let visit = visitor(borrow .s, ty: item.value.ty);
+    if let append: ir.AppendElement = item.write {
         let element_ty = layout(item.value.ty);
         if t == "%seq" {
             line(borrow .s, code: b"call void @sl.bytes.prepare(ptr " + address + ")");
@@ -3110,13 +3275,43 @@ fn write(s: borrow State, item: ir.Store) -> void {
         let current = load(borrow .s, t: "%fixed", .address);
         let n = extract(borrow .s, t: "%fixed", value: current, index: 1);
         let next = temp(borrow .s, rhs: b"add i64 " + n + ", 1");
-        let policy = b"std.collections.grow.next_capacity";
-        schedule(borrow .s, name: policy);
-        let callback = symbol(policy);
-        let data = temp(
-            borrow .s,
-            rhs: b"call ptr @sl.fixed.spare(ptr " + address + ", i64 " + stride(element_ty) + ", ptr " + visit + ", ptr " + callback + ")"
-        );
+        let flag = array_flag(.s, node: target);
+        if append.spare {
+            ensure_unique(borrow .s, .address, .flag);
+        } else {
+            var ready = b"";
+            if s.reserved != "" {
+                let enough = fresh(borrow s);
+                let slow = fresh(borrow s);
+                ready = fresh(borrow s);
+                let fits = s.reserved;
+                branch(borrow .s, cond: fits, yes: enough, no: slow);
+                start(borrow .s, label: enough);
+                ensure_unique(borrow .s, .address, .flag);
+                jump(borrow .s, to: ready);
+                start(borrow .s, label: slow);
+            }
+            let visit = visitor(borrow .s, ty: item.value.ty);
+            let policy = b"std.collections.grow.next_capacity";
+            schedule(borrow .s, name: policy);
+            let callback = symbol(policy);
+            var known = b"false";
+            if flag != "" {
+                known = load(borrow .s, t: "i1", address: flag);
+            }
+            line(
+                borrow .s,
+                code: b"call ptr @sl.fixed.spare(ptr " + address + ", i64 " + stride(element_ty) + ", ptr " + visit + ", ptr " + callback + ", i1 " + known + ")"
+            );
+            if flag != "" {
+                store_value(borrow .s, t: "i1", value: "true", address: flag);
+            }
+            if ready != "" {
+                jump(borrow .s, to: ready);
+                start(borrow .s, label: ready);
+            }
+        }
+        let data = load(borrow .s, t: "ptr", .address);
         let dest = pointer(borrow .s, t: element_ty, .data, index: n);
         store_value(borrow .s, t: element_ty, .value, address: dest);
         references(borrow .s, ty: item.value.ty, .value, mode: "1");
@@ -3137,6 +3332,10 @@ fn write(s: borrow State, item: ir.Store) -> void {
             rhs: b"call %seq @sl.bytes.extend(%seq " + prefix + ", %seq " + value + ", i1 false)"
         );
     }
+    if len(target.inputs) == 0 {
+        let replaced = array_flag(.s, node: target);
+        sharing(borrow .s, flag: replaced);
+    }
     let dropping = symbols.drops(table: s.table, ty: target.ty);
     if dropping {
         let tmp = slot(borrow .s, t: "i8");
@@ -3155,7 +3354,7 @@ fn write(s: borrow State, item: ir.Store) -> void {
         let root = local(items: s.locals, name: path.root);
         adopt(borrow .s, ty: root.ty, address: root.address, region: root.token);
     }
-    if update != "null" {
+    if update != "null" && !retained {
         line(borrow .s, code: b"call void " + update + "(ptr " + address + ", i8 1)");
     }
 }

@@ -30,6 +30,24 @@ test byte_view_write_owns_the_materialized_copy {
     }
 }
 
+test checked_loop_invariant_needs_no_repeated_assertion {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;",
+            "fn probe(xs:bytes)->uint64 satisfies len(xs)>0{",
+            "var best:uint64 satisfies best<len(xs)=0;",
+            "for i in uint64(1)..len(xs){assert(best<len(xs));",
+            "if array.at(xs,i)<array.at(xs,best){best=i;}}",
+            "assert(best<len(xs));return best;}",
+            "fn main()->uint8{assert(probe(b\"bacca\")==1 && probe(b\"a\")==0);return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.absent(.body, pattern: "@sl.fail(");
+    codegen.absent(.body, pattern: "@sl.drain(");
+}
+
 test collection_get_uses_its_precondition {
     let source = codegen.program(
         array.of(
@@ -52,6 +70,23 @@ test collection_get_uses_its_precondition {
         let getter = codegen.function(.ir, name: "std.collections.array.get<uint64>");
         codegen.absent(body: getter, pattern: "@sl.fail(");
     }
+}
+
+test counted_append_has_no_spare_check_and_keeps_reference_cleanup {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;import std.collections.grow;",
+            "fn probe(xs:bytes)->bytes{var out=array.allocate<byte>(len(xs));",
+            "for x in xs{grow.append(borrow out,x);}assert(len(out)==len(xs));return out;}",
+            "fn main()->uint8{assert(probe(b\"\")==b\"\" && probe(b\"abc\")==b\"abc\");return 0;}"
+        )
+    );
+    codegen.runs(source);
+    let body = codegen.probe(source);
+    codegen.absent(.body, pattern: "@sl.fixed.spare(");
+    codegen.absent(.body, pattern: "@sl.fail(");
+    codegen.absent(.body, pattern: "@sl.leave(");
+    codegen.present(.body, pattern: "@sl.drain(");
 }
 
 test element_assignment_preserves_the_proof {
@@ -80,6 +115,17 @@ test initialize_next_requires_spare_capacity {
         ),
         code: "E0103"
     );
+}
+
+test length_assertions_keep_their_argument_effects {
+    let source = codegen.program(
+        array.of(
+            "fn edit(xs:borrow bytes)->uint64{xs=b\"x\";return 1;}",
+            "fn probe(xs:borrow bytes)->void{assert(edit(borrow xs)==len(xs));}",
+            "fn main()->uint8{var xs=b\"\";probe(borrow xs);assert(xs==b\"x\");return 0;}"
+        )
+    );
+    codegen.runs(source);
 }
 
 test loop_range_proves_each_index {
@@ -156,6 +202,23 @@ test signed_and_wide_indices_use_the_proved_range {
         codegen.present(.body, pattern: "getelementptr i64, ptr ");
         codegen.absent(.body, pattern: "@sl.fail(");
     }
+}
+
+test snapshots_reset_uniqueness_across_calls_and_iterations {
+    let source = codegen.program(
+        array.of(
+            "import internal.array;import std.collections.grow;",
+            "fn write(xs:borrow bytes,c:byte)->void{assert(len(xs)>0);array.at(xs,0)=c;}",
+            "fn probe()->void{var xs=array.allocate<byte>(4);var saved=b\"\";",
+            "for c in b\"abc\"{grow.append(borrow xs,c);if c=='b'{saved=xs;}}",
+            "assert(xs==b\"abc\" && saved==b\"ab\");write(borrow .xs,c:'x');",
+            "assert(len(xs)==3);let view=array.section(xs,end:2);write(borrow .xs,c:'y');",
+            "let old=xs;var copy=move xs;write(xs:borrow copy,c:'z');",
+            "assert(view==b\"xb\" && old==b\"ybc\" && copy==b\"zbc\");}",
+            "fn main()->uint8{probe();return 0;}"
+        )
+    );
+    codegen.runs(source);
 }
 
 test spare_capacity_proof_eliminates_the_second_check {

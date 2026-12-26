@@ -302,6 +302,8 @@ fn find_spans(scratch: borrow rg_regex.Scratch, re: rg_regex.Regex, data: bytes)
         if !span.found {
             break;
         }
+        // The line scanner advances monotonically through non-overlapping spans.
+        assert(start <= span.start && span.start <= span.end && span.end <= len(data));
         grow.append(borrow result, span);
         if span.end > span.start {
             start = span.end;
@@ -607,14 +609,19 @@ fn print_matches(
 fn print_multiline_matches(
     job: Search,
     spans: array.InternalArray<rg_regex.Span>,
+    first_span: uint64,
     record: Record,
     start: uint64,
     number: int64,
     offset: uint64
 ) -> Result<void, io.WriteError> {
     let end = start + len(record.data);
-    for span in spans {
-        if span.start >= record.next || span.end <= start {
+    for span_index in first_span..len(spans) {
+        let span = array.at(spans, span_index);
+        if span.start >= record.next {
+            break;
+        }
+        if span.end <= start {
             continue;
         }
         if job.opts.vimgrep && span.start < start {
@@ -1039,6 +1046,7 @@ fn scan_lines(
     let re = job.re;
     var state = previous;
     var start: uint64 = 0;
+    var first_span: uint64 = 0;
     while start < len(data) {
         if opts.max_count >= 0 && state.count >= opts.max_count && state.after_left == 0 && !opts.passthru {
             break;
@@ -1046,10 +1054,15 @@ fn scan_lines(
         let line = next_record(.data, .start, null_data: opts.null_data, crlf: opts.crlf);
         var matched = false;
         if opts.multiline {
-            for match_span in spans {
-                if match_span.start < line.next && (match_span.end > start || match_span.start == match_span.end && match_span.start >= start) {
-                    matched = true;
+            // Keep a crossing match for the next line. An empty match at
+            // the start of this line belongs to this line as well.
+            while first_span < len(spans) {
+                let match_span = array.at(spans, first_span);
+                if match_span.end > start || match_span.start == match_span.end && match_span.start >= start {
+                    matched = match_span.start < line.next;
+                    break;
                 }
+                first_span += 1;
             }
         } else {
             let line_re = rg_regex.line_start(.re, first: state.offset == 0);
@@ -1083,6 +1096,7 @@ fn scan_lines(
                     try print_multiline_matches(
                         .job,
                         .spans,
+                        .first_span,
                         record: line,
                         .start,
                         number: state.number,
@@ -1117,7 +1131,11 @@ fn scan_lines(
                 var line_spans: array.InternalArray<rg_regex.Span> = array.of();
                 if opts.color || opts.replace && opts.max_columns >= 0 {
                     if opts.multiline {
-                        for global_span in spans {
+                        for global_index in first_span..len(spans) {
+                            let global_span = array.at(spans, global_index);
+                            if global_span.start > line.next {
+                                break;
+                            }
                             if global_span.start >= start && global_span.end <= line.next {
                                 grow.append(
                                     borrow line_spans,

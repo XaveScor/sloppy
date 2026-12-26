@@ -61,23 +61,39 @@ pub fn max_index<T: Copy, before: fn(a: T, b: T) -> bool>(xs: array.InternalArra
     return best;
 }
 
-fn merge<T: Copy, before: fn(a: T, b: T) -> bool>(left: array.InternalArray<T>, right: array.InternalArray<T>) -> array.InternalArray<T> {
-    var out = array.allocate<T>(len(left) + len(right));
-    var i: uint64 = 0;
-    for x in left {
-        while i < len(right) {
-            if !before(a: array.at(right, i), b: x) {
-                break;
+fn merge_pass<T: Copy, before: fn(a: T, b: T) -> bool>(
+    src: borrow array.InternalArray<T>,
+    dest: borrow array.InternalArray<T>,
+    width: uint64
+) -> void {
+    let n = len(src);
+    let building = len(dest) == 0;
+    var start: uint64 = 0;
+    while start < n {
+        let middle = run_end(.start, .width, .n);
+        let end = run_end(start: middle, .width, .n);
+        assert(middle <= end && end <= len(src));
+        var i = start;
+        var j = middle;
+        for k in start..end {
+            var chosen = i;
+            if i >= middle || j < end && before(a: array.at(src, j), b: array.at(src, i)) {
+                chosen = j;
+                j += 1;
+            } else {
+                i += 1;
             }
-            grow.append(borrow out, array.at(right, i));
-            i = i + 1;
+            assert(chosen < len(src));
+            if building {
+                assert(len(dest) < array.capacity(dest));
+                array.initialize_next(borrow dest, array.at(src, chosen));
+            } else {
+                assert(k < len(dest));
+                array.at(dest, k) = array.at(src, chosen);
+            }
         }
-        grow.append(borrow out, x);
+        start = end;
     }
-    for j in i..len(right) {
-        grow.append(borrow out, array.at(right, j));
-    }
-    return out;
 }
 
 pub fn min_index<T: Copy, before: fn(a: T, b: T) -> bool>(xs: array.InternalArray<T>) -> pos_out: uint64
@@ -95,17 +111,6 @@ pub fn min_index<T: Copy, before: fn(a: T, b: T) -> bool>(xs: array.InternalArra
     return best;
 }
 
-fn ordered<T: Copy, before: fn(a: T, b: T) -> bool>(xs: array.InternalArray<T>) -> array.InternalArray<T> {
-    if len(xs) < 2 {
-        return xs;
-    }
-    let middle = len(xs) / 2;
-    assert(middle <= len(xs));
-    let left = array.section(xs, end: middle);
-    let right = array.section(xs, start: middle);
-    return merge<T, before>(left: ordered<T, before>(left), right: ordered<T, before>(right));
-}
-
 pub fn reverse<T: Copy>(xs: borrow array.InternalArray<T>) -> void {
     let n = len(xs);
     for i in 0..n / 2 {
@@ -115,9 +120,35 @@ pub fn reverse<T: Copy>(xs: borrow array.InternalArray<T>) -> void {
     }
 }
 
+// Add at most width, including for a final run shorter than width.
+fn run_end(start: uint64, width: uint64, n: uint64) -> uint64 {
+    if start >= n || width >= n - start {
+        return n;
+    }
+    return start + width;
+}
+
 // Stable: equivalent elements keep their original order.
 pub fn sort<T: Copy, before: fn(a: T, b: T) -> bool>(xs: borrow array.InternalArray<T>) -> void {
-    xs = ordered<T, before>(xs);
+    let n = len(xs);
+    if n < 2 {
+        return;
+    }
+    var scratch = array.allocate<T>(n);
+    var width: uint64 = 1;
+    while true {
+        merge_pass<T, before>(src: borrow xs, dest: borrow scratch, .width);
+        if width >= n - width {
+            xs = scratch;
+            return;
+        }
+        width += width;
+        merge_pass<T, before>(src: borrow scratch, dest: borrow xs, .width);
+        if width >= n - width {
+            return;
+        }
+        width += width;
+    }
 }
 
 pub fn swap<T: Copy>(xs: borrow array.InternalArray<T>, a: uint64, b: uint64) -> void {

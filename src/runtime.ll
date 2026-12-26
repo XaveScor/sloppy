@@ -944,13 +944,18 @@ define internal void @sl.bytes.finish(ptr %slot) {
 }
 
 ; Move to a larger block selected by the caller, or detach a snapshot.
-define internal ptr @sl.fixed.spare(ptr %slot, i64 %stride, ptr %visit, ptr %policy) {
+define internal ptr @sl.fixed.spare(ptr %slot, i64 %stride, ptr %visit, ptr %policy, i1 %exclusive) {
   %a = load %fixed, ptr %slot
   %n = extractvalue %fixed %a, 1
   %cap = extractvalue %fixed %a, 2
   %fits = icmp ult i64 %n, %cap
   br i1 %fits, label %use, label %check
 use:
+  br i1 %exclusive, label %direct, label %detach
+direct:
+  %data = extractvalue %fixed %a, 0
+  ret ptr %data
+detach:
   %same = call ptr @sl.fixed.unique(ptr %slot)
   ret ptr %same
 check:

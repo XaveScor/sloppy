@@ -310,7 +310,7 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
             return err(symbols.error(.at, message: "append requires a mutable array"));
         }
         ty = l.item;
-        write = ir.Write(new ir.AppendElement {});
+        write = ir.Write(new ir.AppendElement { spare: false });
     } else if op == "+=" && ir.string(ty) && local && !keys.changes(item: rhs, base: lhs) {
         write = ir.Write(new ir.AppendBytes {});
     } else if op != "=" {
@@ -323,7 +323,11 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
         (_: ir.AppendBytes) => try typed(.scope, borrow .s, item: rhs, .ty),
     };
     if appending {
-        facts.forget(s: borrow s.proof, name: keys.path(lhs) + ".#capacity");
+        if facts.proven(s: s.proof, a: keys.length(lhs), op: "<", b: keys.capacity(lhs)) {
+            write = ir.Write(new ir.AppendElement { spare: true });
+        } else {
+            facts.forget(s: borrow s.proof, name: keys.path(lhs) + ".#capacity");
+        }
         facts.append(s: borrow s.proof, target: lhs);
     } else {
         facts.write(s: borrow s.proof, target: lhs);
@@ -351,6 +355,12 @@ pub fn assume_binding(
     name: bytes,
     ty: ir.Type
 ) -> Result<void, predicate.Problem> {
+    if let ref: ir.Loan = ty {
+        if fixed_shape(ty: ref.target) {
+            try assume_binding(.ctx, borrow .s, .at, .name, ty: ref.target);
+        }
+        return;
+    }
     if let _: ir.Refined = ty {
         try contracts.assume_type(
             .ctx,
@@ -455,7 +465,7 @@ fn binary(
     if contextual(b.left) && !contextual(b.right) {
         let y = try expr(.scope, borrow .s, item: b.right, hint: expected);
         let x = try typed(.scope, borrow .s, item: b.left, ty: ir.base(y.ty));
-        return try operators.binary(
+        let contextual_value = try operators.binary(
             table: scope.table,
             .at,
             .op,
@@ -465,6 +475,7 @@ fn binary(
             .wrapping,
             strict: scope.strict
         );
+        return checked_arithmetic(s: borrow s.proof, .b, value: contextual_value);
     }
     let a = try expr(.scope, borrow .s, item: b.left, hint: expected);
     let saved = s.proof;
@@ -833,13 +844,13 @@ fn check_discard(at: lexer.Cursor, ty: ir.Type) -> Result<void, predicate.Proble
 }
 
 fn checked_arithmetic(s: borrow facts.State, b: ast.Binary, value: ir.Node) -> ir.Node {
-    if b.op != "+" && b.op != "-" {
+    if b.op != "+" && b.op != "-" && b.op != "%" {
         return value;
     }
     let original: ir.Binary = value.op else {
         return value;
     }
-    if !original.guard_overflow {
+    if original.wrapping || !ir.numeric(value.ty) || !original.guard_overflow && b.op == "-" {
         return value;
     }
     assert(len(value.inputs) == 2);
@@ -849,14 +860,14 @@ fn checked_arithmetic(s: borrow facts.State, b: ast.Binary, value: ir.Node) -> i
     let left = keys.key(b.left);
     let right = keys.key(b.right);
     let limit = ir.limits(value.ty).hi;
-    if facts.safe_arithmetic(.s, op: b.op, a: left, b: right, .limit) {
+    if facts.safe_arithmetic(borrow .s, op: b.op, a: left, b: right, .limit) && original.guard_overflow {
         var operation = original;
         operation.guard_overflow = false;
         var result = value;
         result.op = ir.Operation(operation);
         return result;
     }
-    if b.op == "+" {
+    if b.op == "+" && original.guard_overflow {
         facts.checked_offset(borrow .s, a: left, b: right, .limit);
     }
     return value;
@@ -1153,15 +1164,14 @@ fn discarded(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, p
     let call: ast.Call = item.kind else {
         return err(symbols.error(at: item.at, message: "expected a call or assignment"));
     }
-    let result = try typed(.scope, borrow .s, .item, ty: ir.primitive("void"));
+    var result = try typed(.scope, borrow .s, .item, ty: ir.primitive("void"));
     if call.name == "assert" {
         assert(len(call.arguments_list) == 1);
-        try contracts.assume(
-            ctx: scope.ctx,
-            s: borrow s.proof,
-            item: array.at(call.arguments_list, 0).value,
-            value: true
-        );
+        let test_expr = array.at(call.arguments_list, 0).value;
+        if proved_length_test(s: s.proof, item: test_expr) {
+            result.op = ir.Operation(new ir.Builtin { name: "proved_assert" });
+        }
+        try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: test_expr, value: true);
     }
     try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: array.of());
     return result;
@@ -1310,12 +1320,15 @@ fn evaluate(
     }
     if let r: ir.Refined = out.ty {
         if !r.local {
-            if keys.path(item) != "" {
+            let path = keys.path(item);
+            if path != "" {
+                // A constant subscript is a stable place, even though the
+                // predicate language itself does not evaluate subscripts.
                 try contracts.assume_type(
                     ctx: scope.ctx,
                     s: borrow s.proof,
                     layers: ir.layers(out.ty),
-                    actual: item
+                    actual: predicate.variable(at: item.at, name: path)
                 );
             }
             out.refinement = out.ty;
@@ -1350,6 +1363,25 @@ fn failure_block(
     return failure;
 }
 
+// Traverse every layer: a length constraint on a subtype must never hide
+// a predicate on the contents of its parent.
+fn fixed_shape(ty: ir.Type) -> bool {
+    let _: ir.Refined = ty else {
+        return false;
+    }
+    let _: ir.ArrayType = ir.base(ty) else {
+        return false;
+    }
+    for layer in ir.layers(ty) {
+        for check_expr in layer.conditions {
+            if !shape_test(item: check_expr, binder: layer.binder) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Result<ir.For, predicate.Problem> {
     var inner = scope;
     let name = f.name;
@@ -1374,8 +1406,13 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
             lo: first.range.bounds.lo,
             hi: last.range.bounds.hi
         );
-        let body = try iteration(scope: inner, borrow .s, .after, body: f.body);
+        var count = keys.unknown();
+        if !f.inclusive && ir.is(.ty, name: "uint64") && keys.same(a: keys.key(f.value), b: keys.Key(integer.natural(0))) {
+            count = keys.key(end);
+        }
+        let (body, reserve) = try iteration(scope: inner, borrow .s, .after, body: f.body, .count);
         return new ir.For {
+            .reserve,
             index: "",
             .item,
             source: first,
@@ -1407,8 +1444,15 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
         declare(borrow .s, name: f.index, ty: idx.ty);
         facts.loop_index(s: borrow s.proof, name: f.index, item: f.value);
     }
-    let block = try iteration(scope: inner, borrow .s, after: entry, body: f.body);
+    let (block, storage) = try iteration(
+        scope: inner,
+        borrow .s,
+        after: entry,
+        body: f.body,
+        count: keys.length(f.value)
+    );
     return new ir.For {
+        reserve: storage,
         index: f.index,
         item: binding,
         .source,
@@ -1484,6 +1528,29 @@ fn function_call(
     return value;
 }
 
+// Once the effects scan has found a single write, distinguish unconditional
+// growth from a skipped append. Do not descend into loops or expression arms.
+fn growth(body: array.InternalArray<ast.Stmt>) -> bytes {
+    for stmt in body {
+        if let a: ast.Assign = stmt.kind {
+            if ast.is_append(a.op) {
+                return b"always";
+            }
+        } else if let action: ast.Invoke = stmt.kind {
+            if let c: ast.Call = action.value.kind {
+                if c.name == "internal.array.initialize_next" {
+                    return b"always";
+                }
+            }
+        } else if let cond: ast.If = stmt.kind {
+            if growth(body: cond.yes) != "" || growth(body: cond.no) != "" {
+                return b"sometimes";
+            }
+        }
+    }
+    return b"";
+}
+
 fn guarded(scope: borrow Scope, s: borrow State, at: lexer.Cursor, g: ast.Guard) -> Result<ir.Guard, predicate.Problem> {
     let name = g.binding.name;
     let ty = annotation(.scope, item: g.binding.ty, conditions: g.conditions, binder: name);
@@ -1497,6 +1564,9 @@ fn guarded(scope: borrow Scope, s: borrow State, at: lexer.Cursor, g: ast.Guard)
         let bad = try failure_block(.scope, borrow .s, .at, body: g.failure);
         let refined = try refine(.scope, borrow .s, .at, .name, .ty, source: candidate.ty);
         let bound = try define(borrow .scope, .at, .name, .ty, mutable: false);
+        if ir.numeric(ty) && !ir.limits(ty).lo.negative {
+            facts.found(s: borrow s.proof, .name, value: g.value);
+        }
         return new ir.Guard {
             value: candidate,
             binding: bound,
@@ -1734,14 +1804,64 @@ fn iteration(
     scope: Scope,
     s: borrow State,
     after: facts.State,
-    body: array.InternalArray<ast.Stmt>
-) -> Result<ir.Block, predicate.Problem> {
-    let breaks = facts.forget_writes(s: borrow s.proof, .body);
+    body: array.InternalArray<ast.Stmt>,
+    count: keys.Key
+) -> Result<(ir.Block, bytes), predicate.Problem> {
+    let changes = places.block(body);
+    var name = b"";
+    var exact = false;
+    var reserved = false;
+    var reserve = b"";
+    if len(changes.writes) == 1 {
+        let dest = array.at(changes.writes, 0);
+        if let v: ast.Variable = dest.kind {
+            let kind = growth(.body);
+            if kind != "" && keys.valid(count) && !keys.depends(k: count, name: v.name, length_only: false) && facts.proven(
+                s: after,
+                a: keys.length(dest),
+                op: "==",
+                b: keys.Key(integer.natural(0))
+            ) {
+                name = v.name;
+                exact = kind == "always" && !changes.exits && !changes.skips;
+                reserved = facts.proven(s: after, a: count, op: "<=", b: keys.capacity(dest));
+                if !reserved {
+                    reserve = name;
+                }
+            }
+        }
+    }
+    loop_writes(.scope, s: borrow s.proof, .changes);
+    if name != "" {
+        facts.add(s: borrow s.proof, a: keys.size(name), op: "<", b: count);
+        if reserved {
+            facts.add(
+                s: borrow s.proof,
+                a: keys.size(name),
+                op: "<",
+                b: keys.size(name + ".#capacity")
+            );
+        }
+    }
     let out = try loop_body(.scope, borrow .s, .body);
     s.proof = after;
-    let exits = facts.forget_writes(s: borrow s.proof, .body);
-    assert(breaks == exits);
-    return out;
+    loop_writes(.scope, s: borrow s.proof, .changes);
+    if name != "" {
+        let op = match exact {
+            true => b"==",
+            false => b"<=",
+        };
+        facts.add(s: borrow s.proof, a: keys.size(name), .op, b: count);
+        if reserved {
+            facts.add(
+                s: borrow s.proof,
+                a: count,
+                op: "<=",
+                b: keys.size(name + ".#capacity")
+            );
+        }
+    }
+    return (out, reserve);
 }
 
 fn join(s: borrow State, yes: ir.Block, saved: facts.State, no: ir.Block) -> void {
@@ -1766,6 +1886,46 @@ fn loop_body(scope: Scope, s: borrow State, body: array.InternalArray<ast.Stmt>)
     let block = try statements(.scope, borrow .s, .body);
     s.depth -= 1;
     return block;
+}
+
+// A local refinement is checked on every assignment. Restore only relations
+// already true on entry whose other operand cannot change in this loop.
+fn loop_writes(scope: Scope, s: borrow facts.State, changes: places.Effects) -> void {
+    if len(changes.writes) == 0 {
+        return;
+    }
+    let entry = s;
+    facts.invalidate(borrow .s, effects: changes);
+    for local in scope.locals {
+        if !local.mutable {
+            continue;
+        }
+        let refined: ir.Refined = local.ty else {
+            continue;
+        }
+        if !refined.local || !ir.numeric(local.ty) {
+            continue;
+        }
+        for item in refined.layer.conditions {
+            let rel: ast.Binary = item.kind else {
+                continue;
+            }
+            if !facts.comparison(rel.op) || !keys.same(a: keys.key(rel.left), b: keys.variable(local.name)) {
+                continue;
+            }
+            let bound = keys.key(rel.right);
+            var stable = keys.valid(bound);
+            for target in changes.writes {
+                if keys.depends(k: bound, name: places.root(target), length_only: false) {
+                    stable = false;
+                    break;
+                }
+            }
+            if stable && facts.known(s: entry, .item, value: true) {
+                facts.assume(borrow .s, .item, value: true);
+            }
+        }
+    }
 }
 
 fn member(scope: Scope, s: borrow State, at: lexer.Cursor, field: ast.Field) -> Result<ir.Node, predicate.Problem> {
@@ -1961,9 +2121,6 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
         ty = ref.target;
         through_loan = true;
     }
-    if let _: ir.Refined = ty {
-        try contracts.mutation(.at, .loan, projected: false);
-    }
     if !binding.mutable && !through_loan {
         if loan {
             return err(
@@ -1980,7 +2137,10 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
         assert(i < len(path));
         let e = array.at(path, i);
         if let _: ir.Refined = ty {
-            try contracts.mutation(.at, loan: false, projected: true);
+            if !fixed_shape(.ty) {
+                try contracts.mutation(.at, loan: false, projected: true);
+            }
+            ty = ir.base(ty);
         }
         var name = b"";
         if let f: ast.Field = e.kind {
@@ -1996,10 +2156,12 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
         grow.append(borrow steps, new ir.Projection { field: name, .ty });
     }
     if let _: ir.Refined = ty {
-        try contracts.mutation(.at, .loan, projected: false);
+        if !fixed_shape(.ty) {
+            try contracts.mutation(.at, .loan, projected: false);
+        }
     }
     if loan {
-        if !ir.is(.ty, name: "Buffer") && !symbols.aggregate(.table, .ty) {
+        if !ir.is(.ty, name: "Buffer") && !symbols.aggregate(.table, ty: ir.base(ty)) {
             return err(
                 symbols.issue(
                     .at,
@@ -2050,6 +2212,24 @@ fn probe(scope: Scope, s: borrow State, at: lexer.Cursor, b: ast.Binary) -> Resu
     return ir.node(.at, .ty, op: ir.Operation(new ir.Test { .binder }), .inputs);
 }
 
+fn proved_length_test(s: facts.State, item: ast.Expr) -> bool {
+    let rel: ast.Binary = item.kind else {
+        return false;
+    }
+    if !facts.comparison(rel.op) {
+        return false;
+    }
+    let a = keys.key(rel.left);
+    let b = keys.key(rel.right);
+    if let _: keys.Length = a {
+        return !places.has_borrow(item) && facts.proven(.s, .a, op: rel.op, .b);
+    }
+    if let _: keys.Length = b {
+        return !places.has_borrow(item) && facts.proven(.s, .a, op: rel.op, .b);
+    }
+    return false;
+}
+
 fn raise(scope: Scope, s: borrow State, at: lexer.Cursor, item: ast.Expr) -> Result<ir.Raise, predicate.Problem> {
     let value = try expr(.scope, borrow .s, .item, hint: ir.absent());
     var named = false;
@@ -2073,7 +2253,7 @@ fn read_local(scope: Scope, at: lexer.Cursor, name: bytes) -> Result<ir.Node, pr
     let binding = try symbols.lookup(locals: scope.locals, .at, .name);
     let ty = binding.ty;
     if let ref: ir.Loan = ty {
-        if symbols.aggregate(table: scope.table, ty: ref.target) {
+        if symbols.aggregate(table: scope.table, ty: ir.base(ref.target)) {
             return ir.leaf(
                 .at,
                 ty: ref.target,
@@ -2305,6 +2485,25 @@ fn select(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -
     }
     s.proof = after;
     return (new ir.Select { subject: array.at(subject.inputs, 0), .arms }, falls);
+}
+
+fn shape_test(item: ast.Expr, binder: bytes) -> bool {
+    if let bin: ast.Binary = item.kind {
+        return shape_test(item: bin.left, .binder) && shape_test(item: bin.right, .binder);
+    }
+    if let c: ast.Call = item.kind {
+        if (c.name == "len" || c.name == "internal.array.length") && len(c.arguments_list) == 1 {
+            return keys.path(array.at(c.arguments_list, 0).value) == binder;
+        }
+        return false;
+    }
+    if let _: ast.Constant = item.kind {
+        return true;
+    }
+    if let _: ast.Literal = item.kind {
+        return true;
+    }
+    return false;
 }
 
 pub fn state(routes: effects.Flow, output: ir.Type) -> State {
@@ -2629,13 +2828,14 @@ fn while_loop(scope: Scope, s: borrow State, item: ast.While) -> Result<ir.While
             );
         }
     }
-    let exits = facts.forget_writes(s: borrow s.proof, body: item.body);
+    let changes = places.block(item.body);
+    loop_writes(.scope, s: borrow s.proof, .changes);
     let flag = try condition(.scope, borrow .s, item: cond);
     let after = s.proof;
     try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: cond, value: true);
     let body = try loop_body(.scope, borrow .s, body: item.body);
     s.proof = after;
-    if !exits {
+    if !changes.exits {
         try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: cond, value: false);
     }
     return new ir.While { condition: flag, .body };

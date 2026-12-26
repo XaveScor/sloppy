@@ -115,12 +115,14 @@ pub fn assume(s: borrow State, item: ast.Expr, value: bool) -> void {
                 true => op,
                 false => negate(op),
             };
-            add(
-                borrow .s,
-                a: keys.key(bin.left),
-                op: relation,
-                b: keys.key(bin.right)
-            );
+            let left = keys.key(bin.left);
+            let right = keys.key(bin.right);
+            add(borrow .s, a: left, op: relation, b: right);
+            if numeric(right) {
+                search_success(borrow .s, dest: left);
+            } else if numeric(left) {
+                search_success(borrow .s, dest: right);
+            }
             return;
         }
     }
@@ -144,6 +146,11 @@ pub fn bind(s: borrow State, name: bytes, value: ast.Expr, aggregate: bool) -> v
                 for arg in call.arguments_list {
                     if arg.label == "data" {
                         add(borrow .s, a: dest, op: "<", b: keys.length(arg.value));
+                    } else if arg.label == "start" {
+                        let start = keys.key(arg.value);
+                        if keys.valid(start) {
+                            insert(borrow .s, a: dest, op: "found", b: start);
+                        }
                     }
                 }
             }
@@ -325,19 +332,43 @@ fn fits_remaining(other: State, a: keys.Key, edge: Edge) -> bool {
 
 // The operands are nonnegative. A <= limit - B implies A + B <= limit,
 // including when the saved capacity was computed for a larger increment.
-fn fits_sum(s: State, a: keys.Key, b: keys.Key, limit: integer.Int, follow: bool) -> bool {
+fn fits_sum(
+    s: borrow State,
+    a: keys.Key,
+    b: keys.Key,
+    limit: integer.Int,
+    follow: bool,
+    strict: bool,
+    sum: keys.Key
+) -> bool {
     for edge in outgoing(.s, k: a) {
         if edge.op != "<=" && edge.op != "<" && edge.op != "==" {
             continue;
         }
         let remaining: keys.Difference = edge.right else {
             // A range index can be bounded by the reserved width.
-            if follow && !numeric(edge.right) && fits_sum(.s, a: edge.right, .b, .limit, follow: false) {
+            if follow && !numeric(edge.right) && fits_sum(
+                borrow .s,
+                a: edge.right,
+                .b,
+                .limit,
+                follow: false,
+                strict: edge.op == "<",
+                .sum
+            ) {
                 return true;
             }
             continue;
         }
         if !integer.less(a: limit, b: bounds(.s, k: remaining.left).hi) && proves(.s, a: b, op: "<=", b: remaining.right, paths: true) {
+            if keys.valid(sum) {
+                let tight = strict || edge.op == "<" || proves(.s, a: b, op: "<", b: remaining.right, paths: true);
+                let relation = match tight {
+                    true => b"<",
+                    false => b"<=",
+                };
+                pair(borrow .s, a: sum, op: relation, b: remaining.left);
+            }
             return true;
         }
     }
@@ -356,6 +387,33 @@ pub fn forget_writes(s: borrow State, body: array.InternalArray<ast.Stmt>) -> bo
     let effects = places.block(body);
     invalidate(borrow .s, .effects);
     return effects.exits;
+}
+
+// Only a successful conversion to an unsigned index excludes the -1 sentinel
+// without a comparison. Ordinary bindings keep a conditional edge instead.
+pub fn found(s: borrow State, name: bytes, value: ast.Expr) -> void {
+    let call: ast.Call = value.kind else {
+        return;
+    }
+    if call.name == "find_byte" && keys.plain(call) && !places.has_borrow(value) {
+        for arg in call.arguments_list {
+            if arg.label == "start" {
+                add(
+                    borrow .s,
+                    a: keys.variable(name),
+                    op: ">=",
+                    b: keys.key(arg.value)
+                );
+            } else if arg.label == "data" {
+                add(
+                    borrow .s,
+                    a: keys.variable(name),
+                    op: "<",
+                    b: keys.length(arg.value)
+                );
+            }
+        }
+    }
 }
 
 fn has(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
@@ -429,9 +487,27 @@ fn intervals(a: integer.Interval, op: bytes, b: integer.Interval) -> bool {
     };
 }
 
-fn invalidate(s: borrow State, effects: places.Effects) -> void {
+pub fn invalidate(s: borrow State, effects: places.Effects) -> void {
     for target in effects.writes {
         write(borrow .s, .target);
+    }
+}
+
+// Discard any equality on the contents, including element projections.
+// Only restore edges to operands unaffected by this write.
+pub fn keep_length(s: borrow State, target: ast.Expr) -> void {
+    let name = keys.path(target);
+    if name == "" {
+        write(borrow .s, .target);
+        return;
+    }
+    let size = keys.size(name);
+    let saved = outgoing(.s, k: size);
+    forget(borrow .s, .name);
+    for edge in saved {
+        if !keys.depends(k: edge.right, .name, length_only: false) {
+            pair(borrow .s, a: size, op: edge.op, b: edge.right);
+        }
     }
 }
 
@@ -539,6 +615,13 @@ fn pair(s: borrow State, a: keys.Key, op: bytes, b: keys.Key) -> void {
 
 fn prev(n: integer.Int) -> integer.Int {
     return integer.offset(a: n, delta: integer.opposite(integer.natural(1)));
+}
+
+pub fn proven(s: State, a: keys.Key, op: bytes, b: keys.Key) -> bool {
+    if let value: bool = compare(.s, .a, .op, .b) {
+        return value;
+    }
+    return false;
 }
 
 fn proves(s: State, a: keys.Key, op: bytes, b: keys.Key, paths: bool) -> bool {
@@ -755,11 +838,45 @@ fn row_index(s: State, k: keys.Key) -> uint64 {
     return len(s.rows);
 }
 
-pub fn safe_arithmetic(s: State, op: bytes, a: keys.Key, b: keys.Key, limit: integer.Int) -> bool {
+pub fn safe_arithmetic(
+    s: borrow State,
+    op: bytes,
+    a: keys.Key,
+    b: keys.Key,
+    limit: integer.Int
+) -> bool {
+    if !keys.valid(a) || !keys.valid(b) {
+        return false;
+    }
     if op == "-" {
         return proves(.s, a: b, op: "<=", b: a, paths: true);
     }
-    return fits_sum(.s, .a, .b, .limit, follow: true) || fits_sum(.s, a: b, b: a, .limit, follow: true);
+    var sum = keys.unknown();
+    if !numeric(b) {
+        sum = keys.Key(new keys.Operation { .op, left: a, right: b });
+        if op == "%" {
+            // The zero-divisor guard, when present, dominates this fact.
+            pair(borrow .s, a: sum, op: "<", .b);
+            return false;
+        }
+    }
+    if op != "+" {
+        return false;
+    }
+    let safe = fits_sum(borrow .s, .a, .b, .limit, follow: true, strict: false, .sum) || fits_sum(borrow .s, a: b, b: a, .limit, follow: true, strict: false, .sum);
+    if safe && keys.valid(sum) {
+        pair(borrow .s, a: sum, op: ">=", b: a);
+        pair(borrow .s, a: sum, op: ">=", .b);
+    }
+    return safe;
+}
+
+fn search_success(s: borrow State, dest: keys.Key) -> void {
+    for edge in outgoing(.s, k: dest) {
+        if edge.op == "found" && !bounds(.s, k: dest).lo.negative {
+            add(borrow .s, a: dest, op: ">=", b: edge.right);
+        }
+    }
 }
 
 fn seen(work: array.InternalArray<Step>, step: Step) -> bool {

@@ -12,6 +12,7 @@ import predicate;
 import std.collections.grow;
 import std.map;
 import std.optional;
+import trees;
 
 // Only the original expression is emitted. The checker validates both
 // trees, with strict arithmetic on the expanded one.
@@ -30,6 +31,7 @@ pub struct Comparison {
 
 #[derive(Copy)]
 pub struct Context {
+    lengths: map.Map<array.InternalArray<uint64>>,
     templates: map.Map<predicate.Template>,
     comparisons: map.Map<Comparison>,
     signatures: map.Map<Signature>,
@@ -223,9 +225,22 @@ pub fn before(
         }
     }
     // A loan can be written even on an error return.
-    for arg in items {
+    for actual_index, arg in items {
         if let loan: ast.Borrow = arg.value.kind {
-            facts.write(borrow .s, target: loan.value);
+            var stable = false;
+            if let saved: optional.Some<array.InternalArray<uint64>> = map.get<array.InternalArray<uint64>>(m: ctx.lengths, key: name) {
+                for pos in saved.value {
+                    if pos < len(indices) && array.at(indices, pos) == actual_index {
+                        stable = true;
+                        break;
+                    }
+                }
+            }
+            if stable {
+                facts.keep_length(borrow .s, target: loan.value);
+            } else {
+                facts.write(borrow .s, target: loan.value);
+            }
         }
     }
 }
@@ -350,8 +365,13 @@ pub fn operation(at: lexer.Cursor, string: bool) -> Result<void, predicate.Probl
 
 // The expanded program orders refinement bases before their users.
 // Pure bodies remain available even when a caller's body is deferred.
-pub fn prepare(program: generics.Output, paths: array.InternalArray<bytes>) -> Result<Context, predicate.Problem> {
+pub fn prepare(
+    program: generics.Output,
+    paths: array.InternalArray<bytes>,
+    bodies: array.InternalArray<trees.Body>
+) -> Result<Context, predicate.Problem> {
     var ctx = new Context {
+        lengths: map.empty<array.InternalArray<uint64>>(),
         templates: map.empty<predicate.Template>(),
         comparisons: map.empty<Comparison>(),
         signatures: map.empty<Signature>(),
@@ -404,8 +424,14 @@ pub fn prepare(program: generics.Output, paths: array.InternalArray<bytes>) -> R
             map.put<array.InternalArray<Layer>>(m: borrow ctx.refinements, key: n.name, value: layers)
         );
     }
-    for entry in program.functions {
+    for i, entry in program.functions {
         let f = entry.item;
+        let preserved = trees.lengths(.f, .bodies, index: i);
+        if len(preserved) > 0 {
+            assert(
+                map.put<array.InternalArray<uint64>>(m: borrow ctx.lengths, key: f.name, value: preserved)
+            );
+        }
         if len(f.pre) == 0 && len(f.post) == 0 {
             continue;
         }
