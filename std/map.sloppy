@@ -1,6 +1,5 @@
 module map;
 import internal.array;
-import std.collections.grow;
 import std.optional;
 
 #[derive(Copy)]
@@ -47,12 +46,6 @@ pub struct DenseIntMap<V> {
 pub struct DenseIntMapEntry<V> {
     key: uint64,
     value: V,
-}
-
-#[derive(Copy)]
-pub struct Entry<T> {
-    key: bytes,
-    value: T,
 }
 
 #[derive(Copy)]
@@ -139,14 +132,6 @@ pub struct LruMapNode<K, V> {
 
 pub type LruMapSlot = | .Empty | .Deleted | .Full(uint64);
 
-// Keep payloads in insertion order. Only the small sorted index shifts
-// during insertion, so appending large values can share the old prefix.
-#[derive(Copy)]
-pub struct Map<T> {
-    entries: array.InternalArray<Entry<T>>,
-    order: array.InternalArray<uint64>,
-}
-
 #[derive(Copy)]
 pub struct OrderedMap<K, V> {
     nodes: array.InternalArray<OrderedMapNode<K, V>>,
@@ -226,115 +211,4 @@ pub fn bytes_before(a: bytes, b: bytes) -> bool {
         }
     }
     return len(a) < len(b);
-}
-
-pub fn contains<T: Copy>(m: Map<T>, key: bytes) -> bool {
-    return lookup<T>(.m, .key) < len(m.entries);
-}
-
-pub fn count<T: Copy>(m: Map<T>) -> uint64 {
-    return len(m.entries);
-}
-
-pub fn empty<T: Copy>() -> Map<T> {
-    return new Map<T> { entries: array.of(), order: array.of() };
-}
-
-pub fn get<T: Copy>(m: Map<T>, key: bytes) -> optional.Optional<T> {
-    let i = lookup<T>(.m, .key);
-    if i < len(m.entries) {
-        return optional.some<T>(array.at(m.entries, i).value);
-    }
-    return optional.none<T>();
-}
-
-// Keys are ordered lexicographically by unsigned byte, including embedded zeros.
-pub fn keys<T: Copy>(m: Map<T>) -> array.InternalArray<bytes> {
-    return collect {
-        for i in m.order {
-            assert(i < len(m.entries));
-            yield array.at(m.entries, i).key;
-        }
-    };
-}
-
-fn lookup<T: Copy>(m: Map<T>, key: bytes) -> uint64 {
-    let pos = lower_bound<T>(.m, .key);
-    if pos < len(m.order) {
-        let i = array.at(m.order, pos);
-        assert(i < len(m.entries));
-        if array.at(m.entries, i).key == key {
-            return i;
-        }
-    }
-    return len(m.entries);
-}
-
-fn lower_bound<T: Copy>(m: Map<T>, key: bytes) -> uint64 {
-    var lo: uint64 = 0;
-    var hi = len(m.order);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        assert(mid < len(m.order));
-        let i = array.at(m.order, mid);
-        assert(i < len(m.entries));
-        if bytes_before(a: array.at(m.entries, i).key, b: key) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-
-// Return true for a new key, false for replacement.
-pub fn put<T: Copy>(m: borrow Map<T>, key: bytes, value: T) -> bool {
-    let pos = lower_bound<T>(.m, .key);
-    let entry = new Entry<T> { .key, .value };
-    if pos < len(m.order) {
-        let i = array.at(m.order, pos);
-        assert(i < len(m.entries));
-        if array.at(m.entries, i).key == key {
-            array.at(m.entries, i) = entry;
-            return false;
-        }
-    }
-    let index = len(m.entries);
-    grow.append(borrow m.entries, entry);
-    var j = len(m.order);
-    grow.append(borrow m.order, index);
-    if j == pos {
-        return true;
-    }
-    while j > pos {
-        array.at(m.order, j) = array.at(m.order, j - 1);
-        j -= 1;
-    }
-    assert(pos < len(m.order));
-    array.at(m.order, pos) = index;
-    return true;
-}
-
-pub fn remove<T: Copy>(m: borrow Map<T>, key: bytes) -> bool {
-    let index = lookup<T>(.m, .key);
-    if index >= len(m.entries) {
-        return false;
-    }
-    // Fill the hole with the last payload and redirect its one index.
-    let last = len(m.entries) - 1;
-    if index != last {
-        array.at(m.entries, index) = array.at(m.entries, last);
-    }
-    m.entries = array.section(m.entries, end: last);
-    let kept: array.InternalArray<uint64> = collect {
-        for i in m.order {
-            if i == last && index != last {
-                yield index;
-            } else if i != index {
-                yield i;
-            }
-        }
-    };
-    m.order = kept;
-    return true;
 }
