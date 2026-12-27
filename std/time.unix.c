@@ -3,10 +3,15 @@
 #include <stdint.h>
 #include <time.h>
 
-int64_t sl_time_monotonic_ms(void) {
+int64_t sl_time_monotonic_ns(void) {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -errno;
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+int64_t sl_time_monotonic_ms(void) {
+    int64_t ns = sl_time_monotonic_ns();
+    return ns < 0 ? ns : ns / 1000000;
 }
 
 int32_t sl_time_sleep(uint64_t ms) {

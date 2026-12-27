@@ -14,6 +14,8 @@ declare ptr @realloc(ptr, i64)
 @sl.arguments = internal global %fixed zeroinitializer
 @sl.nl = private constant [1 x i8] c"\0A"
 @sl.oom.msg = private constant [23 x i8] c"panic: buffer too large"
+; The bench driver activates these probes only in the metrics executable.
+;bench declare void @sl_bench_event(i64, i64)
 declare ptr @malloc(i64)
 declare ptr @calloc(i64, i64)
 declare void @free(ptr)
@@ -44,6 +46,7 @@ grow:
   %new = add i64 %twice, 64
   %size = mul i64 %new, 8
   %old = load ptr, ptr @sl.pending
+;bench   call void @sl_bench_event(i64 4, i64 0)
   %mem = call ptr @realloc(ptr %old, i64 %size)
   %bad = icmp eq ptr %mem, null
   br i1 %bad, label %oom, label %grown
@@ -235,6 +238,7 @@ define internal ptr @sl.reserve(i64 %count, i64 %size, i1 %zero) {
   br i1 %failed, label %bad, label %allocate
 allocate:
   %total = add i64 %bytes, 49
+;bench   call void @sl_bench_event(i64 0, i64 %total)
   br i1 %zero, label %initialized, label %empty
 initialized:
   %cleared = call ptr @calloc(i64 1, i64 %total)
@@ -335,6 +339,7 @@ done:
 
 define internal ptr @sl.own(i64 %size, ptr %drop, ptr %visit) {
   %space = add i64 %size, ptrtoint (ptr getelementptr (%owner, ptr null, i64 1) to i64)
+;bench   call void @sl_bench_event(i64 0, i64 %space)
   %p = call ptr @calloc(i64 1, i64 %space)
   %failed = icmp eq ptr %p, null
   br i1 %failed, label %bad, label %done
@@ -526,6 +531,7 @@ define internal %seq @sl.bytes.duplicate(%seq %a) {
   %p = extractvalue %seq %a, 0
   %m = extractvalue %seq %a, 1
   %dst = call ptr @sl.reserve(i64 %m, i64 1, i1 true)
+;bench   call void @sl_bench_event(i64 1, i64 %m)
   call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %p, i64 %m, i1 false)
   %s = insertvalue %seq zeroinitializer, ptr %dst, 0
   %pair = insertvalue %seq %s, i64 %m, 1
@@ -535,8 +541,10 @@ define internal %seq @sl.bytes.duplicate(%seq %a) {
 
 ; Keep the allocation and prefix copy out of each inlined append site.
 define internal ptr @sl.bytes.grow(ptr %p, i64 %m, i64 %len, i1 %exclusive) noinline {
+;bench   call void @sl_bench_event(i64 3, i64 0)
   %space = mul i64 %len, 2
   %fresh = call ptr @sl.reserve(i64 %space, i64 1, i1 false)
+;bench   call void @sl_bench_event(i64 1, i64 %m)
   call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %p, i64 %m, i1 false)
   br i1 %exclusive, label %replace, label %share
 replace:
@@ -591,6 +599,7 @@ append:
   %last = getelementptr %storage, ptr %dst, i64 -1, i32 1
   store i64 %len, ptr %last
   %tail = getelementptr i8, ptr %dst, i64 %m
+;bench   call void @sl_bench_event(i64 1, i64 %n)
   call void @llvm.memcpy.p0.p0.i64(ptr %tail, ptr %q, i64 %n, i1 false)
   %s = insertvalue %seq zeroinitializer, ptr %dst, 0
   %pair = insertvalue %seq %s, i64 %len, 1
@@ -835,6 +844,8 @@ copy:
   %new = call %fixed @sl.fixed.new(i64 %cap, i64 %stride, ptr %visit)
   %fresh = extractvalue %fixed %new, 0
   %bytes = mul i64 %len, %stride
+;bench   call void @sl_bench_event(i64 1, i64 %bytes)
+;bench   call void @sl_bench_event(i64 2, i64 0)
   call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %data, i64 %bytes, i1 false)
   store ptr %fresh, ptr %slot
   call void @sl.fixed.length(ptr %slot, i64 %len)
@@ -855,6 +866,7 @@ move:
   %p = call ptr @sl.fixed.unique(ptr %source)
   %q = call ptr @sl.fixed.unique(ptr %target)
   %bytes = mul i64 %n, %stride
+;bench   call void @sl_bench_event(i64 1, i64 %bytes)
   call void @llvm.memcpy.p0.p0.i64(ptr %q, ptr %p, i64 %bytes, i1 false)
   call void @sl.fixed.length(ptr %source, i64 0)
   call void @sl.fixed.length(ptr %target, i64 %n)
@@ -897,6 +909,7 @@ define internal %fixed @sl.fixed.copy.owned(ptr %p, i64 %n, i64 %cap, i64 %strid
 copy:
   %data = extractvalue %fixed %f, 0
   %bytes = mul i64 %n, %stride
+;bench   call void @sl_bench_event(i64 1, i64 %bytes)
   call void @llvm.memcpy.p0.p0.i64(ptr %data, ptr %p, i64 %bytes, i1 false)
   %used = getelementptr %storage, ptr %data, i64 -1, i32 1
   store i64 %n, ptr %used
@@ -968,6 +981,7 @@ bad:
   unreachable
 grow:
   %old = extractvalue %fixed %a, 0
+;bench   call void @sl_bench_event(i64 3, i64 0)
   %new = call %fixed @sl.fixed.copy(ptr %old, i64 %n, i64 %next, i64 %stride, ptr %visit)
   %fresh = extractvalue %fixed %new, 0
   call void @sl.ref(ptr %fresh, i8 1)
@@ -1027,6 +1041,7 @@ allocate:
   %overflow = icmp ult i64 %extra, %need
   %minimum = select i1 %overflow, i64 %need, i64 %extra
   %next = select i1 %more, i64 %minimum, i64 %target
+;bench   call void @sl_bench_event(i64 3, i64 0)
   %new = call %fixed @sl.fixed.owned(i64 %next, i64 %stride, ptr %visit)
   %fresh = extractvalue %fixed %new, 0
   %empty = icmp eq ptr %old, null
@@ -1035,6 +1050,7 @@ move:
   ; Unlike a user-visible array, a sink cannot have snapshots. Move the
   ; prefix with its references intact, without visiting or dropping them.
   %bytes = mul i64 %n, %stride
+;bench   call void @sl_bench_event(i64 1, i64 %bytes)
   call void @llvm.memcpy.p0.p0.i64(ptr %fresh, ptr %old, i64 %bytes, i1 false)
   call void @sl.discard(ptr %old)
   br label %done
@@ -1054,6 +1070,7 @@ copy:
   %offset = mul i64 %start, %stride
   %dest = getelementptr i8, ptr %data, i64 %offset
   %bytes = mul i64 %count, %stride
+;bench   call void @sl_bench_event(i64 1, i64 %bytes)
   call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %source, i64 %bytes, i1 false)
   %end = add i64 %start, %count
   call void @sl.fixed.length(ptr %slot, i64 %end)

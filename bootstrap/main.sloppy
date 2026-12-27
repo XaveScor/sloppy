@@ -1,4 +1,5 @@
 import background;
+import benchmarking;
 import cache;
 import cli;
 import diagnostic;
@@ -116,6 +117,8 @@ fn build(
         } else {
             code = 1;
         }
+    } else if command.operation == "bench" {
+        code = try benchmarking.run(.command, .file, program: output, plan: tool_plan, code: generated.code);
     } else if tests {
         let executable = try compiler_host.canonical("");
         let fixtures = path.join(base: scratch, name: "fixtures");
@@ -207,8 +210,8 @@ async fn execute(command: cli.Command) -> Result<uint8, engine.Failure | fs.File
         try io.println(explanation);
         return 0;
     }
-    if op == "test" {
-        return try await run_tests(command);
+    if op == "test" || op == "bench" {
+        return try await run_suites(command);
     }
     let input = command.input;
     let files = try engine.pair(input);
@@ -243,7 +246,7 @@ fn fallback(command: cli.Command, file: bytes, req: service.Request) -> Result<p
 
 async fn invoke(command: cli.Command, file: bytes, tests: bool) -> Result<uint8, engine.Failure | fs.FileError | io.WriteError | process.ProcessError> {
     var operation = command.operation;
-    if operation == "run" {
+    if operation == "run" || operation == "bench" {
         operation = "build";
     }
     let req = new service.Request {
@@ -327,24 +330,43 @@ fn report(failure: engine.Failure, machine: bool) -> uint8 {
     return 2;
 }
 
-async fn run_tests(command: cli.Command) -> Result<uint8, engine.Failure | fs.FileError | process.ProcessError | io.WriteError> {
+async fn run_suites(command: cli.Command) -> Result<uint8, engine.Failure | fs.FileError | process.ProcessError | io.WriteError> {
+    let bench = command.operation == "bench";
     let files: array.InternalArray<bytes> = collect {
         if try fs.info(command.input).dir {
-            for entry in try suites(command.input) {
+            for entry in try suites(directory: command.input, .bench) {
                 yield entry;
             }
         } else {
             let names = try engine.pair(command.input);
-            yield names.suite;
+            if !bench {
+                yield names.suite;
+            } else if cli.discover(name: command.input, directory: false, .bench) {
+                yield command.input;
+            } else {
+                let source = names.source;
+                assert(len(source) > 7);
+                yield array.section(source, end: len(source) - 7) + ".bench.sloppy";
+            }
         }
     };
     if len(files) == 0 {
+        if bench {
+            return err(engine.failed("no .bench.sloppy files found"));
+        }
         return err(engine.failed("no .test.sloppy files found"));
     }
     var status: uint8 = 0;
+    var matched = false;
     for file in files {
-        try io.println(file);
-        let code = try await invoke(.command, .file, tests: true);
+        if !bench {
+            try io.println(file);
+        }
+        let code = try await invoke(.command, .file, tests: !bench);
+        if bench && code == 3 {
+            continue;
+        }
+        matched = true;
         if code == 2 {
             return 2;
         }
@@ -352,17 +374,20 @@ async fn run_tests(command: cli.Command) -> Result<uint8, engine.Failure | fs.Fi
             status = 1;
         }
     }
+    if !matched {
+        return err(engine.failed(b"no benchmarks matching " + command.filter));
+    }
     return status;
 }
 
-fn suites(directory: bytes) -> Result<array.InternalArray<bytes>, fs.FileError> {
+fn suites(directory: bytes, bench: bool) -> Result<array.InternalArray<bytes>, fs.FileError> {
     return collect {
         for name in try fs.list_dir(directory) {
             let file = path.join(base: directory, .name);
             let info = try fs.info(file);
-            if (info.dir || info.file) && !info.link && cli.discover(.name, directory: info.dir) {
+            if (info.dir || info.file) && !info.link && cli.discover(.name, directory: info.dir, .bench) {
                 if info.dir {
-                    for entry in try suites(file) {
+                    for entry in try suites(directory: file, .bench) {
                         yield entry;
                     }
                 } else {

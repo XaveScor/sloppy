@@ -1,0 +1,82 @@
+module bench;
+import internal.array;
+import std.ascii;
+import std.byteops;
+import std.io;
+import std.time;
+
+fn emit(data: bytes) -> void {
+    try io.println(data) match {
+        (e: io.WriteError) => {
+            panic(e.message);
+        },
+    };
+}
+
+// One warmup, then grow batches to at least 10 ms, bounded even for
+// extremely cheap operations. Reuse the calibrated size for all samples.
+fn measure<T: Copy, operation: fn(input: T, index: uint64) -> uint64>(name: bytes, input: T, policy: bytes) -> void {
+    assert(len(name) > 0);
+    for c in name {
+        assert(ascii.is_alnum(c) || c == '_' || c == '.' || c == '-' || c == '/');
+    }
+    let options = args();
+    if len(options) > 0 && !byteops.contains(data: name, pattern: array.at(options, 0)) {
+        return;
+    }
+    let first = operation(.input, index: sl_bench_index(0));
+    let header = name + " " + policy + " " + bytes(text(first));
+    if len(options) == 2 {
+        assert(array.at(options, 1) == "--metrics");
+        sl_bench_begin();
+        let result = operation(.input, index: sl_bench_index(0));
+        sl_bench_end();
+        assert(result == first);
+        var row = header;
+        for slot in uint64(0)..7 {
+            row += b" " + bytes(text(sl_bench_read(slot)));
+        }
+        emit(row);
+        return;
+    }
+    var count: uint64 = 1;
+    var measured: uint64 = 0;
+    var expected: uint64 = 0;
+    var samples = b"";
+    while measured < 9 {
+        var sum: uint64 = 0;
+        let start = time.monotonic_ns();
+        for i in uint64(0)..count {
+            sum = number_overflow(sum + operation(.input, index: sl_bench_index(i)));
+        }
+        let elapsed = time.monotonic_ns() - start;
+        if measured == 0 {
+            if elapsed < 10000000 && count < 16777216 {
+                count += count;
+                continue;
+            }
+            expected = sum;
+        }
+        assert(elapsed > 0 && sum == expected);
+        samples += b" " + bytes(text(elapsed));
+        measured += 1;
+    }
+    emit(header + " " + bytes(text(count)) + samples);
+}
+
+pub fn run<T: Copy, operation: fn(input: T, index: uint64) -> uint64>(name: bytes, input: T) -> void {
+    measure<T, operation>(.name, .input, policy: "0 0");
+}
+
+// Zero is a real limit. The first field distinguishes it from no limit.
+pub fn run_limited<T: Copy, operation: fn(input: T, index: uint64) -> uint64>(name: bytes, input: T, max_allocations: uint64) -> void {
+    measure<T, operation>(.name, .input, policy: b"1 " + bytes(text(max_allocations)));
+}
+
+extern "C" fn sl_bench_begin() -> void;
+
+extern "C" fn sl_bench_end() -> void;
+
+extern "C" fn sl_bench_index(index: uint64) -> uint64;
+
+extern "C" fn sl_bench_read(slot: uint64) -> uint64;

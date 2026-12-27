@@ -28,6 +28,7 @@ stop:
 ; Frames must outlive suspension but can be freed as soon as they return,
 ; including in loops that perform many short waits.
 define internal ptr @sl.new_frame(i64 %size) {
+;bench   call void @sl_bench_event(i64 0, i64 %size)
   %frame = call ptr @calloc(i64 1, i64 %size)
   %failed = icmp eq ptr %frame, null
   br i1 %failed, label %bad, label %done

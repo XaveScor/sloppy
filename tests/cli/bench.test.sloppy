@@ -1,0 +1,149 @@
+test allocation_limits_are_inclusive_automatic_and_filterable {
+    let p = fixture.project();
+    example(
+        .p,
+        cases: fixture.source(
+            array.of(
+                "bench.run_limited<bytes,copy>(name:\"over\",.input,max_allocations:0);",
+                "bench.run_limited<bytes,copy>(name:\"ok.copy\",.input,max_allocations:1);",
+                "bench.run_limited<bytes,view>(name:\"ok.view\",.input,max_allocations:0);",
+                "bench.run<bytes,view>(name:\"unlimited\",.input);"
+            )
+        )
+    );
+    let out = fixture.invoke(.p, argv: array.of("bench", "--no-cache"));
+    fixture.expect(.out, code: 1);
+    fixture.includes(
+        data: out.stdout,
+        parts: array.of(
+            "over  ",
+            "allocations=1  max_allocations=0  FAIL",
+            "ok.copy  ",
+            "allocations=1  max_allocations=1\n",
+            "ok.view  ",
+            "allocations=0  max_allocations=0\n",
+            "unlimited  "
+        )
+    );
+    assert(!fixture.has(data: out.stdout, part: "allocated_bytes"));
+    let filtered = fixture.ok(.p, argv: array.of("bench", "--filter", "ok.", "--json", "--no-cache"));
+    fixture.includes(
+        data: filtered,
+        parts: array.of(
+            "\"allocations\":1,\"max_allocations\":1,\"allocations_ok\":true",
+            "\"allocations\":0,\"max_allocations\":0,\"allocations_ok\":true"
+        )
+    );
+    assert(!fixture.has(data: filtered, part: "over"));
+    let failed = fixture.invoke(
+        .p,
+        argv: array.of("bench", "--metrics", "--filter", "over", "--json", "--no-cache")
+    );
+    fixture.expect(out: failed, code: 1);
+    fixture.includes(
+        data: failed.stdout,
+        parts: array.of(
+            "\"name\":\"over\"",
+            "\"allocations\":1",
+            "\"copied_bytes\":16",
+            "\"max_allocations\":0,\"allocations_ok\":false"
+        )
+    );
+}
+
+test array_snapshot_accounts_for_one_cow_copy {
+    let p = fixture.project();
+    fixture.put(
+        file: p + "/array.bench.sloppy",
+        data: fixture.read("std/collections/array.bench.sloppy")
+    );
+    let data = fixture.ok(
+        .p,
+        argv: array.of("bench", "array.bench.sloppy", "--metrics", "--filter", "snapshot", "--no-cache")
+    );
+    fixture.includes(
+        .data,
+        parts: array.of(
+            "array.snapshot/4096",
+            "allocations=1",
+            "copies=1",
+            "copied_bytes=32768",
+            "cow_copies=1"
+        )
+    );
+}
+
+test json_strings_stay_within_their_allocation_limits {
+    let p = fixture.project();
+    fixture.put(file: p + "/json.bench.sloppy", data: fixture.read("std/json.bench.sloppy"));
+    let data = fixture.ok(.p, argv: array.of("bench", "--filter", "json.strings/", "--no-cache"));
+    fixture.includes(
+        .data,
+        parts: array.of(
+            "json.strings/128  ",
+            "max_allocations=8\n",
+            "json.strings/escaped-128  ",
+            "max_allocations=137\n"
+        )
+    );
+}
+
+test optimized_benches_measure_only_the_callback {
+    let p = fixture.project();
+    example(
+        .p,
+        cases: fixture.source(
+            array.of(
+                "bench.run<bytes,copy>(name:\"copy/16\",.input);",
+                "bench.run<bytes,view>(name:\"view/16\",.input);"
+            )
+        )
+    );
+    fixture.folder(p + "/target");
+    fixture.put(file: p + "/target/bad.bench.sloppy", data: "invalid");
+    fixture.put(file: p + "/bad.test.sloppy", data: "invalid");
+    let data = fixture.ok(.p, argv: array.of("bench", "--metrics", "--json", "--no-cache"));
+    fixture.includes(
+        .data,
+        parts: array.of(
+            "\"name\":\"copy/16\"",
+            "\"iterations\":",
+            "\"median_ns\":",
+            "\"samples_ns\":[",
+            "\"allocations\":1,\"allocated_bytes\":73,\"copies\":1,\"copied_bytes\":16,\"cow_copies\":0,\"growths\":1",
+            "\"name\":\"view/16\"",
+            "\"allocations\":0,\"allocated_bytes\":0,\"copies\":0,\"copied_bytes\":0,\"cow_copies\":0,\"growths\":0"
+        )
+    );
+    let timed = fixture.ok(
+        .p,
+        argv: array.of("bench", "sub/data.sloppy", "--filter", "view", "--no-daemon")
+    );
+    fixture.includes(data: timed, parts: array.of("view/16", "ns/op"));
+    assert(
+        !fixture.has(data: timed, part: "allocations") && !fixture.has(data: timed, part: "copy/16")
+    );
+    let missing = fixture.invoke(
+        .p,
+        argv: array.of("bench", "sub/data.bench.sloppy", "--filter", "absent", "--no-cache")
+    );
+    fixture.expect(out: missing, code: 2);
+    fixture.includes(data: missing.stderr, parts: array.of("no benchmarks matching"));
+}
+
+test rejects_missing_or_malformed_benchmark_output {
+    let p = fixture.project();
+    let empty = fixture.invoke(.p, argv: array.of("bench", "--no-cache"));
+    fixture.expect(out: empty, code: 2);
+    fixture.includes(data: empty.stderr, parts: array.of("no .bench.sloppy files"));
+    for source in array.of(
+        b"fn main()->uint8 {return 0;}",
+        b"fn main()->uint8 {return 1;}",
+        b"import std.io; fn main()->uint8 {try io.println(\"bad\") match {(_:io.WriteError)=>return 1,};return 0;}"
+    ) {
+        fixture.put(file: p + "/bad.bench.sloppy", data: source);
+        let out = fixture.invoke(.p, argv: array.of("bench", "--no-cache"));
+        fixture.expect(.out, code: 2);
+        fixture.includes(data: out.stderr, parts: array.of("bench"));
+    }
+}

@@ -1,0 +1,272 @@
+module benchmarking;
+import cli;
+import engine;
+import internal.array;
+import std.ascii;
+import std.byteops;
+import std.collections.algorithms;
+import std.collections.grow;
+import std.fs;
+import std.io;
+import std.json;
+import std.lines;
+import std.process;
+
+#[derive(Copy)]
+struct Row {
+    name: bytes,
+    limited: bool,
+    maximum: uint64,
+    values: array.InternalArray<uint64>,
+}
+
+// Markers are LLVM comments in every normal translation. Only activate
+// whole probe lines in the second copy, after the timing process has exited.
+fn instrument(code: bytes) -> Result<bytes, engine.Failure> {
+    let marker = b"\n;bench ";
+    var start: uint64 = 0;
+    let out: bytes = collect {
+        while start < len(code) {
+            let pos: uint64 satisfies pos < len(code) = byteops.find(data: code, pattern: marker, .start) else {
+                yield ..array.section(code, .start);
+                break;
+            }
+            assert(start <= pos);
+            yield ..array.section(code, .start, end: pos + 1);
+            start = pos + len(marker);
+        }
+    };
+    if start == 0 {
+        return err(engine.failed("runtime has no benchmark probes"));
+    }
+    return out;
+}
+
+fn less(a: uint64, b: uint64) -> bool {
+    return a < b;
+}
+
+fn read(data: bytes, fields: uint64) -> Result<array.InternalArray<Row>, engine.Failure> {
+    let bad = engine.failed("invalid benchmark output (reserve stdout for std.bench.run)");
+    if len(data) > 0 && array.at(data, len(data) - 1) != '\n' {
+        return err(bad);
+    }
+    var rows: array.InternalArray<Row> = array.of();
+    var pos: uint64 = 0;
+    while pos < len(data) {
+        let line = lines.next(.data, start: pos);
+        pos = line.next;
+        let raw = line.data;
+        let split: uint64 satisfies split < len(raw) = find_byte(data: raw, needle: ' ', start: 0) else {
+            return err(bad);
+        }
+        let name = array.section(raw, end: split);
+        if name == "" {
+            return err(bad);
+        }
+        for c in name {
+            if !ascii.is_alnum(c) && c != '_' && c != '.' && c != '-' && c != '/' {
+                return err(bad);
+            }
+        }
+        for prior in rows {
+            if name == prior.name {
+                return err(engine.failed(b"duplicate benchmark: " + name));
+            }
+        }
+        var i = split;
+        let values: array.InternalArray<uint64> = collect {
+            while i < len(raw) {
+                i += 1;
+                if i >= len(raw) || !ascii.is_digit(array.at(raw, i)) {
+                    return err(bad);
+                }
+                var n: uint128 = 0;
+                while i < len(raw) && array.at(raw, i) != ' ' {
+                    let digit = array.at(raw, i);
+                    if !ascii.is_digit(digit) {
+                        return err(bad);
+                    }
+                    n = n * 10 + uint128(digit - '0');
+                    if n > 18446744073709551615 {
+                        return err(bad);
+                    }
+                    i += 1;
+                }
+                yield uint64(n);
+            }
+        };
+        if len(values) < 2 || len(values) - 2 != fields {
+            return err(bad);
+        }
+        let flag = array.at(values, 0);
+        let maximum = array.at(values, 1);
+        if flag > 1 || flag == 0 && maximum != 0 {
+            return err(bad);
+        }
+        grow.append(
+            borrow rows,
+            new Row {
+                .name,
+                limited: flag == 1,
+                .maximum,
+                values: array.section(values, start: 2),
+            }
+        );
+    }
+    return rows;
+}
+
+fn report(
+    file: bytes,
+    row: Row,
+    counters: array.InternalArray<uint64>,
+    machine: bool
+) -> Result<bool, engine.Failure | io.WriteError> {
+    let v = row.values;
+    var passed = true;
+    if row.limited {
+        assert(len(counters) > 0);
+        passed = array.at(counters, 0) <= row.maximum;
+    }
+    assert(len(v) == 11);
+    let count = array.at(v, 1);
+    var samples = array.section(v, start: 2);
+    algorithms.sort<uint64, less>(borrow samples);
+    assert(len(samples) == 9);
+    if count == 0 || array.at(samples, 0) == 0 {
+        return err(engine.failed("zero benchmark duration or iteration count"));
+    }
+    let ns = array.at(samples, 4) / count;
+    let labels = array.of(
+        b"allocations",
+        "allocated_bytes",
+        "copies",
+        "copied_bytes",
+        "cow_copies",
+        "growths",
+        "reallocations"
+    );
+    if !machine {
+        var summary = file + "  " + row.name + "  " + bytes(text(ns)) + " ns/op";
+        for slot, amount in counters {
+            assert(slot < len(labels));
+            summary += b"  " + array.at(labels, slot) + "=" + bytes(text(amount));
+        }
+        if row.limited {
+            summary += b"  max_allocations=" + bytes(text(row.maximum));
+            if !passed {
+                summary += "  FAIL";
+            }
+        }
+        try io.println(summary);
+        return passed;
+    }
+    var members = array.of(
+        json.member(key: "file", value: json.string(engine.string(file))),
+        json.member(key: "name", value: json.string(engine.string(row.name))),
+        json.member(key: "iterations", value: json.unsigned(count)),
+        json.member(key: "median_ns", value: json.unsigned(ns)),
+        json.member(key: "p25_ns", value: json.unsigned(array.at(samples, 2) / count)),
+        json.member(key: "p75_ns", value: json.unsigned(array.at(samples, 6) / count)),
+        json.member(
+            key: "samples_ns",
+            value: json.array_value(
+                collect {
+                    for elapsed in array.section(v, start: 2) {
+                        yield json.unsigned(elapsed);
+                    }
+                }
+            )
+        )
+    );
+    for i, value in counters {
+        assert(i < len(labels));
+        let label = array.at(labels, i);
+        grow.append(
+            borrow members,
+            json.member(key: engine.string(label), value: json.unsigned(value))
+        );
+    }
+    if row.limited {
+        grow.append(
+            borrow members,
+            json.member(key: "max_allocations", value: json.unsigned(row.maximum))
+        );
+        grow.append(
+            borrow members,
+            json.member(key: "allocations_ok", value: json.boolean(passed))
+        );
+    }
+    try io.println(json.encode(json.object(members)));
+    return passed;
+}
+
+pub fn run(
+    command: cli.Command,
+    file: bytes,
+    program: bytes,
+    plan: cli.Native,
+    code: bytes
+) -> Result<uint8, engine.Failure | process.ProcessError | fs.FileError | io.WriteError> {
+    let times = try worker(.program, arguments: array.of(command.filter), fields: 11);
+    if len(times) == 0 {
+        if command.filter != "" {
+            // No matches in this file. The caller checks the whole directory.
+            return 3;
+        }
+        return err(engine.failed(file + ": no std.bench.run results"));
+    }
+    var memory: array.InternalArray<Row> = array.of();
+    let mismatch = engine.failed(file + ": inconsistent timing and memory runs");
+    var instrumented = command.metrics;
+    for timed in times {
+        if timed.limited {
+            instrumented = true;
+            break;
+        }
+    }
+    if instrumented {
+        let data = try instrument(code);
+        try fs.write(path: plan.source, .data);
+        let compiled = try process.run(program: "clang", arguments: plan.arguments);
+        if compiled.code != 0 {
+            return err(engine.failed("benchmark instrumentation failed"));
+        }
+        memory = try worker(.program, arguments: array.of(command.filter, "--metrics"), fields: 8);
+        if len(memory) != len(times) {
+            return err(mismatch);
+        }
+    }
+    var status: uint8 = 0;
+    for i, row in times {
+        var counters: array.InternalArray<uint64> = array.of();
+        if instrumented {
+            assert(i < len(memory));
+            let measured = array.at(memory, i);
+            assert(len(measured.values) > 0 && len(row.values) > 0);
+            if measured.name != row.name || measured.limited != row.limited || measured.maximum != row.maximum || array.at(measured.values, 0) != array.at(row.values, 0) {
+                return err(mismatch);
+            }
+            if command.metrics {
+                counters = array.section(measured.values, start: 1);
+            } else if row.limited {
+                assert(len(measured.values) >= 2);
+                counters = array.section(measured.values, start: 1, end: 2);
+            }
+        }
+        let passed = try report(.file, .row, .counters, machine: command.machine);
+        if !passed {
+            status = 1;
+        }
+    }
+    return status;
+}
+
+fn worker(program: bytes, arguments: array.InternalArray<bytes>, fields: uint64) -> Result<array.InternalArray<Row>, engine.Failure | process.ProcessError> {
+    let child = try process.execute(.program, .arguments, input: "", environment: array.of());
+    if child.status.code != 0 || child.status.signal != 0 || child.stderr != "" {
+        return err(engine.failed(b"benchmark failed (exit " + bytes(text(child.status.code)) + ", signal " + bytes(text(child.status.signal)) + ") " + child.stderr));
+    }
+    return try read(data: child.stdout, .fields);
+}

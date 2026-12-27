@@ -17,6 +17,8 @@ pub struct Command {
     uncached: bool,
     stats: bool,
     machine: bool,
+    metrics: bool,
+    filter: bytes,
     locals: bool,
     verify: bool,
     emit: bool,
@@ -102,7 +104,7 @@ pub fn daemon_help() -> bytes {
             "  sloppy daemon serve [DIRECTORY | FILE.sloppy] --socket PATH [--cache-stats]",
             "  sloppy daemon stop --socket PATH",
             "",
-            "check, type, inspect, build, run and test start a server on demand. The nearest",
+            "check, type, inspect, build, run, test and bench start a server on demand. The nearest",
             ".astik or .git directory identifies the project. Without a marker use the",
             "working directory, or the input's directory for a file outside it.",
             "The server exits after 900 idle seconds by default. --no-daemon runs locally.",
@@ -118,9 +120,12 @@ pub fn daemon_help() -> bytes {
     );
 }
 
-pub fn discover(name: bytes, directory: bool) -> bool {
+pub fn discover(name: bytes, directory: bool, bench: bool) -> bool {
     if directory {
         return name != ".git" && name != ".astik" && name != "target";
+    }
+    if bench {
+        return ends(value: name, suffix: ".bench.sloppy");
     }
     return ends(value: name, suffix: ".test.sloppy");
 }
@@ -145,6 +150,7 @@ pub fn help() -> bytes {
             "  sloppy build FILE.sloppy [-o OUTPUT] [--emit-llvm] [OPTIONS]",
             "  sloppy run FILE.sloppy [OPTIONS] [-- ARGS...]",
             "  sloppy test [FILE.sloppy | FILE.test.sloppy | DIRECTORY] [OPTIONS]",
+            "  sloppy bench [FILE.sloppy | FILE.bench.sloppy | DIRECTORY] [--filter NAME] [--metrics] [--json] [OPTIONS]",
             "    OPTIONS = [--no-cache | --no-daemon | --socket PATH] [--cache-stats]",
             "    Sloppy emits LLVM IR and links with clang. --emit-llvm writes a .ll file.",
             "    Sloppy will start and reuse a project daemon automatically.",
@@ -161,8 +167,7 @@ pub fn help() -> bytes {
     );
 }
 
-// Only persistent builds pay for full optimization. Both run and test
-// produce temporary executables, often for just a single invocation.
+// Benchmarks must use the same optimization level as production builds.
 pub fn native(
     operation: bytes,
     scratch: bytes,
@@ -170,7 +175,7 @@ pub fn native(
     adapters: array.InternalArray<bytes>
 ) -> Native {
     let source = path.join(base: scratch, name: "program.ll");
-    let opt = match operation == "build" {
+    let opt = match operation == "build" || operation == "bench" {
         true => b"-O2",
         false => b"-O0",
     };
@@ -186,7 +191,7 @@ pub fn native(
 fn options(command: borrow Command, argv: array.InternalArray<bytes>) -> Result<void, Problem> {
     let op = command.operation;
     let build = op == "build";
-    let execute = build || op == "run" || op == "test";
+    let execute = build || op == "run" || op == "test" || op == "bench";
     let analysis = op == "type" || op == "check";
     if !execute && !analysis && op != "session" && op != "inspect" && op != "fmt" {
         return err(usage());
@@ -224,7 +229,16 @@ fn options(command: borrow Command, argv: array.InternalArray<bytes>) -> Result<
             }
         } else if arg == "--locals" && op == "type" && !command.locals {
             command.locals = true;
-        } else if arg == "--json" && analysis && !command.machine {
+        } else if op == "bench" && arg == "--metrics" && !command.metrics {
+            command.metrics = true;
+        } else if op == "bench" && arg == "--filter" && command.filter == "" && i < len(argv) {
+            let pattern = array.at(argv, i);
+            if len(pattern) == 0 || array.at(pattern, 0) == '-' {
+                return err(usage());
+            }
+            command.filter = pattern;
+            i += 1;
+        } else if arg == "--json" && (analysis || op == "bench") && !command.machine {
             command.machine = true;
         } else if arg == "--check" && op == "fmt" && !command.verify {
             command.verify = true;
@@ -250,7 +264,7 @@ fn options(command: borrow Command, argv: array.InternalArray<bytes>) -> Result<
             return err(usage());
         }
     }
-    if op == "test" {
+    if op == "test" || op == "bench" {
         if command.input == "" {
             command.input = ".";
         }
@@ -313,6 +327,8 @@ pub fn parse(argv: array.InternalArray<bytes>, version: bytes) -> Result<Command
         uncached: false,
         stats: false,
         machine: false,
+        metrics: false,
+        filter: "",
         locals: false,
         verify: false,
         emit: false,
@@ -333,7 +349,7 @@ pub fn parse(argv: array.InternalArray<bytes>, version: bytes) -> Result<Command
     } else {
         try options(borrow .command, .argv) match {
             (e: Problem) => {
-                if op == "check" || op == "type" {
+                if op == "check" || op == "type" || op == "bench" {
                     for arg in argv {
                         if arg == "--json" {
                             return err(new Problem { message: e.message, machine: true });
