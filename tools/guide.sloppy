@@ -1,0 +1,141 @@
+import grammar;
+import internal.array;
+import std.byteops;
+import std.fs;
+import std.io;
+
+// Reconstruct the operator levels from %binary. The parser generator stores
+// only the operand in the corresponding rule for FIRST-set computation.
+fn binary(b: grammar.Binary) -> bytes {
+    var current = b.name;
+    return collect {
+        for i, level in b.operators {
+            let next = match i + 1 == len(b.operators) {
+                true => b.operand,
+                false => b.name + "_" + bytes(text(i + 1)),
+            };
+            let ops: array.InternalArray<bytes> = collect {
+                for op in level {
+                    yield literal(op);
+                }
+            };
+            var choice = byteops.join(parts: ops, separator: " | ");
+            if len(level) > 1 {
+                choice = b"( " + choice + " )";
+            }
+            assert(i < len(b.right));
+            if array.at(b.right, i) {
+                yield ..current + " = " + next + " [ " + choice + " " + current + " ] ;\n";
+            } else {
+                yield ..current + " = " + next + " { " + choice + " " + next + " } ;\n";
+            }
+            current = next;
+        }
+    };
+}
+
+fn generate() -> Result<void, grammar.Error | fs.FileError | io.WriteError> {
+    let syntax_source = try fs.read("spec/grammar.ebnf");
+    let lexical_source = try fs.read("spec/lexical.ebnf");
+    let syntax = try grammar.read(data: syntax_source, lexical: false);
+    let lex = try grammar.read(data: lexical_source, lexical: true);
+    let data = rules(g: syntax, lexical: false) + "\n" + rules(g: lex, lexical: true);
+    try io.println(b"module syntax_guide;\npub fn ebnf()->bytes{return " + grammar.quote(data) + ";}");
+}
+
+fn literal(value: bytes) -> bytes {
+    if value == "'" {
+        return "\"'\"";
+    }
+    return b"'" + value + "'";
+}
+
+fn main() -> uint8 {
+    try generate() match {
+        (e: grammar.Error) => panic(e.message),
+        (file_error: fs.FileError) => panic(file_error.message),
+        (_: io.WriteError) => {
+            return 1;
+        },
+    };
+    return 0;
+}
+
+fn rules(g: grammar.Grammar, lexical: bool) -> bytes {
+    return collect {
+        for i, name in g.names {
+            // The lexer dispatcher and rejected prefixes are not source tokens.
+            if lexical && (name == "token" || name == "reject") {
+                continue;
+            }
+            var levels = b"";
+            for b in g.options.binaries {
+                if b.name == name {
+                    levels = binary(b);
+                }
+            }
+            if levels != "" {
+                yield ..levels;
+            } else {
+                assert(i < len(g.rules));
+                yield ..name + " = " + term(t: array.at(g.rules, i), .lexical, parent: 0) + " ;\n";
+            }
+        }
+    };
+}
+
+fn term(t: grammar.Term, lexical: bool, parent: byte) -> bytes {
+    match t.op {
+        '~' => {
+            return "";
+        },
+        '@' => {
+            return t.value;
+        },
+        '=' => {
+            return literal(t.value);
+        },
+        '?' => {
+            if lexical {
+                return b"?" + t.value + "?";
+            }
+            // These three terminals consume tokens in compiler/actions.sloppy.
+            return match t.value {
+                "angle" => b"'>'",
+                "capital" => b"?uppercase? { continuation }",
+                "c_abi" => b"'\"C\"'",
+                else => t.value,
+            };
+        },
+        '&', '|' => {
+            let parts: array.InternalArray<bytes> = collect {
+                for child in t.children {
+                    let part = term(t: child, .lexical, parent: t.op);
+                    if part != "" {
+                        yield part;
+                    }
+                }
+            };
+            let separator = match t.op == '|' {
+                true => b" | ",
+                false => b" ",
+            };
+            let body = byteops.join(.parts, .separator);
+            if parent == '!' || parent == '&' && t.op == '|' {
+                return b"( " + body + " )";
+            }
+            return body;
+        },
+        else => {
+            assert(len(t.children) == 1);
+            let inner = term(t: array.at(t.children, 0), .lexical, parent: t.op);
+            return match t.op {
+                ':' => inner,
+                '[' => b"[ " + inner + " ]",
+                '{' => b"{ " + inner + " }",
+                '!' => b"! " + inner,
+                else => panic("unknown grammar term"),
+            };
+        },
+    }
+}

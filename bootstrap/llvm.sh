@@ -43,6 +43,9 @@ generator() {
 generate() {
     generator "$1" libs/ebnf-generator/main.sloppy "$2/ebnf"
     "$2/ebnf" spec/lexical.ebnf spec/grammar.ebnf -o "$2" --runtime libs/ebnf-generator/runtime
+    cp tools/guide.sloppy libs/ebnf-generator/grammar.sloppy "$2/"
+    generator "$1" "$2/guide.sloppy" "$2/guide"
+    "$2/guide" >"$2/syntax_guide.sloppy"
     generator "$1" "$stage/src/cache_schema.sloppy" "$2/schema"
     "$2/schema" >"$2/codec.sloppy"
 }
@@ -95,7 +98,7 @@ if [ "${1:-}" = --verify ]; then
     emit "$stage/first" second
     native -O0 -fno-inline-functions "$stage/second.ll" -o "$stage/second"
     generate "$stage/second" "$stage/replay"
-    for file in dfa peg generated codec; do
+    for file in dfa peg generated syntax_guide codec; do
         cmp "$stage/src/$file.sloppy" "$stage/replay/$file.sloppy"
         cp "$stage/replay/$file.sloppy" "$stage/src/"
     done
