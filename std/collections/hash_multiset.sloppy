@@ -1,0 +1,182 @@
+module hash_multiset;
+import internal.array;
+import std.collections.grow;
+
+// equal must be an equivalence relation; equal elements must have equal hashes.
+// Every operation on one collection must use the same hash and equality.
+#[derive(Copy)]
+pub struct Entry<T> {
+    value: T,
+    multiplicity: uint64,
+}
+
+#[derive(Copy)]
+pub struct HashMultiSet<T> {
+    slots: array.InternalArray<Slot<T>>,
+    distinct: uint64,
+    total: uint64,
+    used: uint64,
+}
+
+pub type Slot<T> = | .Empty | .Deleted | .Full(Entry<T>);
+
+pub fn clear<T: Copy>(set: borrow HashMultiSet<T>) -> void {
+    set = empty<T>();
+}
+
+pub fn contains<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: HashMultiSet<T>, value: T) -> bool {
+    return find<T, hash_value, equal>(.set, .value) < len(set.slots);
+}
+
+pub fn count<T: Copy>(set: HashMultiSet<T>) -> uint64 {
+    return set.total;
+}
+
+pub fn distinct_count<T: Copy>(set: HashMultiSet<T>) -> uint64 {
+    return set.distinct;
+}
+
+pub fn empty<T: Copy>() -> HashMultiSet<T> {
+    return new HashMultiSet<T> { slots: array.of(), distinct: 0, total: 0, used: 0 };
+}
+
+pub fn entries<T: Copy>(set: HashMultiSet<T>) -> array.InternalArray<Entry<T>> {
+    var result: array.InternalArray<Entry<T>> = array.of();
+    for slot in set.slots {
+        if let .Full(entry) = slot {
+            grow.append(borrow result, entry);
+        }
+    }
+    return result;
+}
+
+fn find<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: HashMultiSet<T>, value: T) -> uint64 {
+    let capacity = len(set.slots);
+    if capacity == 0 {
+        return 0;
+    }
+    var pos = hash_value(.value) % capacity;
+    var visited: uint64 = 0;
+    while visited < capacity {
+        assert(pos < len(set.slots));
+        match array.at(set.slots, pos) {
+            .Empty => {
+                return capacity;
+            },
+            .Deleted => {
+            },
+            .Full(entry) => {
+                if equal(a: entry.value, b: value) {
+                    return pos;
+                }
+            },
+        }
+        pos = (pos + 1) % capacity;
+        visited += 1;
+    }
+    return capacity;
+}
+
+// Adds one occurrence and returns true if the value was previously absent.
+pub fn insert<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: borrow HashMultiSet<T>, value: T) -> bool {
+    let existing = find<T, hash_value, equal>(.set, .value);
+    if existing < len(set.slots) {
+        let .Full(entry) = array.at(set.slots, existing) else {
+            panic("invalid hash table");
+        }
+        array.at(set.slots, existing) = Slot<T>.Full(new Entry<T> { value: entry.value, multiplicity: entry.multiplicity + 1 });
+        set.total += 1;
+        return false;
+    }
+    let old_capacity = len(set.slots);
+    if old_capacity == 0 {
+        rehash<T, hash_value>(borrow .set, capacity: 8);
+    } else if set.used >= old_capacity - old_capacity / 4 {
+        var new_capacity = old_capacity;
+        if set.distinct >= old_capacity / 2 {
+            new_capacity = old_capacity * 2;
+        }
+        rehash<T, hash_value>(borrow .set, capacity: new_capacity);
+    }
+    let capacity = len(set.slots);
+    var pos = hash_value(.value) % capacity;
+    var deleted = capacity;
+    while true {
+        assert(pos < len(set.slots));
+        match array.at(set.slots, pos) {
+            .Empty => {
+                break;
+            },
+            .Deleted => {
+                if deleted == capacity {
+                    deleted = pos;
+                }
+            },
+            .Full(_) => {
+            },
+        }
+        pos = (pos + 1) % capacity;
+    }
+    if deleted < capacity {
+        pos = deleted;
+    } else {
+        set.used += 1;
+    }
+    assert(pos < len(set.slots));
+    array.at(set.slots, pos) = Slot<T>.Full(new Entry<T> { .value, multiplicity: 1 });
+    set.distinct += 1;
+    set.total += 1;
+    return true;
+}
+
+pub fn multiplicity<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: HashMultiSet<T>, value: T) -> uint64 {
+    let index = find<T, hash_value, equal>(.set, .value);
+    if index >= len(set.slots) {
+        return 0;
+    }
+    let .Full(entry) = array.at(set.slots, index) else {
+        panic("invalid hash table");
+    }
+    return entry.multiplicity;
+}
+
+fn rehash<T: Copy, hash_value: fn(value: T) -> uint64>(set: borrow HashMultiSet<T>, capacity: uint64) -> void {
+    var next: array.InternalArray<Slot<T>> = array.allocate<Slot<T>>(capacity);
+    while len(next) < array.capacity(next) {
+        array.initialize_next(borrow next, Slot<T>.Empty);
+    }
+    for slot in set.slots {
+        if let .Full(entry) = slot {
+            var pos = hash_value(value: entry.value) % capacity;
+            while true {
+                assert(pos < len(next));
+                if let .Empty = array.at(next, pos) {
+                    array.at(next, pos) = Slot<T>.Full(entry);
+                    break;
+                }
+                pos = (pos + 1) % capacity;
+            }
+        }
+    }
+    set.slots = next;
+    set.used = set.distinct;
+}
+
+// Removes one occurrence and returns false when the value is absent.
+pub fn remove<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: borrow HashMultiSet<T>, value: T) -> bool {
+    let index = find<T, hash_value, equal>(.set, .value);
+    if index >= len(set.slots) {
+        return false;
+    }
+    let .Full(entry) = array.at(set.slots, index) else {
+        panic("invalid hash table");
+    }
+    if entry.multiplicity == 1 {
+        array.at(set.slots, index) = Slot<T>.Deleted;
+        set.distinct -= 1;
+    } else {
+        array.at(set.slots, index) = Slot<T>.Full(new Entry<T> { value: entry.value, multiplicity: entry.multiplicity - 1 });
+    }
+    set.total -= 1;
+    return true;
+}

@@ -1,0 +1,384 @@
+module ordered_multiset;
+import internal.array;
+import std.collections.grow;
+import std.optional;
+
+#[derive(Copy)]
+pub struct Entry<T> {
+    value: T,
+    multiplicity: uint64,
+}
+
+// AVL tree. before must be the same strict weak ordering for every operation.
+// Zero is the null link; removed nodes are recycled through the free list.
+#[derive(Copy)]
+pub struct Node<T> {
+    value: optional.Optional<T>,
+    multiplicity: uint64,
+    left: uint64,
+    right: uint64,
+    height: uint64,
+}
+
+#[derive(Copy)]
+pub struct OrderedMultiSet<T> {
+    nodes: array.InternalArray<Node<T>>,
+    root: uint64,
+    free: uint64,
+    distinct: uint64,
+    total: uint64,
+}
+
+fn add_node<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, node: uint64, value: T) -> uint64 {
+    if node == 0 {
+        return allocate<T>(borrow .set, .value);
+    }
+    assert(node - 1 < len(set.nodes));
+    let item = array.at(set.nodes, node - 1);
+    if before(a: value, b: node_value<T>(item)) {
+        let child = add_node<T, before>(borrow .set, node: item.left, .value);
+        assert(node - 1 < len(set.nodes));
+        array.at(set.nodes, node - 1).left = child;
+    } else if before(a: node_value<T>(item), b: value) {
+        let child_right = add_node<T, before>(borrow .set, node: item.right, .value);
+        assert(node - 1 < len(set.nodes));
+        array.at(set.nodes, node - 1).right = child_right;
+    } else {
+        array.at(set.nodes, node - 1).multiplicity = item.multiplicity + 1;
+        return node;
+    }
+    return balance<T>(borrow .set, .node);
+}
+
+fn allocate<T: Copy>(set: borrow OrderedMultiSet<T>, value: T) -> uint64 {
+    let item = new Node<T> {
+        value: optional.some<T>(value),
+        multiplicity: 1,
+        left: 0,
+        right: 0,
+        height: 1,
+    };
+    if set.free == 0 {
+        let fresh = len(set.nodes) + 1;
+        grow.append(borrow set.nodes, item);
+        return fresh;
+    }
+    let index = set.free;
+    assert(index - 1 < len(set.nodes));
+    set.free = array.at(set.nodes, index - 1).left;
+    array.at(set.nodes, index - 1) = item;
+    return index;
+}
+
+fn balance<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> uint64 {
+    update<T>(borrow .set, .node);
+    assert(node > 0 && node - 1 < len(set.nodes));
+    let left = array.at(set.nodes, node - 1).left;
+    let right = array.at(set.nodes, node - 1).right;
+    let lh = height<T>(borrow .set, node: left);
+    let rh = height<T>(borrow .set, node: right);
+    if lh > rh + 1 {
+        assert(left > 0 && left - 1 < len(set.nodes));
+        let ll = array.at(set.nodes, left - 1).left;
+        let lr = array.at(set.nodes, left - 1).right;
+        if height<T>(borrow .set, node: lr) > height<T>(borrow .set, node: ll) {
+            let rotated = rotate_left<T>(borrow .set, node: left);
+            assert(node - 1 < len(set.nodes));
+            array.at(set.nodes, node - 1).left = rotated;
+        }
+        return rotate_right<T>(borrow .set, .node);
+    }
+    if rh > lh + 1 {
+        assert(right > 0 && right - 1 < len(set.nodes));
+        let rl = array.at(set.nodes, right - 1).left;
+        let rr = array.at(set.nodes, right - 1).right;
+        if height<T>(borrow .set, node: rl) > height<T>(borrow .set, node: rr) {
+            let rotated_right = rotate_right<T>(borrow .set, node: right);
+            assert(node - 1 < len(set.nodes));
+            array.at(set.nodes, node - 1).right = rotated_right;
+        }
+        return rotate_left<T>(borrow .set, .node);
+    }
+    return node;
+}
+
+pub fn clear<T: Copy>(set: borrow OrderedMultiSet<T>) -> void {
+    set = empty<T>();
+}
+
+fn collect_entries<T: Copy>(
+    set: OrderedMultiSet<T>,
+    node: uint64,
+    out: borrow array.InternalArray<Entry<T>>
+) -> void {
+    if node == 0 {
+        return;
+    }
+    assert(node - 1 < len(set.nodes));
+    let item = array.at(set.nodes, node - 1);
+    collect_entries<T>(.set, node: item.left, borrow .out);
+    grow.append(
+        borrow out,
+        new Entry<T> {
+            value: node_value<T>(item),
+            multiplicity: item.multiplicity,
+        }
+    );
+    collect_entries<T>(.set, node: item.right, borrow .out);
+}
+
+fn collect_range<T: Copy, before: fn(a: T, b: T) -> bool>(
+    set: OrderedMultiSet<T>,
+    node: uint64,
+    start: T,
+    end: T,
+    out: borrow array.InternalArray<Entry<T>>
+) -> void {
+    if node == 0 {
+        return;
+    }
+    assert(node - 1 < len(set.nodes));
+    let item = array.at(set.nodes, node - 1);
+    if before(a: start, b: node_value<T>(item)) {
+        collect_range<T, before>(.set, node: item.left, .start, .end, borrow .out);
+    }
+    if !before(a: node_value<T>(item), b: start) && before(a: node_value<T>(item), b: end) {
+        grow.append(
+            borrow out,
+            new Entry<T> {
+                value: node_value<T>(item),
+                multiplicity: item.multiplicity,
+            }
+        );
+    }
+    if before(a: node_value<T>(item), b: end) {
+        collect_range<T, before>(.set, node: item.right, .start, .end, borrow .out);
+    }
+}
+
+pub fn contains<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedMultiSet<T>, value: T) -> bool {
+    return lookup<T, before>(.set, .value) != 0;
+}
+
+pub fn count<T: Copy>(set: OrderedMultiSet<T>) -> uint64 {
+    return set.total;
+}
+
+// Detach the least node and return (new subtree root, detached node).
+fn detach_min<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> (uint64, uint64) {
+    assert(node > 0 && node - 1 < len(set.nodes));
+    let left = array.at(set.nodes, node - 1).left;
+    if left == 0 {
+        return (array.at(set.nodes, node - 1).right, node);
+    }
+    let (child, minimum) = detach_min<T>(borrow .set, node: left);
+    assert(node - 1 < len(set.nodes));
+    array.at(set.nodes, node - 1).left = child;
+    return (balance<T>(borrow .set, .node), minimum);
+}
+
+pub fn distinct_count<T: Copy>(set: OrderedMultiSet<T>) -> uint64 {
+    return set.distinct;
+}
+
+pub fn empty<T: Copy>() -> OrderedMultiSet<T> {
+    return new OrderedMultiSet<T> {
+        nodes: array.of(),
+        root: 0,
+        free: 0,
+        distinct: 0,
+        total: 0,
+    };
+}
+
+pub fn entries<T: Copy>(set: OrderedMultiSet<T>) -> array.InternalArray<Entry<T>> {
+    var result: array.InternalArray<Entry<T>> = array.of();
+    collect_entries<T>(.set, node: set.root, out: borrow result);
+    return result;
+}
+
+fn height<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> uint64 {
+    if node == 0 {
+        return 0;
+    }
+    assert(node - 1 < len(set.nodes));
+    return array.at(set.nodes, node - 1).height;
+}
+
+// Returns true for a newly inserted distinct value.
+pub fn insert<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, value: T) -> bool {
+    let fresh = lookup<T, before>(.set, .value) == 0;
+    let root = set.root;
+    set.root = add_node<T, before>(borrow .set, node: root, .value);
+    if fresh {
+        set.distinct += 1;
+    }
+    set.total += 1;
+    return fresh;
+}
+
+fn lookup<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedMultiSet<T>, value: T) -> uint64 {
+    var node = set.root;
+    while node != 0 {
+        assert(node - 1 < len(set.nodes));
+        let item = array.at(set.nodes, node - 1);
+        if before(a: value, b: node_value<T>(item)) {
+            node = item.left;
+        } else if before(a: node_value<T>(item), b: value) {
+            node = item.right;
+        } else {
+            return node;
+        }
+    }
+    return 0;
+}
+
+// Least value greater than or equal to the argument.
+pub fn lower_bound<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedMultiSet<T>, value: T) -> optional.Optional<T> {
+    var node = set.root;
+    var candidate = optional.none<T>();
+    while node != 0 {
+        assert(node - 1 < len(set.nodes));
+        let item = array.at(set.nodes, node - 1);
+        if before(a: node_value<T>(item), b: value) {
+            node = item.right;
+        } else {
+            candidate = optional.some<T>(node_value<T>(item));
+            node = item.left;
+        }
+    }
+    return candidate;
+}
+
+pub fn multiplicity<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedMultiSet<T>, value: T) -> uint64 {
+    let node = lookup<T, before>(.set, .value);
+    if node == 0 {
+        return 0;
+    }
+    assert(node - 1 < len(set.nodes));
+    return array.at(set.nodes, node - 1).multiplicity;
+}
+
+fn node_value<T: Copy>(item: Node<T>) -> T {
+    let .Some(value) = item.value else {
+        panic("invalid ordered set node");
+    }
+    return value;
+}
+
+// Entries in the half-open range [start, end), in ascending order.
+pub fn range<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedMultiSet<T>, start: T, end: T) -> array.InternalArray<Entry<T>> {
+    assert(!before(a: end, b: start));
+    var result: array.InternalArray<Entry<T>> = array.of();
+    collect_range<T, before>(.set, node: set.root, .start, .end, out: borrow result);
+    return result;
+}
+
+fn release<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> void {
+    assert(node > 0 && node - 1 < len(set.nodes));
+    let free = set.free;
+    array.at(set.nodes, node - 1).value = optional.none<T>();
+    array.at(set.nodes, node - 1).left = free;
+    array.at(set.nodes, node - 1).multiplicity = 0;
+    set.free = node;
+}
+
+pub fn remove<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, value: T) -> bool {
+    let occurrences = multiplicity<T, before>(.set, .value);
+    if occurrences == 0 {
+        return false;
+    }
+    let root = set.root;
+    set.root = remove_node<T, before>(borrow .set, node: root, .value);
+    if occurrences == 1 {
+        set.distinct -= 1;
+    }
+    set.total -= 1;
+    return true;
+}
+
+fn remove_node<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, node: uint64, value: T) -> uint64 {
+    assert(node > 0 && node - 1 < len(set.nodes));
+    let item = array.at(set.nodes, node - 1);
+    if before(a: value, b: node_value<T>(item)) {
+        let child = remove_node<T, before>(borrow .set, node: item.left, .value);
+        assert(node - 1 < len(set.nodes));
+        array.at(set.nodes, node - 1).left = child;
+    } else if before(a: node_value<T>(item), b: value) {
+        let child_right = remove_node<T, before>(borrow .set, node: item.right, .value);
+        assert(node - 1 < len(set.nodes));
+        array.at(set.nodes, node - 1).right = child_right;
+    } else if item.multiplicity > 1 {
+        array.at(set.nodes, node - 1).multiplicity = item.multiplicity - 1;
+        return node;
+    } else if item.left == 0 {
+        release<T>(borrow .set, .node);
+        return item.right;
+    } else if item.right == 0 {
+        release<T>(borrow .set, .node);
+        return item.left;
+    } else {
+        let (right, successor) = detach_min<T>(borrow .set, node: item.right);
+        assert(successor > 0 && successor - 1 < len(set.nodes));
+        array.at(set.nodes, successor - 1).left = item.left;
+        array.at(set.nodes, successor - 1).right = right;
+        release<T>(borrow .set, .node);
+        return balance<T>(borrow .set, node: successor);
+    }
+    return balance<T>(borrow .set, .node);
+}
+
+fn rotate_left<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> uint64 {
+    assert(node > 0 && node - 1 < len(set.nodes));
+    let right = array.at(set.nodes, node - 1).right;
+    assert(right > 0 && right - 1 < len(set.nodes));
+    let middle = array.at(set.nodes, right - 1).left;
+    array.at(set.nodes, node - 1).right = middle;
+    array.at(set.nodes, right - 1).left = node;
+    update<T>(borrow .set, .node);
+    update<T>(borrow .set, node: right);
+    return right;
+}
+
+fn rotate_right<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> uint64 {
+    assert(node > 0 && node - 1 < len(set.nodes));
+    let left = array.at(set.nodes, node - 1).left;
+    assert(left > 0 && left - 1 < len(set.nodes));
+    let middle = array.at(set.nodes, left - 1).right;
+    array.at(set.nodes, node - 1).left = middle;
+    array.at(set.nodes, left - 1).right = node;
+    update<T>(borrow .set, .node);
+    update<T>(borrow .set, node: left);
+    return left;
+}
+
+fn update<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> void {
+    assert(node > 0 && node - 1 < len(set.nodes));
+    let left = array.at(set.nodes, node - 1).left;
+    let right = array.at(set.nodes, node - 1).right;
+    let a = height<T>(borrow .set, node: left);
+    let b = height<T>(borrow .set, node: right);
+    var h = a;
+    if b > h {
+        h = b;
+    }
+    assert(node - 1 < len(set.nodes));
+    array.at(set.nodes, node - 1).height = h + 1;
+}
+
+// Least value strictly greater than the argument.
+pub fn upper_bound<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedMultiSet<T>, value: T) -> optional.Optional<T> {
+    var node = set.root;
+    var candidate = optional.none<T>();
+    while node != 0 {
+        assert(node - 1 < len(set.nodes));
+        let item = array.at(set.nodes, node - 1);
+        if before(a: value, b: node_value<T>(item)) {
+            candidate = optional.some<T>(node_value<T>(item));
+            node = item.left;
+        } else {
+            node = item.right;
+        }
+    }
+    return candidate;
+}
