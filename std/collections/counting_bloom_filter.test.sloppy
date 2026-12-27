@@ -6,6 +6,10 @@ fn example_hash(value: uint64, seed: uint64) -> uint64 {
     return value * 31 + seed * 17;
 }
 
+fn repeated_hash(value: uint64, seed: uint64) -> uint64 {
+    return (value + seed * 5) % 7;
+}
+
 test duplicates_removal_and_snapshots {
     var f = create<uint64>(counter_count: 128, hash_count: 3);
     insert<uint64, example_hash>(filter: borrow f, value: 7);
@@ -17,6 +21,97 @@ test duplicates_removal_and_snapshots {
     assert(!contains<uint64, example_hash>(filter: f, value: 7));
     assert(contains<uint64, example_hash>(filter: saved, value: 7));
     clear<uint64>(borrow f);
+}
+
+test many_identical_positions {
+    var f = create<uint64>(counter_count: 1, hash_count: 64);
+    insert<uint64, collision>(filter: borrow f, value: 1);
+    insert<uint64, collision>(filter: borrow f, value: 1);
+    remove<uint64, collision>(filter: borrow f, value: 1);
+    assert(contains<uint64, collision>(filter: f, value: 1));
+    remove<uint64, collision>(filter: borrow f, value: 1);
+    assert(!contains<uint64, collision>(filter: f, value: 1));
+}
+
+test many_repeated_positions_and_snapshots {
+    var f = create<uint64>(counter_count: 7, hash_count: 64);
+    insert<uint64, repeated_hash>(filter: borrow f, value: 2);
+    insert<uint64, repeated_hash>(filter: borrow f, value: 2);
+    insert<uint64, repeated_hash>(filter: borrow f, value: 3);
+    let saved = f;
+    remove<uint64, repeated_hash>(filter: borrow f, value: 2);
+    remove<uint64, repeated_hash>(filter: borrow f, value: 2);
+    for slot in uint64(0)..7 {
+        var expected: uint64 = 0;
+        var before: uint64 = 0;
+        for seed in uint64(0)..64 {
+            if repeated_hash(value: 3, .seed) == slot {
+                expected += 1;
+            }
+            if repeated_hash(value: 2, .seed) == slot {
+                before += 2;
+            }
+        }
+        assert(slot < len(f.counters.storage) && slot < len(saved.counters.storage));
+        assert(array.get<uint64>(xs: f.counters, index: slot) == expected);
+        assert(array.get<uint64>(xs: saved.counters, index: slot) == expected + before);
+    }
+    remove<uint64, repeated_hash>(filter: borrow f, value: 3);
+    assert(!contains<uint64, repeated_hash>(filter: f, value: 3));
+    assert(contains<uint64, repeated_hash>(filter: saved, value: 2));
+}
+
+test ordered_positions_removal_and_snapshot {
+    var f = create<uint64>(counter_count: 8192, hash_count: 64);
+    insert<uint64, example_hash>(filter: borrow f, value: 7);
+    insert<uint64, example_hash>(filter: borrow f, value: 7);
+    let saved = f;
+    remove<uint64, example_hash>(filter: borrow f, value: 7);
+    assert(contains<uint64, example_hash>(filter: f, value: 7));
+    remove<uint64, example_hash>(filter: borrow f, value: 7);
+    assert(!contains<uint64, example_hash>(filter: f, value: 7));
+    assert(contains<uint64, example_hash>(filter: saved, value: 7));
+}
+
+test removal_matches_counter_model_across_thresholds {
+    for h in uint64(0)..5 {
+        let hashes: uint64 = match h {
+            0 => 1,
+            1 => 4,
+            2 => 5,
+            3 => 16,
+            else => 64,
+        };
+        for c in uint64(0)..3 {
+            let counters: uint64 = match c {
+                0 => 1,
+                1 => 7,
+                else => 128,
+            };
+            var f = create<uint64>(counter_count: counters, hash_count: hashes);
+            insert<uint64, repeated_hash>(filter: borrow f, value: 2);
+            insert<uint64, repeated_hash>(filter: borrow f, value: 3);
+            let saved = f;
+            remove<uint64, repeated_hash>(filter: borrow f, value: 2);
+            for slot in uint64(0)..counters {
+                var remaining: uint64 = 0;
+                var removed: uint64 = 0;
+                for seed in uint64(0)..hashes {
+                    if repeated_hash(value: 3, .seed) % counters == slot {
+                        remaining += 1;
+                    }
+                    if repeated_hash(value: 2, .seed) % counters == slot {
+                        removed += 1;
+                    }
+                }
+                assert(slot < len(f.counters.storage) && slot < len(saved.counters.storage));
+                assert(array.get<uint64>(xs: f.counters, index: slot) == remaining);
+                assert(
+                    array.get<uint64>(xs: saved.counters, index: slot) == remaining + removed
+                );
+            }
+        }
+    }
 }
 
 test repeated_hash_positions {

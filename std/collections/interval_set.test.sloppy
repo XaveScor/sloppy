@@ -1,3 +1,17 @@
+fn assert_split(s: IntervalSet) -> void {
+    assert(count(s) == 2);
+    assert(contains(.s, value: 10) && contains(.s, value: 12));
+    assert(!contains(.s, value: 13) && !contains(.s, value: 16));
+    assert(contains(.s, value: 17) && contains(.s, value: 19));
+    assert(!contains(.s, value: 20));
+}
+
+fn single_with_capacity(capacity: uint64) -> IntervalSet {
+    var ranges = array.with_capacity<Interval>(capacity);
+    array.append<Interval>(xs: borrow ranges, value: new Interval { start: 10, end: 20 });
+    return new IntervalSet { .ranges };
+}
+
 test merge_split_boundaries_and_snapshots {
     var s = empty();
     insert(borrow .s, start: 10, end: 20);
@@ -12,6 +26,97 @@ test merge_split_boundaries_and_snapshots {
     insert(borrow .s, start: 15, end: 35);
     remove(borrow .s, start: 0, end: 100);
     assert(count(s) == 0);
+}
+
+test multi_range_compaction_preserves_boundaries_and_snapshots {
+    var original = empty();
+    for i in uint64(0)..100 {
+        insert(s: borrow original, start: i * 4, end: i * 4 + 2);
+    }
+    let saved = original;
+    remove(s: borrow original, start: 33, end: 301);
+    assert(count(original) == 34);
+    assert(contains(s: original, value: 32) && !contains(s: original, value: 33));
+    assert(contains(s: original, value: 301) && contains(s: original, value: 396));
+    assert(contains(s: saved, value: 200));
+    insert(s: borrow original, start: 32, end: 302);
+    assert(count(original) == 33);
+    assert(contains(s: original, value: 200));
+    assert(!contains(s: saved, value: 201 + 2));
+}
+
+test operations_match_a_bounded_membership_model {
+    var s = empty();
+    var expected = array.filled<bool>(count: 64, value: false);
+    var seed: uint64 = 17;
+    for step in uint64(0)..1200 {
+        seed = (seed * 37 + 11) % 997;
+        var lo = seed % 65;
+        seed = (seed * 37 + 11) % 997;
+        var hi = seed % 65;
+        if lo > hi {
+            let swap = lo;
+            lo = hi;
+            hi = swap;
+        }
+        let adding = step % 3 != 0;
+        if adding {
+            insert(borrow .s, start: lo, end: hi);
+        } else {
+            remove(borrow .s, start: lo, end: hi);
+        }
+        for value in uint64(0)..64 {
+            if value >= lo && value < hi {
+                assert(value < len(expected.storage));
+                array.set<bool>(xs: borrow expected, index: value, value: adding);
+            }
+            assert(value < len(expected.storage));
+            assert(contains(.s, .value) == array.get<bool>(xs: expected, index: value));
+        }
+        var prior_end: uint64 = 0;
+        for i in uint64(0)..len(s.ranges.storage) {
+            let range = array.get<Interval>(xs: s.ranges, index: i);
+            assert(range.start < range.end);
+            if i > 0 {
+                assert(prior_end < range.start);
+            }
+            prior_end = range.end;
+        }
+    }
+}
+
+test split_at_high_uint64_boundary {
+    var s = empty();
+    insert(borrow .s, start: 18446744073709551605, end: 18446744073709551615);
+    let saved = s;
+    remove(borrow .s, start: 18446744073709551607, end: 18446744073709551613);
+    assert(count(s) == 2 && count(saved) == 1);
+    assert(contains(.s, value: 18446744073709551606));
+    assert(!contains(.s, value: 18446744073709551607));
+    assert(contains(.s, value: 18446744073709551613));
+    assert(!contains(.s, value: 18446744073709551615));
+    assert(contains(s: saved, value: 18446744073709551607));
+}
+
+test split_unique_shared_full_and_spare {
+    var unique_full = single_with_capacity(1);
+    assert(array.capacity<Interval>(unique_full.ranges) == 1);
+    remove(s: borrow unique_full, start: 13, end: 17);
+    assert_split(unique_full);
+    var unique_spare = single_with_capacity(2);
+    assert(array.capacity<Interval>(unique_spare.ranges) == 2);
+    remove(s: borrow unique_spare, start: 13, end: 17);
+    assert_split(unique_spare);
+    var shared_full = single_with_capacity(1);
+    let saved_full = shared_full;
+    remove(s: borrow shared_full, start: 13, end: 17);
+    assert_split(shared_full);
+    assert(count(saved_full) == 1 && contains(s: saved_full, value: 15));
+    var shared_spare = single_with_capacity(2);
+    let saved_spare = shared_spare;
+    remove(s: borrow shared_spare, start: 13, end: 17);
+    assert_split(shared_spare);
+    assert(count(saved_spare) == 1 && contains(s: saved_spare, value: 15));
 }
 
 test trimming_and_empty_ranges {

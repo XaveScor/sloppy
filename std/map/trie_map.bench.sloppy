@@ -1,0 +1,158 @@
+import internal.array;
+import std.bench;
+import std.map;
+import std.map.trie_map;
+
+#[derive(Copy)]
+struct Input {
+    items: map.TrieMap<uint64>,
+    keys: array.InternalArray<bytes>,
+}
+
+// clear swaps in a new root while the input snapshot remains live; releasing
+// the final owner can additionally visit O(M) retained nodes.
+fn clear_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.items;
+    let count = trie_map.count<uint64>(input.items);
+    trie_map.clear<uint64>(borrow out);
+    assert(trie_map.count<uint64>(out) == 0);
+    return count + index % 2;
+}
+
+// Each optimized empty + observation is O(1); a batch of N is O(N).
+// The barrier and loop are included, and the compiler may eliminate the
+// empty value entirely. Interpret this as a composite, not constructor latency.
+fn empty_batch(input: uint64, index: uint64) -> uint64 {
+    var sum: uint64 = 0;
+    for i in uint64(0)..input {
+        let sample = bench.sample_index(number_overflow(index + i));
+        let out = trie_map.empty<uint64>();
+        sum = number_overflow(sum + trie_map.count<uint64>(out) + sample % 2);
+    }
+    return sum;
+}
+
+fn entries(input: Input, index: uint64) -> uint64 {
+    let out = trie_map.entries<uint64>(input.items);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.value + len(item.key);
+}
+
+// L is key length, M retained trie nodes and R the total output key bytes.
+// Child lookup scans sorted siblings, at most 256 for the byte alphabet, so
+// get costs O(L) with that fixed alphabet. prefix additionally traverses
+// the matching subtree and builds keys: O(L + visited nodes + R), subject
+// to the cost of returned values. entries is prefix with an empty key.
+// A shared put or successful remove copies O(M) node descriptors; remove
+// also keeps O(L) path indices and traverses each affected sibling list.
+fn hit(input: Input, index: uint64) -> uint64 {
+    assert(len(input.keys) > 0);
+    let key = array.at(input.keys, index % len(input.keys));
+    let .Some(value) = trie_map.get<uint64>(m: input.items, .key) else {
+        panic("missing key");
+    }
+    return value;
+}
+
+fn main() -> uint8 {
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/64", input: 64);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/512", input: 512);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/4096", input: 4096);
+    let small = make_input(128);
+    let medium = make_input(1024);
+    let large = make_input(8192);
+    bench.run<Input, hit>(name: "get/hit/128-keys", input: small);
+    bench.run<Input, hit>(name: "get/hit/1024-keys", input: medium);
+    bench.run<Input, hit>(name: "get/hit/8192-keys", input: large);
+    bench.run<Input, hit>(name: "get/chain/32-bytes", input: make_chain(32));
+    bench.run<Input, hit>(name: "get/chain/256-bytes", input: make_chain(256));
+    bench.run<Input, hit>(name: "get/chain/2048-bytes", input: make_chain(2048));
+    bench.run<Input, prefix>(name: "prefix/all/128-keys", input: small);
+    bench.run<Input, prefix>(name: "prefix/all/1024-keys", input: medium);
+    bench.run<Input, prefix>(name: "prefix/all/8192-keys", input: large);
+    bench.run<Input, replace_shared>(name: "put/shared/128-keys", input: small);
+    bench.run<Input, replace_shared>(name: "put/shared/1024-keys", input: medium);
+    bench.run<Input, replace_shared>(name: "put/shared/8192-keys", input: large);
+    bench.run<Input, prefix_subset>(name: "prefix/subset/128-keys", input: small);
+    bench.run<Input, prefix_subset>(name: "prefix/subset/1024-keys", input: medium);
+    bench.run<Input, prefix_subset>(name: "prefix/subset/8192-keys", input: large);
+    bench.run<Input, entries>(name: "entries/128-keys", input: small);
+    bench.run<Input, entries>(name: "entries/1024-keys", input: medium);
+    bench.run<Input, entries>(name: "entries/8192-keys", input: large);
+    bench.run<Input, remove_shared>(name: "remove/shared/128-keys", input: small);
+    bench.run<Input, remove_shared>(name: "remove/shared/1024-keys", input: medium);
+    bench.run<Input, remove_shared>(name: "remove/shared/8192-keys", input: large);
+    bench.run<Input, remove_miss>(name: "remove/miss/128-keys", input: small);
+    bench.run<Input, remove_miss>(name: "remove/miss/1024-keys", input: medium);
+    bench.run<Input, remove_miss>(name: "remove/miss/8192-keys", input: large);
+    bench.run<Input, clear_shared>(name: "clear/shared/128-keys", input: small);
+    bench.run<Input, clear_shared>(name: "clear/shared/1024-keys", input: medium);
+    bench.run<Input, clear_shared>(name: "clear/shared/8192-keys", input: large);
+    return 0;
+}
+
+fn make_chain(count: uint64) -> Input {
+    let key: bytes = collect {
+        var i: uint64 = 0;
+        while i < count {
+            yield 'a';
+            i += 1;
+        }
+    };
+    var items = trie_map.empty<uint64>();
+    assert(trie_map.put<uint64>(m: borrow items, .key, value: count));
+    return new Input { .items, keys: array.of(key) };
+}
+
+fn make_input(count: uint64) -> Input {
+    var items = trie_map.empty<uint64>();
+    let keys: array.InternalArray<bytes> = collect {
+        for i in uint64(0)..count {
+            let key: bytes = array.of('x', byte(i / 256), byte(i % 256));
+            assert(trie_map.put<uint64>(m: borrow items, .key, value: i));
+            yield key;
+        }
+    };
+    return new Input { .items, .keys };
+}
+
+fn prefix(input: Input, index: uint64) -> uint64 {
+    let out = trie_map.prefix<uint64>(m: input.items, key: b"x");
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.value + len(item.key);
+}
+
+fn prefix_subset(input: Input, index: uint64) -> uint64 {
+    let out = trie_map.prefix<uint64>(m: input.items, key: b"x\x00");
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.value + len(item.key);
+}
+
+fn remove_miss(input: Input, index: uint64) -> uint64 {
+    var out = input.items;
+    assert(!trie_map.remove<uint64>(m: borrow out, key: b"z"));
+    return trie_map.count<uint64>(out) + index % 2;
+}
+
+fn remove_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.items;
+    assert(len(input.keys) > 0);
+    let key = array.at(input.keys, index % len(input.keys));
+    assert(trie_map.remove<uint64>(m: borrow out, .key));
+    assert(!trie_map.contains<uint64>(m: out, .key));
+    return trie_map.count<uint64>(out) + index % len(input.keys);
+}
+
+fn replace_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.items;
+    assert(len(input.keys) > 0);
+    let key = array.at(input.keys, index % len(input.keys));
+    assert(!trie_map.put<uint64>(m: borrow out, .key, value: index));
+    let .Some(value) = trie_map.get<uint64>(m: out, .key) else {
+        panic("missing replacement");
+    }
+    return value;
+}

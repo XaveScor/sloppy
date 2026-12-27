@@ -1,0 +1,213 @@
+import internal.array;
+import std.bench;
+import std.io;
+
+#[derive(Copy)]
+struct Sink {
+    fd: int32,
+    data: bytes,
+}
+
+fn empty_stderr(input: bytes, index: uint64) -> uint64 {
+    try io.stderr(input) match {
+        (e: io.WriteError) => panic(e.message),
+    };
+    return index % 2;
+}
+
+// These cases leave the benchmark protocol's streams untouched. Empty writes
+// and rejecting a zero-size read are O(1) and perform no stream I/O. piped
+// is one descriptor metadata check; its OS latency is implementation dependent.
+fn empty_stdout(input: bytes, index: uint64) -> uint64 {
+    try io.stdout(input) match {
+        (e: io.WriteError) => panic(e.message),
+    };
+    return index % 2;
+}
+
+fn format_to_sink(input: Sink, index: uint64, newline: bool) -> uint64 {
+    let saved = sl_io_bench_redirect(input.fd);
+    assert(saved >= 0);
+    try formatted_write(.input, .newline) match {
+        (e: io.WriteError) => {
+            assert(sl_io_bench_restore(target: input.fd, .saved) == 0);
+            panic(e.message);
+        },
+    };
+    assert(sl_io_bench_restore(target: input.fd, .saved) == 0);
+    return len(input.data) + index % 2;
+}
+
+fn formatted_write(input: Sink, newline: bool) -> Result<void, io.WriteError> {
+    if input.fd == 1 {
+        if newline {
+            try io.println(input.data);
+        } else {
+            try io.print(input.data);
+        }
+    } else if newline {
+        try io.eprintln(input.data);
+    } else {
+        try io.eprint(input.data);
+    }
+}
+
+// Each input case prepares a finite in-process pipe, redirects stdin, then
+// restores it. N is at most 512 bytes so setup cannot block on pipe capacity.
+// The measurement includes pipe setup and descriptor restoration.
+fn input_baseline(input: bytes, index: uint64) -> uint64 {
+    let saved = sl_io_bench_input(input);
+    assert(saved >= 0);
+    assert(sl_io_bench_restore(target: 0, .saved) == 0);
+    return len(input) + index % 2;
+}
+
+fn input_data(count: uint64) -> bytes {
+    return collect {
+        for i in uint64(0)..count {
+            yield byte(i % 256);
+        }
+    };
+}
+
+fn main() -> uint8 {
+    bench.run_limited<bytes, empty_stdout>(name: "stdout/empty", input: "", max_allocations: 0);
+    bench.run_limited<bytes, empty_stderr>(name: "stderr/empty", input: "", max_allocations: 0);
+    bench.run_limited<uint64, zero_read>(name: "read_chunk/zero-limit", input: 0, max_allocations: 0);
+    bench.run_limited<uint64, piped>(name: "piped", input: 1, max_allocations: 0);
+    let small = input_data(64);
+    let medium = input_data(4096);
+    let large = input_data(65536);
+    let pipe_medium = input_data(256);
+    let pipe_large = input_data(512);
+    bench.run<Sink, redirect_only>(name: "redirect/stdout", input: new Sink { fd: 1, data: "" });
+    bench.run<Sink, redirected_write>(name: "stdout/dev-null/64", input: new Sink { fd: 1, data: small });
+    bench.run<Sink, redirected_write>(name: "stdout/dev-null/4096", input: new Sink { fd: 1, data: medium });
+    bench.run<Sink, redirected_write>(name: "stdout/dev-null/65536", input: new Sink { fd: 1, data: large });
+    bench.run<Sink, redirect_only>(name: "redirect/stderr", input: new Sink { fd: 2, data: "" });
+    bench.run<Sink, redirected_write>(name: "stderr/dev-null/64", input: new Sink { fd: 2, data: small });
+    bench.run<Sink, redirected_write>(name: "stderr/dev-null/4096", input: new Sink { fd: 2, data: medium });
+    bench.run<Sink, redirected_write>(name: "stderr/dev-null/65536", input: new Sink { fd: 2, data: large });
+    bench.run<Sink, redirected_print>(name: "print/dev-null/64", input: new Sink { fd: 1, data: small });
+    bench.run<Sink, redirected_print>(name: "print/dev-null/4096", input: new Sink { fd: 1, data: medium });
+    bench.run<Sink, redirected_print>(name: "print/dev-null/65536", input: new Sink { fd: 1, data: large });
+    bench.run<Sink, redirected_line>(name: "println/dev-null/64", input: new Sink { fd: 1, data: small });
+    bench.run<Sink, redirected_line>(name: "println/dev-null/4096", input: new Sink { fd: 1, data: medium });
+    bench.run<Sink, redirected_line>(name: "println/dev-null/65536", input: new Sink { fd: 1, data: large });
+    bench.run<Sink, redirected_print>(name: "eprint/dev-null/64", input: new Sink { fd: 2, data: small });
+    bench.run<Sink, redirected_print>(name: "eprint/dev-null/4096", input: new Sink { fd: 2, data: medium });
+    bench.run<Sink, redirected_print>(name: "eprint/dev-null/65536", input: new Sink { fd: 2, data: large });
+    bench.run<Sink, redirected_line>(name: "eprintln/dev-null/64", input: new Sink { fd: 2, data: small });
+    bench.run<Sink, redirected_line>(name: "eprintln/dev-null/4096", input: new Sink { fd: 2, data: medium });
+    bench.run<Sink, redirected_line>(name: "eprintln/dev-null/65536", input: new Sink { fd: 2, data: large });
+    bench.run<bytes, input_baseline>(name: "redirect/pipe/64", input: small);
+    bench.run<bytes, piped_input>(name: "piped/pipe/64", input: small);
+    bench.run<bytes, read_pipe>(name: "read_chunk/pipe/64", input: small);
+    bench.run<bytes, read_pipe>(name: "read_chunk/pipe/256", input: pipe_medium);
+    bench.run<bytes, read_pipe>(name: "read_chunk/pipe/512", input: pipe_large);
+    bench.run<bytes, stdin_pipe>(name: "stdin/pipe/64", input: small);
+    bench.run<bytes, stdin_pipe>(name: "stdin/pipe/256", input: pipe_medium);
+    bench.run<bytes, stdin_pipe>(name: "stdin/pipe/512", input: pipe_large);
+    return 0;
+}
+
+fn piped(input: uint64, index: uint64) -> uint64 {
+    return match io.piped() {
+        true => input + index % 2,
+        false => index % 2,
+    };
+}
+
+fn piped_input(input: bytes, index: uint64) -> uint64 {
+    let saved = sl_io_bench_input(input);
+    assert(saved >= 0);
+    let is_pipe = io.piped();
+    assert(sl_io_bench_restore(target: 0, .saved) == 0);
+    assert(is_pipe);
+    return index % 2;
+}
+
+fn read_pipe(input: bytes, index: uint64) -> uint64 {
+    let saved = sl_io_bench_input(input);
+    assert(saved >= 0);
+    let part = try io.read_chunk(limit: len(input)) match {
+        (e: io.ReadError) => {
+            assert(sl_io_bench_restore(target: 0, .saved) == 0);
+            panic(e.message);
+        },
+    };
+    assert(sl_io_bench_restore(target: 0, .saved) == 0);
+    assert(len(part.data) == len(input) && len(part.data) > 0 && !part.eof);
+    return len(part.data) + uint64(array.at(part.data, index % len(part.data)));
+}
+
+// Each sample redirects one descriptor in this benchmark child to /dev/null
+// and restores it before the benchmark protocol emits output. The baseline
+// quantifies open/dup/dup2/close overhead. The write cases also include these
+// calls and write N bytes; their OS cost is platform dependent.
+fn redirect_only(input: Sink, index: uint64) -> uint64 {
+    let saved = sl_io_bench_redirect(input.fd);
+    assert(saved >= 0);
+    assert(sl_io_bench_restore(target: input.fd, .saved) == 0);
+    return len(input.data) + index % 2;
+}
+
+fn redirected_line(input: Sink, index: uint64) -> uint64 {
+    return format_to_sink(.input, .index, newline: true);
+}
+
+fn redirected_print(input: Sink, index: uint64) -> uint64 {
+    return format_to_sink(.input, .index, newline: false);
+}
+
+fn redirected_write(input: Sink, index: uint64) -> uint64 {
+    let saved = sl_io_bench_redirect(input.fd);
+    assert(saved >= 0);
+    if input.fd == 1 {
+        try io.stdout(input.data) match {
+            (out_error: io.WriteError) => {
+                assert(sl_io_bench_restore(target: input.fd, .saved) == 0);
+                panic(out_error.message);
+            },
+        };
+    } else {
+        try io.stderr(input.data) match {
+            (err_error: io.WriteError) => {
+                assert(sl_io_bench_restore(target: input.fd, .saved) == 0);
+                panic(err_error.message);
+            },
+        };
+    }
+    assert(sl_io_bench_restore(target: input.fd, .saved) == 0);
+    return len(input.data) + index % 2;
+}
+
+extern "C" fn sl_io_bench_input(data: bytes) -> int32;
+
+extern "C" fn sl_io_bench_redirect(target: int32) -> int32;
+
+extern "C" fn sl_io_bench_restore(target: int32, saved: int32) -> int32;
+
+fn stdin_pipe(input: bytes, index: uint64) -> uint64 {
+    let saved = sl_io_bench_input(input);
+    assert(saved >= 0);
+    let data = try io.stdin() match {
+        (e: io.ReadError) => {
+            assert(sl_io_bench_restore(target: 0, .saved) == 0);
+            panic(e.message);
+        },
+    };
+    assert(sl_io_bench_restore(target: 0, .saved) == 0);
+    assert(len(data) == len(input) && len(data) > 0);
+    return len(data) + uint64(array.at(data, index % len(data)));
+}
+
+fn zero_read(input: uint64, index: uint64) -> uint64 {
+    let chunk = try io.read_chunk(input) match {
+        (e: io.ReadError) => {
+            assert(len(e.message) > 0);
+            return index % 2;
+        },
+    };
+    return len(chunk.data);
+}

@@ -1,0 +1,1005 @@
+import internal.array;
+import std.bench;
+import std.errno;
+import std.fs;
+import std.net;
+import std.process;
+import std.time;
+
+// Also clean up on a panic in the benchmark state machine. The explicit
+// cleanup on ordinary returns below reports errors; Drop is a fallback.
+struct TempDir {
+    dir: bytes,
+    path: bytes,
+    path_armed: bool,
+    dir_armed: bool,
+    impl Drop {
+        fn drop(self: borrow Self) -> void {
+            if self.path_armed {
+                try fs.remove(self.path) match {
+                    (_: fs.FileError) => {
+                    },
+                };
+            }
+            if self.dir_armed {
+                try fs.remove(self.dir) match {
+                    (_: fs.FileError) => {
+                    },
+                };
+            }
+        }
+    }
+}
+
+// Disarm each name before removing it. A successfully removed name can be
+// reused by another process even if removing the other name fails.
+fn cleanup_directory(guard: borrow TempDir) -> Result<void, fs.FileError> {
+    if guard.path_armed {
+        guard.path_armed = false;
+        try unlink_if_present(guard.path) match {
+            (socket_error: fs.FileError) => {
+                guard.path_armed = true;
+                return err(socket_error);
+            },
+        };
+    }
+    if guard.dir_armed {
+        guard.dir_armed = false;
+        try fs.remove(guard.dir) match {
+            (dir_error: fs.FileError) => {
+                guard.dir_armed = true;
+                return err(dir_error);
+            },
+        };
+    }
+}
+
+// net.Error exposes a message, not the errno. Decode these POSIX errno values
+// through the same adapter as net, so the comparison follows the process locale.
+// EPERM = 1 and EACCES = 13 on supported Darwin and Linux targets.
+fn denied(error: net.Error) -> bool {
+    return !error.timed_out && (error.message == errno.message(-1) || error.message == errno.message(-13));
+}
+
+// Both rejected inputs are validated synchronously before a socket is opened.
+// O(1) for the fixed inputs; this does not measure a successful connection.
+async fn invalid_connect(unix: bool, index: uint64) -> uint64 {
+    if unix {
+        let stream = try await net.unix_connect(path: "") match {
+            (e: net.Error) => {
+                assert(!e.timed_out && e.message == errno.message(-22));
+                return index % 2;
+            },
+        };
+        net.unix_close(move stream);
+    } else {
+        let tcp_stream = try await net.connect(host: "", port: 1) match {
+            (tcp_error: net.Error) => {
+                assert(!tcp_error.timed_out && tcp_error.message == "invalid host");
+                return index % 2;
+            },
+        };
+        net.close(move tcp_stream);
+    }
+    panic("invalid address was accepted");
+}
+
+fn invalid_host(count: uint64) -> str {
+    assert(count > 0);
+    let raw: bytes = collect {
+        for i in uint64(0)..count - 1 {
+            yield 'a' + byte(i % 1);
+        }
+        yield '\x00';
+    };
+    return try utf8(raw) match {
+        (_: Utf8Error) => panic("invalid benchmark host"),
+    };
+}
+
+// Listening uses a local ephemeral TCP port. OS resource management and
+// scheduler latency have no input-size bound here; no connection is made.
+fn listen_loopback(input: uint64, index: uint64) -> uint64 {
+    var listener = try net.listen(host: "127.0.0.1", port: 0) match {
+        (listen_error: net.Error) => panic(listen_error.message),
+    };
+    let port = try net.local_port(borrow listener) match {
+        (port_error: net.Error) => panic(port_error.message),
+    };
+    assert(port > 0);
+    net.close_listener(move listener);
+    return input + index % 2;
+}
+
+async fn main() -> uint8 {
+    bench.run_limited<str, reject_host>(name: "listen/reject-nul/64", input: invalid_host(64), max_allocations: 0);
+    bench.run_limited<str, reject_host>(name: "listen/reject-nul/1024", input: invalid_host(1024), max_allocations: 0);
+    bench.run_limited<str, reject_host>(name: "listen/reject-nul/8192", input: invalid_host(8192), max_allocations: 0);
+    await measure_invalid_connect(name: "tcp/connect/invalid-host", unix: false);
+    await measure_invalid_connect(name: "unix/connect/invalid-path", unix: true);
+    // Environments without socket permission still run the pure cases.
+    let choice = bench.open("listen/loopback");
+    if bench.selected(choice) && tcp_can_listen() {
+        bench.run<uint64, listen_loopback>(name: "listen/loopback", input: 1);
+    }
+    try await tcp_suite() match {
+        (tcp_error: net.Error) => panic(tcp_error.message),
+    };
+    if unix_selected() {
+        let dir = try temporary_dir() match {
+            (temp_error: fs.FileError) => panic(temp_error.message),
+        };
+        let path = dir + "/socket";
+        var guard = new TempDir { .dir, .path, path_armed: true, dir_armed: true };
+        try await unix_suite(path) match {
+            (unix_error: net.Error) => {
+                try cleanup_directory(borrow guard) match {
+                    (unix_cleanup_error: fs.FileError) => panic(unix_cleanup_error.message),
+                };
+                panic(unix_error.message);
+            },
+            (file_error: fs.FileError) => {
+                try cleanup_directory(borrow guard) match {
+                    (file_cleanup_error: fs.FileError) => panic(file_cleanup_error.message),
+                };
+                panic(file_error.message);
+            },
+        };
+        try cleanup_directory(borrow guard) match {
+            (final_cleanup_error: fs.FileError) => panic(final_cleanup_error.message),
+        };
+        assert(!guard.path_armed && !guard.dir_armed && guard.dir == dir && guard.path == path);
+    }
+    return 0;
+}
+
+async fn measure_invalid_connect(name: bytes, unix: bool) -> void {
+    var case = bench.open(name);
+    if !bench.selected(case) {
+        return;
+    }
+    let first = await invalid_connect(.unix, index: bench.sample_index(0));
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = await invalid_connect(.unix, index: bench.sample_index(0));
+        bench.end_metrics(borrow .case, .result);
+        return;
+    }
+    while true {
+        bench.begin_sample(borrow case);
+        var sum: uint64 = 0;
+        for i in uint64(0)..bench.iterations(case) {
+            sum = number_overflow(sum + await invalid_connect(.unix, index: bench.sample_index(i)));
+        }
+        if bench.end_sample(borrow .case, .sum) {
+            return;
+        }
+    }
+}
+
+async fn measure_pool(name: bytes, path: bytes, mode: uint8, data: bytes) -> Result<void, net.Error | fs.FileError> {
+    let case = bench.open(name);
+    if !bench.selected(case) {
+        return;
+    }
+    try await pool_case_body(.case, .path, .mode, .data) match {
+        (e: net.Error) => {
+            try unlink_if_present(path);
+            return err(e);
+        },
+    };
+    try unlink_if_present(path);
+}
+
+fn measure_pool_create(path: bytes) -> Result<void, net.Error | fs.FileError> {
+    var case = bench.open("unix/pool/create-close-unlink");
+    if !bench.selected(case) {
+        return;
+    }
+    let first = try pool_create_action(.path, index: bench.sample_index(0)) match {
+        (e: net.Error) => {
+            if denied(e) {
+                return;
+            }
+            return err(e);
+        },
+    };
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = try pool_create_action(.path, index: bench.sample_index(0));
+        bench.end_metrics(borrow .case, .result);
+        return;
+    }
+    while true {
+        bench.begin_sample(borrow case);
+        var sum: uint64 = 0;
+        for i in uint64(0)..bench.iterations(case) {
+            sum = number_overflow(sum + try pool_create_action(.path, index: bench.sample_index(i)));
+        }
+        if bench.end_sample(borrow .case, .sum) {
+            return;
+        }
+    }
+}
+
+// Each selected case has its own local listener and connected pair; setup
+// and cleanup are outside timing. Modes 0, 4 and 7 include a new connection,
+// accept and close; mode 1 probes an idle read with a zero timeout. Modes 5
+// and 6 measure empty write and rejected zero-length read. Mode 8 includes a
+// one-byte write and the matching read. Fixed input work is O(1), plus OS and
+// scheduler costs. No-timeout calls use loopback with a listening peer and a
+// queued byte; their duration is still subject to OS and scheduler behavior.
+async fn measure_tcp(name: bytes, mode: uint8, data: bytes) -> Result<void, net.Error> {
+    var case = bench.open(name);
+    if !bench.selected(case) {
+        return;
+    }
+    var listener = try net.listen(host: "127.0.0.1", port: 0) match {
+        (listen_error: net.Error) => {
+            if denied(listen_error) {
+                return;
+            }
+            return err(listen_error);
+        },
+    };
+    let port = try net.local_port(borrow listener);
+    var client = try await net.connect_timeout(host: "127.0.0.1", .port, timeout_ms: 2000) match {
+        (connect_error: net.Error) => {
+            if denied(connect_error) {
+                return;
+            }
+            return err(connect_error);
+        },
+    };
+    var server = try await net.accept_timeout(borrow .listener, timeout_ms: 2000);
+    let first = try await tcp_action(
+        borrow .listener,
+        borrow .client,
+        borrow .server,
+        .port,
+        .mode,
+        .data,
+        index: bench.sample_index(0)
+    );
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = try await tcp_action(
+            borrow .listener,
+            borrow .client,
+            borrow .server,
+            .port,
+            .mode,
+            .data,
+            index: bench.sample_index(0)
+        );
+        bench.end_metrics(borrow .case, .result);
+    } else {
+        while true {
+            bench.begin_sample(borrow case);
+            var sum: uint64 = 0;
+            for i in uint64(0)..bench.iterations(case) {
+                sum = number_overflow(
+                    sum + try await tcp_action(
+                        borrow .listener,
+                        borrow .client,
+                        borrow .server,
+                        .port,
+                        .mode,
+                        .data,
+                        index: bench.sample_index(i)
+                    )
+                );
+            }
+            if bench.end_sample(borrow .case, .sum) {
+                break;
+            }
+        }
+    }
+    net.close(move client);
+    net.close(move server);
+    net.close_listener(move listener);
+}
+
+// The listener is created outside the timed region; no connection is
+// needed, so a policy allowing listen but denying connect still gets data.
+async fn measure_tcp_accept() -> Result<void, net.Error> {
+    var case = bench.open("tcp/accept-timeout/zero");
+    if !bench.selected(case) {
+        return;
+    }
+    var listener = try net.listen(host: "127.0.0.1", port: 0) match {
+        (e: net.Error) => {
+            if denied(e) {
+                return;
+            }
+            return err(e);
+        },
+    };
+    let first = try await tcp_accept_probe(borrow .listener, index: bench.sample_index(0));
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = try await tcp_accept_probe(borrow .listener, index: bench.sample_index(0));
+        bench.end_metrics(borrow .case, .result);
+    } else {
+        while true {
+            bench.begin_sample(borrow case);
+            var sum: uint64 = 0;
+            for i in uint64(0)..bench.iterations(case) {
+                sum = number_overflow(
+                    sum + try await tcp_accept_probe(borrow .listener, index: bench.sample_index(i))
+                );
+            }
+            if bench.end_sample(borrow .case, .sum) {
+                break;
+            }
+        }
+    }
+    net.close_listener(move listener);
+}
+
+// Listener/stream resources close on every return. Unlink even when an
+// operation returns an error; no other process can create paths in this dir.
+async fn measure_unix(name: bytes, path: bytes, mode: uint8, data: bytes) -> Result<void, net.Error | fs.FileError> {
+    let case = bench.open(name);
+    if !bench.selected(case) {
+        return;
+    }
+    try await unix_case_body(.case, .path, .mode, .data) match {
+        (e: net.Error) => {
+            try unlink_if_present(path);
+            return err(e);
+        },
+    };
+    try unlink_if_present(path);
+}
+
+async fn measure_unix_accept(case: bench.Case, listener: borrow net.UnixListener) -> Result<void, net.Error> {
+    var current = case;
+    let first = try await unix_accept_probe(borrow .listener, index: bench.sample_index(0));
+    bench.warmup(case: borrow current, .first);
+    if bench.metrics(current) {
+        bench.begin_metrics(borrow current);
+        let result = try await unix_accept_probe(borrow .listener, index: bench.sample_index(0));
+        bench.end_metrics(case: borrow current, .result);
+        return;
+    }
+    while true {
+        bench.begin_sample(borrow current);
+        var sum: uint64 = 0;
+        for i in uint64(0)..bench.iterations(current) {
+            sum = number_overflow(
+                sum + try await unix_accept_probe(borrow .listener, index: bench.sample_index(i))
+            );
+        }
+        if bench.end_sample(case: borrow current, .sum) {
+            return;
+        }
+    }
+}
+
+fn measure_unix_listen(path: bytes) -> Result<void, net.Error | fs.FileError> {
+    var case = bench.open("unix/listen-close-unlink");
+    if !bench.selected(case) {
+        return;
+    }
+    let first = try unix_listen_action(.path, index: bench.sample_index(0)) match {
+        (e: net.Error) => {
+            if denied(e) {
+                return;
+            }
+            return err(e);
+        },
+    };
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = try unix_listen_action(.path, index: bench.sample_index(0));
+        bench.end_metrics(borrow .case, .result);
+        return;
+    }
+    while true {
+        bench.begin_sample(borrow case);
+        var sum: uint64 = 0;
+        for i in uint64(0)..bench.iterations(case) {
+            sum = number_overflow(sum + try unix_listen_action(.path, index: bench.sample_index(i)));
+        }
+        if bench.end_sample(borrow .case, .sum) {
+            return;
+        }
+    }
+}
+
+fn payload(count: uint64) -> bytes {
+    return collect {
+        for i in uint64(0)..count {
+            yield 'a' + byte(i % 26);
+        }
+    };
+}
+
+// Pool capacity is fixed at 64 slots. Roundtrip includes readiness polling,
+// receive/send, the client's read/write, and O(N) payload verification.
+// add-remove includes local connect, listener poll, accept, remove and close.
+async fn pool_action(
+    pool: borrow net.UnixPool,
+    client: borrow net.UnixStream,
+    path: bytes,
+    slot: uint64,
+    mode: uint8,
+    data: bytes,
+    index: uint64
+) -> Result<uint64, net.Error> {
+    if mode == 0 {
+        let opened = try await net.unix_connect_timeout(.path, timeout_ms: 2000);
+        try pool_ready(borrow .pool, slot: 0, timeout_ms: 2000);
+        let added = try net.unix_add(borrow pool);
+        try net.unix_remove(borrow .pool, slot: added);
+        net.unix_close(move opened);
+        return added + index % 2;
+    }
+    try await net.unix_write_timeout(stream: borrow client, .data, timeout_ms: 2000);
+    try await read_pool(borrow .pool, .slot, expected: data);
+    try await net.unix_send(borrow .pool, .slot, .data, timeout_ms: 2000);
+    try await read_unix(stream: borrow client, expected: data);
+    assert(len(data) > 0);
+    return uint64(array.at(data, index % len(data)));
+}
+
+async fn pool_case_body(case: bench.Case, path: bytes, mode: uint8, data: bytes) -> Result<void, net.Error> {
+    var current = case;
+    var pool = try net.unix_pool(path) match {
+        (pool_error: net.Error) => {
+            if denied(pool_error) {
+                return;
+            }
+            return err(pool_error);
+        },
+    };
+    var client = try await net.unix_connect_timeout(.path, timeout_ms: 2000) match {
+        (connect_error: net.Error) => {
+            if denied(connect_error) {
+                return;
+            }
+            return err(connect_error);
+        },
+    };
+    try pool_ready(borrow .pool, slot: 0, timeout_ms: 2000);
+    let slot = try net.unix_add(borrow pool);
+    let first = try await pool_action(
+        borrow .pool,
+        borrow .client,
+        .path,
+        .slot,
+        .mode,
+        .data,
+        index: bench.sample_index(0)
+    );
+    bench.warmup(case: borrow current, .first);
+    if bench.metrics(current) {
+        bench.begin_metrics(borrow current);
+        let result = try await pool_action(
+            borrow .pool,
+            borrow .client,
+            .path,
+            .slot,
+            .mode,
+            .data,
+            index: bench.sample_index(0)
+        );
+        bench.end_metrics(case: borrow current, .result);
+    } else {
+        while true {
+            bench.begin_sample(borrow current);
+            var sum: uint64 = 0;
+            for i in uint64(0)..bench.iterations(current) {
+                sum = number_overflow(
+                    sum + try await pool_action(
+                        borrow .pool,
+                        borrow .client,
+                        .path,
+                        .slot,
+                        .mode,
+                        .data,
+                        index: bench.sample_index(i)
+                    )
+                );
+            }
+            if bench.end_sample(case: borrow current, .sum) {
+                break;
+            }
+        }
+    }
+    try net.unix_remove(borrow .pool, .slot);
+    net.unix_close(move client);
+    net.unix_close_pool(move pool);
+}
+
+// Includes binding, pool allocation, close and unlink in each iteration.
+fn pool_create_action(path: bytes, index: uint64) -> Result<uint64, net.Error | fs.FileError> {
+    let pool = try net.unix_pool(path);
+    net.unix_close_pool(move pool);
+    try fs.remove(path);
+    return index % 2;
+}
+
+fn pool_ready(pool: borrow net.UnixPool, slot: uint64, timeout_ms: int32) -> Result<void, net.Error>
+    satisfies timeout_ms >= 0
+{
+    let ready = try net.unix_poll(borrow .pool, .timeout_ms);
+    if slot >= len(ready) || array.at(ready, slot) == 0 {
+        return err(new net.Error { timed_out: true, message: "Unix pool readiness timeout" });
+    }
+}
+
+async fn read_pool(pool: borrow net.UnixPool, slot: uint64, expected: bytes) -> Result<void, net.Error> {
+    var offset: uint64 = 0;
+    let started = time.monotonic_ms();
+    while offset < len(expected) {
+        let elapsed = time.monotonic_ms() - started;
+        if elapsed >= 2000 {
+            return err(new net.Error { timed_out: true, message: "Unix pool read deadline" });
+        }
+        try pool_ready(borrow .pool, .slot, timeout_ms: int32(2000 - elapsed));
+        let part = try await net.unix_receive(borrow .pool, .slot, limit: len(expected) - offset) match {
+            (e: net.Error) => {
+                if e.timed_out {
+                    continue;
+                }
+                return err(e);
+            },
+        };
+        if part.eof || len(part.data) == 0 || len(part.data) > len(expected) - offset {
+            return err(new net.Error { timed_out: false, message: "incomplete Unix pool payload" });
+        }
+        let next = offset + len(part.data);
+        assert(next <= len(expected));
+        if part.data != array.section(expected, start: offset, end: next) {
+            return err(new net.Error { timed_out: false, message: "incorrect Unix pool payload" });
+        }
+        offset = next;
+    }
+}
+
+// Small chunks may be returned even after a complete write. Both readers
+// verify every byte, retry partial reads and use finite per-read deadlines.
+async fn read_tcp(stream: borrow net.TcpStream, expected: bytes) -> Result<void, net.Error> {
+    var offset: uint64 = 0;
+    let started = time.monotonic_ms();
+    while offset < len(expected) {
+        let elapsed = time.monotonic_ms() - started;
+        if elapsed >= 2000 {
+            return err(new net.Error { timed_out: true, message: "TCP read deadline" });
+        }
+        let part = try await net.read_chunk_timeout(borrow .stream, limit: len(expected) - offset, timeout_ms: 2000 - elapsed);
+        if part.eof || len(part.data) == 0 || len(part.data) > len(expected) - offset {
+            return err(new net.Error { timed_out: false, message: "incomplete TCP payload" });
+        }
+        let next = offset + len(part.data);
+        assert(next <= len(expected));
+        if part.data != array.section(expected, start: offset, end: next) {
+            return err(new net.Error { timed_out: false, message: "incorrect TCP payload" });
+        }
+        offset = next;
+    }
+}
+
+async fn read_unix(stream: borrow net.UnixStream, expected: bytes) -> Result<void, net.Error> {
+    var offset: uint64 = 0;
+    let started = time.monotonic_ms();
+    while offset < len(expected) {
+        let elapsed = time.monotonic_ms() - started;
+        if elapsed >= 2000 {
+            return err(new net.Error { timed_out: true, message: "Unix read deadline" });
+        }
+        let part = try await net.unix_read_chunk_timeout(borrow .stream, limit: len(expected) - offset, timeout_ms: 2000 - elapsed);
+        if part.eof || len(part.data) == 0 || len(part.data) > len(expected) - offset {
+            return err(new net.Error { timed_out: false, message: "incomplete Unix payload" });
+        }
+        let next = offset + len(part.data);
+        assert(next <= len(expected));
+        if part.data != array.section(expected, start: offset, end: next) {
+            return err(new net.Error { timed_out: false, message: "incorrect Unix payload" });
+        }
+        offset = next;
+    }
+}
+
+// N is host length. listen rejects embedded NUL while scanning O(N) bytes,
+// before invoking the OS.
+fn reject_host(input: str, index: uint64) -> uint64 {
+    let listener = try net.listen(host: input, port: 0) match {
+        (e: net.Error) => {
+            assert(len(e.message) > 0);
+            return index % 2;
+        },
+    };
+    net.close_listener(move listener);
+    panic("invalid host was accepted");
+}
+
+fn selected(name: bytes) -> bool {
+    return bench.selected(bench.open(name));
+}
+
+async fn tcp_accept_probe(listener: borrow net.TcpListener, index: uint64) -> Result<uint64, net.Error> {
+    let stream = try await net.accept_timeout(borrow .listener, timeout_ms: 0) match {
+        (e: net.Error) => {
+            if e.timed_out {
+                return index % 2;
+            }
+            return err(e);
+        },
+    };
+    net.close(move stream);
+    return err(new net.Error { timed_out: false, message: "unexpected TCP accept" });
+}
+
+// One call includes two writes, complete reads in both directions and
+// validation. N is payload bytes: O(N) user-space validation/copying plus
+// system calls, kernel buffering and scheduler costs outside Big O claims.
+async fn tcp_action(
+    listener: borrow net.TcpListener,
+    client: borrow net.TcpStream,
+    server: borrow net.TcpStream,
+    port: uint16,
+    mode: uint8,
+    data: bytes,
+    index: uint64
+) -> Result<uint64, net.Error>
+    satisfies port > 0
+{
+    if mode == 0 {
+        let opened = try await net.connect_timeout(host: "127.0.0.1", .port, timeout_ms: 2000);
+        let accepted = try await net.accept_timeout(borrow .listener, timeout_ms: 2000);
+        net.close(move opened);
+        net.close(move accepted);
+        return index % 2;
+    }
+    if mode == 1 {
+        let result = try await net.read_chunk_timeout(stream: borrow server, limit: 1, timeout_ms: 0) match {
+            (e: net.Error) => {
+                if e.timed_out {
+                    return index % 2;
+                }
+                return err(e);
+            },
+        };
+        return err(
+            new net.Error {
+                timed_out: false,
+                message: "unexpected TCP data or EOF " + text(len(result.data)),
+            }
+        );
+    }
+    if mode == 4 {
+        // The successful connect has already queued a live peer for accept.
+        let queued_client = try await net.connect_timeout(host: "127.0.0.1", .port, timeout_ms: 2000);
+        let queued_server = try await net.accept(borrow .listener);
+        net.close(move queued_client);
+        net.close(move queued_server);
+        return index % 2;
+    }
+    if mode == 5 {
+        // An empty write never enters the kernel send loop.
+        try await net.write(stream: borrow client, data: "");
+        return index % 2;
+    }
+    if mode == 6 {
+        // Zero limit returns before touching the descriptor, even if it is idle.
+        let chunk = try await net.read_chunk(stream: borrow server, limit: 0) match {
+            (size_error: net.Error) => {
+                assert(!size_error.timed_out && size_error.message == "chunk size must be positive");
+                return index % 2;
+            },
+        };
+        return err(
+            new net.Error {
+                timed_out: false,
+                message: "zero TCP read unexpectedly succeeded " + text(len(chunk.data)),
+            }
+        );
+    }
+    if mode == 7 {
+        let plain_opened = try await net.connect(host: "127.0.0.1", .port);
+        let plain_accepted = try await net.accept_timeout(borrow .listener, timeout_ms: 2000);
+        net.close(move plain_opened);
+        net.close(move plain_accepted);
+        return index % 2;
+    }
+    if mode == 8 {
+        try await net.write(stream: borrow client, data: "x");
+        let plain_chunk = try await net.read_chunk(stream: borrow server, limit: 1);
+        assert(!plain_chunk.eof && plain_chunk.data == "x");
+        return index % 2;
+    }
+    try await net.write_timeout(stream: borrow client, .data, timeout_ms: 2000);
+    try await read_tcp(stream: borrow server, expected: data);
+    try await net.write_timeout(stream: borrow server, .data, timeout_ms: 2000);
+    try await read_tcp(stream: borrow client, expected: data);
+    assert(len(data) > 0);
+    return uint64(array.at(data, index % len(data)));
+}
+
+fn tcp_can_listen() -> bool {
+    let probe = try net.listen(host: "127.0.0.1", port: 0) match {
+        (e: net.Error) => {
+            if denied(e) {
+                return false;
+            }
+            panic(e.message);
+        },
+    };
+    net.close_listener(move probe);
+    return true;
+}
+
+async fn tcp_suite() -> Result<void, net.Error> {
+    try await measure_tcp_accept();
+    try await measure_tcp(name: "tcp/connect-accept-close", mode: 0, data: "");
+    try await measure_tcp(name: "tcp/connect-no-timeout", mode: 7, data: "");
+    try await measure_tcp(name: "tcp/read-timeout/zero", mode: 1, data: "");
+    try await measure_tcp(name: "tcp/accept/queued", mode: 4, data: "");
+    try await measure_tcp(name: "tcp/write/empty", mode: 5, data: "");
+    try await measure_tcp(name: "tcp/read/invalid-size", mode: 6, data: "");
+    try await measure_tcp(name: "tcp/write-read/byte", mode: 8, data: "");
+    if selected("tcp/roundtrip/64") {
+        try await measure_tcp(name: "tcp/roundtrip/64", mode: 2, data: payload(64));
+    }
+    if selected("tcp/roundtrip/1024") {
+        try await measure_tcp(name: "tcp/roundtrip/1024", mode: 2, data: payload(1024));
+    }
+    if selected("tcp/roundtrip/8192") {
+        try await measure_tcp(name: "tcp/roundtrip/8192", mode: 2, data: payload(8192));
+    }
+}
+
+// A fresh directory is made exclusively with an unpredictable suffix. It
+// starts non-writable by other users and is chmodded to 0700 before any
+// socket is created. Never remove a pre-existing path on a collision.
+fn temporary_dir() -> Result<bytes, fs.FileError> {
+    let random = try fs.random_bytes(8);
+    let alphabet = b"0123456789abcdef";
+    let suffix: bytes = collect {
+        for b in random {
+            yield array.at(alphabet, uint64(b / 16));
+            yield array.at(alphabet, uint64(b % 16));
+        }
+    };
+    let dir = b"/tmp/sloppyb-" + bytes(text(process.current_pid())) + "-" + suffix;
+    try fs.mkdir(dir);
+    var descriptor = try fs.open_read(dir) match {
+        (open_error: fs.FileError) => {
+            try fs.remove(dir) match {
+                (cleanup_open_error: fs.FileError) => panic(cleanup_open_error.message),
+            };
+            return err(open_error);
+        },
+    };
+    try fs.chmod(file: borrow descriptor, mode: 448) match {
+        (chmod_error: fs.FileError) => {
+            fs.close(move descriptor);
+            try fs.remove(dir) match {
+                (cleanup_chmod_error: fs.FileError) => panic(cleanup_chmod_error.message),
+            };
+            return err(chmod_error);
+        },
+    };
+    fs.close(move descriptor);
+    return dir;
+}
+
+async fn unix_accept_probe(listener: borrow net.UnixListener, index: uint64) -> Result<uint64, net.Error> {
+    let stream = try await net.unix_accept_timeout(borrow .listener, timeout_ms: 0) match {
+        (e: net.Error) => {
+            if e.timed_out {
+                return index % 2;
+            }
+            return err(e);
+        },
+    };
+    net.unix_close(move stream);
+    return err(new net.Error { timed_out: false, message: "unexpected Unix accept" });
+}
+
+async fn unix_action(
+    listener: borrow net.UnixListener,
+    client: borrow net.UnixStream,
+    server: borrow net.UnixStream,
+    path: bytes,
+    mode: uint8,
+    data: bytes,
+    index: uint64
+) -> Result<uint64, net.Error> {
+    if mode == 0 {
+        let opened = try await net.unix_connect_timeout(.path, timeout_ms: 2000);
+        let accepted = try await net.unix_accept_timeout(borrow .listener, timeout_ms: 2000);
+        net.unix_close(move opened);
+        net.unix_close(move accepted);
+        return index % 2;
+    }
+    if mode == 1 {
+        let result = try await net.unix_read_chunk_timeout(stream: borrow server, limit: 1, timeout_ms: 0) match {
+            (e: net.Error) => {
+                if e.timed_out {
+                    return index % 2;
+                }
+                return err(e);
+            },
+        };
+        return err(
+            new net.Error {
+                timed_out: false,
+                message: "unexpected Unix data or EOF " + text(len(result.data)),
+            }
+        );
+    }
+    if mode == 4 {
+        let queued_client = try await net.unix_connect_timeout(.path, timeout_ms: 2000);
+        let queued_server = try await net.unix_accept(borrow .listener);
+        net.unix_close(move queued_client);
+        net.unix_close(move queued_server);
+        return index % 2;
+    }
+    if mode == 5 {
+        try await net.unix_write(stream: borrow client, data: "");
+        return index % 2;
+    }
+    if mode == 6 {
+        // One successful AF_UNIX write queues this byte on the receiving socket.
+        try await net.unix_write_timeout(stream: borrow client, data: "x", timeout_ms: 2000);
+        let chunk = try await net.unix_read_chunk(stream: borrow server, limit: 1);
+        assert(!chunk.eof && chunk.data == "x");
+        return index % 2;
+    }
+    if mode == 7 {
+        let plain_opened = try await net.unix_connect(.path);
+        let plain_accepted = try await net.unix_accept_timeout(borrow .listener, timeout_ms: 2000);
+        net.unix_close(move plain_opened);
+        net.unix_close(move plain_accepted);
+        return index % 2;
+    }
+    if mode == 8 {
+        try await net.unix_write(stream: borrow client, data: "x");
+        let plain_chunk = try await net.unix_read_chunk(stream: borrow server, limit: 1);
+        assert(!plain_chunk.eof && plain_chunk.data == "x");
+        return index % 2;
+    }
+    try await net.unix_write_timeout(stream: borrow client, .data, timeout_ms: 2000);
+    try await read_unix(stream: borrow server, expected: data);
+    try await net.unix_write_timeout(stream: borrow server, .data, timeout_ms: 2000);
+    try await read_unix(stream: borrow client, expected: data);
+    assert(len(data) > 0);
+    return uint64(array.at(data, index % len(data)));
+}
+
+async fn unix_case_body(case: bench.Case, path: bytes, mode: uint8, data: bytes) -> Result<void, net.Error> {
+    var current = case;
+    var listener = try net.unix_listen(path) match {
+        (listen_error: net.Error) => {
+            if denied(listen_error) {
+                return;
+            }
+            return err(listen_error);
+        },
+    };
+    if mode == 3 {
+        try await measure_unix_accept(.case, borrow .listener);
+        net.unix_close_listener(move listener);
+        return;
+    }
+    var client = try await net.unix_connect_timeout(.path, timeout_ms: 2000) match {
+        (connect_error: net.Error) => {
+            if denied(connect_error) {
+                return;
+            }
+            return err(connect_error);
+        },
+    };
+    var server = try await net.unix_accept_timeout(borrow .listener, timeout_ms: 2000);
+    let first = try await unix_action(
+        borrow .listener,
+        borrow .client,
+        borrow .server,
+        .path,
+        .mode,
+        .data,
+        index: bench.sample_index(0)
+    );
+    bench.warmup(case: borrow current, .first);
+    if bench.metrics(current) {
+        bench.begin_metrics(borrow current);
+        let result = try await unix_action(
+            borrow .listener,
+            borrow .client,
+            borrow .server,
+            .path,
+            .mode,
+            .data,
+            index: bench.sample_index(0)
+        );
+        bench.end_metrics(case: borrow current, .result);
+    } else {
+        while true {
+            bench.begin_sample(borrow current);
+            var sum: uint64 = 0;
+            for i in uint64(0)..bench.iterations(current) {
+                sum = number_overflow(
+                    sum + try await unix_action(
+                        borrow .listener,
+                        borrow .client,
+                        borrow .server,
+                        .path,
+                        .mode,
+                        .data,
+                        index: bench.sample_index(i)
+                    )
+                );
+            }
+            if bench.end_sample(case: borrow current, .sum) {
+                break;
+            }
+        }
+    }
+    net.unix_close(move client);
+    net.unix_close(move server);
+    net.unix_close_listener(move listener);
+}
+
+// Binding/unlinking a Unix socket includes filesystem and OS costs. The
+// private directory is prepared outside timing; each call cleans its path.
+fn unix_listen_action(path: bytes, index: uint64) -> Result<uint64, net.Error | fs.FileError> {
+    let listener = try net.unix_listen(path);
+    net.unix_close_listener(move listener);
+    try fs.remove(path);
+    return index % 2;
+}
+
+fn unix_selected() -> bool {
+    return selected("unix/listen-close-unlink") || selected("unix/accept-timeout/zero") || selected("unix/connect-accept-close") || selected("unix/connect-no-timeout") || selected("unix/read-timeout/zero") || selected("unix/accept/queued") || selected("unix/write/empty") || selected("unix/read/queued-byte") || selected("unix/write-read/byte") || selected("unix/roundtrip/64") || selected("unix/roundtrip/1024") || selected("unix/roundtrip/8192") || selected("unix/pool/create-close-unlink") || selected("unix/pool/add-remove") || selected("unix/pool/roundtrip/64") || selected("unix/pool/roundtrip/8192");
+}
+
+async fn unix_suite(path: bytes) -> Result<void, net.Error | fs.FileError> {
+    try measure_unix_listen(path);
+    try await measure_unix(name: "unix/accept-timeout/zero", .path, mode: 3, data: "");
+    try await measure_unix(name: "unix/connect-accept-close", .path, mode: 0, data: "");
+    try await measure_unix(name: "unix/connect-no-timeout", .path, mode: 7, data: "");
+    try await measure_unix(name: "unix/read-timeout/zero", .path, mode: 1, data: "");
+    // Accept includes timed connect and close; read includes a timed one-byte
+    // write. The connected pair is prepared outside timing. O(1) fixed input
+    // work, plus kernel and scheduler costs.
+    try await measure_unix(name: "unix/accept/queued", .path, mode: 4, data: "");
+    try await measure_unix(name: "unix/write/empty", .path, mode: 5, data: "");
+    try await measure_unix(name: "unix/read/queued-byte", .path, mode: 6, data: "");
+    try await measure_unix(name: "unix/write-read/byte", .path, mode: 8, data: "");
+    if selected("unix/roundtrip/64") {
+        try await measure_unix(name: "unix/roundtrip/64", .path, mode: 2, data: payload(64));
+    }
+    if selected("unix/roundtrip/1024") {
+        try await measure_unix(name: "unix/roundtrip/1024", .path, mode: 2, data: payload(1024));
+    }
+    if selected("unix/roundtrip/8192") {
+        try await measure_unix(name: "unix/roundtrip/8192", .path, mode: 2, data: payload(8192));
+    }
+    try measure_pool_create(path);
+    try await measure_pool(name: "unix/pool/add-remove", .path, mode: 0, data: "");
+    if selected("unix/pool/roundtrip/64") {
+        try await measure_pool(name: "unix/pool/roundtrip/64", .path, mode: 1, data: payload(64));
+    }
+    if selected("unix/pool/roundtrip/8192") {
+        try await measure_pool(name: "unix/pool/roundtrip/8192", .path, mode: 1, data: payload(8192));
+    }
+}
+
+fn unlink_if_present(path: bytes) -> Result<void, fs.FileError> {
+    try fs.remove(path) match {
+        (e: fs.FileError) => {
+            if !e.missing {
+                return err(e);
+            }
+        },
+    };
+}

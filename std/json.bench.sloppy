@@ -2,6 +2,42 @@ import internal.array;
 import std.bench;
 import std.json;
 
+#[derive(Copy)]
+struct MemberInput {
+    key: str,
+    value: json.Value,
+}
+
+fn boolean(input: bool, index: uint64) -> uint64 {
+    return sample(data: json.encode(json.boolean(input)), .index);
+}
+
+// K is the number of elements/members and B is the encoded byte length.
+// array_value and object take O(K+B), strings also examines each input byte.
+// encode returns the existing immutable fragment in O(1); constructors for
+// decimal input and escaped strings validate/encode O(B) bytes. Boolean and
+// null are O(1); integer formatting depends on its decimal digit count.
+fn construct_array(input: array.InternalArray<json.Value>, index: uint64) -> uint64 {
+    return sample(data: json.encode(json.array_value(input)), .index);
+}
+
+fn construct_member(input: MemberInput, index: uint64) -> uint64 {
+    let item = json.member(key: input.key, value: input.value);
+    return sample(data: json.encode(json.object(array.of(item))), .index);
+}
+
+fn construct_object(input: array.InternalArray<json.Member>, index: uint64) -> uint64 {
+    return sample(data: json.encode(json.object(input)), .index);
+}
+
+fn decimal(input: bytes, index: uint64) -> uint64 {
+    return sample(data: json.encode(json.decimal_integer(input)), .index);
+}
+
+fn encode_existing(input: json.Value, index: uint64) -> uint64 {
+    return sample(data: json.encode(input), .index);
+}
+
 fn main() -> uint8 {
     bench.run<str, quote>(name: "json.string/plain", input: "Quick brown fox jumps over the lazy dog");
     bench.run<str, quote>(name: "json.string/escaped", input: "line\n\"quoted\"\tpath\\file\x01");
@@ -20,7 +56,78 @@ fn main() -> uint8 {
         }
     };
     bench.run_limited<array.InternalArray<str>, strings>(name: "json.strings/escaped-128", input: escaped, max_allocations: 137);
+    let values16 = make_values(16);
+    let values128 = make_values(128);
+    let values1024 = make_values(1024);
+    let members16 = make_members(16);
+    let members128 = make_members(128);
+    let members1024 = make_members(1024);
+    let no_values: array.InternalArray<json.Value> = array.of();
+    let no_members: array.InternalArray<json.Member> = array.of();
+    let no_strings: array.InternalArray<str> = array.of();
+    bench.run<array.InternalArray<json.Value>, construct_array>(name: "json.array_value/0", input: no_values);
+    bench.run<array.InternalArray<json.Member>, construct_object>(name: "json.object/0", input: no_members);
+    bench.run<array.InternalArray<str>, strings>(name: "json.strings/0", input: no_strings);
+    bench.run<array.InternalArray<json.Value>, construct_array>(name: "json.array_value/16", input: values16);
+    bench.run<array.InternalArray<json.Value>, construct_array>(name: "json.array_value/128", input: values128);
+    bench.run<array.InternalArray<json.Value>, construct_array>(name: "json.array_value/1024", input: values1024);
+    bench.run<array.InternalArray<json.Member>, construct_object>(name: "json.object/16", input: members16);
+    bench.run<array.InternalArray<json.Member>, construct_object>(name: "json.object/128", input: members128);
+    bench.run<array.InternalArray<json.Member>, construct_object>(name: "json.object/1024", input: members1024);
+    bench.run<json.Value, encode_existing>(name: "json.encode/existing-array/16", input: json.array_value(values16));
+    bench.run<json.Value, encode_existing>(name: "json.encode/existing-array/128", input: json.array_value(values128));
+    bench.run<json.Value, encode_existing>(name: "json.encode/existing-array/1024", input: json.array_value(values1024));
+    bench.run<bytes, decimal>(name: "json.decimal_integer/16", input: make_digits(16));
+    bench.run<bytes, decimal>(name: "json.decimal_integer/128", input: make_digits(128));
+    bench.run<bytes, decimal>(name: "json.decimal_integer/1024", input: make_digits(1024));
+    bench.run<array.InternalArray<str>, strings>(name: "json.strings/16", input: make_strings(16));
+    bench.run<array.InternalArray<str>, strings>(name: "json.strings/1024", input: make_strings(1024));
+    bench.run<MemberInput, construct_member>(
+        name: "json.member/then-object",
+        input: new MemberInput { key: "key\n", value: json.unsigned(123) }
+    );
+    bench.run<bool, boolean>(name: "json.boolean/true", input: true);
+    bench.run<bool, boolean>(name: "json.boolean/false", input: false);
+    bench.run<uint64, null_value>(name: "json.null", input: 0);
+    bench.run<uint64, unsigned>(name: "json.unsigned", input: 18446744073709551614);
+    bench.run<int64, signed>(name: "json.signed", input: -9223372036854775808);
     return 0;
+}
+
+fn make_digits(count: uint64) -> bytes {
+    return collect {
+        for i in uint64(0)..count {
+            yield byte('1') + byte(i % 1);
+        }
+    };
+}
+
+fn make_members(count: uint64) -> array.InternalArray<json.Member> {
+    return collect {
+        for i in uint64(0)..count {
+            yield json.member(key: text(i), value: json.unsigned(i));
+        }
+    };
+}
+
+fn make_strings(count: uint64) -> array.InternalArray<str> {
+    return collect {
+        for i in uint64(0)..count {
+            yield text(i);
+        }
+    };
+}
+
+fn make_values(count: uint64) -> array.InternalArray<json.Value> {
+    return collect {
+        for i in uint64(0)..count {
+            yield json.unsigned(i);
+        }
+    };
+}
+
+fn null_value(input: uint64, index: uint64) -> uint64 {
+    return sample(data: json.encode(json.null()), index: index + input % 2);
 }
 
 fn quote(input: str, index: uint64) -> uint64 {
@@ -32,6 +139,14 @@ fn sample(data: bytes, index: uint64) -> uint64 {
     return len(data) + uint64(array.at(data, index % len(data)));
 }
 
+fn signed(input: int64, index: uint64) -> uint64 {
+    return sample(data: json.encode(json.signed(input)), .index);
+}
+
 fn strings(input: array.InternalArray<str>, index: uint64) -> uint64 {
     return sample(data: json.encode(json.strings(input)), .index);
+}
+
+fn unsigned(input: uint64, index: uint64) -> uint64 {
+    return sample(data: json.encode(json.unsigned(input + index % 2)), .index);
 }

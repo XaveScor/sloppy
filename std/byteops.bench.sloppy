@@ -2,10 +2,89 @@ import internal.array;
 import std.bench;
 import std.byteops;
 
+#[derive(Copy)]
+struct Search {
+    data: bytes,
+    pattern: bytes,
+}
+
+// Sixteen candidate starts share only the first byte; the remaining bytes
+// have no candidate. N is data length and M = N / 4 is pattern length.
+// Setup is excluded; the search is O(N + M) worst-case and should not
+// allocate a prefix table for these inexpensive second-byte mismatches.
+fn cheap_mismatch(count: uint64) -> Search {
+    let data: bytes = collect {
+        for i in uint64(0)..16 {
+            yield 'a' + byte(i % 1);
+        }
+        for j in uint64(16)..count {
+            yield 'z' + byte(j % 1);
+        }
+    };
+    let pattern: bytes = collect {
+        yield 'a';
+        for k in uint64(1)..count / 4 {
+            yield 'b' + byte(k % 1);
+        }
+    };
+    return new Search { .data, .pattern };
+}
+
+fn contains_hit(input: Search, index: uint64) -> uint64 {
+    assert(byteops.contains(data: input.data, pattern: input.pattern));
+    return len(input.data) + index % 2;
+}
+
+fn contains_miss(input: Search, index: uint64) -> uint64 {
+    assert(!byteops.contains(data: input.data, pattern: input.pattern));
+    return len(input.data) + index % 2;
+}
+
 fn copy(input: bytes, index: uint64) -> uint64 {
     let out = byteops.copy(input);
     assert(len(out) == 4351);
     return uint64(array.at(out, index % len(out)));
+}
+
+fn copy_sized(input: bytes, index: uint64) -> uint64 {
+    let out = byteops.copy(input);
+    assert(len(out) > 0);
+    return uint64(array.at(out, index % len(out)));
+}
+
+fn find_empty(input: bytes, index: uint64) -> uint64 {
+    let start = index % 2;
+    assert(start <= len(input));
+    let pos = byteops.find(data: input, pattern: "", .start);
+    assert(pos >= 0);
+    return uint64(pos);
+}
+
+fn find_hit_after_16(input: Search, index: uint64) -> uint64 {
+    let pos = byteops.find(data: input.data, pattern: input.pattern, start: 0);
+    assert(pos == 16);
+    return uint64(pos) + index % 2;
+}
+
+fn find_hit_after_32(input: Search, index: uint64) -> uint64 {
+    let pos = byteops.find(data: input.data, pattern: input.pattern, start: 0);
+    assert(pos == 32);
+    return uint64(pos) + index % 2;
+}
+
+fn find_hit_at_end(input: Search, index: uint64) -> uint64 {
+    let pos = byteops.find(data: input.data, pattern: input.pattern, start: 0);
+    assert(pos >= 0 && uint64(pos) + len(input.pattern) == len(input.data));
+    return uint64(pos) + index % 2;
+}
+
+// N is the number of bytes, M the pattern length. find first tries bounded
+// candidate comparisons and falls back to O(N+M) search for repetitive
+// patterns; that fallback uses O(M) memory. copy is O(N).
+fn find_miss(input: Search, index: uint64) -> uint64 {
+    let pos = byteops.find(data: input.data, pattern: input.pattern, start: 0);
+    assert(pos == -1);
+    return uint64(len(input.data)) + index % 2;
 }
 
 fn join(input: array.InternalArray<bytes>, index: uint64) -> uint64 {
@@ -14,7 +93,212 @@ fn join(input: array.InternalArray<bytes>, index: uint64) -> uint64 {
     return uint64(array.at(out, index % len(out)));
 }
 
+fn join_empty(input: array.InternalArray<bytes>, index: uint64) -> uint64 {
+    let out = byteops.join(parts: input, separator: ",");
+    assert(len(out) == 0);
+    return len(out) + index % 2;
+}
+
+// P is part count and N is total output bytes, including separators.
+// join is O(P + N), except for its one-part O(1) shared-slice shortcut.
+fn join_sized(input: array.InternalArray<bytes>, index: uint64) -> uint64 {
+    let out = byteops.join(parts: input, separator: ",");
+    assert(len(out) > 0);
+    return len(out) + uint64(array.at(out, index % len(out)));
+}
+
 fn main() -> uint8 {
+    if bench.selected(bench.open("byteops.find/cheap-second-mismatch/16384")) {
+        bench.run_limited<Search, find_miss>(
+            name: "byteops.find/cheap-second-mismatch/16384",
+            input: cheap_mismatch(16384),
+            max_allocations: 0
+        );
+    }
+    if bench.selected(bench.open("byteops.find/cheap-second-mismatch/131072")) {
+        bench.run_limited<Search, find_miss>(
+            name: "byteops.find/cheap-second-mismatch/131072",
+            input: cheap_mismatch(131072),
+            max_allocations: 0
+        );
+    }
+    if bench.selected(bench.open("byteops.find/cheap-second-mismatch/1048576")) {
+        bench.run_limited<Search, find_miss>(
+            name: "byteops.find/cheap-second-mismatch/1048576",
+            input: cheap_mismatch(1048576),
+            max_allocations: 0
+        );
+    }
+    let small = repeated(128);
+    let medium = repeated(1024);
+    let large = repeated(8192);
+    let pattern = repeated(31) + "b";
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/128/2",
+        input: new Search { data: small, pattern: "ab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/1024/2",
+        input: new Search { data: medium, pattern: "ab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/8192/2",
+        input: new Search { data: large, pattern: "ab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/8192/3",
+        input: new Search { data: large, pattern: "aab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/8192/4",
+        input: new Search { data: large, pattern: "aaab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/128/8",
+        input: new Search { data: small, pattern: "aaaaaaab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/1024/8",
+        input: new Search { data: medium, pattern: "aaaaaaab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/8192/8",
+        input: new Search { data: large, pattern: "aaaaaaab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-end-rare/8192/2",
+        input: new Search { data: large + "bc", pattern: "bc" },
+        max_allocations: 0
+    );
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-end-rare/8192/3",
+        input: new Search { data: large + "bcd", pattern: "bcd" },
+        max_allocations: 0
+    );
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-end-rare/8192/8",
+        input: new Search { data: large + "bcdefghi", pattern: "bcdefghi" },
+        max_allocations: 0
+    );
+    bench.run_limited<Search, find_hit_after_16>(
+        name: "byteops.find/hit-after-16-misses-longtail/2",
+        input: new Search { data: repeated(17) + "b" + small, pattern: "ab" },
+        max_allocations: 0
+    );
+    bench.run_limited<Search, find_hit_after_16>(
+        name: "byteops.find/hit-after-16-misses-longtail/8",
+        input: new Search { data: repeated(23) + "b" + small, pattern: "aaaaaaab" },
+        max_allocations: 0
+    );
+    bench.run_limited<Search, find_hit_after_32>(
+        name: "byteops.find/hit-after-32-misses-longtail/2",
+        input: new Search { data: repeated(33) + "b" + small, pattern: "ab" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_hit_after_32>(
+        name: "byteops.find/hit-after-32-misses-longtail/8",
+        input: new Search { data: repeated(39) + "b" + small, pattern: "aaaaaaab" },
+        max_allocations: 1
+    );
+    bench.run<bytes, copy_sized>(name: "byteops.copy/128", input: small);
+    bench.run<bytes, copy_sized>(name: "byteops.copy/1024", input: medium);
+    bench.run<bytes, copy_sized>(name: "byteops.copy/8192", input: large);
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/128/32",
+        input: new Search { data: small, .pattern },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/1024/32",
+        input: new Search { data: medium, .pattern },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/8192/32",
+        input: new Search { data: large, .pattern },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/8192/15",
+        input: new Search { data: large, pattern: repeated(14) + "b" },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_miss>(
+        name: "byteops.find/miss/8192/16",
+        input: new Search { data: large, pattern: repeated(15) + "b" },
+        max_allocations: 1
+    );
+    bench.run<Search, find_miss>(
+        name: "byteops.find/miss/8192/256",
+        input: new Search { data: large, pattern: repeated(255) + "b" }
+    );
+    bench.run<Search, contains_miss>(
+        name: "byteops.contains/miss/8192/32",
+        input: new Search { data: large, .pattern }
+    );
+    bench.run<Search, contains_hit>(
+        name: "byteops.contains/hit-end/8192/6",
+        input: new Search { data: large + "bcdefg", pattern: "bcdefg" }
+    );
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-end/8192/1",
+        input: new Search { data: large + "b", pattern: "b" },
+        max_allocations: 0
+    );
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-end/8192/6",
+        input: new Search { data: large + "bcdefg", pattern: "bcdefg" },
+        max_allocations: 0
+    );
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-end-repeated/8192/32",
+        input: new Search { data: large + "b", .pattern },
+        max_allocations: 1
+    );
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-end-repeated/8192/256",
+        input: new Search { data: large + "b", pattern: repeated(255) + "b" },
+        max_allocations: 1
+    );
+    let threshold_pattern = b"a" + repeated(30) + "b";
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-after-15-misses/32",
+        input: new Search {
+            data: repeated(15) + threshold_pattern,
+            pattern: threshold_pattern,
+        },
+        max_allocations: 0
+    );
+    bench.run_limited<Search, find_hit_at_end>(
+        name: "byteops.find/hit-after-16-misses/32",
+        input: new Search {
+            data: repeated(16) + threshold_pattern,
+            pattern: threshold_pattern,
+        },
+        max_allocations: 0
+    );
+    bench.run_limited<bytes, find_empty>(name: "byteops.find/empty/8192", input: large, max_allocations: 0);
+    bench.run<bytes, write_all_once>(name: "byteops.write_all/full/128", input: small);
+    bench.run<bytes, write_all_once>(name: "byteops.write_all/full/1024", input: medium);
+    bench.run<bytes, write_all_once>(name: "byteops.write_all/full/8192", input: large);
+    bench.run<bytes, write_all_chunks>(name: "byteops.write_all/chunks16/128", input: small);
+    bench.run<bytes, write_all_chunks>(name: "byteops.write_all/chunks16/1024", input: medium);
+    bench.run<bytes, write_all_chunks>(name: "byteops.write_all/chunks16/8192", input: large);
+    bench.run<bytes, write_all_error>(name: "byteops.write_all/error/8192", input: large);
+    let no_parts: array.InternalArray<bytes> = array.of();
+    bench.run<array.InternalArray<bytes>, join_empty>(name: "byteops.join/0-parts", input: no_parts);
+    bench.run<array.InternalArray<bytes>, join_sized>(name: "byteops.join/1-part", input: make_parts(1));
+    bench.run<array.InternalArray<bytes>, join_sized>(name: "byteops.join/8-parts", input: make_parts(8));
+    bench.run<array.InternalArray<bytes>, join_sized>(name: "byteops.join/128-parts", input: make_parts(128));
+    bench.run<array.InternalArray<bytes>, join_sized>(name: "byteops.join/1024-parts", input: make_parts(1024));
     let parts: array.InternalArray<bytes> = collect {
         for i in uint64(0)..256 {
             yield match i % 2 == 0 {
@@ -26,4 +310,61 @@ fn main() -> uint8 {
     bench.run<array.InternalArray<bytes>, join>(name: "byteops.join/256", input: parts);
     bench.run<bytes, copy>(name: "byteops.copy/4351", input: byteops.join(.parts, separator: ","));
     return 0;
+}
+
+fn make_parts(count: uint64) -> array.InternalArray<bytes> {
+    return collect {
+        for i in uint64(0)..count {
+            yield match i % 2 == 0 {
+                true => b"0123456789abcdef",
+                false => b"fedcba9876543210",
+            };
+        }
+    };
+}
+
+fn repeated(count: uint64) -> bytes {
+    return collect {
+        var i: uint64 = 0;
+        while i < count {
+            yield 'a';
+            i += 1;
+        }
+    };
+}
+
+fn send_16(fd: int32, data: bytes) -> int32 {
+    assert(fd == 1 && len(data) > 0);
+    if len(data) >= 16 {
+        return 16;
+    }
+    assert(len(data) <= 2147483647);
+    return int32(len(data));
+}
+
+fn send_all(fd: int32, data: bytes) -> int32 {
+    assert(fd == 1 && len(data) <= 2147483647);
+    return int32(len(data));
+}
+
+fn send_error(fd: int32, data: bytes) -> int32 {
+    assert(fd == 1 && len(data) > 0);
+    return -5;
+}
+
+fn write_all_chunks(input: bytes, index: uint64) -> uint64 {
+    assert(byteops.write_all<send_16>(fd: 1, data: input) == 0);
+    return len(input) + index % 2;
+}
+
+fn write_all_error(input: bytes, index: uint64) -> uint64 {
+    assert(byteops.write_all<send_error>(fd: 1, data: input) == -5);
+    return len(input) + index % 2;
+}
+
+// write_all takes O(K) calls for K short writes, plus callback cost; the
+// memory-only callbacks isolate loop overhead and do not perform I/O.
+fn write_all_once(input: bytes, index: uint64) -> uint64 {
+    assert(byteops.write_all<send_all>(fd: 1, data: input) == 0);
+    return len(input) + index % 2;
 }

@@ -861,7 +861,13 @@ define internal void @sl.fixed.transfer(ptr %source, ptr %target, i64 %stride) {
   %src = load %fixed, ptr %source
   %n = extractvalue %fixed %src, 1
   %empty = icmp eq i64 %n, 0
-  br i1 %empty, label %done, label %move
+  br i1 %empty, label %done, label %check
+check:
+  %old = extractvalue %fixed %src, 0
+  %head = getelementptr %storage, ptr %old, i64 -1
+  %owners = load i64, ptr %head
+  %single = icmp eq i64 %owners, 1
+  br i1 %single, label %move, label %copy
 move:
   %p = call ptr @sl.fixed.unique(ptr %source)
   %q = call ptr @sl.fixed.unique(ptr %target)
@@ -870,6 +876,28 @@ move:
   call void @llvm.memcpy.p0.p0.i64(ptr %q, ptr %p, i64 %bytes, i1 false)
   call void @sl.fixed.length(ptr %source, i64 0)
   call void @sl.fixed.length(ptr %target, i64 %n)
+  br label %done
+copy:
+  ; A snapshot must retain the original initialized prefix. Give source a
+  ; fresh empty allocation of the same capacity and copy directly into the
+  ; destination, rather than first copying the prefix to source and moving it
+  ; again. Destination now owns additional references to managed elements.
+  %dest = call ptr @sl.fixed.unique(ptr %target)
+  %capacity = extractvalue %fixed %src, 2
+  %field = getelementptr %storage, ptr %head, i32 0, i32 3
+  %visit = load ptr, ptr %field
+  %replacement = call %fixed @sl.fixed.new(i64 %capacity, i64 %stride, ptr %visit)
+  %fresh = extractvalue %fixed %replacement, 0
+  call void @sl.ref(ptr %fresh, i8 1)
+  store %fixed %replacement, ptr %source
+  %copied = mul i64 %n, %stride
+;bench   call void @sl_bench_event(i64 1, i64 %copied)
+  call void @llvm.memcpy.p0.p0.i64(ptr %dest, ptr %old, i64 %copied, i1 false)
+  call void @sl.fixed.length(ptr %target, i64 %n)
+  call void @sl.visit(ptr %dest, i64 0, i8 1)
+  ; Keep the source's old reference until both the byte copy and all child
+  ; retains are complete, even when target previously shared this storage.
+  call void @sl.defer(ptr %old)
   br label %done
 done:
   ret void

@@ -1,0 +1,196 @@
+import internal.array;
+import std.bench;
+import std.process;
+
+#[derive(Copy)]
+struct AsyncInput {
+    mode: uint8,
+    arguments: array.InternalArray<bytes>,
+}
+
+async fn async_case(name: bytes, input: AsyncInput) -> void {
+    var case = bench.open(.name);
+    if !bench.selected(case) {
+        return;
+    }
+    let first = await async_operation(.input, index: bench.sample_index(0));
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = await async_operation(.input, index: bench.sample_index(0));
+        bench.end_metrics(borrow .case, .result);
+        return;
+    }
+    while true {
+        bench.begin_sample(borrow case);
+        var sum: uint64 = 0;
+        for i in uint64(0)..bench.iterations(case) {
+            sum = number_overflow(sum + await async_operation(.input, index: bench.sample_index(i)));
+        }
+        if bench.end_sample(borrow .case, .sum) {
+            return;
+        }
+    }
+}
+
+// Each async case starts /bin/sh with a fixed command and reaps it. The
+// wait_async case includes spawn because Child cannot be reused. Process and
+// scheduler costs depend on the OS; no output is written by the child.
+async fn async_operation(input: AsyncInput, index: uint64) -> uint64 {
+    if input.mode == 0 {
+        let result = try await process.output_async(program: "/bin/sh", arguments: input.arguments) match {
+            (output_error: process.ProcessError) => panic(output_error.message),
+        };
+        assert(result.status.code == 0 && result.status.signal == 0);
+        assert(len(result.stdout) == 0 && len(result.stderr) == 0);
+        return index % 2;
+    }
+    if input.mode == 1 {
+        let status = try await process.run_async(program: "/bin/sh", arguments: input.arguments) match {
+            (run_error: process.ProcessError) => panic(run_error.message),
+        };
+        assert(status.code == 0 && status.signal == 0);
+        return index % 2;
+    }
+    let child = try process.spawn(program: "/bin/sh", arguments: input.arguments) match {
+        (spawn_error: process.ProcessError) => panic(spawn_error.message),
+    };
+    let waited = try await process.wait_async(move child) match {
+        (wait_error: process.ProcessError) => panic(wait_error.message),
+    };
+    assert(waited.code == 0 && waited.signal == 0);
+    return index % 2;
+}
+
+// Only this benchmark's own short-lived child receives a signal. Each case
+// includes spawn and wait; the bounded sleep also limits orphan lifetime if
+// the benchmark process is externally killed.
+fn control(input: uint64, index: uint64) -> uint64 {
+    var child = try process.spawn(program: "/bin/sleep", arguments: array.of(b"5")) match {
+        (spawn_error: process.ProcessError) => panic(spawn_error.message),
+    };
+    assert(process.pid(borrow child) > 0);
+    if input == 0 {
+        let live = try process.running(borrow child) match {
+            (running_error: process.ProcessError) => panic(running_error.message),
+        };
+        assert(live);
+    }
+    if input == 1 {
+        try process.terminate(borrow child) match {
+            (terminate_error: process.ProcessError) => panic(terminate_error.message),
+        };
+    } else {
+        try process.kill(borrow child) match {
+            (kill_error: process.ProcessError) => panic(kill_error.message),
+        };
+    }
+    let status = try process.wait(move child) match {
+        (wait_error: process.ProcessError) => panic(wait_error.message),
+    };
+    assert(status.code == -1 && status.signal > 0);
+    return input + index % 2;
+}
+
+fn env(input: bytes, index: uint64) -> uint64 {
+    let value = try process.env(input) match {
+        (_: process.ProcessError) => {
+            return index % 2;
+        },
+    };
+    return len(value) + index % 2;
+}
+
+// These include child launch and wait. execute stages input in a private
+// anonymous temporary file, then captures /bin/cat's output and error pipe.
+fn execute_cat(input: bytes, index: uint64) -> uint64 {
+    let result = try process.execute(
+        program: "/bin/cat",
+        arguments: array.of(),
+        .input,
+        environment: array.of()
+    ) match {
+        (e: process.ProcessError) => panic(e.message),
+    };
+    assert(result.status.code == 0 && result.status.signal == 0 && len(result.stderr) == 0);
+    assert(len(result.stdout) == len(input) && len(input) > 0);
+    return len(result.stdout) + uint64(array.at(result.stdout, index % len(result.stdout)));
+}
+
+fn input_data(count: uint64) -> bytes {
+    return collect {
+        for i in uint64(0)..count {
+            yield byte(i % 256);
+        }
+    };
+}
+
+fn invalid_name(count: uint64) -> bytes {
+    assert(count > 0);
+    return collect {
+        for i in uint64(0)..count - 1 {
+            yield 'A' + byte(i % 1);
+        }
+        yield '=';
+    };
+}
+
+async fn main() -> uint8 {
+    bench.run<uint64, pid>(name: "current_pid", input: 0);
+    bench.run<bytes, env>(name: "env/PATH", input: "PATH");
+    bench.run<bytes, env>(name: "env/invalid/64", input: invalid_name(64));
+    bench.run<bytes, env>(name: "env/invalid/1024", input: invalid_name(1024));
+    bench.run<bytes, env>(name: "env/invalid/8192", input: invalid_name(8192));
+    bench.run<uint64, output>(name: "output/sh-exit", input: 1);
+    bench.run<bytes, execute_cat>(name: "execute/cat/64", input: input_data(64));
+    bench.run<bytes, execute_cat>(name: "execute/cat/4096", input: input_data(4096));
+    bench.run<uint64, run_sh>(name: "run/sh-exit", input: 1);
+    bench.run<uint64, spawn_wait>(name: "spawn-wait/sh-exit", input: 1);
+    bench.run<uint64, control>(name: "pid/spawn-kill-wait", input: 3);
+    bench.run<uint64, control>(name: "running/spawn-kill-wait", input: 0);
+    bench.run<uint64, control>(name: "terminate/spawn-wait", input: 1);
+    bench.run<uint64, control>(name: "kill/spawn-wait", input: 2);
+    let arguments = array.of(b"-c", b"exit 0");
+    await async_case(name: "output_async/sh-exit", input: new AsyncInput { mode: 0, .arguments });
+    await async_case(name: "run_async/sh-exit", input: new AsyncInput { mode: 1, .arguments });
+    await async_case(name: "wait_async/sh-exit", input: new AsyncInput { mode: 2, .arguments });
+    return 0;
+}
+
+fn output(input: uint64, index: uint64) -> uint64 {
+    let result = try process.output(program: "/bin/sh", arguments: array.of(b"-c", b"exit 0")) match {
+        (e: process.ProcessError) => panic(e.message),
+    };
+    assert(result.status.code == 0 && result.status.signal == 0);
+    assert(len(result.stdout) == 0 && len(result.stderr) == 0);
+    return input + index % 2;
+}
+
+// env scans the name in O(N), then delegates lookup and copies the value;
+// the environment lookup and process identifier are platform dependent.
+// Spawning and waiting are dominated by the OS and the child program; this
+// fixed command exits without writing to the benchmark protocol streams.
+fn pid(input: uint64, index: uint64) -> uint64 {
+    let value = process.current_pid();
+    assert(value > 0);
+    return input + index % 2;
+}
+
+fn run_sh(input: uint64, index: uint64) -> uint64 {
+    let status = try process.run(program: "/bin/sh", arguments: array.of(b"-c", b"exit 0")) match {
+        (e: process.ProcessError) => panic(e.message),
+    };
+    assert(status.code == 0 && status.signal == 0);
+    return input + index % 2;
+}
+
+fn spawn_wait(input: uint64, index: uint64) -> uint64 {
+    let child = try process.spawn(program: "/bin/sh", arguments: array.of(b"-c", b"exit 0")) match {
+        (spawn_error: process.ProcessError) => panic(spawn_error.message),
+    };
+    let status = try process.wait(move child) match {
+        (wait_error: process.ProcessError) => panic(wait_error.message),
+    };
+    assert(status.code == 0 && status.signal == 0);
+    return input + index % 2;
+}

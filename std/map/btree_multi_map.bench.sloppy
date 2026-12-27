@@ -1,0 +1,264 @@
+import internal.array;
+import std.bench;
+import std.map;
+import std.map.btree_multi_map;
+
+fn append_shared(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    assert(
+        !btree_multi_map.insert<uint64, uint64, less>(m: borrow out, key: 0, value: index)
+    );
+    let values = btree_multi_map.get<uint64, uint64, less>(m: out, key: 0);
+    assert(len(values) > 0);
+    return array.at(values, len(values) - 1);
+}
+
+fn build_bucket(input: uint64, index: uint64) -> uint64 {
+    var out = btree_multi_map.empty<uint64, uint64>();
+    for i in uint64(0)..input {
+        let fresh = btree_multi_map.insert<uint64, uint64, less>(m: borrow out, key: 0, value: i + index % 2);
+        assert(fresh == (i == 0));
+    }
+    let values = btree_multi_map.get<uint64, uint64, less>(m: out, key: 0);
+    assert(len(values) > 0);
+    return array.at(values, index % len(values));
+}
+
+// With the original input still live, clear drops only this snapshot and
+// constructs an empty map. Cleanup of the last owner can instead cost O(N).
+fn clear_shared(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_multi_map.count<uint64, uint64>(input);
+    btree_multi_map.clear<uint64, uint64>(borrow out);
+    assert(btree_multi_map.count<uint64, uint64>(out) == 0);
+    return count + index % 2;
+}
+
+fn drain_back_shared(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_multi_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    var checksum: uint64 = 0;
+    for i in uint64(0)..count {
+        let value = (count - 1 - i + index % 2) % count;
+        assert(
+            btree_multi_map.remove_one<uint64, uint64, less, equal>(m: borrow out, key: 0, .value)
+        );
+        checksum += value;
+    }
+    assert(btree_multi_map.count<uint64, uint64>(out) == 0);
+    assert(btree_multi_map.count<uint64, uint64>(input) == count);
+    let original = btree_multi_map.get<uint64, uint64, less>(m: input, key: 0);
+    assert(len(original) == count && len(original) > 0);
+    assert(array.at(original, 0) == 0 && array.at(original, count - 1) == count - 1);
+    return checksum;
+}
+
+// Each successful remove_one scans and constructs a new bucket of the
+// survivors. Draining B values therefore costs O(B^2), even when repeatedly
+// removing the last value. The first removal also detaches the shared map.
+fn drain_front_shared(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_multi_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    var checksum: uint64 = 0;
+    for i in uint64(0)..count {
+        let value = (i + index % 2) % count;
+        assert(
+            btree_multi_map.remove_one<uint64, uint64, less, equal>(m: borrow out, key: 0, .value)
+        );
+        checksum += value;
+    }
+    assert(btree_multi_map.count<uint64, uint64>(out) == 0);
+    assert(btree_multi_map.count<uint64, uint64>(input) == count);
+    let original = btree_multi_map.get<uint64, uint64, less>(m: input, key: 0);
+    assert(len(original) == count && len(original) > 0);
+    assert(array.at(original, 0) == 0 && array.at(original, count - 1) == count - 1);
+    return checksum;
+}
+
+fn entries(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    let out = btree_multi_map.entries<uint64, uint64>(input);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    assert(len(item.values) > 0);
+    return item.key + array.at(item.values, 0);
+}
+
+fn equal(a: uint64, b: uint64) -> bool {
+    return a == b;
+}
+
+// D is the number of distinct keys, B the value count for the queried key,
+// and C the retained node and bucket slots, including recycled slots.
+// With O(1) key/value comparisons, lookup is O(log(D + 1)). Removing one
+// value costs O(log(D + 1) + B), including bucket scan and reconstruction.
+// A shared update can additionally detach backing arrays in O(C + B). Range
+// materializes K buckets in O(log(D + 1) + K); entries materializes all D.
+// Removing one entire shared bucket does not copy its B values because the
+// snapshot retains them.
+fn hit(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = btree_multi_map.distinct_count<uint64, uint64>(input);
+    assert(count > 0);
+    let values = btree_multi_map.get<uint64, uint64, less>(m: input, key: index % count);
+    assert(len(values) == 2);
+    return array.at(values, index % 2);
+}
+
+fn less(a: uint64, b: uint64) -> bool {
+    return a < b;
+}
+
+fn main() -> uint8 {
+    let small = make_map(128);
+    let medium = make_map(1024);
+    let large = make_map(8192);
+    let bucket_small = make_bucket(128);
+    let bucket_medium = make_bucket(1024);
+    let bucket_large = make_bucket(8192);
+    let bucket_drain_medium = make_bucket(512);
+    let bucket_drain_large = make_bucket(2048);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, hit>(name: "get/hit/128-keys", input: small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, hit>(name: "get/hit/1024-keys", input: medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, hit>(name: "get/hit/8192-keys", input: large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_shared>(name: "remove_one/shared/128-keys", input: small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_shared>(name: "remove_one/shared/1024-keys", input: medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_shared>(name: "remove_one/shared/8192-keys", input: large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, append_shared>(name: "insert/shared/128-values", input: bucket_small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_last_shared>(name: "remove_one/last-shared/128-values", input: bucket_small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, append_shared>(name: "insert/shared/1024-values", input: bucket_medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_last_shared>(name: "remove_one/last-shared/1024-values", input: bucket_medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, append_shared>(name: "insert/shared/8192-values", input: bucket_large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_last_shared>(name: "remove_one/last-shared/8192-values", input: bucket_large);
+    bench.run<uint64, build_bucket>(name: "build/one-key/128-values", input: 128);
+    bench.run<uint64, build_bucket>(name: "build/one-key/1024-values", input: 1024);
+    bench.run<uint64, build_bucket>(name: "build/one-key/8192-values", input: 8192);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, entries>(name: "entries/128-keys", input: small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, entries>(name: "entries/1024-keys", input: medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, entries>(name: "entries/8192-keys", input: large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, range_all>(name: "range/all/128-keys", input: small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, range_all>(name: "range/all/1024-keys", input: medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, range_all>(name: "range/all/8192-keys", input: large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, range_four>(name: "range/four/128-keys", input: small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, range_four>(name: "range/four/1024-keys", input: medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, range_four>(name: "range/four/8192-keys", input: large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_key_shared>(name: "remove_key/shared/128-keys", input: small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_key_shared>(name: "remove_key/shared/1024-keys", input: medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_key_shared>(name: "remove_key/shared/8192-keys", input: large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_bucket_shared>(name: "remove_key/shared/128-values", input: bucket_small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_bucket_shared>(name: "remove_key/shared/1024-values", input: bucket_medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, remove_bucket_shared>(name: "remove_key/shared/8192-values", input: bucket_large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, drain_front_shared>(name: "remove_one/drain-front-shared/128-values", input: bucket_small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, drain_front_shared>(name: "remove_one/drain-front-shared/512-values", input: bucket_drain_medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, drain_front_shared>(name: "remove_one/drain-front-shared/2048-values", input: bucket_drain_large);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, drain_back_shared>(name: "remove_one/drain-back-shared/128-values", input: bucket_small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, drain_back_shared>(name: "remove_one/drain-back-shared/512-values", input: bucket_drain_medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, drain_back_shared>(name: "remove_one/drain-back-shared/2048-values", input: bucket_drain_large);
+    bench.run_limited<map.BtreeMultiMap<uint64, uint64>, remove_value_miss>(name: "remove_one/missing-value/128", input: bucket_small, max_allocations: 0);
+    bench.run_limited<map.BtreeMultiMap<uint64, uint64>, remove_value_miss>(name: "remove_one/missing-value/1024", input: bucket_medium, max_allocations: 0);
+    bench.run_limited<map.BtreeMultiMap<uint64, uint64>, remove_value_miss>(name: "remove_one/missing-value/8192", input: bucket_large, max_allocations: 0);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium);
+    bench.run<map.BtreeMultiMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large);
+    return 0;
+}
+
+fn make_bucket(count: uint64) -> map.BtreeMultiMap<uint64, uint64> {
+    var out = btree_multi_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        let fresh = btree_multi_map.insert<uint64, uint64, less>(m: borrow out, key: 0, value: i);
+        assert(fresh == (i == 0));
+    }
+    return out;
+}
+
+fn make_map(count: uint64) -> map.BtreeMultiMap<uint64, uint64> {
+    var out = btree_multi_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(
+            btree_multi_map.insert<uint64, uint64, less>(m: borrow out, key: i, value: i)
+        );
+        assert(
+            !btree_multi_map.insert<uint64, uint64, less>(m: borrow out, key: i, value: i + 1)
+        );
+    }
+    return out;
+}
+
+fn range_all(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = btree_multi_map.distinct_count<uint64, uint64>(input);
+    let out = btree_multi_map.range<uint64, uint64, less>(m: input, start: 0, end: count);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    assert(len(item.values) > 0);
+    return item.key + array.at(item.values, 0);
+}
+
+fn range_four(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = btree_multi_map.distinct_count<uint64, uint64>(input);
+    assert(count > 4);
+    let start = index % (count - 3);
+    let out = btree_multi_map.range<uint64, uint64, less>(m: input, .start, end: start + 4);
+    assert(len(out) == 4);
+    let item = array.at(out, index % 4);
+    return item.key;
+}
+
+fn remove_bucket_shared(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_multi_map.count<uint64, uint64>(input);
+    let removed = btree_multi_map.remove_key<uint64, uint64, less>(m: borrow out, key: 0);
+    assert(removed == count && btree_multi_map.count<uint64, uint64>(out) == 0);
+    return removed + index % 2;
+}
+
+fn remove_key_shared(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let distinct = btree_multi_map.distinct_count<uint64, uint64>(input);
+    assert(distinct > 0);
+    let key = index % distinct;
+    let removed = btree_multi_map.remove_key<uint64, uint64, less>(m: borrow out, .key);
+    assert(
+        removed == 2 && !btree_multi_map.contains<uint64, uint64, less>(m: out, .key)
+    );
+    return btree_multi_map.count<uint64, uint64>(out) + key;
+}
+
+fn remove_last_shared(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_multi_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    assert(
+        btree_multi_map.remove_one<uint64, uint64, less, equal>(m: borrow out, key: 0, value: count - 1)
+    );
+    let values = btree_multi_map.get<uint64, uint64, less>(m: out, key: 0);
+    assert(len(values) == count - 1 && len(values) > 0);
+    return array.at(values, index % len(values));
+}
+
+fn remove_shared(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_multi_map.distinct_count<uint64, uint64>(input);
+    assert(count > 0);
+    let key = index % count;
+    assert(
+        btree_multi_map.remove_one<uint64, uint64, less, equal>(m: borrow out, .key, value: key)
+    );
+    let values = btree_multi_map.get<uint64, uint64, less>(m: out, .key);
+    assert(len(values) == 1);
+    return array.at(values, 0);
+}
+
+// A missing value scans B entries, makes no mutation and must not detach the
+// shared bucket. The allocation limit below catches accidental COW work.
+fn remove_value_miss(input: map.BtreeMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_multi_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    assert(
+        !btree_multi_map.remove_one<uint64, uint64, less, equal>(m: borrow out, key: 0, value: count + index % 2)
+    );
+    let values = btree_multi_map.get<uint64, uint64, less>(m: out, key: 0);
+    assert(len(values) == count && len(values) > 0);
+    return array.at(values, index % len(values));
+}

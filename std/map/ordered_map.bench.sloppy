@@ -1,0 +1,200 @@
+import internal.array;
+import std.bench;
+import std.map;
+import std.map.ordered_map;
+
+fn bound_high(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let .Some(entry) = ordered_map.upper_bound<uint64, uint64, less>(set: input, key: index % (count - 1)) else {
+        panic("missing upper bound");
+    }
+    return entry.key + entry.value;
+}
+
+fn bound_low(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let .Some(entry) = ordered_map.lower_bound<uint64, uint64, less>(set: input, key: index % count) else {
+        panic("missing lower bound");
+    }
+    return entry.key + entry.value;
+}
+
+// Includes building a unique map and then removing every key. The map's
+// build/growth costs are part of this measurement, as are all removals.
+// O(N log N) total work for AVL insertion and removal with O(1) comparisons.
+fn build_remove_unique(input: uint64, index: uint64) -> uint64 {
+    var out = ordered_map.empty<uint64, uint64>();
+    for j in uint64(0)..input {
+        assert(
+            ordered_map.put<uint64, uint64, less>(set: borrow out, key: j, value: j + index % 2)
+        );
+    }
+    for k in uint64(0)..input {
+        assert(ordered_map.remove<uint64, uint64, less>(set: borrow out, key: k));
+    }
+    assert(ordered_map.count<uint64, uint64>(out) == 0);
+    return input + index % 2;
+}
+
+fn clear_shared(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    ordered_map.clear<uint64, uint64>(borrow out);
+    assert(ordered_map.count<uint64, uint64>(out) == 0);
+    return ordered_map.count<uint64, uint64>(out) + index % 2;
+}
+
+// Shared removals include detachment of the modified backing storage.
+// clear on these shared uint64 inputs drops the local references in O(1).
+fn contains_hit(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = index % count;
+    assert(ordered_map.contains<uint64, uint64, less>(set: input, .key));
+    return key;
+}
+
+fn contains_miss(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = count + index % 2;
+    assert(!ordered_map.contains<uint64, uint64, less>(set: input, .key));
+    return key;
+}
+
+fn count_value(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    return ordered_map.count<uint64, uint64>(input) + index % 2;
+}
+
+fn entries(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    let out = ordered_map.entries<uint64, uint64>(input);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.key + item.value;
+}
+
+fn get_miss(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = count + index % 2;
+    let .None = ordered_map.get<uint64, uint64, less>(set: input, .key) else {
+        panic("unexpected key");
+    }
+    return key;
+}
+
+// N is the number of entries, K is the result size, comparisons cost O(1).
+// AVL lookup is O(log N); range materialization costs O(log N + K).
+// A mutation of a shared snapshot additionally copies the nodes array.
+fn hit(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let .Some(value) = ordered_map.get<uint64, uint64, less>(set: input, key: index % count) else {
+        panic("missing key");
+    }
+    return value;
+}
+
+fn less(a: uint64, b: uint64) -> bool {
+    return a < b;
+}
+
+fn main() -> uint8 {
+    let small = make_map(128);
+    let medium = make_map(1024);
+    let large = make_map(8192);
+    bench.run<map.OrderedMap<uint64, uint64>, hit>(name: "get/hit/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, hit>(name: "get/hit/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, hit>(name: "get/hit/8192", input: large);
+    bench.run<map.OrderedMap<uint64, uint64>, range>(name: "range/all/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, range>(name: "range/all/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, range>(name: "range/all/8192", input: large);
+    bench.run_limited<map.OrderedMap<uint64, uint64>, replace_shared>(name: "put/shared/128", input: small, max_allocations: 1);
+    bench.run_limited<map.OrderedMap<uint64, uint64>, replace_shared>(name: "put/shared/1024", input: medium, max_allocations: 1);
+    bench.run_limited<map.OrderedMap<uint64, uint64>, replace_shared>(name: "put/shared/8192", input: large, max_allocations: 1);
+    bench.run<map.OrderedMap<uint64, uint64>, contains_hit>(name: "contains/hit/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, contains_hit>(name: "contains/hit/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, contains_hit>(name: "contains/hit/8192", input: large);
+    bench.run<map.OrderedMap<uint64, uint64>, contains_miss>(name: "contains/miss/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, contains_miss>(name: "contains/miss/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, contains_miss>(name: "contains/miss/8192", input: large);
+    bench.run<map.OrderedMap<uint64, uint64>, get_miss>(name: "get/miss/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, get_miss>(name: "get/miss/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, get_miss>(name: "get/miss/8192", input: large);
+    bench.run_limited<map.OrderedMap<uint64, uint64>, remove_shared>(name: "remove/shared/128", input: small, max_allocations: 1);
+    bench.run_limited<map.OrderedMap<uint64, uint64>, remove_shared>(name: "remove/shared/1024", input: medium, max_allocations: 1);
+    bench.run_limited<map.OrderedMap<uint64, uint64>, remove_shared>(name: "remove/shared/8192", input: large, max_allocations: 1);
+    bench.run<map.OrderedMap<uint64, uint64>, remove_miss>(name: "remove/miss/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, remove_miss>(name: "remove/miss/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, remove_miss>(name: "remove/miss/8192", input: large);
+    bench.run<map.OrderedMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large);
+    bench.run<map.OrderedMap<uint64, uint64>, count_value>(name: "count/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, count_value>(name: "count/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, count_value>(name: "count/8192", input: large);
+    bench.run<map.OrderedMap<uint64, uint64>, entries>(name: "entries/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, entries>(name: "entries/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, entries>(name: "entries/8192", input: large);
+    bench.run<map.OrderedMap<uint64, uint64>, bound_low>(name: "lower_bound/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, bound_low>(name: "lower_bound/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, bound_low>(name: "lower_bound/8192", input: large);
+    bench.run<map.OrderedMap<uint64, uint64>, bound_high>(name: "upper_bound/128", input: small);
+    bench.run<map.OrderedMap<uint64, uint64>, bound_high>(name: "upper_bound/1024", input: medium);
+    bench.run<map.OrderedMap<uint64, uint64>, bound_high>(name: "upper_bound/8192", input: large);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/128", input: 128);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/1024", input: 1024);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/8192", input: 8192);
+    return 0;
+}
+
+fn make_map(count: uint64) -> map.OrderedMap<uint64, uint64> {
+    var out = ordered_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(
+            ordered_map.put<uint64, uint64, less>(set: borrow out, key: i, value: i)
+        );
+    }
+    return out;
+}
+
+fn range(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = ordered_map.count<uint64, uint64>(input);
+    let out = ordered_map.range<uint64, uint64, less>(set: input, start: index % 2, end: count);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.key + item.value;
+}
+
+fn remove_miss(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = count + index % 2;
+    assert(!ordered_map.remove<uint64, uint64, less>(set: borrow out, .key));
+    return ordered_map.count<uint64, uint64>(out) + index % 2;
+}
+
+fn remove_shared(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = index % count;
+    assert(ordered_map.remove<uint64, uint64, less>(set: borrow out, .key));
+    assert(!ordered_map.contains<uint64, uint64, less>(set: out, .key));
+    return ordered_map.count<uint64, uint64>(out) + index % 2;
+}
+
+fn replace_shared(input: map.OrderedMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = ordered_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    assert(
+        !ordered_map.put<uint64, uint64, less>(set: borrow out, key: index % count, value: index)
+    );
+    let .Some(value) = ordered_map.get<uint64, uint64, less>(set: out, key: index % count) else {
+        panic("missing replacement");
+    }
+    return value;
+}

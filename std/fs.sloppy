@@ -293,9 +293,18 @@ pub fn read_all(file: borrow File) -> Result<bytes, FileError> {
     return try read_chunk(borrow .file, limit: 18446744073709551615).data;
 }
 
-// A short successful system read does not imply EOF. Grow with actual
-// input even when the requested limit is the maximum value of uint64.
+fn read_block(source: borrow File, data: borrow Buffer) -> int64 {
+    return sl_read(fd: (borrow source).Descriptor.raw(), borrow .data);
+}
+
+// Reads until the limit or EOF; a short successful system read is not EOF.
+// A stream whose writer stays open can therefore block after a short read.
+// Grow with actual input even when the limit is the maximum uint64 value.
 pub fn read_chunk(file: borrow File, limit: uint64) -> Result<ReadChunk, FileError> {
+    return try read_chunk_from<File, read_block>(source: borrow file, .limit);
+}
+
+fn read_chunk_from<T, receive: fn(source: borrow T, data: borrow Buffer) -> int64>(source: borrow T, limit: uint64) -> Result<ReadChunk, FileError> {
     if limit == 0 {
         return err(new FileError { missing: false, message: "chunk size must be positive" });
     }
@@ -307,7 +316,7 @@ pub fn read_chunk(file: borrow File, limit: uint64) -> Result<ReadChunk, FileErr
                 capacity = remaining;
             }
             var buf = buffer(capacity);
-            let n = sl_read(fd: (borrow file).Descriptor.raw(), data: borrow buf);
+            let n = receive(borrow .source, data: borrow buf);
             if n < 0 {
                 return err(os_error(n));
             }
@@ -328,6 +337,27 @@ pub fn read_chunk(file: borrow File, limit: uint64) -> Result<ReadChunk, FileErr
                 yield ..part;
             }
             remaining = remaining - count;
+            // A short read is not necessarily EOF. When the same buffer is
+            // still within the limit, reuse it for the next read instead of
+            // allocating another block merely to discover EOF.
+            if remaining >= capacity {
+                let next = receive(borrow .source, data: borrow buf);
+                if next < 0 {
+                    return err(os_error(next));
+                }
+                if next == 0 {
+                    break;
+                }
+                let more = uint64(next);
+                if more == capacity {
+                    yield ..freeze(move buf);
+                    remaining = remaining - more;
+                    continue;
+                }
+                let extra = try prefix(borrow .buf, n: more);
+                yield ..extra;
+                remaining = remaining - more;
+            }
         }
     };
     return new ReadChunk { .data, eof: len(data) == 0 };

@@ -348,6 +348,45 @@ test take_last_requires_a_nonempty_array {
     );
 }
 
+test transfer_empty_alias_without_extra_snapshot {
+    codegen.runs(
+        codegen.program(
+            array.of(
+                "import internal.array;",
+                "fn transfer_alias()->bytes{var src=array.allocate<byte>(3);",
+                "    array.initialize_next(borrow src,'a');array.initialize_next(borrow src,'b');",
+                "    var dst=array.section(src,end:0);",
+                "    assert(len(dst)==0 && len(src)<=array.capacity(dst));",
+                "    array.transfer(borrow src,borrow dst);",
+                "    assert(len(src)==0 && array.capacity(src)==3);",
+                "    src=b\"\";assert(len(src)==0);let unrelated=bytes(text(uint64(12345)));",
+                "    assert(unrelated==b\"12345\");return dst;",
+                "}",
+                "fn main()->uint8{for i in uint64(0)..500{let result=transfer_alias();",
+                "    assert(result==b\"ab\" && i<500);}return 0;}"
+            )
+        )
+    );
+}
+
+test transfer_into_empty_view_sharing_source_storage {
+    codegen.runs(
+        codegen.program(
+            array.of(
+                "import internal.array;",
+                "fn main()->uint8{var src=array.allocate<byte>(3);",
+                "    array.initialize_next(borrow src,'a');array.initialize_next(borrow src,'b');",
+                "    var dst=array.section(src,end:0);let saved=src;",
+                "    assert(len(dst)==0 && len(src)<=array.capacity(dst));",
+                "    array.transfer(borrow src,borrow dst);",
+                "    assert(len(src)==0 && dst==b\"ab\" && saved==b\"ab\");",
+                "    assert(array.capacity(src)==3);array.initialize_next(borrow src,'c');",
+                "    assert(src==b\"c\" && dst==b\"ab\" && saved==b\"ab\");return 0;}"
+            )
+        )
+    );
+}
+
 test transfer_into_exact_capacity_keeps_both_snapshots_alive {
     codegen.runs(
         codegen.program(
@@ -363,6 +402,23 @@ test transfer_into_exact_capacity_keeps_both_snapshots_alive {
                 "    assert(last=='a' && old_src==b\"a\" && len(old_dst)==0 && src==b\"b\" && len(dst)==0);",
                 "    return 0;",
                 "}"
+            )
+        )
+    );
+}
+
+test transfer_moves_non_copy_elements_once {
+    codegen.runs(
+        codegen.program(
+            array.of(
+                "import internal.array;",
+                "fn main()->uint8{var src=array.allocate<Buffer>(2);",
+                "    array.initialize_next(borrow src,buffer(2));array.initialize_next(borrow src,buffer(3));",
+                "    var dst=array.allocate<Buffer>(2);array.transfer(borrow src,borrow dst);",
+                "    assert(len(src)==0 && len(dst)==2 && array.capacity(src)==2);",
+                "    assert(len(freeze(array.take_last(borrow dst)))==3);",
+                "    assert(len(dst)==1 && len(freeze(array.take_last(borrow dst)))==2);",
+                "    return 0;}"
             )
         )
     );
@@ -391,6 +447,53 @@ test transfer_of_empty_storage_does_not_require_an_allocation {
 test transfer_requires_both_proofs {
     codegen.rejects(source: transfer("if len(dst)!=0{return;}"), code: "E0103");
     codegen.rejects(source: transfer("if len(src)>array.capacity(dst){return;}"), code: "E0103");
+}
+
+test transfer_shared_managed_elements_outlive_snapshots {
+    codegen.runs(
+        codegen.program(
+            array.of(
+                "import internal.array;",
+                "fn moved()->array.InternalArray<bytes>{",
+                "    var src=array.allocate<bytes>(3);",
+                "    array.initialize_next(borrow src,bytes(text(uint64(111))));",
+                "    array.initialize_next(borrow src,bytes(text(uint64(222))));",
+                "    let saved=src;var dst=array.allocate<bytes>(4);let old_dst=dst;",
+                "    array.transfer(borrow src,borrow dst);",
+                "    assert(len(src)==0 && array.capacity(src)==3 && array.capacity(dst)==4);",
+                "    assert(len(saved)==2 && array.at(saved,0)==b\"111\" && len(old_dst)==0);",
+                "    array.initialize_next(borrow src,bytes(text(uint64(333))));",
+                "    assert(array.at(src,0)==b\"333\" && array.at(saved,1)==b\"222\");",
+                "    return dst;",
+                "}",
+                "fn main()->uint8{let values=moved();assert(len(values)==2);",
+                "    assert(array.at(values,0)==b\"111\" && array.at(values,1)==b\"222\");return 0;}"
+            )
+        )
+    );
+}
+
+test transfer_shared_managed_values_without_extra_snapshot {
+    codegen.runs(
+        codegen.program(
+            array.of(
+                "import internal.array;",
+                "fn split(original:array.InternalArray<bytes>)->array.InternalArray<bytes>{",
+                "    var src=original;var dst=array.allocate<bytes>(2);",
+                "    assert(len(src)==2 && len(dst)==0 && len(src)<=array.capacity(dst));",
+                "    array.transfer(borrow src,borrow dst);",
+                "    assert(len(src)==0 && len(original)==2 && array.at(original,0)==b\"111\");",
+                "    src=array.of();assert(len(src)==0);return dst;",
+                "}",
+                "fn make()->array.InternalArray<bytes>{var src=array.allocate<bytes>(2);",
+                "    array.initialize_next(borrow src,bytes(text(uint64(111))));",
+                "    array.initialize_next(borrow src,bytes(text(uint64(222))));return split(src);}",
+                "fn main()->uint8{for i in uint64(0)..500{let values=make();assert(len(values)==2);",
+                "    assert(array.at(values,0)==b\"111\" && array.at(values,1)==b\"222\" && i<500);}",
+                "    return 0;}"
+            )
+        )
+    );
 }
 
 test transfer_uses_proved_capacity_and_empty_destination {

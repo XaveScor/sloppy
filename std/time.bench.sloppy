@@ -1,0 +1,59 @@
+import std.bench;
+import std.time;
+
+async fn main() -> uint8 {
+    bench.run_limited<uint64, millis>(name: "monotonic_ms", input: 1, max_allocations: 0);
+    bench.run_limited<uint64, nanos>(name: "monotonic_ns", input: 1, max_allocations: 0);
+    await sleep_case(name: "sleep/0ms", input: 0);
+    await sleep_case(name: "sleep/1ms", input: 1);
+    await sleep_case(name: "sleep/5ms", input: 5);
+    return 0;
+}
+
+// Clock readings are constant-size calls into the platform clock. They do
+// not scale with an input N; OS latency is outside a language-level bound.
+// Check only that a reading exists: the counter deliberately changes.
+fn millis(input: uint64, index: uint64) -> uint64 {
+    assert(time.monotonic_ms() > 0);
+    return input + index % 2;
+}
+
+fn nanos(input: uint64, index: uint64) -> uint64 {
+    assert(time.monotonic_ns() > 0);
+    return input + index % 2;
+}
+
+// sleep performs ceil(ms / 86400000) nanosleep intervals in the C adapter,
+// with possible retries after interrupts. These cases measure the complete
+// coroutine and real wait; scheduler resolution and jitter are OS dependent.
+async fn sleep_call(input: uint64, index: uint64) -> uint64 {
+    try await time.sleep(input) match {
+        (_: time.TimerError) => panic("sleep failed"),
+    };
+    return input + index % 2;
+}
+
+async fn sleep_case(name: bytes, input: uint64) -> void {
+    var case = bench.open_limited(.name, max_allocations: 2);
+    if !bench.selected(case) {
+        return;
+    }
+    let first = await sleep_call(.input, index: bench.sample_index(0));
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = await sleep_call(.input, index: bench.sample_index(0));
+        bench.end_metrics(borrow .case, .result);
+        return;
+    }
+    while true {
+        bench.begin_sample(borrow case);
+        var sum: uint64 = 0;
+        for i in uint64(0)..bench.iterations(case) {
+            sum = number_overflow(sum + await sleep_call(.input, index: bench.sample_index(i)));
+        }
+        if bench.end_sample(borrow .case, .sum) {
+            return;
+        }
+    }
+}

@@ -1,0 +1,618 @@
+import internal.array;
+import std.bench;
+import std.fs;
+import std.process;
+
+#[derive(Copy)]
+struct DirectoryInput {
+    path: bytes,
+    count: uint64,
+}
+
+#[derive(Copy)]
+struct FileInput {
+    path: bytes,
+    data: bytes,
+}
+
+#[derive(Copy)]
+struct Workspace {
+    directory: bytes,
+    read64: FileInput,
+    read4096: FileInput,
+    read65536: FileInput,
+    write64: FileInput,
+    write4096: FileInput,
+    write65536: FileInput,
+    temporary: bytes,
+    nested: bytes,
+    rename_source: bytes,
+    rename_target: bytes,
+    list8: DirectoryInput,
+    list64: DirectoryInput,
+    list512: DirectoryInput,
+    has_read64: bool,
+    has_read4096: bool,
+    has_read65536: bool,
+    has_write64: bool,
+    has_write4096: bool,
+    has_write65536: bool,
+    has_rename_source: bool,
+}
+
+fn any_selected(names: array.InternalArray<bytes>) -> bool {
+    for name in names {
+        if selected(name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn chmod_file(input: FileInput, index: uint64) -> uint64 {
+    var file = try fs.open_write(path: input.path, exclusive: false) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    try fs.chmod(borrow .file, mode: 384) match {
+        (mode_error: fs.FileError) => panic(mode_error.message),
+    };
+    fs.close(move file);
+    return index % 2;
+}
+
+fn cleanup(work: Workspace) -> void {
+    if selected("list_dir/8") {
+        remove_entries(work.list8);
+    }
+    if selected("list_dir/64") {
+        remove_entries(work.list64);
+    }
+    if selected("list_dir/512") {
+        remove_entries(work.list512);
+    }
+    if work.has_read64 {
+        remove_file(work.read64.path);
+    }
+    if work.has_read4096 {
+        remove_file(work.read4096.path);
+    }
+    if work.has_read65536 {
+        remove_file(work.read65536.path);
+    }
+    if work.has_write64 {
+        remove_file(work.write64.path);
+    }
+    if work.has_write4096 {
+        remove_file(work.write4096.path);
+    }
+    if work.has_write65536 {
+        remove_file(work.write65536.path);
+    }
+    if work.has_rename_source {
+        remove_file(work.rename_source);
+    }
+    try fs.remove(work.directory) match {
+        (dir_error: fs.FileError) => panic(dir_error.message),
+    };
+}
+
+fn create_entries(dir: DirectoryInput) -> void {
+    try fs.mkdir(dir.path) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    for i in uint64(0)..dir.count {
+        create_file(path: dir.path + "/item-" + bytes(text(i)), data: "");
+    }
+}
+
+fn create_file(path: bytes, data: bytes) -> void {
+    var file = try fs.open_write(.path, exclusive: true) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    try fs.write_all(borrow .file, .data) match {
+        (write_error: fs.FileError) => panic(write_error.message),
+    };
+    fs.close(move file);
+}
+
+fn executable(input: FileInput, index: uint64) -> uint64 {
+    let flag = try fs.executable(input.path) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    assert(!flag);
+    return index % 2;
+}
+
+fn file_size(input: FileInput, index: uint64) -> uint64 {
+    var file = try fs.open_read(input.path) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    let size = try fs.file_size(borrow file) match {
+        (size_error: fs.FileError) => panic(size_error.message),
+    };
+    fs.close(move file);
+    assert(size >= 0 && uint64(size) == len(input.data));
+    return uint64(size) + index % 2;
+}
+
+// Paths are fixed here. Metadata calls and their latency are OS dependent.
+fn info_directory(input: bytes, index: uint64) -> uint64 {
+    let value = try fs.info(input) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    assert(value.dir);
+    return index % 2;
+}
+
+fn input_data(count: uint64) -> bytes {
+    return collect {
+        for i in uint64(0)..count {
+            yield byte(i % 256);
+        }
+    };
+}
+
+fn invalid_path(count: uint64) -> bytes {
+    assert(count > 0);
+    return collect {
+        for i in uint64(0)..count - 1 {
+            yield 'a' + byte(i % 1);
+        }
+        yield '\x00';
+    };
+}
+
+// list_dir sorts D names, costing O(D log D) comparisons and O(total name
+// bytes) copying, in addition to OS directory traversal and comparison cost.
+fn list_dir(input: DirectoryInput, index: uint64) -> uint64 {
+    let names = try fs.list_dir(input.path) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    assert(len(names) == input.count && len(names) > 0);
+    return len(names) + len(array.at(names, index % len(names)));
+}
+
+fn lock_directory(input: bytes, index: uint64) -> uint64 {
+    let guard = try fs.lock(input) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    fs.unlock(move guard);
+    return index % 2;
+}
+
+fn main() -> uint8 {
+    bench.run<uint64, read_zero>(name: "read_chunk/dev-zero/64", input: 64);
+    bench.run<uint64, read_zero>(name: "read_chunk/dev-zero/4096", input: 4096);
+    bench.run<uint64, read_zero>(name: "read_chunk/dev-zero/65536", input: 65536);
+    bench.run<bytes, info_directory>(name: "info/cwd", input: ".");
+    bench.run<bytes, same_directory>(name: "same_entry/cwd", input: ".");
+    bench.run_limited<bytes, reject_open>(name: "open_read/reject-nul/64", input: invalid_path(64), max_allocations: 0);
+    bench.run_limited<bytes, reject_open>(
+        name: "open_read/reject-nul/1024",
+        input: invalid_path(1024),
+        max_allocations: 0
+    );
+    bench.run_limited<bytes, reject_open>(
+        name: "open_read/reject-nul/8192",
+        input: invalid_path(8192),
+        max_allocations: 0
+    );
+    bench.run_limited<bytes, reject_info>(name: "info/reject-nul/64", input: invalid_path(64), max_allocations: 0);
+    bench.run_limited<bytes, reject_info>(name: "info/reject-nul/1024", input: invalid_path(1024), max_allocations: 0);
+    bench.run_limited<bytes, reject_info>(name: "info/reject-nul/8192", input: invalid_path(8192), max_allocations: 0);
+    bench.run<uint64, random>(name: "random_bytes/16", input: 16);
+    bench.run<uint64, random>(name: "random_bytes/4096", input: 4096);
+    bench.run<uint64, random>(name: "random_bytes/65536", input: 65536);
+    if !needs_workspace() {
+        return 0;
+    }
+    let work = prepare();
+    bench.run_limited<FileInput, read_file>(name: "read/file/64", input: work.read64, max_allocations: 6);
+    bench.run_limited<FileInput, read_file>(name: "read/file/4096", input: work.read4096, max_allocations: 6);
+    bench.run<FileInput, read_file>(name: "read/file/65536", input: work.read65536);
+    bench.run<FileInput, read_all_file>(name: "read_all/file/4096", input: work.read4096);
+    bench.run<FileInput, write_file>(name: "write/file/64", input: work.write64);
+    bench.run<FileInput, write_file>(name: "write/file/4096", input: work.write4096);
+    bench.run<FileInput, write_file>(name: "write/file/65536", input: work.write65536);
+    bench.run<FileInput, write_all_file>(name: "write_all/file/64", input: work.write64);
+    bench.run<FileInput, write_all_file>(name: "write_all/file/4096", input: work.write4096);
+    bench.run<FileInput, write_all_file>(name: "write_all/file/65536", input: work.write65536);
+    bench.run<FileInput, write_atomic_file>(name: "write_atomic/file/64", input: work.write64);
+    bench.run<FileInput, seek_file>(name: "seek/file", input: work.read4096);
+    bench.run<FileInput, file_size>(name: "file_size/file", input: work.read4096);
+    bench.run<FileInput, executable>(name: "executable/file", input: work.write64);
+    bench.run<DirectoryInput, list_dir>(name: "list_dir/8", input: work.list8);
+    bench.run<DirectoryInput, list_dir>(name: "list_dir/64", input: work.list64);
+    bench.run<DirectoryInput, list_dir>(name: "list_dir/512", input: work.list512);
+    bench.run<bytes, mkdir_remove>(name: "mkdir/remove", input: work.temporary);
+    bench.run<bytes, mkdir_all_remove>(name: "mkdir_all/remove", input: work.nested);
+    bench.run<bytes, open_exclusive>(name: "open_write/exclusive", input: work.temporary);
+    bench.run<Workspace, rename_roundtrip>(name: "rename_new/roundtrip", input: work);
+    bench.run<Workspace, rename_replace>(name: "rename_replace/reset", input: work);
+    bench.run<FileInput, truncate_roundtrip>(name: "truncate/roundtrip", input: work.write4096);
+    bench.run<FileInput, chmod_file>(name: "chmod/file", input: work.write64);
+    bench.run<FileInput, sync_file>(name: "sync/dirty", input: work.write64);
+    bench.run<bytes, lock_directory>(name: "lock/unlock", input: work.directory);
+    cleanup(work);
+    return 0;
+}
+
+fn mkdir_all_remove(input: bytes, index: uint64) -> uint64 {
+    let leaf = input + "/leaf";
+    try fs.mkdir_all(leaf) match {
+        (make_error: fs.FileError) => panic(make_error.message),
+    };
+    try fs.remove(leaf) match {
+        (leaf_error: fs.FileError) => panic(leaf_error.message),
+    };
+    try fs.remove(input) match {
+        (parent_error: fs.FileError) => panic(parent_error.message),
+    };
+    return index % 2;
+}
+
+// The following cases include the cleanup/reset required for independent
+// iterations. Filesystem metadata, caching, durability and scheduler costs
+// are external to an asymptotic bound on the path or payload length.
+fn mkdir_remove(input: bytes, index: uint64) -> uint64 {
+    try fs.mkdir(input) match {
+        (make_error: fs.FileError) => panic(make_error.message),
+    };
+    try fs.remove(input) match {
+        (remove_error: fs.FileError) => panic(remove_error.message),
+    };
+    return index % 2;
+}
+
+fn needs_workspace() -> bool {
+    for name in array.of(
+        b"read/file/64",
+        "read/file/4096",
+        "read/file/65536",
+        "read_all/file/4096",
+        "write/file/64",
+        "write/file/4096",
+        "write/file/65536",
+        "write_all/file/64",
+        "write_all/file/4096",
+        "write_all/file/65536",
+        "write_atomic/file/64",
+        "seek/file",
+        "file_size/file",
+        "executable/file",
+        "list_dir/8",
+        "list_dir/64",
+        "list_dir/512",
+        "mkdir/remove",
+        "mkdir_all/remove",
+        "open_write/exclusive",
+        "rename_new/roundtrip",
+        "rename_replace/reset",
+        "truncate/roundtrip",
+        "chmod/file",
+        "sync/dirty",
+        "lock/unlock"
+    ) {
+        if bench.selected(bench.open(name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn open_exclusive(input: bytes, index: uint64) -> uint64 {
+    let file = try fs.open_write(path: input, exclusive: true) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    fs.close(move file);
+    try fs.remove(input) match {
+        (remove_error: fs.FileError) => panic(remove_error.message),
+    };
+    return index % 2;
+}
+
+fn prepare() -> Workspace {
+    let directory = workspace_base() + "/sloppy-fs-bench-" + bytes(text(process.current_pid()));
+    try fs.mkdir(directory) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    let has_read64 = selected("read/file/64");
+    let has_read4096 = any_selected(
+        array.of(b"read/file/4096", "read_all/file/4096", "seek/file", "file_size/file")
+    );
+    let has_read65536 = selected("read/file/65536");
+    let has_write64 = any_selected(
+        array.of(
+            b"write/file/64",
+            "write_all/file/64",
+            "write_atomic/file/64",
+            "executable/file",
+            "rename_replace/reset",
+            "chmod/file",
+            "sync/dirty"
+        )
+    );
+    let has_write4096 = any_selected(array.of(b"write/file/4096", "write_all/file/4096", "truncate/roundtrip"));
+    let has_write65536 = any_selected(array.of(b"write/file/65536", "write_all/file/65536"));
+    let has_rename_source = selected("rename_new/roundtrip");
+    let small = match has_read64 || has_write64 {
+        true => input_data(64),
+        false => b"",
+    };
+    let medium = match has_read4096 || has_write4096 {
+        true => input_data(4096),
+        false => b"",
+    };
+    let large = match has_read65536 || has_write65536 {
+        true => input_data(65536),
+        false => b"",
+    };
+    let r64 = directory + "/r64";
+    let r4096 = directory + "/r4096";
+    let r65536 = directory + "/r65536";
+    let w64 = directory + "/w64";
+    let w4096 = directory + "/w4096";
+    let w65536 = directory + "/w65536";
+    let rename_source = directory + "/rename-source";
+    let list8 = new DirectoryInput { path: directory + "/list8", count: 8 };
+    let list64 = new DirectoryInput { path: directory + "/list64", count: 64 };
+    let list512 = new DirectoryInput { path: directory + "/list512", count: 512 };
+    if has_read64 {
+        create_file(path: r64, data: small);
+    }
+    if has_read4096 {
+        create_file(path: r4096, data: medium);
+    }
+    if has_read65536 {
+        create_file(path: r65536, data: large);
+    }
+    if has_write64 {
+        create_file(path: w64, data: small);
+    }
+    if has_write4096 {
+        create_file(path: w4096, data: medium);
+    }
+    if has_write65536 {
+        create_file(path: w65536, data: large);
+    }
+    if has_rename_source {
+        create_file(path: rename_source, data: "");
+    }
+    if selected("list_dir/8") {
+        create_entries(list8);
+    }
+    if selected("list_dir/64") {
+        create_entries(list64);
+    }
+    if selected("list_dir/512") {
+        create_entries(list512);
+    }
+    return new Workspace {
+        .directory,
+        read64: new FileInput { path: r64, data: small },
+        read4096: new FileInput { path: r4096, data: medium },
+        read65536: new FileInput { path: r65536, data: large },
+        write64: new FileInput { path: w64, data: small },
+        write4096: new FileInput { path: w4096, data: medium },
+        write65536: new FileInput { path: w65536, data: large },
+        temporary: directory + "/temporary",
+        nested: directory + "/nested",
+        .rename_source,
+        rename_target: directory + "/rename-target",
+        .list8,
+        .list64,
+        .list512,
+        .has_read64,
+        .has_read4096,
+        .has_read65536,
+        .has_write64,
+        .has_write4096,
+        .has_write65536,
+        .has_rename_source,
+    };
+}
+
+fn random(input: uint64, index: uint64) -> uint64 {
+    let data = try fs.random_bytes(input) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    assert(len(data) == input);
+    // Random contents intentionally do not enter the checksum.
+    return len(data) + index % 2;
+}
+
+fn read_all_file(input: FileInput, index: uint64) -> uint64 {
+    var file = try fs.open_read(input.path) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    let data = try fs.read_all(borrow file) match {
+        (read_error: fs.FileError) => panic(read_error.message),
+    };
+    fs.close(move file);
+    assert(len(data) == len(input.data) && len(data) > 0);
+    return uint64(array.at(data, index % len(data))) + len(data);
+}
+
+// Files are private fixtures. Full read and write move O(N) data, plus OS
+// calls and cache/device effects. The output checks actual returned bytes.
+fn read_file(input: FileInput, index: uint64) -> uint64 {
+    let data = try fs.read(input.path) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    assert(len(data) == len(input.data) && len(data) > 0);
+    return uint64(array.at(data, index % len(data))) + len(data);
+}
+
+// A single complete read of N bytes performs O(N) allocation/initialization
+// and copying in the OS. The number and cost of system calls, filesystem
+// cache behavior and real-device latency are platform dependent. /dev/zero
+// supplies a reproducible read without creating or modifying files. Each
+// invocation includes opening and closing the device.
+fn read_zero(input: uint64, index: uint64) -> uint64 {
+    var file = try fs.open_read("/dev/zero") match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    let chunk = try fs.read_chunk(borrow .file, limit: input) match {
+        (read_error: fs.FileError) => panic(read_error.message),
+    };
+    fs.close(move file);
+    assert(len(chunk.data) == input && len(chunk.data) > 0 && !chunk.eof);
+    return len(chunk.data) + uint64(array.at(chunk.data, index % len(chunk.data)));
+}
+
+fn reject_info(input: bytes, index: uint64) -> uint64 {
+    let value = try fs.info(input) match {
+        (e: fs.FileError) => {
+            assert(!e.missing && len(e.message) > 0);
+            return index % 2;
+        },
+    };
+    assert(!value.dir);
+    panic("invalid path was accepted");
+}
+
+// Both methods scan O(N) path bytes and reject the embedded NUL in this input
+// before reaching the operating system.
+fn reject_open(input: bytes, index: uint64) -> uint64 {
+    let file = try fs.open_read(input) match {
+        (e: fs.FileError) => {
+            assert(!e.missing && len(e.message) > 0);
+            return index % 2;
+        },
+    };
+    fs.close(move file);
+    panic("invalid path was accepted");
+}
+
+fn remove_entries(dir: DirectoryInput) -> void {
+    for i in uint64(0)..dir.count {
+        try fs.remove(dir.path + "/item-" + bytes(text(i))) match {
+            (entry_error: fs.FileError) => panic(entry_error.message),
+        };
+    }
+    try fs.remove(dir.path) match {
+        (dir_error: fs.FileError) => panic(dir_error.message),
+    };
+}
+
+fn remove_file(path: bytes) -> void {
+    try fs.remove(path) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+}
+
+fn rename_replace(input: Workspace, index: uint64) -> uint64 {
+    create_file(path: input.temporary, data: input.write64.data);
+    try fs.rename_replace(source: input.temporary, target: input.write64.path) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    return index % 2;
+}
+
+fn rename_roundtrip(input: Workspace, index: uint64) -> uint64 {
+    try fs.rename_new(source: input.rename_source, target: input.rename_target) match {
+        (forward_error: fs.FileError) => panic(forward_error.message),
+    };
+    try fs.rename_new(source: input.rename_target, target: input.rename_source) match {
+        (back_error: fs.FileError) => panic(back_error.message),
+    };
+    return index % 2;
+}
+
+fn same_directory(input: bytes, index: uint64) -> uint64 {
+    let same = try fs.same_entry(left: input, right: input) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    assert(same);
+    return index % 2;
+}
+
+fn seek_file(input: FileInput, index: uint64) -> uint64 {
+    assert(len(input.data) > 0);
+    let offset = index % len(input.data);
+    var file = try fs.open_read(input.path) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    try fs.seek(borrow .file, offset: int64(offset)) match {
+        (seek_error: fs.FileError) => panic(seek_error.message),
+    };
+    let part = try fs.read_chunk(borrow .file, limit: 1) match {
+        (read_error: fs.FileError) => panic(read_error.message),
+    };
+    fs.close(move file);
+    assert(len(part.data) == 1);
+    return uint64(array.at(part.data, 0));
+}
+
+fn selected(name: bytes) -> bool {
+    return bench.selected(bench.open(name));
+}
+
+fn sync_file(input: FileInput, index: uint64) -> uint64 {
+    var file = try fs.open_write(path: input.path, exclusive: false) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    try fs.write_all(borrow .file, data: input.data) match {
+        (write_error: fs.FileError) => panic(write_error.message),
+    };
+    try fs.sync(borrow file) match {
+        (sync_error: fs.FileError) => panic(sync_error.message),
+    };
+    fs.close(move file);
+    return len(input.data) + index % 2;
+}
+
+fn truncate_roundtrip(input: FileInput, index: uint64) -> uint64 {
+    var file = try fs.open_write(path: input.path, exclusive: false) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    try fs.truncate(borrow .file, size: 0) match {
+        (shrink_error: fs.FileError) => panic(shrink_error.message),
+    };
+    try fs.truncate(borrow .file, size: int64(len(input.data))) match {
+        (grow_error: fs.FileError) => panic(grow_error.message),
+    };
+    fs.close(move file);
+    return len(input.data) + index % 2;
+}
+
+// Use a process-specific directory, created exclusively. A stale directory
+// fails setup instead of replacing anything. SLOPPY_BENCH_TMP is useful for
+// checking cleanup; otherwise use /tmp. An interrupted run may leave this
+// directory behind; normal runs remove it after all selected cases.
+fn workspace_base() -> bytes {
+    let base = try process.env("SLOPPY_BENCH_TMP") match {
+        (_: process.ProcessError) => {
+            return "/tmp";
+        },
+    };
+    if len(base) == 0 {
+        return "/tmp";
+    }
+    return base;
+}
+
+fn write_all_file(input: FileInput, index: uint64) -> uint64 {
+    var file = try fs.open_write(path: input.path, exclusive: false) match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    try fs.write_all(borrow .file, data: input.data) match {
+        (write_error: fs.FileError) => panic(write_error.message),
+    };
+    fs.close(move file);
+    return len(input.data) + index % 2;
+}
+
+fn write_atomic_file(input: FileInput, index: uint64) -> uint64 {
+    try fs.write_atomic(path: input.path, data: input.data) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    return len(input.data) + index % 2;
+}
+
+fn write_file(input: FileInput, index: uint64) -> uint64 {
+    try fs.write(path: input.path, data: input.data) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    return len(input.data) + index % 2;
+}

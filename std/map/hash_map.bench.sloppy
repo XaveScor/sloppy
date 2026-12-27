@@ -1,0 +1,202 @@
+import internal.array;
+import std.bench;
+import std.map;
+import std.map.hash_map;
+
+// Includes building a unique map and then removing every key. The map's
+// build/growth costs are part of this measurement, as are all removals.
+// Well-distributed hashes give O(N) expected amortized total work;
+// pathological probing and rehashing can make the total quadratic.
+fn build_remove_unique(input: uint64, index: uint64) -> uint64 {
+    var out = hash_map.empty<uint64, uint64>();
+    for j in uint64(0)..input {
+        assert(
+            hash_map.put<uint64, uint64, hash, equal>(m: borrow out, key: j, value: j + index % 2)
+        );
+    }
+    for k in uint64(0)..input {
+        assert(hash_map.remove<uint64, uint64, hash, equal>(m: borrow out, key: k));
+    }
+    assert(hash_map.count<uint64, uint64>(out) == 0);
+    return input + index % 2;
+}
+
+fn clear_shared(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    hash_map.clear<uint64, uint64>(borrow out);
+    assert(hash_map.count<uint64, uint64>(out) == 0);
+    return hash_map.count<uint64, uint64>(out) + index % 2;
+}
+
+fn collision(value: uint64) -> uint64 {
+    return value % 1;
+}
+
+// Shared removals include detachment of the modified backing storage.
+// clear on these shared uint64 inputs drops the local references in O(1).
+fn contains_hit(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = hash_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = index % count;
+    assert(hash_map.contains<uint64, uint64, hash, equal>(m: input, .key));
+    return key;
+}
+
+fn contains_miss(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = hash_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = count + index % 2;
+    assert(!hash_map.contains<uint64, uint64, hash, equal>(m: input, .key));
+    return key;
+}
+
+fn count_value(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    return hash_map.count<uint64, uint64>(input) + index % 2;
+}
+
+fn entries(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    let out = hash_map.entries<uint64, uint64>(input);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.key + item.value;
+}
+
+fn equal(a: uint64, b: uint64) -> bool {
+    return a == b;
+}
+
+fn get_miss(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = hash_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = count + index % 2;
+    let .None = hash_map.get<uint64, uint64, hash, equal>(m: input, .key) else {
+        panic("unexpected key");
+    }
+    return key;
+}
+
+fn hash(value: uint64) -> uint64 {
+    return value;
+}
+
+// N is the number of entries, C the slot capacity; hash and equality cost
+// O(1). Lookup is expected O(1) for a good distribution, but can scan O(C)
+// slots with collisions or tombstones. entries scans O(C), and changing a
+// shared snapshot additionally copies O(C) slots.
+fn hit(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = hash_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let .Some(value) = hash_map.get<uint64, uint64, hash, equal>(m: input, key: index % count) else {
+        panic("missing key");
+    }
+    return value;
+}
+
+fn main() -> uint8 {
+    let small = make_map(128);
+    let medium = make_map(1024);
+    let large = make_map(8192);
+    bench.run<map.HashMap<uint64, uint64>, hit>(name: "get/hit/128", input: small);
+    bench.run<map.HashMap<uint64, uint64>, hit>(name: "get/hit/1024", input: medium);
+    bench.run<map.HashMap<uint64, uint64>, hit>(name: "get/hit/8192", input: large);
+    bench.run_limited<map.HashMap<uint64, uint64>, replace_shared>(name: "put/shared/128", input: small, max_allocations: 1);
+    bench.run_limited<map.HashMap<uint64, uint64>, replace_shared>(name: "put/shared/1024", input: medium, max_allocations: 1);
+    bench.run_limited<map.HashMap<uint64, uint64>, replace_shared>(name: "put/shared/8192", input: large, max_allocations: 1);
+    // Building collision chains is quadratic; do it only for selected cases.
+    if bench.selected(bench.open("contains/collision-miss/128")) {
+        bench.run<map.HashMap<uint64, uint64>, miss_collision>(name: "contains/collision-miss/128", input: make_collisions(128));
+    }
+    if bench.selected(bench.open("contains/collision-miss/1024")) {
+        bench.run<map.HashMap<uint64, uint64>, miss_collision>(name: "contains/collision-miss/1024", input: make_collisions(1024));
+    }
+    if bench.selected(bench.open("contains/collision-miss/8192")) {
+        bench.run<map.HashMap<uint64, uint64>, miss_collision>(name: "contains/collision-miss/8192", input: make_collisions(8192));
+    }
+    bench.run<map.HashMap<uint64, uint64>, contains_hit>(name: "contains/hit/128", input: small);
+    bench.run<map.HashMap<uint64, uint64>, contains_hit>(name: "contains/hit/1024", input: medium);
+    bench.run<map.HashMap<uint64, uint64>, contains_hit>(name: "contains/hit/8192", input: large);
+    bench.run<map.HashMap<uint64, uint64>, contains_miss>(name: "contains/miss/128", input: small);
+    bench.run<map.HashMap<uint64, uint64>, contains_miss>(name: "contains/miss/1024", input: medium);
+    bench.run<map.HashMap<uint64, uint64>, contains_miss>(name: "contains/miss/8192", input: large);
+    bench.run<map.HashMap<uint64, uint64>, get_miss>(name: "get/miss/128", input: small);
+    bench.run<map.HashMap<uint64, uint64>, get_miss>(name: "get/miss/1024", input: medium);
+    bench.run<map.HashMap<uint64, uint64>, get_miss>(name: "get/miss/8192", input: large);
+    bench.run_limited<map.HashMap<uint64, uint64>, remove_shared>(name: "remove/shared/128", input: small, max_allocations: 1);
+    bench.run_limited<map.HashMap<uint64, uint64>, remove_shared>(name: "remove/shared/1024", input: medium, max_allocations: 1);
+    bench.run_limited<map.HashMap<uint64, uint64>, remove_shared>(name: "remove/shared/8192", input: large, max_allocations: 1);
+    bench.run<map.HashMap<uint64, uint64>, remove_miss>(name: "remove/miss/128", input: small);
+    bench.run<map.HashMap<uint64, uint64>, remove_miss>(name: "remove/miss/1024", input: medium);
+    bench.run<map.HashMap<uint64, uint64>, remove_miss>(name: "remove/miss/8192", input: large);
+    bench.run<map.HashMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small);
+    bench.run<map.HashMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium);
+    bench.run<map.HashMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large);
+    bench.run<map.HashMap<uint64, uint64>, count_value>(name: "count/128", input: small);
+    bench.run<map.HashMap<uint64, uint64>, count_value>(name: "count/1024", input: medium);
+    bench.run<map.HashMap<uint64, uint64>, count_value>(name: "count/8192", input: large);
+    bench.run<map.HashMap<uint64, uint64>, entries>(name: "entries/128", input: small);
+    bench.run<map.HashMap<uint64, uint64>, entries>(name: "entries/1024", input: medium);
+    bench.run<map.HashMap<uint64, uint64>, entries>(name: "entries/8192", input: large);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/128", input: 128);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/1024", input: 1024);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/8192", input: 8192);
+    return 0;
+}
+
+fn make_collisions(count: uint64) -> map.HashMap<uint64, uint64> {
+    var out = hash_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(
+            hash_map.put<uint64, uint64, collision, equal>(m: borrow out, key: i, value: i)
+        );
+    }
+    return out;
+}
+
+fn make_map(count: uint64) -> map.HashMap<uint64, uint64> {
+    var out = hash_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(
+            hash_map.put<uint64, uint64, hash, equal>(m: borrow out, key: i, value: i)
+        );
+    }
+    return out;
+}
+
+fn miss_collision(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    assert(
+        !hash_map.contains<uint64, uint64, collision, equal>(m: input, key: hash_map.count<uint64, uint64>(input) + index % 2)
+    );
+    return hash_map.count<uint64, uint64>(input);
+}
+
+fn remove_miss(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = count + index % 2;
+    assert(!hash_map.remove<uint64, uint64, hash, equal>(m: borrow out, .key));
+    return hash_map.count<uint64, uint64>(out) + index % 2;
+}
+
+fn remove_shared(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = index % count;
+    assert(hash_map.remove<uint64, uint64, hash, equal>(m: borrow out, .key));
+    assert(!hash_map.contains<uint64, uint64, hash, equal>(m: out, .key));
+    return hash_map.count<uint64, uint64>(out) + index % 2;
+}
+
+fn replace_shared(input: map.HashMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    assert(
+        !hash_map.put<uint64, uint64, hash, equal>(m: borrow out, key: index % count, value: index)
+    );
+    let .Some(value) = hash_map.get<uint64, uint64, hash, equal>(m: out, key: index % count) else {
+        panic("missing replacement");
+    }
+    return value;
+}

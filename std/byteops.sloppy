@@ -25,7 +25,15 @@ pub fn find(data: bytes, pattern: bytes, start: uint64) -> int64
     if len(pattern) == 1 {
         return find_byte(.data, needle: first, .start);
     }
+    assert(len(pattern) > 1);
+    let second = array.at(pattern, 1);
     var i: uint64 satisfies i <= len(data) = start;
+    var candidates: uint64 = 0;
+    var cheap: uint64 = 0;
+    var switch_after: uint64 = 16;
+    if len(pattern) < 16 {
+        switch_after = 32;
+    }
     while i < len(data) {
         let pos: uint64 satisfies pos < len(data) = find_byte(.data, needle: first, start: i) else {
             return -1;
@@ -34,10 +42,85 @@ pub fn find(data: bytes, pattern: bytes, start: uint64) -> int64
         if len(pattern) > len(tail) {
             return -1;
         }
-        if array.section(tail, end: len(pattern)) == pattern {
-            return int64(pos);
+        // A cheap mismatch has bounded cost regardless of pattern length.
+        // Do not spend the budget for full comparisons on these candidates:
+        // doing so can allocate a huge KMP table after only a few bytes of
+        // useful comparison, even if the first byte is otherwise rare.
+        assert(len(tail) > 1);
+        if array.at(tail, 1) != second {
+            i = pos + 1;
+            cheap += 1;
+            // Dense first-byte hits are slow even when they differ at byte
+            // two. Once their count reaches M, an O(M) prefix table is
+            // bounded by the amount of work already spent on candidates.
+            if cheap < 32 || cheap < len(pattern) {
+                continue;
+            }
+        } else {
+            if array.section(tail, end: len(pattern)) == pattern {
+                return int64(pos);
+            }
+            i = pos + 1;
+            // At most a constant number of potentially O(M) comparisons.
+            candidates += 1;
+            if candidates != switch_after {
+                continue;
+            }
         }
-        i = pos + 1;
+        let remaining = len(data) - i;
+        if len(pattern) > remaining {
+            return -1;
+        }
+        if remaining - len(pattern) > 16 {
+            return find_linear(.data, .pattern, start: i);
+        }
+    }
+    return -1;
+}
+
+// KMP prefix table prevents rescanning bytes when candidate prefixes overlap.
+fn find_linear(data: bytes, pattern: bytes, start: uint64) -> int64 {
+    let length = len(pattern);
+    assert(length > 0 && start <= len(data));
+    var prefix = array.allocate<uint64>(length);
+    array.initialize_next(borrow prefix, uint64(0));
+    var matched: uint64 = 0;
+    for i in uint64(1)..length {
+        let byte_value = array.at(pattern, i);
+        while matched > 0 {
+            assert(matched < length);
+            if array.at(pattern, matched) == byte_value {
+                break;
+            }
+            assert(matched - 1 < len(prefix));
+            matched = array.at(prefix, matched - 1);
+        }
+        assert(matched < length);
+        if array.at(pattern, matched) == byte_value {
+            matched += 1;
+        }
+        assert(len(prefix) < array.capacity(prefix));
+        array.initialize_next(borrow prefix, matched);
+    }
+    matched = 0;
+    for pos in start..len(data) {
+        let value = array.at(data, pos);
+        while matched > 0 {
+            assert(matched < length);
+            if array.at(pattern, matched) == value {
+                break;
+            }
+            assert(matched - 1 < len(prefix));
+            matched = array.at(prefix, matched - 1);
+        }
+        assert(matched < length);
+        if array.at(pattern, matched) == value {
+            matched += 1;
+            if matched == length {
+                assert(pos + 1 >= length);
+                return int64(pos + 1 - length);
+            }
+        }
     }
     return -1;
 }

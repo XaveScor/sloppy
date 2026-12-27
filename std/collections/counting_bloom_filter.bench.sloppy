@@ -1,0 +1,204 @@
+import std.bench;
+import std.collections.array;
+import std.collections.counting_bloom_filter;
+
+// clear creates and initializes C counters, O(C), even with a shared input.
+fn clear_shared(input: counting_bloom_filter.CountingBloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    counting_bloom_filter.clear<uint64>(borrow out);
+    assert(!counting_bloom_filter.contains<uint64, hash>(filter: out, value: 0));
+    return index % 2;
+}
+
+fn collision_hash(value: uint64, seed: uint64) -> uint64 {
+    return value % 1 + seed % 1;
+}
+
+// H is the hash count and C the number of counters. With an O(1) hash,
+// a hit costs O(H), and insert costs O(H) with unique storage. remove
+// validates repeated hash positions in O(H log H) time and O(H) temporary
+// space. Strictly increasing positions take O(H) and no temporary buffer.
+// A shared mutation additionally copies the C counters, O(C).
+fn contains_hit(input: counting_bloom_filter.CountingBloomFilter<uint64>, index: uint64) -> uint64 {
+    assert(
+        counting_bloom_filter.contains<uint64, hash>(filter: input, value: index % 128)
+    );
+    return index % 128;
+}
+
+fn contains_miss(input: counting_bloom_filter.CountingBloomFilter<uint64>, index: uint64) -> uint64 {
+    assert(!counting_bloom_filter.contains<uint64, hash>(filter: input, value: 1));
+    return index % 2;
+}
+
+fn create(input: uint64, index: uint64) -> uint64 {
+    let out = counting_bloom_filter.create<uint64>(counter_count: input, hash_count: 4);
+    assert(!counting_bloom_filter.contains<uint64, hash>(filter: out, value: 0));
+    return len(out.counters.storage) + index % 2;
+}
+
+// Includes initialization of C counters and 128 inserts/removals into one
+// unique filter; H=4 is fixed and no snapshot survives the mutations.
+fn cycle_unique(input: uint64, index: uint64) -> uint64 {
+    var out = counting_bloom_filter.create<uint64>(counter_count: input, hash_count: 4);
+    for i in uint64(0)..128 {
+        counting_bloom_filter.insert<uint64, hash>(filter: borrow out, value: i);
+    }
+    for j in uint64(0)..128 {
+        counting_bloom_filter.remove<uint64, hash>(filter: borrow out, value: j);
+    }
+    assert(!counting_bloom_filter.contains<uint64, hash>(filter: out, value: 0));
+    return len(out.counters.storage) + index % 2;
+}
+
+fn hash(value: uint64, seed: uint64) -> uint64 {
+    return value + seed * 131;
+}
+
+fn increasing_hash(value: uint64, seed: uint64) -> uint64 {
+    return value % 1 + seed * 127;
+}
+
+fn insert_shared(input: counting_bloom_filter.CountingBloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    assert(len(out.counters.storage) > 0);
+    let before = array.get<uint64>(xs: out.counters, index: 0);
+    counting_bloom_filter.insert<uint64, hash>(filter: borrow out, value: 0);
+    assert(len(out.counters.storage) > 0);
+    let after = array.get<uint64>(xs: out.counters, index: 0);
+    assert(after == before + 1);
+    return after + index % 2;
+}
+
+fn main() -> uint8 {
+    let small = make_filter(4);
+    let medium = make_filter(16);
+    let large = make_filter(64);
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_increasing>(
+        name: "remove/increasing-shared/h4",
+        input: make_increasing(4),
+        max_allocations: 1
+    );
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_increasing>(
+        name: "remove/increasing-shared/h16",
+        input: make_increasing(16),
+        max_allocations: 1
+    );
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_increasing>(
+        name: "remove/increasing-shared/h64",
+        input: make_increasing(64),
+        max_allocations: 1
+    );
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, remove_collision>(name: "remove/collision-shared/h4", input: make_collision(4));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, remove_collision>(name: "remove/collision-shared/h16", input: make_collision(16));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, remove_collision>(name: "remove/collision-shared/h64", input: make_collision(64));
+    bench.run<uint64, create>(name: "create/128", input: 128);
+    bench.run<uint64, create>(name: "create/1024", input: 1024);
+    bench.run<uint64, create>(name: "create/8192", input: 8192);
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, insert_shared>(name: "insert/shared/c128", input: make_sized(128));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, insert_shared>(name: "insert/shared/c1024", input: make_sized(1024));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, insert_shared>(name: "insert/shared/c8192", input: make_sized(8192));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, contains_miss>(name: "contains/miss/c128", input: make_sized(128));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, contains_miss>(name: "contains/miss/c1024", input: make_sized(1024));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, contains_miss>(name: "contains/miss/c8192", input: make_sized(8192));
+    bench.run<uint64, cycle_unique>(name: "cycle/build-unique/c128", input: 128);
+    bench.run<uint64, cycle_unique>(name: "cycle/build-unique/c1024", input: 1024);
+    bench.run<uint64, cycle_unique>(name: "cycle/build-unique/c8192", input: 8192);
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, contains_hit>(name: "contains/hit/h4", input: small);
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, contains_hit>(name: "contains/hit/h16", input: medium);
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, contains_hit>(name: "contains/hit/h64", input: large);
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_shared>(name: "remove/shared/h4", input: small, max_allocations: 1);
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_shared>(name: "remove/shared/h16", input: medium, max_allocations: 1);
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_shared>(name: "remove/shared/h64", input: large, max_allocations: 3);
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_reverse>(name: "remove/reverse-shared/h4", input: make_reverse(4), max_allocations: 1);
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_reverse>(
+        name: "remove/reverse-shared/h16",
+        input: make_reverse(16),
+        max_allocations: 3
+    );
+    bench.run_limited<counting_bloom_filter.CountingBloomFilter<uint64>, remove_reverse>(
+        name: "remove/reverse-shared/h64",
+        input: make_reverse(64),
+        max_allocations: 3
+    );
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, clear_shared>(name: "clear/shared/c128", input: make_sized(128));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, clear_shared>(name: "clear/shared/c1024", input: make_sized(1024));
+    bench.run<counting_bloom_filter.CountingBloomFilter<uint64>, clear_shared>(name: "clear/shared/c8192", input: make_sized(8192));
+    return 0;
+}
+
+fn make_collision(hashes: uint64) -> counting_bloom_filter.CountingBloomFilter<uint64> {
+    var out = counting_bloom_filter.create<uint64>(counter_count: 8192, hash_count: hashes);
+    counting_bloom_filter.insert<uint64, collision_hash>(filter: borrow out, value: 0);
+    return out;
+}
+
+fn make_filter(hashes: uint64) -> counting_bloom_filter.CountingBloomFilter<uint64> {
+    var out = counting_bloom_filter.create<uint64>(counter_count: 8192, hash_count: hashes);
+    for value in uint64(0)..128 {
+        counting_bloom_filter.insert<uint64, hash>(filter: borrow out, .value);
+    }
+    return out;
+}
+
+fn make_increasing(hashes: uint64) -> counting_bloom_filter.CountingBloomFilter<uint64> {
+    var out = counting_bloom_filter.create<uint64>(counter_count: 8192, hash_count: hashes);
+    counting_bloom_filter.insert<uint64, increasing_hash>(filter: borrow out, value: 0);
+    return out;
+}
+
+fn make_reverse(hashes: uint64) -> counting_bloom_filter.CountingBloomFilter<uint64> {
+    var out = counting_bloom_filter.create<uint64>(counter_count: 8192, hash_count: hashes);
+    for value in uint64(0)..128 {
+        counting_bloom_filter.insert<uint64, reverse_hash>(filter: borrow out, .value);
+    }
+    return out;
+}
+
+fn make_sized(counters: uint64) -> counting_bloom_filter.CountingBloomFilter<uint64> {
+    var out = counting_bloom_filter.create<uint64>(counter_count: counters, hash_count: 4);
+    counting_bloom_filter.insert<uint64, hash>(filter: borrow out, value: 0);
+    return out;
+}
+
+fn remove_collision(input: counting_bloom_filter.CountingBloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    counting_bloom_filter.remove<uint64, collision_hash>(filter: borrow out, value: 0);
+    assert(
+        !counting_bloom_filter.contains<uint64, collision_hash>(filter: out, value: 0)
+    );
+    return index % 2;
+}
+
+fn remove_increasing(input: counting_bloom_filter.CountingBloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    counting_bloom_filter.remove<uint64, increasing_hash>(filter: borrow out, value: 0);
+    assert(
+        !counting_bloom_filter.contains<uint64, increasing_hash>(filter: out, value: 0)
+    );
+    return index % 2;
+}
+
+fn remove_reverse(input: counting_bloom_filter.CountingBloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let value = index % 128;
+    counting_bloom_filter.remove<uint64, reverse_hash>(filter: borrow out, .value);
+    return match counting_bloom_filter.contains<uint64, reverse_hash>(filter: out, .value) {
+        true => value + 1,
+        false => value,
+    };
+}
+
+fn remove_shared(input: counting_bloom_filter.CountingBloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let value = index % 128;
+    counting_bloom_filter.remove<uint64, hash>(filter: borrow out, .value);
+    return match counting_bloom_filter.contains<uint64, hash>(filter: out, .value) {
+        true => value + 1,
+        false => value,
+    };
+}
+
+fn reverse_hash(value: uint64, seed: uint64) -> uint64 {
+    return value + (63 - seed) * 127;
+}

@@ -1,0 +1,285 @@
+import internal.array;
+import std.bench;
+import std.collections.hash_set;
+
+#[derive(Copy)]
+struct Pair {
+    a: hash_set.HashSet<uint64>,
+    b: hash_set.HashSet<uint64>,
+}
+
+// Build and drain unique storage: expected O(N) amortized with well-spread
+// hashes, but collision chains can make this O(N^2). Includes construction.
+fn build_drain_unique(input: uint64, index: uint64) -> uint64 {
+    var out = hash_set.empty<uint64>();
+    for i in uint64(0)..input {
+        assert(hash_set.insert<uint64, hash, equal>(set: borrow out, value: i));
+    }
+    for j in uint64(0)..input {
+        assert(hash_set.remove<uint64, hash, equal>(set: borrow out, value: j));
+    }
+    assert(hash_set.count<uint64>(out) == 0);
+    return input + index % 2;
+}
+
+fn clear_shared(input: Pair, index: uint64) -> uint64 {
+    var out = input.a;
+    hash_set.clear<uint64>(borrow out);
+    assert(hash_set.count<uint64>(out) == 0);
+    return hash_set.count<uint64>(out) + index % 2;
+}
+
+fn collision(value: uint64) -> uint64 {
+    return value % 1;
+}
+
+fn collision_miss(input: hash_set.HashSet<uint64>, index: uint64) -> uint64 {
+    let count = hash_set.count<uint64>(input);
+    assert(
+        !hash_set.contains<uint64, collision, equal>(set: input, value: count + index % 2)
+    );
+    return count + index % 2;
+}
+
+fn combine(input: Pair, index: uint64) -> uint64 {
+    let out = hash_set.union<uint64, hash, equal>(a: input.a, b: input.b);
+    let count = hash_set.count<uint64>(out);
+    assert(count > 0);
+    let value = index % count;
+    assert(hash_set.contains<uint64, hash, equal>(set: out, .value));
+    return count + value;
+}
+
+fn count_value(input: Pair, index: uint64) -> uint64 {
+    return hash_set.count<uint64>(input.a) + index % 2;
+}
+
+fn difference(input: Pair, index: uint64) -> uint64 {
+    let out = hash_set.difference<uint64, hash, equal>(a: input.a, b: input.b);
+    let count = hash_set.count<uint64>(input.a);
+    assert(count > 1);
+    assert(
+        hash_set.contains<uint64, hash, equal>(set: out, value: (count - 1) * 2)
+    );
+    return hash_set.count<uint64>(out) + index % 2;
+}
+
+fn equal(a: uint64, b: uint64) -> bool {
+    return a == b;
+}
+
+fn hash(value: uint64) -> uint64 {
+    return value;
+}
+
+// N, M are input counts; C is the backing table's slot capacity.
+// With constant-cost callbacks and a good
+// distribution, lookup is expected O(1); collisions can make it O(C).
+// values scans the full slot array. For capacities Ca and Cb, union of
+// disjoint sets is expected O(Ca + Cb + M), including snapshot detachment.
+// difference and intersection scan A's Ca slots, check its N values, and
+// build R output entries: expected O(Ca + N + R), assuming good hashes.
+// count and clearing a shared uint64 snapshot are O(1); values allocates
+// one array for the N live values even if Ca is much larger than N.
+fn hit(input: Pair, index: uint64) -> uint64 {
+    let count = hash_set.count<uint64>(input.a);
+    assert(count > 0);
+    let value = index % count * 2;
+    assert(hash_set.contains<uint64, hash, equal>(set: input.a, .value));
+    return value;
+}
+
+fn insert_shared(input: Pair, index: uint64) -> uint64 {
+    var out = input.a;
+    let count = hash_set.count<uint64>(input.a);
+    assert(count > 0);
+    let value = index % count * 2 + 1;
+    assert(hash_set.insert<uint64, hash, equal>(set: borrow out, .value));
+    assert(hash_set.contains<uint64, hash, equal>(set: out, .value));
+    return hash_set.count<uint64>(out);
+}
+
+fn intersection(input: Pair, index: uint64) -> uint64 {
+    let out = hash_set.intersection<uint64, hash, equal>(a: input.a, b: input.b);
+    let found = hash_set.contains<uint64, hash, equal>(set: out, value: 0);
+    return hash_set.count<uint64>(out) + match found {
+        true => index % 2 + 1,
+        false => index % 2,
+    };
+}
+
+fn main() -> uint8 {
+    let small = make_pair(128);
+    let medium = make_pair(1024);
+    let large = make_pair(8192);
+    let asym_small = make_asymmetric(count_a: 8192, count_b: 128);
+    let asym_medium = make_asymmetric(count_a: 8192, count_b: 1024);
+    let overlap_small = make_overlap(128);
+    let overlap_medium = make_overlap(1024);
+    let overlap_large = make_overlap(8192);
+    bench.run<Pair, intersection>(name: "intersection/subset-a8192-b128", input: asym_small);
+    bench.run<Pair, intersection>(name: "intersection/subset-a8192-b1024", input: asym_medium);
+    bench.run<Pair, difference>(name: "difference/subset-a8192-b128", input: asym_small);
+    bench.run<Pair, difference>(name: "difference/subset-a8192-b1024", input: asym_medium);
+    bench.run_limited<Pair, union_overlap>(name: "union/subset-a8192-b128", input: asym_small, max_allocations: 1);
+    bench.run_limited<Pair, union_overlap>(name: "union/subset-a8192-b1024", input: asym_medium, max_allocations: 1);
+    bench.run_limited<Pair, values>(
+        name: "values/one-live-after-128",
+        input: make_fragmented(128),
+        max_allocations: 1
+    );
+    bench.run_limited<Pair, values>(
+        name: "values/one-live-after-1024",
+        input: make_fragmented(1024),
+        max_allocations: 1
+    );
+    bench.run_limited<Pair, values>(
+        name: "values/one-live-after-8192",
+        input: make_fragmented(8192),
+        max_allocations: 1
+    );
+    bench.run<Pair, intersection>(name: "intersection/disjoint/128", input: small);
+    bench.run<Pair, intersection>(name: "intersection/disjoint/1024", input: medium);
+    bench.run<Pair, intersection>(name: "intersection/disjoint/8192", input: large);
+    bench.run<Pair, intersection>(name: "intersection/half-overlap/128", input: overlap_small);
+    bench.run<Pair, intersection>(name: "intersection/half-overlap/1024", input: overlap_medium);
+    bench.run<Pair, intersection>(name: "intersection/half-overlap/8192", input: overlap_large);
+    bench.run<Pair, difference>(name: "difference/disjoint/128", input: small);
+    bench.run<Pair, difference>(name: "difference/disjoint/1024", input: medium);
+    bench.run<Pair, difference>(name: "difference/disjoint/8192", input: large);
+    bench.run<Pair, difference>(name: "difference/half-overlap/128", input: overlap_small);
+    bench.run<Pair, difference>(name: "difference/half-overlap/1024", input: overlap_medium);
+    bench.run<Pair, difference>(name: "difference/half-overlap/8192", input: overlap_large);
+    bench.run<Pair, union_overlap>(name: "union/half-overlap/128", input: overlap_small);
+    bench.run<Pair, union_overlap>(name: "union/half-overlap/1024", input: overlap_medium);
+    bench.run<Pair, union_overlap>(name: "union/half-overlap/8192", input: overlap_large);
+    bench.run_limited<Pair, insert_shared>(name: "insert/new-shared/128", input: small, max_allocations: 1);
+    bench.run_limited<Pair, insert_shared>(name: "insert/new-shared/1024", input: medium, max_allocations: 1);
+    bench.run_limited<Pair, insert_shared>(name: "insert/new-shared/8192", input: large, max_allocations: 1);
+    bench.run_limited<Pair, remove_missing>(name: "remove/missing/128", input: small, max_allocations: 0);
+    bench.run_limited<Pair, remove_missing>(name: "remove/missing/1024", input: medium, max_allocations: 0);
+    bench.run_limited<Pair, remove_missing>(name: "remove/missing/8192", input: large, max_allocations: 0);
+    bench.run_limited<Pair, clear_shared>(name: "clear/shared/128", input: small, max_allocations: 0);
+    bench.run_limited<Pair, clear_shared>(name: "clear/shared/1024", input: medium, max_allocations: 0);
+    bench.run_limited<Pair, clear_shared>(name: "clear/shared/8192", input: large, max_allocations: 0);
+    bench.run_limited<Pair, count_value>(name: "count/128", input: small, max_allocations: 0);
+    bench.run_limited<Pair, count_value>(name: "count/1024", input: medium, max_allocations: 0);
+    bench.run_limited<Pair, count_value>(name: "count/8192", input: large, max_allocations: 0);
+    bench.run<uint64, build_drain_unique>(name: "build-drain/unique/128", input: 128);
+    bench.run<uint64, build_drain_unique>(name: "build-drain/unique/1024", input: 1024);
+    bench.run<uint64, build_drain_unique>(name: "build-drain/unique/8192", input: 8192);
+    bench.run_limited<Pair, hit>(name: "contains/hit/128", input: small, max_allocations: 0);
+    bench.run_limited<Pair, hit>(name: "contains/hit/1024", input: medium, max_allocations: 0);
+    bench.run_limited<Pair, hit>(name: "contains/hit/8192", input: large, max_allocations: 0);
+    bench.run_limited<Pair, remove_shared>(name: "remove/shared/128", input: small, max_allocations: 1);
+    bench.run_limited<Pair, remove_shared>(name: "remove/shared/1024", input: medium, max_allocations: 1);
+    bench.run_limited<Pair, remove_shared>(name: "remove/shared/8192", input: large, max_allocations: 1);
+    bench.run<Pair, combine>(name: "union/disjoint/128", input: small);
+    bench.run<Pair, combine>(name: "union/disjoint/1024", input: medium);
+    bench.run<Pair, combine>(name: "union/disjoint/8192", input: large);
+    bench.run_limited<Pair, values>(name: "values/128", input: small, max_allocations: 1);
+    bench.run_limited<Pair, values>(name: "values/1024", input: medium, max_allocations: 1);
+    bench.run_limited<Pair, values>(name: "values/8192", input: large, max_allocations: 1);
+    // Building collision chains is quadratic; do it only for selected cases.
+    if bench.selected(bench.open("contains/collision-miss/128")) {
+        bench.run<hash_set.HashSet<uint64>, collision_miss>(name: "contains/collision-miss/128", input: make_collisions(128));
+    }
+    if bench.selected(bench.open("contains/collision-miss/1024")) {
+        bench.run<hash_set.HashSet<uint64>, collision_miss>(name: "contains/collision-miss/1024", input: make_collisions(1024));
+    }
+    if bench.selected(bench.open("contains/collision-miss/4096")) {
+        bench.run<hash_set.HashSet<uint64>, collision_miss>(name: "contains/collision-miss/4096", input: make_collisions(4096));
+    }
+    return 0;
+}
+
+// B is a small subset of A; construction stays outside the timed region.
+fn make_asymmetric(count_a: uint64, count_b: uint64) -> Pair {
+    var a = hash_set.empty<uint64>();
+    var b = hash_set.empty<uint64>();
+    for i in uint64(0)..count_a {
+        assert(hash_set.insert<uint64, hash, equal>(set: borrow a, value: i * 2));
+    }
+    for j in uint64(0)..count_b {
+        assert(hash_set.insert<uint64, hash, equal>(set: borrow b, value: j * 2));
+    }
+    return new Pair { .a, .b };
+}
+
+fn make_collisions(count: uint64) -> hash_set.HashSet<uint64> {
+    var out = hash_set.empty<uint64>();
+    for value in uint64(0)..count {
+        assert(hash_set.insert<uint64, collision, equal>(set: borrow out, .value));
+    }
+    return out;
+}
+
+// Leave one live element in storage that once held count elements.
+fn make_fragmented(count: uint64) -> Pair {
+    var a = hash_set.empty<uint64>();
+    for i in uint64(0)..count {
+        assert(hash_set.insert<uint64, hash, equal>(set: borrow a, value: i));
+    }
+    for j in uint64(1)..count {
+        assert(hash_set.remove<uint64, hash, equal>(set: borrow a, value: j));
+    }
+    return new Pair { .a, b: hash_set.empty<uint64>() };
+}
+
+fn make_overlap(count: uint64) -> Pair {
+    var a = hash_set.empty<uint64>();
+    var b = hash_set.empty<uint64>();
+    for i in uint64(0)..count {
+        assert(hash_set.insert<uint64, hash, equal>(set: borrow a, value: i * 2));
+        let value = match i < count / 2 {
+            true => i * 2,
+            false => i * 2 + 1,
+        };
+        assert(hash_set.insert<uint64, hash, equal>(set: borrow b, .value));
+    }
+    return new Pair { .a, .b };
+}
+
+fn make_pair(count: uint64) -> Pair {
+    var a = hash_set.empty<uint64>();
+    var b = hash_set.empty<uint64>();
+    for i in uint64(0)..count {
+        assert(hash_set.insert<uint64, hash, equal>(set: borrow a, value: i * 2));
+        assert(hash_set.insert<uint64, hash, equal>(set: borrow b, value: i * 2 + 1));
+    }
+    return new Pair { .a, .b };
+}
+
+fn remove_missing(input: Pair, index: uint64) -> uint64 {
+    var out = input.a;
+    let count = hash_set.count<uint64>(input.a);
+    assert(
+        !hash_set.remove<uint64, hash, equal>(set: borrow out, value: count * 2 + index % 2)
+    );
+    return hash_set.count<uint64>(out);
+}
+
+fn remove_shared(input: Pair, index: uint64) -> uint64 {
+    var out = input.a;
+    let count = hash_set.count<uint64>(input.a);
+    assert(count > 0);
+    let value = index % count * 2;
+    assert(hash_set.remove<uint64, hash, equal>(set: borrow out, .value));
+    assert(!hash_set.contains<uint64, hash, equal>(set: out, .value));
+    return hash_set.count<uint64>(out);
+}
+
+fn union_overlap(input: Pair, index: uint64) -> uint64 {
+    let out = hash_set.union<uint64, hash, equal>(a: input.a, b: input.b);
+    let count = hash_set.count<uint64>(input.a);
+    assert(count > 0);
+    let value = index % count * 2;
+    assert(hash_set.contains<uint64, hash, equal>(set: out, .value));
+    return hash_set.count<uint64>(out) + value;
+}
+
+fn values(input: Pair, index: uint64) -> uint64 {
+    let out = hash_set.values<uint64>(input.a);
+    assert(len(out) > 0);
+    return array.at(out, index % len(out));
+}

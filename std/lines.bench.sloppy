@@ -1,0 +1,84 @@
+import internal.array;
+import std.bench;
+import std.fs;
+import std.lines;
+
+// The following include open/read/close system calls. For a tail of N bytes
+// followed by EOF, read_batch copies O(N) bytes. read_batch_until stops on
+// the first zero-filled chunk, scanning/copying O(N) bytes for limit N.
+fn batch_eof(input: bytes, index: uint64) -> uint64 {
+    var file = try fs.open_read("/dev/null") match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    let result = try lines.read_batch(borrow .file, tail: input, limit: 4096) match {
+        (read_error: fs.FileError) => panic(read_error.message),
+    };
+    fs.close(move file);
+    assert(len(result.data) == len(input) && len(result.data) > 0);
+    return uint64(array.at(result.data, index % len(result.data)));
+}
+
+fn batch_until(input: uint64, index: uint64) -> uint64 {
+    var file = try fs.open_read("/dev/zero") match {
+        (open_error: fs.FileError) => panic(open_error.message),
+    };
+    let result = try lines.read_batch_until(borrow .file, tail: "", limit: input, stop: 0) match {
+        (read_error: fs.FileError) => panic(read_error.message),
+    };
+    fs.close(move file);
+    assert(len(result.data) == 0 && len(result.tail) == input && len(result.tail) > 0 && !result.eof);
+    return len(result.tail) + uint64(array.at(result.tail, index % len(result.tail)));
+}
+
+fn line_tail(count: uint64) -> bytes {
+    return collect {
+        var i: uint64 = 0;
+        while i < count {
+            yield ..b"0123456789";
+            i += 1;
+        }
+    };
+}
+
+fn main() -> uint8 {
+    let small = make_line(8);
+    let medium = make_line(80);
+    let large = make_line(800);
+    bench.run<bytes, next>(name: "next/81", input: small);
+    bench.run<bytes, next>(name: "next/801", input: medium);
+    bench.run<bytes, next>(name: "next/8001", input: large);
+    bench.run<bytes, prefix>(name: "complete_prefix/81", input: small);
+    bench.run<bytes, prefix>(name: "complete_prefix/801", input: medium);
+    bench.run<bytes, prefix>(name: "complete_prefix/8001", input: large);
+    // read_batch requires an unfinished tail, so remove the LF used above.
+    bench.run<bytes, batch_eof>(name: "read_batch/eof-tail/80", input: line_tail(8));
+    bench.run<bytes, batch_eof>(name: "read_batch/eof-tail/800", input: line_tail(80));
+    bench.run<bytes, batch_eof>(name: "read_batch/eof-tail/8000", input: line_tail(800));
+    bench.run<uint64, batch_until>(name: "read_batch_until/zero/64", input: 64);
+    bench.run<uint64, batch_until>(name: "read_batch_until/zero/1024", input: 1024);
+    bench.run<uint64, batch_until>(name: "read_batch_until/zero/8192", input: 8192);
+    return 0;
+}
+
+fn make_line(count: uint64) -> bytes {
+    return collect {
+        var i: uint64 = 0;
+        while i < count {
+            yield ..b"0123456789";
+            i += 1;
+        }
+        yield ..b"\n";
+    };
+}
+
+// N is the input length in bytes. These cases scan O(N) bytes, with the
+// delimiter at the end. next returns a slice rather than copying the line.
+fn next(input: bytes, index: uint64) -> uint64 {
+    assert(len(input) > 0);
+    let line = lines.next(data: input, start: 0);
+    return line.next + index % 2;
+}
+
+fn prefix(input: bytes, index: uint64) -> uint64 {
+    return lines.complete_prefix(input) + index % 2;
+}

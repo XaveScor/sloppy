@@ -5,6 +5,36 @@ import std.byteops;
 import std.io;
 import std.time;
 
+// A case moves through selection, warmup, samples or metrics, and completion.
+// It owns all reporting state so asynchronous callers can await between steps.
+#[derive(Copy)]
+pub struct Case {
+    chosen: bool,
+    instrumented: bool,
+    phase: uint8,
+    policy: bytes,
+    name: bytes,
+    header: bytes,
+    first: uint64,
+    count: uint64,
+    measured: uint64,
+    expected: uint64,
+    samples: bytes,
+    started: uint64,
+}
+
+pub fn begin_metrics(case: borrow Case) -> void {
+    assert(case.chosen && case.instrumented && case.phase == 1);
+    case.phase = 2;
+    sl_bench_begin();
+}
+
+pub fn begin_sample(case: borrow Case) -> void {
+    assert(case.chosen && !case.instrumented && case.phase == 1);
+    case.phase = 2;
+    case.started = time.monotonic_ns();
+}
+
 fn emit(data: bytes) -> void {
     try io.println(data) match {
         (e: io.WriteError) => {
@@ -13,55 +43,112 @@ fn emit(data: bytes) -> void {
     };
 }
 
+pub fn end_metrics(case: borrow Case, result: uint64) -> void {
+    sl_bench_end();
+    assert(case.chosen && case.instrumented && case.phase == 2);
+    assert(result == case.first);
+    var row = case.header;
+    for slot in uint64(0)..7 {
+        row += b" " + bytes(text(sl_bench_read(slot)));
+    }
+    case.phase = 3;
+    emit(row);
+}
+
+// Returns true and emits the result after nine samples. Before that it may
+// increase the iteration count to calibrate a batch of at least 10 ms.
+pub fn end_sample(case: borrow Case, sum: uint64) -> bool {
+    let elapsed = time.monotonic_ns() - case.started;
+    assert(case.chosen && !case.instrumented && case.phase == 2);
+    case.phase = 1;
+    if case.measured == 0 {
+        if elapsed < 10000000 && case.count < 16777216 {
+            case.count += case.count;
+            return false;
+        }
+        case.expected = sum;
+    }
+    assert(elapsed > 0 && sum == case.expected);
+    case.samples += b" " + bytes(text(elapsed));
+    case.measured += 1;
+    if case.measured == 9 {
+        case.phase = 3;
+        emit(case.header + " " + bytes(text(case.count)) + case.samples);
+        return true;
+    }
+    return false;
+}
+
+pub fn iterations(case: Case) -> uint64 {
+    assert(case.chosen && !case.instrumented && (case.phase == 1 || case.phase == 2));
+    return case.count;
+}
+
 // One warmup, then grow batches to at least 10 ms, bounded even for
 // extremely cheap operations. Reuse the calibrated size for all samples.
 fn measure<T: Copy, operation: fn(input: T, index: uint64) -> uint64>(name: bytes, input: T, policy: bytes) -> void {
+    var case = open_case(.name, .policy);
+    if !selected(case) {
+        return;
+    }
+    let first = operation(.input, index: sample_index(0));
+    warmup(borrow .case, .first);
+    if metrics(case) {
+        begin_metrics(borrow case);
+        let result = operation(.input, index: sample_index(0));
+        end_metrics(borrow .case, .result);
+        return;
+    }
+    while true {
+        begin_sample(borrow case);
+        var sum: uint64 = 0;
+        for i in uint64(0)..iterations(case) {
+            sum = number_overflow(sum + operation(.input, index: sample_index(i)));
+        }
+        if end_sample(borrow .case, .sum) {
+            return;
+        }
+    }
+}
+
+pub fn metrics(case: Case) -> bool {
+    assert(case.chosen && case.phase == 1);
+    return case.instrumented;
+}
+
+pub fn open(name: bytes) -> Case {
+    return open_case(.name, policy: "0 0");
+}
+
+fn open_case(name: bytes, policy: bytes) -> Case {
     assert(len(name) > 0);
     for c in name {
         assert(ascii.is_alnum(c) || c == '_' || c == '.' || c == '-' || c == '/');
     }
     let options = args();
-    if len(options) > 0 && !byteops.contains(data: name, pattern: array.at(options, 0)) {
-        return;
-    }
-    let first = operation(.input, index: sl_bench_index(0));
-    let header = name + " " + policy + " " + bytes(text(first));
-    if len(options) == 2 {
+    let chosen = len(options) == 0 || byteops.contains(data: name, pattern: array.at(options, 0));
+    let instrumented = len(options) == 2;
+    if chosen && len(options) == 2 {
         assert(array.at(options, 1) == "--metrics");
-        sl_bench_begin();
-        let result = operation(.input, index: sl_bench_index(0));
-        sl_bench_end();
-        assert(result == first);
-        var row = header;
-        for slot in uint64(0)..7 {
-            row += b" " + bytes(text(sl_bench_read(slot)));
-        }
-        emit(row);
-        return;
     }
-    var count: uint64 = 1;
-    var measured: uint64 = 0;
-    var expected: uint64 = 0;
-    var samples = b"";
-    while measured < 9 {
-        var sum: uint64 = 0;
-        let start = time.monotonic_ns();
-        for i in uint64(0)..count {
-            sum = number_overflow(sum + operation(.input, index: sl_bench_index(i)));
-        }
-        let elapsed = time.monotonic_ns() - start;
-        if measured == 0 {
-            if elapsed < 10000000 && count < 16777216 {
-                count += count;
-                continue;
-            }
-            expected = sum;
-        }
-        assert(elapsed > 0 && sum == expected);
-        samples += b" " + bytes(text(elapsed));
-        measured += 1;
-    }
-    emit(header + " " + bytes(text(count)) + samples);
+    return new Case {
+        .chosen,
+        .instrumented,
+        phase: 0,
+        .policy,
+        .name,
+        header: "",
+        first: 0,
+        count: 1,
+        measured: 0,
+        expected: 0,
+        samples: "",
+        started: 0,
+    };
+}
+
+pub fn open_limited(name: bytes, max_allocations: uint64) -> Case {
+    return open_case(.name, policy: b"1 " + bytes(text(max_allocations)));
 }
 
 pub fn run<T: Copy, operation: fn(input: T, index: uint64) -> uint64>(name: bytes, input: T) -> void {
@@ -73,6 +160,15 @@ pub fn run_limited<T: Copy, operation: fn(input: T, index: uint64) -> uint64>(na
     measure<T, operation>(.name, .input, policy: b"1 " + bytes(text(max_allocations)));
 }
 
+// Prevent loop-invariant elimination of the index within an optimized batch.
+pub fn sample_index(value: uint64) -> uint64 {
+    return sl_bench_index(value);
+}
+
+pub fn selected(case: Case) -> bool {
+    return case.chosen;
+}
+
 extern "C" fn sl_bench_begin() -> void;
 
 extern "C" fn sl_bench_end() -> void;
@@ -80,3 +176,10 @@ extern "C" fn sl_bench_end() -> void;
 extern "C" fn sl_bench_index(index: uint64) -> uint64;
 
 extern "C" fn sl_bench_read(slot: uint64) -> uint64;
+
+pub fn warmup(case: borrow Case, first: uint64) -> void {
+    assert(case.chosen && case.phase == 0);
+    case.first = first;
+    case.header = case.name + " " + case.policy + " " + bytes(text(first));
+    case.phase = 1;
+}

@@ -1,0 +1,309 @@
+import internal.array;
+import std.bench;
+import std.collections.trie;
+
+#[derive(Copy)]
+struct Input {
+    tree: trie.Trie<uint64>,
+    key: array.InternalArray<uint64>,
+    missing: array.InternalArray<uint64>,
+    missing_last: array.InternalArray<uint64>,
+    prefix: array.InternalArray<uint64>,
+}
+
+fn all_words(input: Input, index: uint64) -> uint64 {
+    let prefix: array.InternalArray<uint64> = array.of();
+    let out = trie.completions<uint64, equal>(trie: input.tree, .prefix);
+    assert(len(out) > 0);
+    let word = array.at(out, index % len(out));
+    assert(len(word) > 0);
+    return array.at(word, 0) + len(out);
+}
+
+// Includes construction of one unique deep trie and its path buffer.
+fn build_deep_unique(input: Input, index: uint64) -> uint64 {
+    var out = trie.empty<uint64>();
+    assert(trie.insert<uint64, equal>(trie: borrow out, sequence: input.key));
+    return trie.count<uint64>(out) + index % 2;
+}
+
+// Includes construction of N one-element keys. All root siblings are
+// scanned for each new value, giving O(N^2) equality checks in this case.
+fn build_wide_unique(input: uint64, index: uint64) -> uint64 {
+    var out = trie.empty<uint64>();
+    for i in uint64(0)..input {
+        assert(
+            trie.insert<uint64, equal>(trie: borrow out, sequence: array.of(i + index % 2))
+        );
+    }
+    return trie.count<uint64>(out);
+}
+
+fn clear_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.tree;
+    trie.clear<uint64>(borrow out);
+    assert(trie.count<uint64>(out) == 0);
+    return trie.count<uint64>(input.tree) + index % 2;
+}
+
+fn completions_deep(input: Input, index: uint64) -> uint64 {
+    let out = trie.completions<uint64, equal>(trie: input.tree, prefix: input.prefix);
+    assert(len(out) == 1);
+    let word = array.at(out, 0);
+    assert(len(word) > 0);
+    return array.at(word, index % len(word)) + len(word);
+}
+
+fn completions_missing(input: Input, index: uint64) -> uint64 {
+    let out = trie.completions<uint64, equal>(trie: input.tree, prefix: input.missing);
+    assert(len(out) == 0);
+    return len(out) + index % 2;
+}
+
+fn contains_empty(input: Input, index: uint64) -> uint64 {
+    let key: array.InternalArray<uint64> = array.of();
+    assert(!trie.contains<uint64, equal>(trie: input.tree, sequence: key));
+    return index % 2;
+}
+
+fn contains_nonterminal(input: Input, index: uint64) -> uint64 {
+    assert(
+        !trie.contains<uint64, equal>(trie: input.tree, sequence: input.prefix)
+    );
+    return len(input.prefix) + index % 2;
+}
+
+fn count_value(input: Input, index: uint64) -> uint64 {
+    return trie.count<uint64>(input.tree) + index % 2;
+}
+
+fn deep(count: uint64) -> Input {
+    assert(count > 0);
+    let key: array.InternalArray<uint64> = collect {
+        for i in uint64(0)..count {
+            yield i + 1;
+        }
+    };
+    let missing: array.InternalArray<uint64> = collect {
+        yield uint64(0);
+        for j in uint64(1)..count {
+            yield j + 1;
+        }
+    };
+    let missing_last: array.InternalArray<uint64> = collect {
+        for k in uint64(0)..count {
+            yield match k + 1 == count {
+                true => uint64(0),
+                false => k + 1,
+            };
+        }
+    };
+    assert(count - 1 <= len(key));
+    let prefix = array.section(key, end: count - 1);
+    var tree = trie.empty<uint64>();
+    assert(trie.insert<uint64, equal>(trie: borrow tree, sequence: key));
+    return new Input { .tree, .key, .missing, .missing_last, .prefix };
+}
+
+fn empty(input: uint64, index: uint64) -> uint64 {
+    let out = trie.empty<uint64>();
+    return trie.count<uint64>(out) + input + index % 2;
+}
+
+fn equal(a: uint64, b: uint64) -> bool {
+    return a == b;
+}
+
+fn has_empty_prefix(input: Input, index: uint64) -> uint64 {
+    let key: array.InternalArray<uint64> = array.of();
+    assert(trie.has_prefix<uint64, equal>(trie: input.tree, sequence: key));
+    return index % 2;
+}
+
+fn has_prefix(input: Input, index: uint64) -> uint64 {
+    assert(trie.has_prefix<uint64, equal>(trie: input.tree, sequence: input.key));
+    return len(input.key) + index % 2;
+}
+
+// L is key length, and D_i is the sibling count inspected at depth i.
+// Lookup is O(sum D_i) with constant-cost equality; deep cases have one
+// edge per level, while wide cases query the oldest edge in a chain.
+// Removal stores O(L) path entries. Insertion/removal on shared snapshots
+// can additionally copy both retained node and edge arrays. Unique growth
+// can also occasionally transfer these arrays. Insert preallocates L+1
+// path entries; remove grows the path incrementally, so an early miss stays cheap.
+// Completions additionally visit the subtree and copy output paths,
+// proportional to their total returned lengths.
+fn hit(input: Input, index: uint64) -> uint64 {
+    assert(trie.contains<uint64, equal>(trie: input.tree, sequence: input.key));
+    return len(input.key) + index % 2;
+}
+
+fn insert_branch_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.tree;
+    assert(trie.insert<uint64, equal>(trie: borrow out, sequence: input.missing));
+    assert(trie.contains<uint64, equal>(trie: out, sequence: input.missing));
+    return trie.count<uint64>(out) + index % 2;
+}
+
+fn insert_duplicate(input: Input, index: uint64) -> uint64 {
+    var out = input.tree;
+    assert(!trie.insert<uint64, equal>(trie: borrow out, sequence: input.key));
+    return trie.count<uint64>(out) + index % 2;
+}
+
+fn insert_empty_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.tree;
+    let key: array.InternalArray<uint64> = array.of();
+    assert(trie.insert<uint64, equal>(trie: borrow out, sequence: key));
+    assert(trie.contains<uint64, equal>(trie: out, sequence: key));
+    return trie.count<uint64>(out) + index % 2;
+}
+
+fn insert_prefix_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.tree;
+    assert(trie.insert<uint64, equal>(trie: borrow out, sequence: input.prefix));
+    assert(trie.contains<uint64, equal>(trie: out, sequence: input.prefix));
+    return trie.count<uint64>(out) + index % 2;
+}
+
+fn main() -> uint8 {
+    let deep16 = deep(16);
+    let deep128 = deep(128);
+    let deep1024 = deep(1024);
+    let wide16 = wide(16);
+    let wide128 = wide(128);
+    let wide1024 = wide(1024);
+    bench.run<uint64, empty>(name: "empty", input: 1);
+    bench.run<Input, contains_empty>(name: "contains/empty-nonterminal", input: deep16);
+    bench.run<Input, has_empty_prefix>(name: "has_prefix/empty", input: deep16);
+    bench.run<Input, insert_empty_shared>(name: "insert/empty-shared", input: deep16);
+    bench.run<Input, count_value>(name: "count/deep/16", input: deep16);
+    bench.run<Input, count_value>(name: "count/deep/128", input: deep128);
+    bench.run<Input, count_value>(name: "count/deep/1024", input: deep1024);
+    bench.run<Input, missing_first>(name: "contains/missing-first/16", input: deep16);
+    bench.run<Input, missing_first>(name: "contains/missing-first/128", input: deep128);
+    bench.run<Input, missing_first>(name: "contains/missing-first/1024", input: deep1024);
+    bench.run<Input, miss_at_end>(name: "contains/missing-last/16", input: deep16);
+    bench.run<Input, miss_at_end>(name: "contains/missing-last/128", input: deep128);
+    bench.run<Input, miss_at_end>(name: "contains/missing-last/1024", input: deep1024);
+    bench.run<Input, prefix_nonterminal>(name: "has_prefix/nonterminal/16", input: deep16);
+    bench.run<Input, prefix_nonterminal>(name: "has_prefix/nonterminal/128", input: deep128);
+    bench.run<Input, prefix_nonterminal>(name: "has_prefix/nonterminal/1024", input: deep1024);
+    bench.run<Input, contains_nonterminal>(name: "contains/nonterminal/16", input: deep16);
+    bench.run<Input, contains_nonterminal>(name: "contains/nonterminal/128", input: deep128);
+    bench.run<Input, contains_nonterminal>(name: "contains/nonterminal/1024", input: deep1024);
+    bench.run<Input, prefix_missing>(name: "has_prefix/missing/16", input: deep16);
+    bench.run<Input, prefix_missing>(name: "has_prefix/missing/128", input: deep128);
+    bench.run<Input, prefix_missing>(name: "has_prefix/missing/1024", input: deep1024);
+    bench.run<Input, remove_nonterminal>(name: "remove/nonterminal/16", input: deep16);
+    bench.run<Input, remove_nonterminal>(name: "remove/nonterminal/128", input: deep128);
+    bench.run<Input, remove_nonterminal>(name: "remove/nonterminal/1024", input: deep1024);
+    bench.run<Input, insert_prefix_shared>(name: "insert/prefix-shared/16", input: deep16);
+    bench.run<Input, insert_prefix_shared>(name: "insert/prefix-shared/128", input: deep128);
+    bench.run<Input, insert_prefix_shared>(name: "insert/prefix-shared/1024", input: deep1024);
+    bench.run<Input, insert_branch_shared>(name: "insert/branch-shared/16", input: deep16);
+    bench.run<Input, insert_branch_shared>(name: "insert/branch-shared/128", input: deep128);
+    bench.run<Input, insert_branch_shared>(name: "insert/branch-shared/1024", input: deep1024);
+    bench.run<Input, completions_missing>(name: "completions/missing/16", input: deep16);
+    bench.run<Input, completions_missing>(name: "completions/missing/128", input: deep128);
+    bench.run<Input, completions_missing>(name: "completions/missing/1024", input: deep1024);
+    bench.run<Input, completions_deep>(name: "completions/deep/16", input: deep16);
+    bench.run<Input, completions_deep>(name: "completions/deep/128", input: deep128);
+    bench.run<Input, completions_deep>(name: "completions/deep/1024", input: deep1024);
+    bench.run<Input, build_deep_unique>(name: "insert/build-deep-unique/16", input: deep16);
+    bench.run<Input, build_deep_unique>(name: "insert/build-deep-unique/128", input: deep128);
+    bench.run<Input, build_deep_unique>(name: "insert/build-deep-unique/1024", input: deep1024);
+    bench.run<uint64, build_wide_unique>(name: "insert/build-wide-unique/16", input: 16);
+    bench.run<uint64, build_wide_unique>(name: "insert/build-wide-unique/128", input: 128);
+    bench.run<uint64, build_wide_unique>(name: "insert/build-wide-unique/1024", input: 1024);
+    bench.run<Input, hit>(name: "contains/deep/16", input: deep16);
+    bench.run<Input, hit>(name: "contains/deep/128", input: deep128);
+    bench.run<Input, hit>(name: "contains/deep/1024", input: deep1024);
+    bench.run<Input, hit>(name: "contains/wide-oldest/16", input: wide16);
+    bench.run<Input, hit>(name: "contains/wide-oldest/128", input: wide128);
+    bench.run<Input, hit>(name: "contains/wide-oldest/1024", input: wide1024);
+    bench.run<Input, has_prefix>(name: "has_prefix/deep/16", input: deep16);
+    bench.run<Input, has_prefix>(name: "has_prefix/deep/128", input: deep128);
+    bench.run<Input, has_prefix>(name: "has_prefix/deep/1024", input: deep1024);
+    bench.run<Input, has_prefix>(name: "has_prefix/wide-oldest/16", input: wide16);
+    bench.run<Input, has_prefix>(name: "has_prefix/wide-oldest/128", input: wide128);
+    bench.run<Input, has_prefix>(name: "has_prefix/wide-oldest/1024", input: wide1024);
+    bench.run<Input, clear_shared>(name: "clear/shared/16", input: deep16);
+    bench.run<Input, clear_shared>(name: "clear/shared/128", input: deep128);
+    bench.run<Input, clear_shared>(name: "clear/shared/1024", input: deep1024);
+    bench.run_limited<Input, remove_shared>(name: "remove/deep-shared/16", input: deep16, max_allocations: 5);
+    bench.run_limited<Input, remove_shared>(name: "remove/deep-shared/128", input: deep128, max_allocations: 8);
+    bench.run_limited<Input, remove_shared>(name: "remove/deep-shared/1024", input: deep1024, max_allocations: 11);
+    bench.run_limited<Input, remove_missing_first>(name: "remove/missing-first/16", input: deep16, max_allocations: 1);
+    bench.run_limited<Input, remove_missing_first>(name: "remove/missing-first/128", input: deep128, max_allocations: 1);
+    bench.run_limited<Input, remove_missing_first>(name: "remove/missing-first/1024", input: deep1024, max_allocations: 1);
+    bench.run_limited<Input, insert_duplicate>(name: "insert/duplicate/16", input: deep16, max_allocations: 1);
+    bench.run_limited<Input, insert_duplicate>(name: "insert/duplicate/128", input: deep128, max_allocations: 1);
+    bench.run_limited<Input, insert_duplicate>(name: "insert/duplicate/1024", input: deep1024, max_allocations: 1);
+    bench.run<Input, all_words>(name: "completions/wide/16", input: wide16);
+    bench.run<Input, all_words>(name: "completions/wide/128", input: wide128);
+    bench.run<Input, all_words>(name: "completions/wide/1024", input: wide1024);
+    return 0;
+}
+
+fn miss_at_end(input: Input, index: uint64) -> uint64 {
+    assert(
+        !trie.contains<uint64, equal>(trie: input.tree, sequence: input.missing_last)
+    );
+    return len(input.missing_last) + index % 2;
+}
+
+fn missing_first(input: Input, index: uint64) -> uint64 {
+    assert(
+        !trie.contains<uint64, equal>(trie: input.tree, sequence: input.missing)
+    );
+    return len(input.missing) + index % 2;
+}
+
+fn prefix_missing(input: Input, index: uint64) -> uint64 {
+    assert(
+        !trie.has_prefix<uint64, equal>(trie: input.tree, sequence: input.missing)
+    );
+    return len(input.missing) + index % 2;
+}
+
+fn prefix_nonterminal(input: Input, index: uint64) -> uint64 {
+    assert(
+        trie.has_prefix<uint64, equal>(trie: input.tree, sequence: input.prefix)
+    );
+    return len(input.prefix) + index % 2;
+}
+
+fn remove_missing_first(input: Input, index: uint64) -> uint64 {
+    var out = input.tree;
+    assert(!trie.remove<uint64, equal>(trie: borrow out, sequence: input.missing));
+    return trie.count<uint64>(out) + index % 2;
+}
+
+fn remove_nonterminal(input: Input, index: uint64) -> uint64 {
+    var out = input.tree;
+    assert(!trie.remove<uint64, equal>(trie: borrow out, sequence: input.prefix));
+    return trie.count<uint64>(out) + index % 2;
+}
+
+fn remove_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.tree;
+    assert(trie.remove<uint64, equal>(trie: borrow out, sequence: input.key));
+    assert(!trie.contains<uint64, equal>(trie: out, sequence: input.key));
+    return trie.count<uint64>(out) + index % 2;
+}
+
+fn wide(count: uint64) -> Input {
+    var tree = trie.empty<uint64>();
+    for i in uint64(0)..count {
+        assert(trie.insert<uint64, equal>(trie: borrow tree, sequence: array.of(i)));
+    }
+    return new Input {
+        .tree,
+        key: array.of(uint64(0)),
+        missing: array.of(count),
+        missing_last: array.of(count),
+        prefix: array.of(),
+    };
+}

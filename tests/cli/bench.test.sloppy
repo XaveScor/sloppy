@@ -1,3 +1,5 @@
+import std.fs;
+
 test allocation_limits_are_inclusive_automatic_and_filterable {
     let p = fixture.project();
     example(
@@ -73,6 +75,208 @@ test array_snapshot_accounts_for_one_cow_copy {
     );
 }
 
+test asynchronous_cases_use_the_same_filter_and_metrics_protocol {
+    let p = fixture.project();
+    let source = fixture.root() + "/std/http.bench.sloppy";
+    let data = fixture.ok(
+        .p,
+        argv: array.of("bench", source, "--filter", "/1024", "--metrics", "--json", "--no-cache")
+    );
+    fixture.includes(
+        .data,
+        parts: array.of(
+            "\"name\":\"get/reject-nul/1024\"",
+            "\"iterations\":",
+            "\"samples_ns\":[",
+            "\"allocations\":",
+            "\"max_allocations\":2,\"allocations_ok\":true"
+        )
+    );
+    assert(!fixture.has(.data, part: "get/reject-nul/64"));
+    assert(!fixture.has(.data, part: "get/reject-nul/8192"));
+    let missing = fixture.invoke(.p, argv: array.of("bench", source, "--filter", "absent", "--no-cache"));
+    fixture.expect(out: missing, code: 2);
+    fixture.includes(data: missing.stderr, parts: array.of("no benchmarks matching"));
+}
+
+test asynchronous_sleep_and_local_process_cases_preserve_protocol {
+    let p = fixture.project();
+    let root = fixture.root();
+    let timer = fixture.ok(
+        .p,
+        argv: array.of(
+            "bench",
+            root + "/std/time.bench.sloppy",
+            "--filter",
+            "sleep/0ms",
+            "--metrics",
+            "--json",
+            "--no-cache"
+        )
+    );
+    fixture.includes(
+        data: timer,
+        parts: array.of("\"name\":\"sleep/0ms\"", "\"allocations\":", "\"allocations_ok\":true")
+    );
+    let child = fixture.ok(
+        .p,
+        argv: array.of(
+            "bench",
+            root + "/std/process.bench.sloppy",
+            "--filter",
+            "_async/",
+            "--metrics",
+            "--json",
+            "--no-cache"
+        )
+    );
+    fixture.includes(
+        data: child,
+        parts: array.of(
+            "\"name\":\"output_async/sh-exit\"",
+            "\"name\":\"run_async/sh-exit\"",
+            "\"name\":\"wait_async/sh-exit\""
+        )
+    );
+    let control = fixture.ok(
+        .p,
+        argv: array.of(
+            "bench",
+            root + "/std/process.bench.sloppy",
+            "--filter",
+            "spawn",
+            "--metrics",
+            "--json",
+            "--no-cache"
+        )
+    );
+    fixture.includes(
+        data: control,
+        parts: array.of(
+            "\"name\":\"spawn-wait/sh-exit\"",
+            "\"name\":\"terminate/spawn-wait\"",
+            "\"name\":\"kill/spawn-wait\""
+        )
+    );
+}
+
+test asynchronous_timing_and_metrics_warmups_must_match {
+    let p = fixture.project();
+    fixture.put(
+        file: p + "/mismatch.bench.sloppy",
+        data: fixture.source(
+            array.of(
+                "import std.bench;",
+                "async fn op()->uint64 {return len(args());}",
+                "async fn main()->uint8 {",
+                "    var c=bench.open_limited(name:\"mismatch\",max_allocations:2);",
+                "    let first=await op(); bench.warmup(case:borrow c,.first);",
+                "    if bench.metrics(c) {",
+                "        bench.begin_metrics(borrow c); let value=await op();",
+                "        bench.end_metrics(case:borrow c,result:value); return 0;",
+                "    }",
+                "    while true {",
+                "        bench.begin_sample(borrow c); var sum:uint64=0;",
+                "        for i in uint64(0)..bench.iterations(c) {",
+                "            sum=number_overflow(sum+await op()+bench.sample_index(i)%1);",
+                "        }",
+                "        if bench.end_sample(case:borrow c,.sum) {return 0;}",
+                "    }",
+                "    return 0;",
+                "}"
+            )
+        )
+    );
+    let out = fixture.invoke(.p, argv: array.of("bench", "--no-cache"));
+    fixture.expect(.out, code: 2);
+    fixture.includes(data: out.stderr, parts: array.of("inconsistent timing and memory runs"));
+}
+
+test filesystem_benchmark_cleans_its_private_fixtures_and_respects_filter {
+    let p = fixture.project();
+    let scratch = p + "/scratch";
+    fixture.folder(scratch);
+    fixture.put(file: scratch + "/keep", data: "untouched");
+    let source = fixture.root() + "/std/fs.bench.sloppy";
+    let out = fixture.execute(
+        argv: fixture.at(
+            .p,
+            vars: array.of(b"SLOPPY_BENCH_TMP=" + scratch),
+            argv: array.of(
+                "bench",
+                source,
+                "--filter",
+                "read/file/64",
+                "--metrics",
+                "--json",
+                "--no-cache"
+            )
+        ),
+        input: ""
+    );
+    fixture.expect(.out, code: 0);
+    fixture.includes(
+        data: out.stdout,
+        parts: array.of("\"name\":\"read/file/64\"", "\"allocations_ok\":true")
+    );
+    let entries = try fs.list_dir(scratch) match {
+        (e: fs.FileError) => panic(e.message),
+    };
+    assert(len(entries) == 1 && array.at(entries, 0) == "keep");
+    assert(fixture.read(scratch + "/keep") == "untouched");
+    for selector in array.of(b"write_atomic/file/64", "mkdir_all/remove", "rename_new/roundtrip", "list_dir/64") {
+        let cleanup_out = fixture.execute(
+            argv: fixture.at(
+                .p,
+                vars: array.of(b"SLOPPY_BENCH_TMP=" + scratch),
+                argv: array.of("bench", source, "--filter", selector, "--metrics", "--json", "--no-cache")
+            ),
+            input: ""
+        );
+        fixture.expect(out: cleanup_out, code: 0);
+        let remaining = try fs.list_dir(scratch) match {
+            (list_error: fs.FileError) => panic(list_error.message),
+        };
+        assert(len(remaining) == 1 && array.at(remaining, 0) == "keep");
+        assert(fixture.read(scratch + "/keep") == "untouched");
+    }
+    let filtered = fixture.execute(
+        argv: fixture.at(
+            .p,
+            vars: array.of(b"SLOPPY_BENCH_TMP=" + p + "/nonexistent"),
+            argv: array.of("bench", source, "--filter", "info/reject-nul/64", "--no-cache")
+        ),
+        input: ""
+    );
+    fixture.expect(out: filtered, code: 0);
+    fixture.includes(data: filtered.stdout, parts: array.of("info/reject-nul/64"));
+}
+
+test io_benchmark_restores_the_protocol_streams {
+    let p = fixture.project();
+    let source = fixture.root() + "/std/io.bench.sloppy";
+    let data = fixture.ok(
+        .p,
+        argv: array.of("bench", source, "--filter", "dev-null", "--metrics", "--json", "--no-cache")
+    );
+    fixture.includes(
+        .data,
+        parts: array.of("\"name\":\"stdout/dev-null/64\"", "\"name\":\"stderr/dev-null/65536\"")
+    );
+    let pipe = fixture.ok(
+        .p,
+        argv: array.of("bench", source, "--filter", "/pipe", "--metrics", "--json", "--no-cache")
+    );
+    fixture.includes(
+        data: pipe,
+        parts: array.of(
+            "\"name\":\"stdin/pipe/512\"",
+            "\"name\":\"read_chunk/pipe/64\"",
+            "\"name\":\"piped/pipe/64\""
+        )
+    );
+}
+
 test json_strings_stay_within_their_allocation_limits {
     let p = fixture.project();
     fixture.put(file: p + "/json.bench.sloppy", data: fixture.read("std/json.bench.sloppy"));
@@ -86,6 +290,47 @@ test json_strings_stay_within_their_allocation_limits {
             "max_allocations=137\n"
         )
     );
+}
+
+test network_benchmark_guard_handles_replacement_and_panic {
+    let p = fixture.project();
+    fixture.put(file: p + "/net.bench.sloppy", data: fixture.read("std/net.bench.sloppy"));
+    fixture.put(
+        file: p + "/net.bench.test.sloppy",
+        data: fixture.read("std/net.bench.test.sloppy")
+    );
+    let passed = fixture.ok(.p, argv: array.of("test", "net.bench.test.sloppy", "--no-cache"));
+    fixture.includes(
+        data: passed,
+        parts: array.of(
+            "test_cleanup_does_not_remove_replacement ... ok",
+            "test_cleanup_failure_rearms_guard ... ok"
+        )
+    );
+    fixture.put(
+        file: p + "/net.bench.test.sloppy",
+        data: fixture.source(
+            array.of(
+                "test guard_cleans_during_panic -> Result<void, fs.FileError> {",
+                "    let dir = b\"panic-dir\"; try fs.mkdir(dir);",
+                "    let path = dir + \"/socket\"; try fs.write(.path, data: \"sentinel\");",
+                "    let guard = new TempDir { .dir, .path, path_armed: true, dir_armed: true };",
+                "    assert(guard.path_armed && guard.dir_armed); panic(\"requested panic for cleanup test\");",
+                "}"
+            )
+        )
+    );
+    let failed = fixture.invoke(.p, argv: array.of("test", "net.bench.test.sloppy", "--no-cache"));
+    fixture.expect(out: failed, code: 1);
+    fixture.includes(data: failed.stderr, parts: array.of("requested panic for cleanup test"));
+    let remaining = try fs.info(p + "/panic-dir") match {
+        (e: fs.FileError) => {
+            assert(e.missing);
+            return;
+        },
+    };
+    assert(!remaining.dir);
+    panic("panic left the benchmark directory behind");
 }
 
 test optimized_benches_measure_only_the_callback {
@@ -146,4 +391,44 @@ test rejects_missing_or_malformed_benchmark_output {
         fixture.expect(.out, code: 2);
         fixture.includes(data: out.stderr, parts: array.of("bench"));
     }
+}
+
+test state_machine_rejects_out_of_order_samples {
+    let p = fixture.project();
+    fixture.put(
+        file: p + "/bad.bench.sloppy",
+        data: fixture.source(
+            array.of(
+                "import std.bench;",
+                "fn main()->uint8 {",
+                "    var c = bench.open(\"bad\");",
+                "    bench.begin_sample(borrow c);",
+                "    return 0;",
+                "}"
+            )
+        )
+    );
+    let out = fixture.invoke(.p, argv: array.of("bench", "--no-cache"));
+    fixture.expect(.out, code: 2);
+    fixture.includes(data: out.stderr, parts: array.of("benchmark failed", "bench.sloppy:"));
+}
+
+test timing_and_metrics_warmups_must_match {
+    let p = fixture.project();
+    fixture.put(
+        file: p + "/mismatch.bench.sloppy",
+        data: fixture.source(
+            array.of(
+                "import std.bench;",
+                "fn op(input:uint64,index:uint64)->uint64 { return input + index % 2; }",
+                "fn main()->uint8 {",
+                "    bench.run_limited<uint64,op>(name:\"mismatch\",input:len(args()),max_allocations:0);",
+                "    return 0;",
+                "}"
+            )
+        )
+    );
+    let out = fixture.invoke(.p, argv: array.of("bench", "--no-cache"));
+    fixture.expect(.out, code: 2);
+    fixture.includes(data: out.stderr, parts: array.of("inconsistent timing and memory runs"));
 }

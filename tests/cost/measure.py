@@ -15,6 +15,7 @@ def operations(xs):
     n = len(xs)
     mid = n // 2
     return {
+        "interval_split_shared": 2 * n + 1,
         "empty": 0, "with_capacity": n, "filled": n + 42,
         "length": n, "capacity": n + 1, "first": xs[0], "last": xs[-1],
         "algorithms_first": xs[0], "algorithms_last": xs[-1],
@@ -28,7 +29,8 @@ def operations(xs):
         "swap_remove": xs[mid] + xs[-1] + n - 1,
         "pop": xs[-1], "pop_empty": 42, "clear": n + 1, "truncate": xs[mid - 1] + mid,
         "append_all_reserved": xs[-1] + n, "next_capacity": 2 * n,
-        "grow_full": n + 1 + 42, "transfer": xs[0] + n, "of": n + 1,
+        "grow_full": n + 1 + 42, "transfer": xs[0] + n,
+        "transfer_shared": 2 * xs[0] + n, "of": n + 1,
     }
 
 

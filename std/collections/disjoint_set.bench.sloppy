@@ -1,0 +1,121 @@
+import std.bench;
+import std.collections.disjoint_set;
+
+// Build equally sized groups to produce a path of logarithmic depth before
+// the first compression. The sizes used here are powers of two.
+fn balanced(count: uint64) -> disjoint_set.DisjointSet {
+    var out = disjoint_set.with_length(count);
+    var width: uint64 = 1;
+    while width < count {
+        var i: uint64 = 0;
+        while i < count {
+            let other = i + width;
+            assert(i < len(out.parents.storage) && other < len(out.parents.storage));
+            assert(disjoint_set.union(s: borrow out, a: i, b: other));
+            i += width * 2;
+        }
+        width = width * 2;
+    }
+    return out;
+}
+
+fn find_balanced_unique(input: uint64, index: uint64) -> uint64 {
+    assert(input > 1);
+    var out = balanced(input);
+    var total: uint64 = 0;
+    for i in uint64(0)..input * 8 {
+        let position = (i + index % input) % input;
+        assert(position < len(out.parents.storage));
+        let root = disjoint_set.find(s: borrow out, index: position);
+        assert(root == 0);
+        total += root + position;
+    }
+    assert(disjoint_set.group_count(out) == 1 && total == 4 * input * (input - 1));
+    return total;
+}
+
+// Union by size and path compression give the usual inverse-Ackermann
+// amortized bound across a sequence on unique storage. One first find on
+// the balanced tree visits O(log N) parents. On a shared snapshot, path
+// compression copies the parent array: O(N) extra. A successful union on
+// a shared snapshot copies both parent and size arrays: O(N) extra.
+fn find_shared(input: disjoint_set.DisjointSet, index: uint64) -> uint64 {
+    var out = input;
+    let count = len(out.parents.storage);
+    assert(count > 2);
+    let position = count - 1 - index % 2;
+    assert(position < len(out.parents.storage));
+    return disjoint_set.find(s: borrow out, index: position);
+}
+
+fn length(input: disjoint_set.DisjointSet, index: uint64) -> uint64 {
+    return disjoint_set.length(input) + index % 2;
+}
+
+fn main() -> uint8 {
+    bench.run<disjoint_set.DisjointSet, length>(name: "length/128", input: disjoint_set.with_length(128));
+    bench.run<disjoint_set.DisjointSet, length>(name: "length/1024", input: disjoint_set.with_length(1024));
+    bench.run<disjoint_set.DisjointSet, length>(name: "length/8192", input: disjoint_set.with_length(8192));
+    bench.run_limited<disjoint_set.DisjointSet, find_shared>(name: "find/balanced-shared/128", input: balanced(128), max_allocations: 1);
+    bench.run_limited<disjoint_set.DisjointSet, find_shared>(name: "find/balanced-shared/1024", input: balanced(1024), max_allocations: 1);
+    bench.run_limited<disjoint_set.DisjointSet, find_shared>(name: "find/balanced-shared/8192", input: balanced(8192), max_allocations: 1);
+    bench.run_limited<disjoint_set.DisjointSet, union_shared>(
+        name: "union/shared/128",
+        input: disjoint_set.with_length(128),
+        max_allocations: 2
+    );
+    bench.run_limited<disjoint_set.DisjointSet, union_shared>(
+        name: "union/shared/1024",
+        input: disjoint_set.with_length(1024),
+        max_allocations: 2
+    );
+    bench.run_limited<disjoint_set.DisjointSet, union_shared>(
+        name: "union/shared/8192",
+        input: disjoint_set.with_length(8192),
+        max_allocations: 2
+    );
+    bench.run_limited<uint64, union_unique>(name: "union-find/unique-batch8n/128", input: 128, max_allocations: 2);
+    bench.run_limited<uint64, union_unique>(name: "union-find/unique-batch8n/1024", input: 1024, max_allocations: 2);
+    bench.run_limited<uint64, union_unique>(name: "union-find/unique-batch8n/8192", input: 8192, max_allocations: 2);
+    bench.run_limited<uint64, find_balanced_unique>(name: "find/balanced-unique-batch8n/128", input: 128, max_allocations: 2);
+    bench.run_limited<uint64, find_balanced_unique>(name: "find/balanced-unique-batch8n/1024", input: 1024, max_allocations: 2);
+    bench.run_limited<uint64, find_balanced_unique>(name: "find/balanced-unique-batch8n/8192", input: 8192, max_allocations: 2);
+    return 0;
+}
+
+fn union_shared(input: disjoint_set.DisjointSet, index: uint64) -> uint64 {
+    var out = input;
+    let a = index % 2;
+    let b = a + 2;
+    assert(a < len(out.parents.storage) && b < len(out.parents.storage));
+    assert(disjoint_set.union(s: borrow out, .a, .b));
+    assert(b < len(out.parents.storage));
+    return disjoint_set.find(s: borrow out, index: b) + disjoint_set.group_count(out);
+}
+
+// Each timed call includes construction. union_unique initializes N
+// singleton sets, unites them into one group and performs 8N finds on
+// unique storage. This is O(N alpha(N)) amortized including initialization.
+// find_balanced_unique first constructs the balanced tree above, then runs
+// 8N finds with path compression; construction and the first deep paths are
+// included, so this is an amortized sequence rather than a single lookup.
+fn union_unique(input: uint64, index: uint64) -> uint64 {
+    assert(input > 1);
+    var out = disjoint_set.with_length(input);
+    let anchor = index % input;
+    for i in uint64(1)..input {
+        let other = (i + anchor) % input;
+        assert(anchor < len(out.parents.storage) && other < len(out.parents.storage));
+        assert(disjoint_set.union(s: borrow out, a: anchor, b: other));
+    }
+    var total: uint64 = 0;
+    for j in uint64(0)..input * 8 {
+        let position = (j + anchor) % input;
+        assert(position < len(out.parents.storage));
+        let root = disjoint_set.find(s: borrow out, index: position);
+        assert(root == anchor);
+        total += root;
+    }
+    assert(disjoint_set.group_count(out) == 1 && total == input * 8 * anchor);
+    return total;
+}

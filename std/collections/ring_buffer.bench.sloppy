@@ -1,0 +1,104 @@
+import std.bench;
+import std.collections.ring_buffer;
+
+// The logical capacity is fixed, but the underlying deque grows as the ring
+// is filled. Push is amortized O(1), pop and rejecting a full push are O(1)
+// on unique storage. Shared mutation copies O(backing capacity) slots.
+fn build_and_drain(input: uint64, index: uint64) -> uint64 {
+    var out = ring_buffer.with_capacity<uint64>(input);
+    for i in uint64(0)..input {
+        let .None = ring_buffer.push<uint64>(q: borrow out, value: i + index % 2) else {
+            panic("full ring");
+        }
+    }
+    var sum: uint64 = 0;
+    for j in uint64(0)..input {
+        let .Some(value) = ring_buffer.pop<uint64>(borrow out) else {
+            panic("empty ring");
+        }
+        sum += value + j % 2;
+    }
+    assert(ring_buffer.length<uint64>(out) == 0);
+    return sum;
+}
+
+fn capacity(input: ring_buffer.RingBuffer<uint64>, index: uint64) -> uint64 {
+    return ring_buffer.capacity<uint64>(input) + index % 2;
+}
+
+// Includes filling N elements, then 8N pop/push pairs on a unique full ring.
+// The physical head wraps repeatedly; no pair allocates after construction.
+// The complete batch is O(N) amortized and each steady pair is O(1).
+fn cycle_unique(input: uint64, index: uint64) -> uint64 {
+    assert(input > 0);
+    var out = ring_buffer.with_capacity<uint64>(input);
+    let shift = index % 2;
+    for i in uint64(0)..input {
+        let .None = ring_buffer.push<uint64>(q: borrow out, value: i + shift) else {
+            panic("full ring");
+        }
+    }
+    let steps = input * 8;
+    var sum: uint64 = 0;
+    for j in uint64(0)..steps {
+        let .Some(value) = ring_buffer.pop<uint64>(borrow out) else {
+            panic("empty ring");
+        }
+        assert(value == j + shift);
+        sum += value;
+        let .None = ring_buffer.push<uint64>(q: borrow out, value: input + j + shift) else {
+            panic("full ring");
+        }
+    }
+    assert(ring_buffer.length<uint64>(out) == input);
+    assert(sum == steps * (steps - 1) / 2 + steps * shift);
+    return sum;
+}
+
+fn main() -> uint8 {
+    let small = make_ring(128);
+    let medium = make_ring(1024);
+    let large = make_ring(8192);
+    bench.run<uint64, build_and_drain>(name: "build-drain/128", input: 128);
+    bench.run<uint64, build_and_drain>(name: "build-drain/1024", input: 1024);
+    bench.run<uint64, build_and_drain>(name: "build-drain/8192", input: 8192);
+    bench.run_limited<ring_buffer.RingBuffer<uint64>, pop_shared>(name: "pop/shared/128", input: small, max_allocations: 1);
+    bench.run_limited<ring_buffer.RingBuffer<uint64>, pop_shared>(name: "pop/shared/1024", input: medium, max_allocations: 1);
+    bench.run_limited<ring_buffer.RingBuffer<uint64>, pop_shared>(name: "pop/shared/8192", input: large, max_allocations: 1);
+    bench.run_limited<ring_buffer.RingBuffer<uint64>, reject_full>(name: "push/full/128", input: small, max_allocations: 0);
+    bench.run_limited<ring_buffer.RingBuffer<uint64>, reject_full>(name: "push/full/1024", input: medium, max_allocations: 0);
+    bench.run_limited<ring_buffer.RingBuffer<uint64>, reject_full>(name: "push/full/8192", input: large, max_allocations: 0);
+    bench.run<ring_buffer.RingBuffer<uint64>, capacity>(name: "capacity/128", input: small);
+    bench.run<ring_buffer.RingBuffer<uint64>, capacity>(name: "capacity/1024", input: medium);
+    bench.run<ring_buffer.RingBuffer<uint64>, capacity>(name: "capacity/8192", input: large);
+    bench.run_limited<uint64, cycle_unique>(name: "wrap/unique-batch8n/128", input: 128, max_allocations: 5);
+    bench.run_limited<uint64, cycle_unique>(name: "wrap/unique-batch8n/1024", input: 1024, max_allocations: 8);
+    bench.run_limited<uint64, cycle_unique>(name: "wrap/unique-batch8n/8192", input: 8192, max_allocations: 11);
+    return 0;
+}
+
+fn make_ring(count: uint64) -> ring_buffer.RingBuffer<uint64> {
+    var out = ring_buffer.with_capacity<uint64>(count);
+    for i in uint64(0)..count {
+        let .None = ring_buffer.push<uint64>(q: borrow out, value: i) else {
+            panic("full ring");
+        }
+    }
+    return out;
+}
+
+fn pop_shared(input: ring_buffer.RingBuffer<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let .Some(value) = ring_buffer.pop<uint64>(borrow out) else {
+        panic("empty ring");
+    }
+    return value + ring_buffer.length<uint64>(out) + index % 2;
+}
+
+fn reject_full(input: ring_buffer.RingBuffer<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let .Some(value) = ring_buffer.push<uint64>(q: borrow out, value: index) else {
+        panic("expected a full ring");
+    }
+    return value;
+}

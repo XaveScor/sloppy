@@ -1,0 +1,106 @@
+import internal.array;
+import std.bench;
+import std.set;
+
+#[derive(Copy)]
+struct Input {
+    items: set.Set,
+    keys: array.InternalArray<bytes>,
+}
+
+fn duplicate_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.items;
+    assert(len(input.keys) > 0);
+    let key = array.at(input.keys, index % len(input.keys));
+    assert(!set.insert(s: borrow out, .key));
+    return set.count(out);
+}
+
+// Each optimized empty + observation is O(1); a batch of N is O(N).
+// The barrier and loop are included, and the compiler may eliminate the
+// empty value entirely. Interpret this as a composite, not constructor latency.
+fn empty_batch(input: uint64, index: uint64) -> uint64 {
+    var sum: uint64 = 0;
+    for i in uint64(0)..input {
+        let sample = bench.sample_index(number_overflow(index + i));
+        let out = set.empty();
+        sum = number_overflow(sum + set.count(out) + sample % 2);
+    }
+    return sum;
+}
+
+// N is the number of keys and L their compared byte length. contains and
+// a duplicate insert use binary search, O(L log N) worst case. Inserting
+// or removing near the front shifts O(N) entries; a mutation of a shared
+// set also detaches its array. values materializes N keys in O(N).
+fn hit(input: Input, index: uint64) -> uint64 {
+    assert(len(input.keys) > 0);
+    let key = array.at(input.keys, index % len(input.keys));
+    assert(set.contains(s: input.items, .key));
+    assert(len(key) > 1);
+    return uint64(array.at(key, 1));
+}
+
+fn insert_front_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.items;
+    // All existing keys have two bytes. The one-byte key is new and sorts
+    // before them, so the insertion always shifts the entire array.
+    let key = b"\x00";
+    assert(set.insert(s: borrow out, .key));
+    assert(set.contains(s: out, .key));
+    return set.count(out) + index % 2;
+}
+
+fn main() -> uint8 {
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/64", input: 64);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/512", input: 512);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/4096", input: 4096);
+    let small = make_input(128);
+    let medium = make_input(1024);
+    let large = make_input(8192);
+    bench.run<Input, hit>(name: "contains/hit/128", input: small);
+    bench.run<Input, hit>(name: "contains/hit/1024", input: medium);
+    bench.run<Input, hit>(name: "contains/hit/8192", input: large);
+    bench.run_limited<Input, duplicate_shared>(name: "insert/duplicate-shared/128", input: small, max_allocations: 0);
+    bench.run_limited<Input, duplicate_shared>(name: "insert/duplicate-shared/1024", input: medium, max_allocations: 0);
+    bench.run_limited<Input, duplicate_shared>(name: "insert/duplicate-shared/8192", input: large, max_allocations: 0);
+    bench.run<Input, insert_front_shared>(name: "insert/front-shared/128", input: small);
+    bench.run<Input, insert_front_shared>(name: "insert/front-shared/1024", input: medium);
+    bench.run<Input, insert_front_shared>(name: "insert/front-shared/8192", input: large);
+    bench.run<Input, remove_front_shared>(name: "remove/front-shared/128", input: small);
+    bench.run<Input, remove_front_shared>(name: "remove/front-shared/1024", input: medium);
+    bench.run<Input, remove_front_shared>(name: "remove/front-shared/8192", input: large);
+    bench.run<Input, values>(name: "values/128", input: small);
+    bench.run<Input, values>(name: "values/1024", input: medium);
+    bench.run<Input, values>(name: "values/8192", input: large);
+    return 0;
+}
+
+fn make_input(count: uint64) -> Input {
+    var items = set.empty();
+    let keys: array.InternalArray<bytes> = collect {
+        for i in uint64(0)..count {
+            let key: bytes = array.of(byte(i / 256), byte(i % 256));
+            assert(set.insert(s: borrow items, .key));
+            yield key;
+        }
+    };
+    return new Input { .items, .keys };
+}
+
+fn remove_front_shared(input: Input, index: uint64) -> uint64 {
+    var out = input.items;
+    assert(len(input.keys) > 1);
+    let key = array.at(input.keys, index % 2);
+    assert(set.remove(s: borrow out, .key));
+    assert(!set.contains(s: out, .key));
+    return set.count(out);
+}
+
+fn values(input: Input, index: uint64) -> uint64 {
+    let out = set.values(input.items);
+    assert(len(out) > 0);
+    let key = array.at(out, index % len(out));
+    assert(len(key) > 1);
+    return uint64(array.at(key, 1));
+}

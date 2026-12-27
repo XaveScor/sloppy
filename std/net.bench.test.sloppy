@@ -1,0 +1,79 @@
+fn cleanup_path_with_retry(dir: bytes) -> Result<void, fs.FileError> {
+    try fs.mkdir(dir);
+    let path = dir + "/socket";
+    let child = path + "/child";
+    try fs.mkdir(path);
+    try fs.write(path: child, data: "child");
+    var guard = new TempDir { .dir, .path, path_armed: true, dir_armed: true };
+    try cleanup_directory(borrow guard) match {
+        (_: fs.FileError) => {
+            assert(guard.path_armed && guard.dir_armed);
+            try fs.remove(child);
+            return;
+        },
+    };
+    panic("cleanup unexpectedly removed a nonempty socket path");
+}
+
+fn cleanup_with_retry(dir: bytes) -> Result<void, fs.FileError> {
+    try fs.mkdir(dir);
+    let path = dir + "/socket";
+    let extra = dir + "/extra";
+    try fs.write(.path, data: "socket");
+    try fs.write(path: extra, data: "extra");
+    var guard = new TempDir { .dir, .path, path_armed: true, dir_armed: true };
+    try cleanup_directory(borrow guard) match {
+        (_: fs.FileError) => {
+            assert(!guard.path_armed && guard.dir_armed);
+            // The first unlink succeeded. A replacement at this path belongs
+            // to someone else, even though removing the directory failed.
+            try fs.write(.path, data: "replacement");
+            try fs.remove(extra);
+            return;
+        },
+    };
+    panic("cleanup unexpectedly removed a nonempty directory");
+}
+
+// Verify that an unrelated replacement cannot be deleted by guard Drop after
+// the original directory was explicitly removed.
+fn replace_after_cleanup(dir: bytes) -> Result<void, fs.FileError> {
+    try fs.mkdir(dir);
+    let path = dir + "/socket";
+    var guard = new TempDir { .dir, .path, path_armed: true, dir_armed: true };
+    try cleanup_directory(borrow guard);
+    try fs.mkdir(dir);
+    try fs.write(.path, data: "replacement");
+    assert(!guard.path_armed && !guard.dir_armed);
+}
+
+test cleanup_does_not_remove_replacement -> Result<void, fs.FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR") + "/replacement";
+    try replace_after_cleanup(dir);
+    let path = dir + "/socket";
+    assert(try fs.read(path) == "replacement");
+    try fs.remove(path);
+    try fs.remove(dir);
+}
+
+test cleanup_failure_rearms_guard -> Result<void, fs.FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR") + "/retry";
+    try cleanup_with_retry(dir);
+    let path = dir + "/socket";
+    assert(try fs.read(path) == "replacement");
+    try fs.remove(path);
+    try fs.remove(dir);
+}
+
+test cleanup_path_failure_rearms_guard -> Result<void, fs.FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR") + "/path-retry";
+    try cleanup_path_with_retry(dir);
+    let result = try fs.info(dir) match {
+        (e: fs.FileError) => {
+            assert(e.missing);
+            return;
+        },
+    };
+    assert(!result.dir);
+    panic("guard did not retry path cleanup");
+}

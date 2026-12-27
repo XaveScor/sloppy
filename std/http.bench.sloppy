@@ -1,0 +1,113 @@
+import std.bench;
+import std.http;
+
+// The loopback server returns a four-byte binary body. This measures the
+// complete curl subprocess, local transport, response parsing and async work;
+// OS scheduling dominates and no input-size complexity is inferred here.
+async fn get_local(input: str, index: uint64) -> uint64 {
+    let response = try await http.get(input) match {
+        (e: http.Error) => panic(e.message),
+    };
+    assert(response.status == 200 && response.body == b"Hi\x00\xff");
+    return len(response.body) + index % 2;
+}
+
+fn invalid_url(count: uint64) -> str {
+    assert(count >= 8);
+    let raw: bytes = collect {
+        yield ..b"http://";
+        for i in uint64(0)..count - 8 {
+            yield 'a' + byte(i % 1);
+        }
+        yield '\x00';
+    };
+    return try utf8(raw) match {
+        (_: Utf8Error) => panic("invalid benchmark URL"),
+    };
+}
+
+async fn main() -> uint8 {
+    await run_case(name: "get/reject-nul/64", input: invalid_url(64));
+    await run_case(name: "get/reject-nul/1024", input: invalid_url(1024));
+    await run_case(name: "get/reject-nul/8192", input: invalid_url(8192));
+    await run_local();
+    return 0;
+}
+
+// N is the URL length. Validation scans O(N) bytes and rejects the embedded
+// NUL before starting curl or making a network request. The measured async
+// call also includes coroutine setup and completion.
+async fn reject(input: str, index: uint64) -> uint64 {
+    let response = try await http.get(input) match {
+        (e: http.Error) => {
+            assert(e.message == "expected an HTTP or HTTPS URL");
+            return len(e.message) + index % 2;
+        },
+    };
+    assert(len(response.body) == 0);
+    panic("invalid URL was accepted");
+}
+
+async fn run_case(name: bytes, input: str) -> void {
+    var case = bench.open_limited(.name, max_allocations: 2);
+    if !bench.selected(case) {
+        return;
+    }
+    let first = await reject(.input, index: bench.sample_index(0));
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = await reject(.input, index: bench.sample_index(0));
+        bench.end_metrics(borrow .case, .result);
+        return;
+    }
+    while true {
+        bench.begin_sample(borrow case);
+        var sum: uint64 = 0;
+        for i in uint64(0)..bench.iterations(case) {
+            sum = number_overflow(sum + await reject(.input, index: bench.sample_index(i)));
+        }
+        if bench.end_sample(borrow .case, .sum) {
+            return;
+        }
+    }
+}
+
+async fn run_local() -> void {
+    var case = bench.open(name: "get/loopback/4");
+    if !bench.selected(case) {
+        return;
+    }
+    let port = sl_http_bench_start();
+    // A denied socket/bind is a skipped case; other failures are errors.
+    if port == 0 {
+        return;
+    }
+    if port < 0 {
+        panic(b"HTTP benchmark server start failed: " + bytes(text(port)));
+    }
+    let url = "http://127.0.0.1:" + text(port) + "/";
+    let first = await get_local(input: url, index: bench.sample_index(0));
+    bench.warmup(borrow .case, .first);
+    if bench.metrics(case) {
+        bench.begin_metrics(borrow case);
+        let result = await get_local(input: url, index: bench.sample_index(0));
+        bench.end_metrics(borrow .case, .result);
+    } else {
+        while true {
+            bench.begin_sample(borrow case);
+            var sum: uint64 = 0;
+            for i in uint64(0)..bench.iterations(case) {
+                sum = number_overflow(sum + await get_local(input: url, index: bench.sample_index(i)));
+            }
+            if bench.end_sample(borrow .case, .sum) {
+                break;
+            }
+        }
+    }
+    assert(sl_http_bench_stop() == 0);
+}
+
+extern "C" fn sl_http_bench_start() -> int32;
+
+extern "C" fn sl_http_bench_stop() -> int32;

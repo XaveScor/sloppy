@@ -1,0 +1,179 @@
+import internal.array;
+import std.bench;
+import std.map;
+import std.map.insertion_order_map;
+
+// With the original input still live, clear drops only this snapshot and
+// constructs an empty map. Cleanup of the last owner can instead cost O(N).
+fn clear_shared(input: map.InsertionOrderMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = insertion_order_map.count<uint64, uint64>(input);
+    insertion_order_map.clear<uint64, uint64>(borrow out);
+    assert(insertion_order_map.count<uint64, uint64>(out) == 0);
+    return count + index % 2;
+}
+
+fn collision(value: uint64) -> uint64 {
+    return value % 1;
+}
+
+fn collision_miss(input: map.InsertionOrderMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = insertion_order_map.count<uint64, uint64>(input);
+    assert(
+        !insertion_order_map.contains<uint64, uint64, collision, equal>(m: input, key: count + index % 2)
+    );
+    return count;
+}
+
+// Each optimized empty + observation is O(1); a batch of N is O(N).
+// The barrier and loop are included, and the compiler may eliminate the
+// empty value entirely. Interpret this as a composite, not constructor latency.
+fn empty_batch(input: uint64, index: uint64) -> uint64 {
+    var sum: uint64 = 0;
+    for i in uint64(0)..input {
+        let sample = bench.sample_index(number_overflow(index + i));
+        let out = insertion_order_map.empty<uint64, uint64>();
+        sum = number_overflow(sum + insertion_order_map.count<uint64, uint64>(out) + sample % 2);
+    }
+    return sum;
+}
+
+fn entries(input: map.InsertionOrderMap<uint64, uint64>, index: uint64) -> uint64 {
+    let out = insertion_order_map.entries<uint64, uint64>(input);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.key + item.value;
+}
+
+fn equal(a: uint64, b: uint64) -> bool {
+    return a == b;
+}
+
+fn hash(value: uint64) -> uint64 {
+    return value;
+}
+
+// N is the number of live entries, M the number of retained node slots.
+// With constant-cost hashing and equality, get is expected O(1), worst
+// O(table capacity) with collisions. entries traverses O(N) links.
+// Replacing in a shared snapshot copies O(M) node descriptors; insertion
+// and deletion also modify and may copy the slot table, O(M + capacity).
+fn hit(input: map.InsertionOrderMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = insertion_order_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let .Some(value) = insertion_order_map.get<uint64, uint64, hash, equal>(m: input, key: index % count) else {
+        panic("missing key");
+    }
+    return value;
+}
+
+fn insert_shared(input: map.InsertionOrderMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = insertion_order_map.count<uint64, uint64>(input);
+    let key = count + index % 2;
+    assert(
+        insertion_order_map.put<uint64, uint64, hash, equal>(m: borrow out, .key, value: index)
+    );
+    let .Some(value) = insertion_order_map.get<uint64, uint64, hash, equal>(m: out, .key) else {
+        panic("missing insertion");
+    }
+    return value;
+}
+
+fn main() -> uint8 {
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/64", input: 64);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/512", input: 512);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/4096", input: 4096);
+    let small = make_map(128);
+    let medium = make_map(1024);
+    let large = make_map(8192);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, hit>(name: "get/hit/128", input: small);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, hit>(name: "get/hit/1024", input: medium);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, hit>(name: "get/hit/8192", input: large);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, entries>(name: "entries/128", input: small);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, entries>(name: "entries/1024", input: medium);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, entries>(name: "entries/8192", input: large);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, replace_shared>(name: "put/shared/128", input: small);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, replace_shared>(name: "put/shared/1024", input: medium);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, replace_shared>(name: "put/shared/8192", input: large);
+    // Building collision chains is quadratic; do it only for selected cases.
+    if bench.selected(bench.open("contains/collision-miss/64")) {
+        bench.run<map.InsertionOrderMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/64", input: make_collisions(64));
+    }
+    if bench.selected(bench.open("contains/collision-miss/512")) {
+        bench.run<map.InsertionOrderMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/512", input: make_collisions(512));
+    }
+    if bench.selected(bench.open("contains/collision-miss/4096")) {
+        bench.run<map.InsertionOrderMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/4096", input: make_collisions(4096));
+    }
+    bench.run<map.InsertionOrderMap<uint64, uint64>, insert_shared>(name: "put/new-shared/128", input: small);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, insert_shared>(name: "put/new-shared/1024", input: medium);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, insert_shared>(name: "put/new-shared/8192", input: large);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, remove_shared>(name: "remove/shared/128", input: small);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, remove_shared>(name: "remove/shared/1024", input: medium);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, remove_shared>(name: "remove/shared/8192", input: large);
+    bench.run_limited<map.InsertionOrderMap<uint64, uint64>, remove_miss>(name: "remove/miss/128", input: small, max_allocations: 0);
+    bench.run_limited<map.InsertionOrderMap<uint64, uint64>, remove_miss>(name: "remove/miss/1024", input: medium, max_allocations: 0);
+    bench.run_limited<map.InsertionOrderMap<uint64, uint64>, remove_miss>(name: "remove/miss/8192", input: large, max_allocations: 0);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium);
+    bench.run<map.InsertionOrderMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large);
+    return 0;
+}
+
+fn make_collisions(count: uint64) -> map.InsertionOrderMap<uint64, uint64> {
+    var out = insertion_order_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(
+            insertion_order_map.put<uint64, uint64, collision, equal>(m: borrow out, key: i, value: i)
+        );
+    }
+    return out;
+}
+
+fn make_map(count: uint64) -> map.InsertionOrderMap<uint64, uint64> {
+    var out = insertion_order_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(
+            insertion_order_map.put<uint64, uint64, hash, equal>(m: borrow out, key: i, value: i)
+        );
+    }
+    return out;
+}
+
+fn remove_miss(input: map.InsertionOrderMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = insertion_order_map.count<uint64, uint64>(input);
+    assert(
+        !insertion_order_map.remove<uint64, uint64, hash, equal>(m: borrow out, key: count + index % 2)
+    );
+    return insertion_order_map.count<uint64, uint64>(out);
+}
+
+fn remove_shared(input: map.InsertionOrderMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = insertion_order_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let key = index % count;
+    assert(
+        insertion_order_map.remove<uint64, uint64, hash, equal>(m: borrow out, .key)
+    );
+    assert(
+        !insertion_order_map.contains<uint64, uint64, hash, equal>(m: out, .key)
+    );
+    return insertion_order_map.count<uint64, uint64>(out) + key;
+}
+
+fn replace_shared(input: map.InsertionOrderMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = insertion_order_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let key = index % count;
+    assert(
+        !insertion_order_map.put<uint64, uint64, hash, equal>(m: borrow out, .key, value: index)
+    );
+    let .Some(value) = insertion_order_map.get<uint64, uint64, hash, equal>(m: out, .key) else {
+        panic("missing replacement");
+    }
+    return value;
+}

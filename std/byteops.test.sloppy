@@ -7,6 +7,62 @@ fn partial(fd: int32, data: bytes) -> int32 {
     return 2;
 }
 
+fn reference_find(data: bytes, pattern: bytes, start: uint64) -> int64 {
+    assert(start <= len(data));
+    var pos = start;
+    while pos <= len(data) {
+        if len(pattern) <= len(data) - pos {
+            assert(pos + len(pattern) <= len(data));
+            if array.section(data, start: pos, end: pos + len(pattern)) == pattern {
+                return int64(pos);
+            }
+        }
+        if pos == len(data) {
+            break;
+        }
+        pos += 1;
+    }
+    return -1;
+}
+
+fn repeated(count: uint64, value: byte) -> bytes {
+    return collect {
+        for i in uint64(0)..count {
+            yield value + byte(i % 1);
+        }
+    };
+}
+
+test candidate_threshold_and_pattern_length_boundaries {
+    for length in uint64(15)..18 {
+        let pattern = repeated(count: length - 1, value: 'a') + "b";
+        for skipped in uint64(15)..18 {
+            let data = repeated(count: skipped, value: 'a') + pattern;
+            assert(skipped <= len(data));
+            assert(find(.data, .pattern, start: 0) == int64(skipped));
+            assert(find(.data, .pattern, start: skipped) == int64(skipped));
+            assert(skipped + 1 <= len(data));
+            assert(find(.data, .pattern, start: skipped + 1) == -1);
+        }
+    }
+}
+
+test cheap_candidate_threshold_and_remaining_tail {
+    for length in uint64(31)..35 {
+        let pattern = b"a\x00" + repeated(count: length - 2, value: 'b');
+        for skipped in uint64(31)..35 {
+            for tail in uint64(15)..19 {
+                let data = repeated(count: skipped, value: 'a') + pattern + repeated(count: tail, value: 'a');
+                assert(skipped <= len(data));
+                assert(skipped + 1 <= len(data));
+                assert(find(.data, .pattern, start: 0) == int64(skipped));
+                assert(find(.data, .pattern, start: skipped) == int64(skipped));
+                assert(find(.data, .pattern, start: skipped + 1) == -1);
+            }
+        }
+    }
+}
+
 test complete_short_writes {
     assert(write_all<partial>(fd: 1, data: "abc") == 0);
     assert(write_all<partial>(fd: -9, data: "abc") == -9);
@@ -29,6 +85,25 @@ test hits_at_the_last_possible_offset {
     assert(find(data: "aaaaa", pattern: "aab", start: 2) == -1);
 }
 
+test inexpensive_second_byte_mismatches_and_late_hits {
+    let pattern = b"a\x00" + repeated(count: 120, value: 'b');
+    let misses = repeated(count: 200, value: 'a');
+    let data = misses + pattern + misses + pattern;
+    assert(len(data) >= 523);
+    assert(find(.data, .pattern, start: 0) == 200);
+    assert(find(.data, .pattern, start: 201) == 522);
+    assert(find(.data, .pattern, start: 523) == -1);
+    for start in uint64(0)..len(data) + 1 {
+        assert(start <= len(data));
+        assert(
+            find(.data, .pattern, .start) == reference_find(.data, .pattern, .start)
+        );
+    }
+    let short = b"a\x00";
+    assert(find(data: misses + short, pattern: short, start: 0) == 200);
+    assert(find(data: misses, pattern: short, start: 0) == -1);
+}
+
 test joining_and_copying {
     assert(join(parts: array.of(), separator: ",") == "");
     assert(join(parts: array.of("only"), separator: ",") == "only");
@@ -41,6 +116,31 @@ test joining_and_copying {
     assert(copy("") == "");
 }
 
+test long_repeated_prefixes_and_overlapping_hits {
+    let data = repeated(count: 300, value: 'a') + "b";
+    let pattern = repeated(count: 31, value: 'a') + "b";
+    assert(len(data) >= 270);
+    assert(find(.data, .pattern, start: 0) == 269);
+    assert(find(.data, .pattern, start: 17) == 269);
+    assert(find(.data, .pattern, start: 269) == 269);
+    assert(find(.data, .pattern, start: 270) == -1);
+    assert(find(data: repeated(count: 300, value: 'a'), .pattern, start: 0) == -1);
+    let alternating: bytes = collect {
+        for i in uint64(0)..200 {
+            yield match i % 2 == 0 {
+                true => byte('a'),
+                false => byte('b'),
+            };
+        }
+        yield ..b"ababababababababac";
+    };
+    let overlap = b"ababababababababac";
+    assert(len(alternating) >= 201);
+    assert(find(data: alternating, pattern: overlap, start: 0) == 200);
+    assert(find(data: alternating, pattern: overlap, start: 199) == 200);
+    assert(find(data: alternating, pattern: overlap, start: 201) == -1);
+}
+
 test offsets_and_overlaps {
     assert(find(data: "aaab", pattern: "aab", start: 0) == 1);
     assert(find(data: "ababa", pattern: "aba", start: 1) == 2);
@@ -51,4 +151,69 @@ test offsets_and_overlaps {
     assert(find(data: b"\xff\x00\xff", pattern: b"\x00\xff", start: 0) == 1);
     assert(contains(data: b"\xff\x00", pattern: b"\xff"));
     assert(!contains(data: "abc", pattern: "ABC"));
+}
+
+test search_matches_reference_for_binary_data_and_all_offsets {
+    for trial in uint64(0)..160 {
+        let data: bytes = collect {
+            for i in uint64(0)..160 {
+                yield byte((i * 37 + i / 7 + trial * 11) % 5);
+            }
+        };
+        let pattern: bytes = collect {
+            for j in uint64(0)..trial % 80 {
+                yield byte((j * 37 + j / 7 + trial * 13) % 5);
+            }
+        };
+        let hit_start = trial % 96;
+        assert(hit_start + 32 <= len(data));
+        let hit = array.section(data, start: hit_start, end: hit_start + 32);
+        for start in uint64(0)..161 {
+            assert(start <= len(data));
+            assert(
+                find(.data, .pattern, .start) == reference_find(.data, .pattern, .start)
+            );
+            assert(
+                find(.data, pattern: hit, .start) == reference_find(.data, pattern: hit, .start)
+            );
+        }
+    }
+}
+
+test short_pattern_threshold_with_trailing_data {
+    for length in uint64(2)..16 {
+        let pattern = repeated(count: length - 1, value: 'a') + "b";
+        for skipped in uint64(31)..34 {
+            let data = repeated(count: skipped, value: 'a') + pattern + repeated(count: 64, value: 'a');
+            assert(skipped <= len(data));
+            assert(skipped + 1 <= len(data));
+            assert(find(.data, .pattern, start: 0) == int64(skipped));
+            assert(find(.data, .pattern, start: skipped) == int64(skipped));
+            assert(find(.data, .pattern, start: skipped + 1) == -1);
+        }
+    }
+}
+
+test short_search_matches_reference_for_dense_first_byte {
+    for trial in uint64(0)..128 {
+        var seed = trial + 1;
+        let data: bytes = collect {
+            for i in uint64(0)..256 {
+                seed = (seed * 37 + 11) % 997;
+                yield byte((seed + i % 1) % 2);
+            }
+        };
+        let pattern: bytes = collect {
+            for j in uint64(0)..trial % 8 + 8 {
+                seed = (seed * 37 + 11) % 997;
+                yield byte((seed + j % 1) % 2);
+            }
+        };
+        for start in uint64(0)..257 {
+            assert(start <= len(data));
+            assert(
+                find(.data, .pattern, .start) == reference_find(.data, .pattern, .start)
+            );
+        }
+    }
 }

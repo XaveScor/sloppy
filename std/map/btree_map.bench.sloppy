@@ -1,0 +1,171 @@
+import internal.array;
+import std.bench;
+import std.map;
+import std.map.btree_map;
+
+fn bounds(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = btree_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let key = index % (count - 1);
+    let .Some(lower_entry) = btree_map.lower_bound<uint64, uint64, less>(m: input, .key) else {
+        panic("missing lower bound");
+    }
+    let .Some(upper_entry) = btree_map.upper_bound<uint64, uint64, less>(m: input, .key) else {
+        panic("missing upper bound");
+    }
+    assert(lower_entry.key == key && upper_entry.key == key + 1);
+    return lower_entry.value + upper_entry.value;
+}
+
+// With the original input still live, clear drops only this snapshot and
+// constructs an empty map. Cleanup of the last owner can instead cost O(N).
+fn clear_shared(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_map.count<uint64, uint64>(input);
+    btree_map.clear<uint64, uint64>(borrow out);
+    assert(btree_map.count<uint64, uint64>(out) == 0);
+    return count + index % 2;
+}
+
+// Each optimized empty + observation is O(1); a batch of N is O(N).
+// The barrier and loop are included, and the compiler may eliminate the
+// empty value entirely. Interpret this as a composite, not constructor latency.
+fn empty_batch(input: uint64, index: uint64) -> uint64 {
+    var sum: uint64 = 0;
+    for i in uint64(0)..input {
+        let sample = bench.sample_index(number_overflow(index + i));
+        let out = btree_map.empty<uint64, uint64>();
+        sum = number_overflow(sum + btree_map.count<uint64, uint64>(out) + sample % 2);
+    }
+    return sum;
+}
+
+fn entries(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    let out = btree_map.entries<uint64, uint64>(input);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.key + item.value;
+}
+
+// N is the number of keys, K the output size and M the number of retained
+// tree nodes. With fixed node fanout and O(1) comparisons, lookup is
+// O(log N); range is O(log N + K). Replacing in a shared snapshot also
+// copies O(M) node descriptors and the bounded-size modified node contents.
+// Entries and keys materialize O(N) results; bounds are O(log N). Successful
+// shared deletion additionally copies O(M) descriptors and O(log N) nodes.
+fn hit(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = btree_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let .Some(value) = btree_map.get<uint64, uint64, less>(m: input, key: index % count) else {
+        panic("missing key");
+    }
+    return value;
+}
+
+fn keys(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    let out = btree_map.keys<uint64, uint64>(input);
+    assert(len(out) > 0);
+    return array.at(out, index % len(out));
+}
+
+fn less(a: uint64, b: uint64) -> bool {
+    return a < b;
+}
+
+fn main() -> uint8 {
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/64", input: 64);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/512", input: 512);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/4096", input: 4096);
+    let small = make_map(128);
+    let medium = make_map(1024);
+    let large = make_map(8192);
+    bench.run<map.BtreeMap<uint64, uint64>, hit>(name: "get/hit/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, hit>(name: "get/hit/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, hit>(name: "get/hit/8192", input: large);
+    bench.run<map.BtreeMap<uint64, uint64>, range>(name: "range/all/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, range>(name: "range/all/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, range>(name: "range/all/8192", input: large);
+    bench.run<map.BtreeMap<uint64, uint64>, replace_shared>(name: "put/shared/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, replace_shared>(name: "put/shared/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, replace_shared>(name: "put/shared/8192", input: large);
+    bench.run<map.BtreeMap<uint64, uint64>, bounds>(name: "bounds/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, bounds>(name: "bounds/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, bounds>(name: "bounds/8192", input: large);
+    bench.run<map.BtreeMap<uint64, uint64>, short_range>(name: "range/four/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, short_range>(name: "range/four/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, short_range>(name: "range/four/8192", input: large);
+    bench.run<map.BtreeMap<uint64, uint64>, entries>(name: "entries/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, entries>(name: "entries/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, entries>(name: "entries/8192", input: large);
+    bench.run<map.BtreeMap<uint64, uint64>, keys>(name: "keys/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, keys>(name: "keys/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, keys>(name: "keys/8192", input: large);
+    bench.run<map.BtreeMap<uint64, uint64>, remove_shared>(name: "remove/shared/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, remove_shared>(name: "remove/shared/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, remove_shared>(name: "remove/shared/8192", input: large);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, remove_miss>(name: "remove/miss/128", input: small, max_allocations: 0);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, remove_miss>(name: "remove/miss/1024", input: medium, max_allocations: 0);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, remove_miss>(name: "remove/miss/8192", input: large, max_allocations: 0);
+    bench.run<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small);
+    bench.run<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium);
+    bench.run<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large);
+    return 0;
+}
+
+fn make_map(count: uint64) -> map.BtreeMap<uint64, uint64> {
+    var out = btree_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(btree_map.put<uint64, uint64, less>(m: borrow out, key: i, value: i));
+    }
+    return out;
+}
+
+fn range(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = btree_map.count<uint64, uint64>(input);
+    let out = btree_map.range<uint64, uint64, less>(m: input, start: index % 2, end: count);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.key + item.value;
+}
+
+fn remove_miss(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_map.count<uint64, uint64>(input);
+    assert(
+        !btree_map.remove<uint64, uint64, less>(m: borrow out, key: count + index % 2)
+    );
+    return btree_map.count<uint64, uint64>(out);
+}
+
+fn remove_shared(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let key = index % count;
+    assert(btree_map.remove<uint64, uint64, less>(m: borrow out, .key));
+    assert(!btree_map.contains<uint64, uint64, less>(m: out, .key));
+    return btree_map.count<uint64, uint64>(out) + key;
+}
+
+fn replace_shared(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = btree_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let key = index % count;
+    assert(
+        !btree_map.put<uint64, uint64, less>(m: borrow out, .key, value: index)
+    );
+    let .Some(value) = btree_map.get<uint64, uint64, less>(m: out, .key) else {
+        panic("missing replacement");
+    }
+    return value;
+}
+
+fn short_range(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = btree_map.count<uint64, uint64>(input);
+    assert(count > 4);
+    let start = index % (count - 3);
+    let out = btree_map.range<uint64, uint64, less>(m: input, .start, end: start + 4);
+    assert(len(out) == 4);
+    return array.at(out, index % 4).value;
+}

@@ -1,0 +1,199 @@
+import internal.array;
+import std.bench;
+import std.map;
+import std.map.lru_map;
+
+// With the original input still live, clear drops only this snapshot and
+// constructs an empty map. Cleanup of the last owner can instead cost O(N).
+fn clear_shared(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = lru_map.count<uint64, uint64>(input);
+    lru_map.clear<uint64, uint64>(borrow out);
+    assert(lru_map.count<uint64, uint64>(out) == 0);
+    return count + index % 2;
+}
+
+fn collision(value: uint64) -> uint64 {
+    return value % 1;
+}
+
+fn collision_miss(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = lru_map.count<uint64, uint64>(input);
+    assert(
+        !lru_map.contains<uint64, uint64, collision, equal>(m: input, key: count + index % 2)
+    );
+    return count;
+}
+
+// Each optimized empty + observation is O(1); a batch of N is O(N).
+// The barrier and loop are included, and the compiler may eliminate the
+// empty value entirely. Interpret this as a composite, not constructor latency.
+fn empty_batch(input: uint64, index: uint64) -> uint64 {
+    var sum: uint64 = 0;
+    for i in uint64(0)..input {
+        let sample = bench.sample_index(number_overflow(index + i));
+        let out = lru_map.empty<uint64, uint64>(capacity: 1 + sample % 1024);
+        sum = number_overflow(sum + lru_map.max_count<uint64, uint64>(out) + sample % 2);
+    }
+    return sum;
+}
+
+fn entries(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    let out = lru_map.entries<uint64, uint64>(input);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    return item.key + item.value;
+}
+
+fn equal(a: uint64, b: uint64) -> bool {
+    return a == b;
+}
+
+fn evict_shared(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = lru_map.count<uint64, uint64>(input);
+    let key = count + index % 2;
+    assert(
+        lru_map.put<uint64, uint64, hash, equal>(m: borrow out, .key, value: index)
+    );
+    assert(!lru_map.contains<uint64, uint64, hash, equal>(m: out, key: 0));
+    let .Some(value) = lru_map.peek<uint64, uint64, hash, equal>(m: out, .key) else {
+        panic("missing insertion");
+    }
+    assert(lru_map.count<uint64, uint64>(out) == count);
+    return value;
+}
+
+fn get_recent(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = lru_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let .Some(value) = lru_map.get<uint64, uint64, hash, equal>(m: borrow out, key: count - 1) else {
+        panic("missing recent key");
+    }
+    return value + index % 2;
+}
+
+fn get_shared(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = lru_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    let .Some(value) = lru_map.get<uint64, uint64, hash, equal>(m: borrow out, key: index % (count - 1)) else {
+        panic("missing key");
+    }
+    assert(out.tail > 0 && out.tail - 1 < len(out.nodes));
+    let .Some(item) = array.at(out.nodes, out.tail - 1).entry else {
+        panic("missing tail");
+    }
+    assert(item.key == value);
+    return item.value;
+}
+
+fn hash(value: uint64) -> uint64 {
+    return value;
+}
+
+fn main() -> uint8 {
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/64", input: 64);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/512", input: 512);
+    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/4096", input: 4096);
+    let small = make_map(128);
+    let medium = make_map(1024);
+    let large = make_map(8192);
+    bench.run<map.LruMap<uint64, uint64>, max_count>(name: "max_count/128", input: small);
+    bench.run<map.LruMap<uint64, uint64>, max_count>(name: "max_count/1024", input: medium);
+    bench.run<map.LruMap<uint64, uint64>, max_count>(name: "max_count/8192", input: large);
+    bench.run<map.LruMap<uint64, uint64>, peek>(name: "peek/hit/128", input: small);
+    bench.run<map.LruMap<uint64, uint64>, peek>(name: "peek/hit/1024", input: medium);
+    bench.run<map.LruMap<uint64, uint64>, peek>(name: "peek/hit/8192", input: large);
+    bench.run<map.LruMap<uint64, uint64>, get_shared>(name: "get/shared/128", input: small);
+    bench.run<map.LruMap<uint64, uint64>, get_shared>(name: "get/shared/1024", input: medium);
+    bench.run<map.LruMap<uint64, uint64>, get_shared>(name: "get/shared/8192", input: large);
+    bench.run<map.LruMap<uint64, uint64>, entries>(name: "entries/128", input: small);
+    bench.run<map.LruMap<uint64, uint64>, entries>(name: "entries/1024", input: medium);
+    bench.run<map.LruMap<uint64, uint64>, entries>(name: "entries/8192", input: large);
+    // Building collision chains is quadratic; do it only for selected cases.
+    if bench.selected(bench.open("contains/collision-miss/64")) {
+        bench.run<map.LruMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/64", input: make_collisions(64));
+    }
+    if bench.selected(bench.open("contains/collision-miss/512")) {
+        bench.run<map.LruMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/512", input: make_collisions(512));
+    }
+    if bench.selected(bench.open("contains/collision-miss/4096")) {
+        bench.run<map.LruMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/4096", input: make_collisions(4096));
+    }
+    bench.run_limited<map.LruMap<uint64, uint64>, get_recent>(name: "get/recent-shared/128", input: small, max_allocations: 0);
+    bench.run_limited<map.LruMap<uint64, uint64>, get_recent>(name: "get/recent-shared/1024", input: medium, max_allocations: 0);
+    bench.run_limited<map.LruMap<uint64, uint64>, get_recent>(name: "get/recent-shared/8192", input: large, max_allocations: 0);
+    bench.run<map.LruMap<uint64, uint64>, evict_shared>(name: "put/evict-shared/128", input: small);
+    bench.run<map.LruMap<uint64, uint64>, evict_shared>(name: "put/evict-shared/1024", input: medium);
+    bench.run<map.LruMap<uint64, uint64>, evict_shared>(name: "put/evict-shared/8192", input: large);
+    bench.run<map.LruMap<uint64, uint64>, remove_shared>(name: "remove/shared/128", input: small);
+    bench.run<map.LruMap<uint64, uint64>, remove_shared>(name: "remove/shared/1024", input: medium);
+    bench.run<map.LruMap<uint64, uint64>, remove_shared>(name: "remove/shared/8192", input: large);
+    bench.run_limited<map.LruMap<uint64, uint64>, remove_miss>(name: "remove/miss/128", input: small, max_allocations: 0);
+    bench.run_limited<map.LruMap<uint64, uint64>, remove_miss>(name: "remove/miss/1024", input: medium, max_allocations: 0);
+    bench.run_limited<map.LruMap<uint64, uint64>, remove_miss>(name: "remove/miss/8192", input: large, max_allocations: 0);
+    bench.run<map.LruMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small);
+    bench.run<map.LruMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium);
+    bench.run<map.LruMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large);
+    return 0;
+}
+
+fn make_collisions(count: uint64) -> map.LruMap<uint64, uint64> {
+    var out = lru_map.empty<uint64, uint64>(capacity: count);
+    for i in uint64(0)..count {
+        assert(
+            lru_map.put<uint64, uint64, collision, equal>(m: borrow out, key: i, value: i)
+        );
+    }
+    return out;
+}
+
+fn make_map(count: uint64) -> map.LruMap<uint64, uint64> {
+    var out = lru_map.empty<uint64, uint64>(capacity: count);
+    for i in uint64(0)..count {
+        assert(
+            lru_map.put<uint64, uint64, hash, equal>(m: borrow out, key: i, value: i)
+        );
+    }
+    return out;
+}
+
+fn max_count(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    return lru_map.max_count<uint64, uint64>(input) + index % 2;
+}
+
+// N is the live entry count, M retained node slots. With constant-cost hash
+// and equality, peek and get are expected O(1), worst O(table capacity).
+// get also updates recency: a shared hit copies O(M) node descriptors.
+// A most-recent hit performs no mutation. Eviction or deletion from shared
+// storage also copies the slot table, O(M + table capacity). entries
+// traverses and materializes all N entries, O(N).
+fn peek(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = lru_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let .Some(value) = lru_map.peek<uint64, uint64, hash, equal>(m: input, key: index % count) else {
+        panic("missing key");
+    }
+    return value;
+}
+
+fn remove_miss(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = lru_map.count<uint64, uint64>(input);
+    assert(
+        !lru_map.remove<uint64, uint64, hash, equal>(m: borrow out, key: count + index % 2)
+    );
+    return lru_map.count<uint64, uint64>(out);
+}
+
+fn remove_shared(input: map.LruMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = lru_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    let key = index % count;
+    assert(lru_map.remove<uint64, uint64, hash, equal>(m: borrow out, .key));
+    assert(!lru_map.contains<uint64, uint64, hash, equal>(m: out, .key));
+    return lru_map.count<uint64, uint64>(out) + key;
+}

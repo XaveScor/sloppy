@@ -1,0 +1,108 @@
+import std.bench;
+import std.collections.bloom_filter;
+
+// Includes create, growth to the highest selected word, and 129 inserts in
+// unique storage. Time is O(W + H*129) amortized for this hash and input.
+fn build_unique(input: uint64, index: uint64) -> uint64 {
+    var out = bloom_filter.create<uint64>(bit_count: input, hash_count: 4);
+    bloom_filter.insert<uint64, hash>(filter: borrow out, value: input / 64 - 1);
+    for value in uint64(0)..128 {
+        bloom_filter.insert<uint64, hash>(filter: borrow out, .value);
+    }
+    assert(bloom_filter.contains<uint64, hash>(filter: out, value: index % 128));
+    return out.bits.count;
+}
+
+// clear drops W initialized words; a shared filter first detaches them.
+fn clear_shared(input: bloom_filter.BloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    bloom_filter.clear<uint64>(borrow out);
+    assert(!bloom_filter.contains<uint64, hash>(filter: out, value: index % 128));
+    return index % 128;
+}
+
+// H is the hash count and W the initialized word count. A successful hit
+// costs O(H) with constant-cost hashes; a miss may exit early. Insertion
+// costs O(H) when storage already covers the indices, but may initialize
+// additional words on growth; a shared update can also copy O(W) words.
+fn contains_hit(input: bloom_filter.BloomFilter<uint64>, index: uint64) -> uint64 {
+    assert(bloom_filter.contains<uint64, hash>(filter: input, value: index % 128));
+    return index % 128;
+}
+
+fn contains_miss(input: bloom_filter.BloomFilter<uint64>, index: uint64) -> uint64 {
+    let value = 128 + index % 128;
+    assert(!bloom_filter.contains<uint64, hash>(filter: input, .value));
+    return value;
+}
+
+// create starts with empty storage; the measured call also performs one
+// guaranteed miss to consume the returned filter.
+fn create(input: uint64, index: uint64) -> uint64 {
+    let out = bloom_filter.create<uint64>(bit_count: input, hash_count: 4);
+    assert(!bloom_filter.contains<uint64, hash>(filter: out, value: index % 2));
+    return input + index % 2;
+}
+
+fn hash(value: uint64, seed: uint64) -> uint64 {
+    return value * 64 + seed;
+}
+
+fn insert_duplicate(input: bloom_filter.BloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let value = index % 128;
+    bloom_filter.insert<uint64, hash>(filter: borrow out, .value);
+    assert(bloom_filter.contains<uint64, hash>(filter: out, .value));
+    return out.bits.count;
+}
+
+fn insert_shared(input: bloom_filter.BloomFilter<uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let value = 128 + index % 128;
+    assert(!bloom_filter.contains<uint64, hash>(filter: out, .value));
+    bloom_filter.insert<uint64, hash>(filter: borrow out, .value);
+    assert(bloom_filter.contains<uint64, hash>(filter: out, .value));
+    return value;
+}
+
+fn main() -> uint8 {
+    let h4 = make_filter(bits: 65536, hashes: 4);
+    let h16 = make_filter(bits: 65536, hashes: 16);
+    let h64 = make_filter(bits: 65536, hashes: 64);
+    let w8192 = make_filter(bits: 524288, hashes: 4);
+    let w65536 = make_filter(bits: 4194304, hashes: 4);
+    bench.run_limited<uint64, create>(name: "create-plus-miss/65536", input: 65536, max_allocations: 0);
+    bench.run_limited<uint64, create>(name: "create-plus-miss/524288", input: 524288, max_allocations: 0);
+    bench.run_limited<uint64, create>(name: "create-plus-miss/4194304", input: 4194304, max_allocations: 0);
+    bench.run<uint64, build_unique>(name: "insert/build-unique/w1024", input: 65536);
+    bench.run<uint64, build_unique>(name: "insert/build-unique/w8192", input: 524288);
+    bench.run<uint64, build_unique>(name: "insert/build-unique/w65536", input: 4194304);
+    bench.run_limited<bloom_filter.BloomFilter<uint64>, contains_miss>(name: "contains/miss/h4", input: h4, max_allocations: 0);
+    bench.run_limited<bloom_filter.BloomFilter<uint64>, contains_miss>(name: "contains/miss/h16", input: h16, max_allocations: 0);
+    bench.run_limited<bloom_filter.BloomFilter<uint64>, contains_miss>(name: "contains/miss/h64", input: h64, max_allocations: 0);
+    bench.run_limited<bloom_filter.BloomFilter<uint64>, insert_duplicate>(name: "insert/duplicate/h4", input: h4, max_allocations: 0);
+    bench.run_limited<bloom_filter.BloomFilter<uint64>, insert_duplicate>(name: "insert/duplicate/h16", input: h16, max_allocations: 0);
+    bench.run_limited<bloom_filter.BloomFilter<uint64>, insert_duplicate>(name: "insert/duplicate/h64", input: h64, max_allocations: 0);
+    bench.run<bloom_filter.BloomFilter<uint64>, contains_hit>(name: "contains/hit/h4", input: h4);
+    bench.run<bloom_filter.BloomFilter<uint64>, contains_hit>(name: "contains/hit/h16", input: h16);
+    bench.run<bloom_filter.BloomFilter<uint64>, contains_hit>(name: "contains/hit/h64", input: h64);
+    bench.run<bloom_filter.BloomFilter<uint64>, insert_shared>(name: "insert/shared/h4-w1024", input: h4);
+    bench.run<bloom_filter.BloomFilter<uint64>, insert_shared>(name: "insert/shared/h16-w1024", input: h16);
+    bench.run<bloom_filter.BloomFilter<uint64>, insert_shared>(name: "insert/shared/h64-w1024", input: h64);
+    bench.run<bloom_filter.BloomFilter<uint64>, insert_shared>(name: "insert/shared/h4-w8192", input: w8192);
+    bench.run<bloom_filter.BloomFilter<uint64>, insert_shared>(name: "insert/shared/h4-w65536", input: w65536);
+    bench.run<bloom_filter.BloomFilter<uint64>, clear_shared>(name: "clear/shared/w1024", input: h4);
+    bench.run<bloom_filter.BloomFilter<uint64>, clear_shared>(name: "clear/shared/w8192", input: w8192);
+    bench.run<bloom_filter.BloomFilter<uint64>, clear_shared>(name: "clear/shared/w65536", input: w65536);
+    return 0;
+}
+
+fn make_filter(bits: uint64, hashes: uint64) -> bloom_filter.BloomFilter<uint64> {
+    var out = bloom_filter.create<uint64>(bit_count: bits, hash_count: hashes);
+    for value in uint64(0)..128 {
+        bloom_filter.insert<uint64, hash>(filter: borrow out, .value);
+    }
+    // Initialize storage through the final word, independently of H.
+    bloom_filter.insert<uint64, hash>(filter: borrow out, value: bits / 64 - 1);
+    return out;
+}

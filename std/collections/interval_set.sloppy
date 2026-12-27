@@ -19,6 +19,25 @@ pub fn at(s: IntervalSet, index: uint64) -> Interval
     return array.get<Interval>(xs: s.ranges, .index);
 }
 
+// Move the suffix once after replacing/removing a contiguous range.
+fn compact(s: borrow IntervalSet, from: uint64, to: uint64) -> void {
+    let n = len(s.ranges.storage);
+    assert(to <= from && from <= n);
+    if from == to {
+        return;
+    }
+    var src = from;
+    var dest = to;
+    while src < n {
+        assert(src < len(s.ranges.storage) && dest < len(s.ranges.storage));
+        let value = array.get<Interval>(xs: s.ranges, index: src);
+        array.set<Interval>(xs: borrow s.ranges, index: dest, .value);
+        src += 1;
+        dest += 1;
+    }
+    array.truncate<Interval>(xs: borrow s.ranges, count: dest);
+}
+
 pub fn contains(s: IntervalSet, value: uint64) -> bool {
     var lo: uint64 = 0;
     var hi = len(s.ranges.storage);
@@ -50,28 +69,47 @@ pub fn insert(s: borrow IntervalSet, start: uint64, end: uint64) -> void {
     if start == end {
         return;
     }
-    var lo = start;
-    var hi = end;
     var i: uint64 = 0;
     while i < len(s.ranges.storage) {
         let range = array.get<Interval>(xs: s.ranges, index: i);
-        if range.end < lo {
+        if range.end < start {
             i += 1;
-        } else if range.start > hi {
-            break;
         } else {
-            if range.start < lo {
-                lo = range.start;
-            }
-            if range.end > hi {
-                hi = range.end;
-            }
-            let removed = array.remove<Interval>(xs: borrow s.ranges, index: i);
-            assert(removed.start == range.start);
+            break;
         }
     }
-    assert(i <= len(s.ranges.storage));
-    array.insert<Interval>(xs: borrow s.ranges, index: i, value: new Interval { start: lo, end: hi });
+    let first = i;
+    var lo = start;
+    var hi = end;
+    while i < len(s.ranges.storage) {
+        let candidate = array.get<Interval>(xs: s.ranges, index: i);
+        if candidate.start > hi {
+            break;
+        }
+        if candidate.start < lo {
+            lo = candidate.start;
+        }
+        if candidate.end > hi {
+            hi = candidate.end;
+        }
+        i += 1;
+    }
+    if first == i {
+        assert(first <= len(s.ranges.storage));
+        array.insert<Interval>(
+            xs: borrow s.ranges,
+            index: first,
+            value: new Interval { start: lo, end: hi }
+        );
+        return;
+    }
+    assert(first < len(s.ranges.storage));
+    array.set<Interval>(
+        xs: borrow s.ranges,
+        index: first,
+        value: new Interval { start: lo, end: hi }
+    );
+    compact(borrow .s, from: i, to: first + 1);
 }
 
 pub fn remove(s: borrow IntervalSet, start: uint64, end: uint64) -> void {
@@ -84,38 +122,65 @@ pub fn remove(s: borrow IntervalSet, start: uint64, end: uint64) -> void {
         let range = array.get<Interval>(xs: s.ranges, index: i);
         if range.end <= start {
             i += 1;
-        } else if range.start >= end {
-            return;
-        } else if range.start < start && range.end > end {
-            array.set<Interval>(
-                xs: borrow s.ranges,
-                index: i,
-                value: new Interval { start: range.start, end: start }
-            );
-            assert(i + 1 <= len(s.ranges.storage));
-            array.insert<Interval>(
-                xs: borrow s.ranges,
-                index: i + 1,
-                value: new Interval { start: end, end: range.end }
-            );
-            return;
-        } else if range.start < start {
-            array.set<Interval>(
-                xs: borrow s.ranges,
-                index: i,
-                value: new Interval { start: range.start, end: start }
-            );
-            i += 1;
-        } else if range.end > end {
-            array.set<Interval>(
-                xs: borrow s.ranges,
-                index: i,
-                value: new Interval { start: end, end: range.end }
-            );
-            return;
         } else {
-            let removed = array.remove<Interval>(xs: borrow s.ranges, index: i);
-            assert(removed.start == range.start);
+            break;
         }
     }
+    if i == len(s.ranges.storage) {
+        return;
+    }
+    assert(i < len(s.ranges.storage));
+    let first = i;
+    let first_range = array.get<Interval>(xs: s.ranges, index: first);
+    if first_range.start >= end {
+        return;
+    }
+    if first_range.start < start && first_range.end > end {
+        // Reserve before the first write: a shared full buffer can transfer
+        // directly to its enlarged copy instead of detaching and growing.
+        let minimum = len(s.ranges.storage) + 1;
+        array.reserve<Interval>(xs: borrow s.ranges, .minimum);
+        assert(first < len(s.ranges.storage));
+        array.set<Interval>(
+            xs: borrow s.ranges,
+            index: first,
+            value: new Interval { start: first_range.start, end: start }
+        );
+        assert(first + 1 <= len(s.ranges.storage));
+        array.insert<Interval>(
+            xs: borrow s.ranges,
+            index: first + 1,
+            value: new Interval { start: end, end: first_range.end }
+        );
+        return;
+    }
+    while i < len(s.ranges.storage) {
+        let candidate = array.get<Interval>(xs: s.ranges, index: i);
+        if candidate.start >= end {
+            break;
+        }
+        i += 1;
+    }
+    assert(i > first && i - 1 < len(s.ranges.storage));
+    let last_range = array.get<Interval>(xs: s.ranges, index: i - 1);
+    var dest = first;
+    if first_range.start < start {
+        assert(dest < len(s.ranges.storage));
+        array.set<Interval>(
+            xs: borrow s.ranges,
+            index: dest,
+            value: new Interval { start: first_range.start, end: start }
+        );
+        dest += 1;
+    }
+    if last_range.end > end {
+        assert(dest < len(s.ranges.storage));
+        array.set<Interval>(
+            xs: borrow s.ranges,
+            index: dest,
+            value: new Interval { start: end, end: last_range.end }
+        );
+        dest += 1;
+    }
+    compact(borrow .s, from: i, to: dest);
 }

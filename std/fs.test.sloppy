@@ -1,5 +1,32 @@
 import std.process;
 
+struct TestReader {
+    calls: uint64,
+    mode: uint8,
+}
+
+// buffer(n) starts with zero bytes, so this reader can return deterministic
+// synthetic data without a platform-specific way to mutate a Buffer.
+fn scripted_read(source: borrow TestReader, data: borrow Buffer) -> int64 {
+    source.calls += 1;
+    if source.mode == 1 {
+        if source.calls == 1 {
+            return 1;
+        }
+        return -5;
+    }
+    if source.mode == 2 {
+        if source.calls == 1 {
+            return 1;
+        }
+        return int64(buffer_len(borrow data));
+    }
+    if source.calls <= 4 {
+        return 1;
+    }
+    return 0;
+}
+
 test atomic_replace_and_failure_cleanup -> Result<void, FileError | process.ProcessError> {
     let dir = try process.env("SLOPPY_TEST_DIR");
     let folder = dir + "/atomic";
@@ -83,6 +110,26 @@ test exclusive_files_seek_sync_and_publish -> Result<void, FileError | process.P
     panic("overwrote destination");
 }
 
+test fifo_limit_does_not_consume_the_tail -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let fifo = dir + "/limited-fifo";
+    let made = try process.run(program: "/usr/bin/mkfifo", arguments: array.of(fifo));
+    assert(made.code == 0 && made.signal == 0);
+    let writer = try process.spawn(
+        program: "/bin/sh",
+        arguments: array.of("-c", "exec > \"$1\"; printf a; sleep 0.05; printf bcdefgh", "sh", fifo)
+    );
+    var file = try open_read(fifo);
+    let first = try read_chunk(borrow .file, limit: 3);
+    assert(first.data == "abc" && !first.eof);
+    let tail = try read_all(borrow file);
+    assert(tail == "defgh");
+    close(move file);
+    let status = try process.wait(move writer);
+    assert(status.code == 0 && status.signal == 0);
+    try remove(fifo);
+}
+
 test lock_contention_and_release -> Result<void, FileError | process.ProcessError> {
     let dir = try process.env("SLOPPY_TEST_DIR");
     let first = try lock(dir);
@@ -157,6 +204,59 @@ test recursive_directories -> Result<void, FileError | process.ProcessError> {
     assert(try info(child).dir);
     try remove(child);
     try remove(parent);
+}
+
+test scripted_short_reads_cover_errors_limits_and_full_reuse {
+    var fragmented = new TestReader { calls: 0, mode: 0 };
+    let many = try read_chunk_from<TestReader, scripted_read>(source: borrow fragmented, limit: 100000) match {
+        (many_error: FileError) => panic(many_error.message),
+    };
+    assert(many.data == b"\x00\x00\x00\x00" && !many.eof && fragmented.calls == 5);
+    var failing = new TestReader { calls: 0, mode: 1 };
+    let never = try read_chunk_from<TestReader, scripted_read>(source: borrow failing, limit: 100000) match {
+        (read_error: FileError) => {
+            assert(len(read_error.message) > 0 && failing.calls == 2);
+            var bounded = new TestReader { calls: 0, mode: 2 };
+            let limited = try read_chunk_from<TestReader, scripted_read>(source: borrow bounded, limit: 4) match {
+                (limit_error: FileError) => panic(limit_error.message),
+            };
+            assert(limited.data == b"\x00\x00\x00\x00" && !limited.eof && bounded.calls == 2);
+            var full = new TestReader { calls: 0, mode: 2 };
+            let block = try read_chunk_from<TestReader, scripted_read>(source: borrow full, limit: 65537) match {
+                (full_error: FileError) => panic(full_error.message),
+            };
+            assert(len(block.data) == 65537 && !block.eof && full.calls == 2);
+            return;
+        },
+    };
+    panic(never.data);
+}
+
+// POSIX FIFO writes are split so a short read must not be treated as EOF.
+// The writer closes after the last fragment, allowing read_chunk to finish.
+test short_fifo_reads_are_combined_until_eof -> Result<void, FileError | process.ProcessError> {
+    let dir = try process.env("SLOPPY_TEST_DIR");
+    let fifo = dir + "/short-fifo";
+    let made = try process.run(program: "/usr/bin/mkfifo", arguments: array.of(fifo));
+    assert(made.code == 0 && made.signal == 0);
+    let writer = try process.spawn(
+        program: "/bin/sh",
+        arguments: array.of(
+            "-c",
+            "exec > \"$1\"; printf a; sleep 0.05; printf bc; sleep 0.05; printf def",
+            "sh",
+            fifo
+        )
+    );
+    var file = try open_read(fifo);
+    let first = try read_chunk(borrow .file, limit: 32);
+    assert(first.data == "abcdef" && !first.eof);
+    let end = try read_chunk(borrow .file, limit: 32);
+    assert(end.data == "" && end.eof);
+    close(move file);
+    let status = try process.wait(move writer);
+    assert(status.code == 0 && status.signal == 0);
+    try remove(fifo);
 }
 
 test sort_byte_names {

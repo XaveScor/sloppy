@@ -1,0 +1,281 @@
+import internal.array;
+import std.bench;
+import std.map;
+import std.map.hash_multi_map;
+
+fn append_shared(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    assert(
+        !hash_multi_map.insert<uint64, uint64, hash, equal>(m: borrow out, key: 0, value: index)
+    );
+    let values = hash_multi_map.get<uint64, uint64, hash, equal>(m: out, key: 0);
+    assert(len(values) > 0);
+    return array.at(values, len(values) - 1);
+}
+
+fn build_bucket(input: uint64, index: uint64) -> uint64 {
+    var out = hash_multi_map.empty<uint64, uint64>();
+    for i in uint64(0)..input {
+        let fresh = hash_multi_map.insert<uint64, uint64, hash, equal>(m: borrow out, key: 0, value: i + index % 2);
+        assert(fresh == (i == 0));
+    }
+    let values = hash_multi_map.get<uint64, uint64, hash, equal>(m: out, key: 0);
+    assert(len(values) > 0);
+    return array.at(values, index % len(values));
+}
+
+// With the original input still live, clear drops only this snapshot and
+// constructs an empty map. Cleanup of the last owner can instead cost O(N).
+fn clear_shared(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_multi_map.count<uint64, uint64>(input);
+    hash_multi_map.clear<uint64, uint64>(borrow out);
+    assert(hash_multi_map.count<uint64, uint64>(out) == 0);
+    return count + index % 2;
+}
+
+fn collision(value: uint64) -> uint64 {
+    return value % 1;
+}
+
+fn collision_miss(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = hash_multi_map.distinct_count<uint64, uint64>(input);
+    assert(
+        !hash_multi_map.contains<uint64, uint64, collision, equal>(m: input, key: count + index % 2)
+    );
+    return count;
+}
+
+fn drain_back_shared(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_multi_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    var checksum: uint64 = 0;
+    for i in uint64(0)..count {
+        let value = (count - 1 - i + index % 2) % count;
+        assert(
+            hash_multi_map.remove_one<uint64, uint64, hash, equal, equal>(m: borrow out, key: 0, .value)
+        );
+        checksum += value;
+    }
+    assert(hash_multi_map.count<uint64, uint64>(out) == 0);
+    assert(hash_multi_map.count<uint64, uint64>(input) == count);
+    let original = hash_multi_map.get<uint64, uint64, hash, equal>(m: input, key: 0);
+    assert(len(original) == count && len(original) > 0);
+    assert(array.at(original, 0) == 0 && array.at(original, count - 1) == count - 1);
+    return checksum;
+}
+
+// Each successful remove_one scans and constructs a new bucket of the
+// survivors. Draining B values therefore costs O(B^2), even when repeatedly
+// removing the last value. The first removal also detaches the shared map.
+fn drain_front_shared(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_multi_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    var checksum: uint64 = 0;
+    for i in uint64(0)..count {
+        let value = (i + index % 2) % count;
+        assert(
+            hash_multi_map.remove_one<uint64, uint64, hash, equal, equal>(m: borrow out, key: 0, .value)
+        );
+        checksum += value;
+    }
+    assert(hash_multi_map.count<uint64, uint64>(out) == 0);
+    assert(hash_multi_map.count<uint64, uint64>(input) == count);
+    let original = hash_multi_map.get<uint64, uint64, hash, equal>(m: input, key: 0);
+    assert(len(original) == count && len(original) > 0);
+    assert(array.at(original, 0) == 0 && array.at(original, count - 1) == count - 1);
+    return checksum;
+}
+
+fn entries(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    let out = hash_multi_map.entries<uint64, uint64>(input);
+    assert(len(out) > 0);
+    let item = array.at(out, index % len(out));
+    assert(len(item.values) > 0);
+    return item.key + array.at(item.values, 0);
+}
+
+fn equal(a: uint64, b: uint64) -> bool {
+    return a == b;
+}
+
+fn hash(value: uint64) -> uint64 {
+    return value;
+}
+
+// D is the number of distinct keys; B is the value count for the queried key.
+// With O(1) hash and equality, lookup is expected O(1), worst O(capacity);
+// removing one value scans and reconstructs its bucket in O(B). Shared
+// updates also detach backing arrays, which can cost O(capacity + B).
+// Building one unique bucket is O(B) amortized, including geometric growth.
+// entries scans the entire table. Removing a whole shared bucket does not
+// copy the B values, since the original snapshot still owns them.
+fn hit(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    let count = hash_multi_map.distinct_count<uint64, uint64>(input);
+    assert(count > 0);
+    let values = hash_multi_map.get<uint64, uint64, hash, equal>(m: input, key: index % count);
+    assert(len(values) == 2);
+    return array.at(values, index % 2);
+}
+
+fn main() -> uint8 {
+    let small = make_map(128);
+    let medium = make_map(1024);
+    let large = make_map(8192);
+    let bucket_small = make_bucket(128);
+    let bucket_medium = make_bucket(1024);
+    let bucket_large = make_bucket(8192);
+    let bucket_drain_medium = make_bucket(512);
+    let bucket_drain_large = make_bucket(2048);
+    bench.run<map.HashMultiMap<uint64, uint64>, hit>(name: "get/hit/128-keys", input: small);
+    bench.run<map.HashMultiMap<uint64, uint64>, hit>(name: "get/hit/1024-keys", input: medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, hit>(name: "get/hit/8192-keys", input: large);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_shared>(name: "remove_one/shared/128-keys", input: small);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_shared>(name: "remove_one/shared/1024-keys", input: medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_shared>(name: "remove_one/shared/8192-keys", input: large);
+    bench.run<map.HashMultiMap<uint64, uint64>, append_shared>(name: "insert/shared/128-values", input: bucket_small);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_last_shared>(name: "remove_one/last-shared/128-values", input: bucket_small);
+    bench.run<map.HashMultiMap<uint64, uint64>, append_shared>(name: "insert/shared/1024-values", input: bucket_medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_last_shared>(name: "remove_one/last-shared/1024-values", input: bucket_medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, append_shared>(name: "insert/shared/8192-values", input: bucket_large);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_last_shared>(name: "remove_one/last-shared/8192-values", input: bucket_large);
+    bench.run_limited<uint64, build_bucket>(name: "build/one-key/128-values", input: 128, max_allocations: 7);
+    bench.run_limited<uint64, build_bucket>(name: "build/one-key/1024-values", input: 1024, max_allocations: 10);
+    bench.run_limited<uint64, build_bucket>(name: "build/one-key/8192-values", input: 8192, max_allocations: 13);
+    // Building collision chains is quadratic; do it only for selected cases.
+    if bench.selected(bench.open("contains/collision-miss/64")) {
+        bench.run<map.HashMultiMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/64", input: make_collisions(64));
+    }
+    if bench.selected(bench.open("contains/collision-miss/512")) {
+        bench.run<map.HashMultiMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/512", input: make_collisions(512));
+    }
+    if bench.selected(bench.open("contains/collision-miss/4096")) {
+        bench.run<map.HashMultiMap<uint64, uint64>, collision_miss>(name: "contains/collision-miss/4096", input: make_collisions(4096));
+    }
+    bench.run<map.HashMultiMap<uint64, uint64>, entries>(name: "entries/128-keys", input: small);
+    bench.run<map.HashMultiMap<uint64, uint64>, entries>(name: "entries/1024-keys", input: medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, entries>(name: "entries/8192-keys", input: large);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_key_shared>(name: "remove_key/shared/128-keys", input: small);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_key_shared>(name: "remove_key/shared/1024-keys", input: medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_key_shared>(name: "remove_key/shared/8192-keys", input: large);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_bucket_shared>(name: "remove_key/shared/128-values", input: bucket_small);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_bucket_shared>(name: "remove_key/shared/1024-values", input: bucket_medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, remove_bucket_shared>(name: "remove_key/shared/8192-values", input: bucket_large);
+    bench.run_limited<map.HashMultiMap<uint64, uint64>, remove_miss>(name: "remove_key/miss/128-keys", input: small, max_allocations: 0);
+    bench.run_limited<map.HashMultiMap<uint64, uint64>, remove_miss>(name: "remove_key/miss/1024-keys", input: medium, max_allocations: 0);
+    bench.run_limited<map.HashMultiMap<uint64, uint64>, remove_miss>(name: "remove_key/miss/8192-keys", input: large, max_allocations: 0);
+    bench.run<map.HashMultiMap<uint64, uint64>, drain_front_shared>(name: "remove_one/drain-front-shared/128-values", input: bucket_small);
+    bench.run<map.HashMultiMap<uint64, uint64>, drain_front_shared>(name: "remove_one/drain-front-shared/512-values", input: bucket_drain_medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, drain_front_shared>(name: "remove_one/drain-front-shared/2048-values", input: bucket_drain_large);
+    bench.run<map.HashMultiMap<uint64, uint64>, drain_back_shared>(name: "remove_one/drain-back-shared/128-values", input: bucket_small);
+    bench.run<map.HashMultiMap<uint64, uint64>, drain_back_shared>(name: "remove_one/drain-back-shared/512-values", input: bucket_drain_medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, drain_back_shared>(name: "remove_one/drain-back-shared/2048-values", input: bucket_drain_large);
+    bench.run_limited<map.HashMultiMap<uint64, uint64>, remove_value_miss>(name: "remove_one/missing-value/128", input: bucket_small, max_allocations: 0);
+    bench.run_limited<map.HashMultiMap<uint64, uint64>, remove_value_miss>(name: "remove_one/missing-value/1024", input: bucket_medium, max_allocations: 0);
+    bench.run_limited<map.HashMultiMap<uint64, uint64>, remove_value_miss>(name: "remove_one/missing-value/8192", input: bucket_large, max_allocations: 0);
+    bench.run<map.HashMultiMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small);
+    bench.run<map.HashMultiMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium);
+    bench.run<map.HashMultiMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large);
+    return 0;
+}
+
+fn make_bucket(count: uint64) -> map.HashMultiMap<uint64, uint64> {
+    var out = hash_multi_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        let fresh = hash_multi_map.insert<uint64, uint64, hash, equal>(m: borrow out, key: 0, value: i);
+        assert(fresh == (i == 0));
+    }
+    return out;
+}
+
+fn make_collisions(count: uint64) -> map.HashMultiMap<uint64, uint64> {
+    var out = hash_multi_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(
+            hash_multi_map.insert<uint64, uint64, collision, equal>(m: borrow out, key: i, value: i)
+        );
+    }
+    return out;
+}
+
+fn make_map(count: uint64) -> map.HashMultiMap<uint64, uint64> {
+    var out = hash_multi_map.empty<uint64, uint64>();
+    for i in uint64(0)..count {
+        assert(
+            hash_multi_map.insert<uint64, uint64, hash, equal>(m: borrow out, key: i, value: i)
+        );
+        assert(
+            !hash_multi_map.insert<uint64, uint64, hash, equal>(m: borrow out, key: i, value: i + 1)
+        );
+    }
+    return out;
+}
+
+fn remove_bucket_shared(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_multi_map.count<uint64, uint64>(input);
+    let removed = hash_multi_map.remove_key<uint64, uint64, hash, equal>(m: borrow out, key: 0);
+    assert(removed == count && hash_multi_map.count<uint64, uint64>(out) == 0);
+    return removed + index % 2;
+}
+
+fn remove_key_shared(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let distinct = hash_multi_map.distinct_count<uint64, uint64>(input);
+    assert(distinct > 0);
+    let key = index % distinct;
+    let removed = hash_multi_map.remove_key<uint64, uint64, hash, equal>(m: borrow out, .key);
+    assert(
+        removed == 2 && !hash_multi_map.contains<uint64, uint64, hash, equal>(m: out, .key)
+    );
+    return hash_multi_map.count<uint64, uint64>(out) + key;
+}
+
+fn remove_last_shared(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_multi_map.count<uint64, uint64>(input);
+    assert(count > 1);
+    assert(
+        hash_multi_map.remove_one<uint64, uint64, hash, equal, equal>(m: borrow out, key: 0, value: count - 1)
+    );
+    let values = hash_multi_map.get<uint64, uint64, hash, equal>(m: out, key: 0);
+    assert(len(values) == count - 1 && len(values) > 0);
+    return array.at(values, index % len(values));
+}
+
+fn remove_miss(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_multi_map.distinct_count<uint64, uint64>(input);
+    let removed = hash_multi_map.remove_key<uint64, uint64, hash, equal>(m: borrow out, key: count + index % 2);
+    assert(removed == 0);
+    return hash_multi_map.count<uint64, uint64>(out);
+}
+
+fn remove_shared(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_multi_map.distinct_count<uint64, uint64>(input);
+    assert(count > 0);
+    let key = index % count;
+    assert(
+        hash_multi_map.remove_one<uint64, uint64, hash, equal, equal>(m: borrow out, .key, value: key)
+    );
+    let values = hash_multi_map.get<uint64, uint64, hash, equal>(m: out, .key);
+    assert(len(values) == 1);
+    return array.at(values, 0);
+}
+
+// A missing value scans B entries, makes no mutation and must not detach the
+// shared bucket. The allocation limit below catches accidental COW work.
+fn remove_value_miss(input: map.HashMultiMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input;
+    let count = hash_multi_map.count<uint64, uint64>(input);
+    assert(count > 0);
+    assert(
+        !hash_multi_map.remove_one<uint64, uint64, hash, equal, equal>(m: borrow out, key: 0, value: count + index % 2)
+    );
+    let values = hash_multi_map.get<uint64, uint64, hash, equal>(m: out, key: 0);
+    assert(len(values) == count && len(values) > 0);
+    return array.at(values, index % len(values));
+}
