@@ -7,27 +7,28 @@ import lexer;
 import parser;
 import std.collections.grow;
 import std.map;
+import std.map.btree_map;
 import std.set;
 import walk;
 
 // The loader registers direct imports before descending into dependencies.
 #[derive(Copy)]
 pub struct Imports {
-    paths: map.Map<bytes>,
+    paths: map.BtreeMap<bytes, bytes>,
 }
 
 // Only qualified names cross module boundaries.
 #[derive(Copy)]
 pub struct Registry {
     exports: set.Set,
-    constants: map.Map<ast.Constant>,
+    constants: map.BtreeMap<bytes, ast.Constant>,
 }
 
 #[derive(Copy)]
 pub struct Scope {
     registry: Registry,
     prefix: bytes,
-    imports: map.Map<bytes>,
+    imports: map.BtreeMap<bytes, bytes>,
     used: set.Set,
     locals: set.Set,
     in_function: bool,
@@ -40,10 +41,10 @@ pub struct Scope {
 }
 
 pub fn add_import(table: borrow Imports, alias: bytes, path: bytes) -> bool {
-    if map.contains<bytes>(m: table.paths, key: alias) {
+    if btree_map.contains<bytes, bytes, map.bytes_before>(m: table.paths, key: alias) {
         return false;
     }
-    return map.put<bytes>(m: borrow table.paths, key: alias, value: path);
+    return btree_map.put<bytes, bytes, map.bytes_before>(m: borrow table.paths, key: alias, value: path);
 }
 
 pub fn array_op(name: bytes) -> bool {
@@ -87,7 +88,7 @@ fn binding_name(s: borrow Scope, at: lexer.Cursor, name: bytes) -> Result<void, 
             generic_error(.at, message: b"binding shadows generic parameter '" + name + "'")
         );
     }
-    if map.contains<ast.Constant>(m: s.registry.constants, key: s.prefix + name) || map.contains<bytes>(m: s.imports, key: name) {
+    if btree_map.contains<bytes, ast.Constant, map.bytes_before>(m: s.registry.constants, key: s.prefix + name) || btree_map.contains<bytes, bytes, map.bytes_before>(m: s.imports, key: name) {
         return err(issue(.at, message: b"binding shadows an import or constant '" + name + "'"));
     }
     if set.contains(s: s.locals, key: name) {
@@ -149,7 +150,7 @@ pub fn builtin(name: bytes) -> bool {
 }
 
 fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Result<void, parser.ParseError> {
-    if map.contains<bytes>(m: s.imports, key: name) || !set.insert(s: borrow s.locals, key: name) {
+    if btree_map.contains<bytes, bytes, map.bytes_before>(m: s.imports, key: name) || !set.insert(s: borrow s.locals, key: name) {
         return err(issue(.at, message: b"duplicate or reserved declaration '" + name + "'"));
     }
     if public {
@@ -161,7 +162,7 @@ fn declare(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Resu
 pub fn empty() -> Registry {
     return new Registry {
         exports: set.empty(),
-        constants: map.empty<ast.Constant>(),
+        constants: btree_map.empty<bytes, ast.Constant>(),
     };
 }
 
@@ -191,7 +192,7 @@ fn generics(s: borrow Scope, items: array.InternalArray<ast.Generic>, public: bo
         } else {
             try identifier(at: g.at, name: g.name, style: "PascalCase");
         }
-        if set.contains(s: s.locals, key: g.name) || map.contains<bytes>(m: s.imports, key: g.name) || !set.insert(s: borrow s.params, key: g.name) {
+        if set.contains(s: s.locals, key: g.name) || btree_map.contains<bytes, bytes, map.bytes_before>(m: s.imports, key: g.name) || !set.insert(s: borrow s.params, key: g.name) {
             return err(
                 generic_error(at: g.at, message: b"duplicate or reserved generic parameter '" + g.name + "'")
             );
@@ -261,15 +262,15 @@ fn head(s: borrow Scope, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
         if set.contains(s: s.outputs, key: v.name) {
             s.postcondition = true;
         }
-        if let .Some(c) = map.get<ast.Constant>(m: s.registry.constants, key: s.prefix + v.name) {
+        if let .Some(c) = btree_map.get<bytes, ast.Constant, map.bytes_before>(m: s.registry.constants, key: s.prefix + v.name) {
             return ast.Expression(c);
         }
     }
     if let access: ast.Field = kind {
         if let owner: ast.Variable = access.base.kind {
-            if map.contains<bytes>(m: s.imports, key: owner.name) {
+            if btree_map.contains<bytes, bytes, map.bytes_before>(m: s.imports, key: owner.name) {
                 let key = try qualify(borrow .s, .at, name: owner.name + "." + access.name, public: false);
-                let .Some(imported_const) = map.get<ast.Constant>(m: s.registry.constants, .key) else {
+                let .Some(imported_const) = btree_map.get<bytes, ast.Constant, map.bytes_before>(m: s.registry.constants, .key) else {
                     return err(new parser.ParseError { .at, code: "E0100", message: "expected a constant" });
                 }
                 return ast.Expression(imported_const);
@@ -372,7 +373,7 @@ fn identifier(at: lexer.Cursor, name: bytes, style: bytes) -> Result<void, parse
 }
 
 pub fn imports() -> Imports {
-    return new Imports { paths: map.empty<bytes>() };
+    return new Imports { paths: btree_map.empty<bytes, bytes>() };
 }
 
 fn issue(at: lexer.Cursor, message: bytes) -> parser.ParseError {
@@ -464,7 +465,7 @@ fn qualify(s: borrow Scope, at: lexer.Cursor, name: bytes, public: bool) -> Resu
     if split >= 0 {
         let dot = uint64(split);
         let alias = array.section(name, end: dot);
-        let .Some(path) = map.get<bytes>(m: s.imports, key: alias) else {
+        let .Some(path) = btree_map.get<bytes, bytes, map.bytes_before>(m: s.imports, key: alias) else {
             return err(issue(.at, message: b"unknown module '" + alias + "'"));
         }
         let qualified = path + array.section(name, start: dot);
@@ -511,7 +512,7 @@ pub fn register(s: borrow Scope, file: ast.File) -> Result<void, parser.ParseErr
         );
         let key = s.prefix + constant_decl.name;
         assert(
-            map.put<ast.Constant>(m: borrow s.registry.constants, .key, value: constant_decl)
+            btree_map.put<bytes, ast.Constant, map.bytes_before>(m: borrow s.registry.constants, .key, value: constant_decl)
         );
     }
     for nominal_decl in file.nominal {
@@ -722,7 +723,6 @@ fn self_type(name: bytes, params: array.InternalArray<ast.Generic>) -> ast.Named
 
 fn spelling(name: bytes, style: bytes) -> bool {
     var boundary = true;
-    var previous_capital = false;
     for b in name {
         let capital = b >= 'A' && b <= 'Z';
         let small = b >= 'a' && b <= 'z';
@@ -735,11 +735,10 @@ fn spelling(name: bytes, style: bytes) -> bool {
             if style == "snake_case" && capital || style == "SCREAMING_SNAKE_CASE" && small {
                 return false;
             }
-            if style == "PascalCase" && (boundary && !capital || previous_capital && capital) {
+            if style == "PascalCase" && boundary && !capital {
                 return false;
             }
             boundary = false;
-            previous_capital = capital;
         }
     }
     return !boundary;
@@ -815,7 +814,7 @@ fn types(
 // Empty aliases are forbidden by the grammar. Report the first unused
 // alias in byte order, irrespective of dependency traversal order.
 pub fn unused(s: Scope) -> bytes {
-    for alias in map.keys<bytes>(s.imports) {
+    for alias in btree_map.keys<bytes, bytes>(s.imports) {
         if !used(.s, .alias) {
             return alias;
         }

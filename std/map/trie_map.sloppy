@@ -1,0 +1,229 @@
+module trie_map;
+import internal.array;
+import std.collections.grow;
+import std.map;
+import std.optional;
+
+fn allocate<V: Copy>(m: borrow map.TrieMap<V>, key: byte, next: uint64) -> uint64 {
+    let node = new map.TrieMapNode<V> { .key, value: optional.none<V>(), child: 0, .next };
+    if m.free == 0 {
+        let fresh = len(m.nodes);
+        grow.append(borrow m.nodes, node);
+        return fresh + 1;
+    }
+    let index = m.free;
+    assert(index - 1 < len(m.nodes));
+    m.free = array.at(m.nodes, index - 1).next;
+    array.at(m.nodes, index - 1) = node;
+    return index;
+}
+
+// Returns a node index plus one, or zero when no matching edge exists.
+fn child<V: Copy>(m: map.TrieMap<V>, node: uint64, key: byte) -> uint64 {
+    assert(node < len(m.nodes));
+    var edge = array.at(m.nodes, node).child;
+    while edge != 0 {
+        assert(edge - 1 < len(m.nodes));
+        let item = array.at(m.nodes, edge - 1);
+        if item.key == key {
+            return edge;
+        }
+        if item.key > key {
+            return 0;
+        }
+        edge = item.next;
+    }
+    return 0;
+}
+
+pub fn clear<V: Copy>(m: borrow map.TrieMap<V>) -> void {
+    m = empty<V>();
+}
+
+fn collect_entries<V: Copy>(
+    m: map.TrieMap<V>,
+    node: uint64,
+    path: borrow bytes,
+    result: borrow array.InternalArray<map.TrieMapEntry<V>>
+) -> void {
+    assert(node < len(m.nodes));
+    let item = array.at(m.nodes, node);
+    if let .Some(value) = item.value {
+        grow.append(borrow result, new map.TrieMapEntry<V> { key: path, .value });
+    }
+    var edge = item.child;
+    while edge != 0 {
+        assert(edge - 1 < len(m.nodes));
+        let next = array.at(m.nodes, edge - 1);
+        grow.append(borrow path, next.key);
+        collect_entries<V>(.m, node: edge - 1, borrow .path, borrow .result);
+        assert(len(path) > 0);
+        let (prior, _) = (len(path), array.take_last(borrow path));
+        assert(len(path) < prior);
+        edge = next.next;
+    }
+}
+
+pub fn contains<V: Copy>(m: map.TrieMap<V>, key: bytes) -> bool {
+    if let .Some(_) = get<V>(.m, .key) {
+        return true;
+    }
+    return false;
+}
+
+pub fn count<V: Copy>(m: map.TrieMap<V>) -> uint64 {
+    return m.count;
+}
+
+// Children are linked in unsigned-byte order. Index zero is the root;
+// all other links are one-based, and zero means no link.
+
+pub fn empty<V: Copy>() -> map.TrieMap<V> {
+    var nodes: array.InternalArray<map.TrieMapNode<V>> = array.of();
+    grow.append(
+        borrow nodes,
+        new map.TrieMapNode<V> { key: 0, value: optional.none<V>(), child: 0, next: 0 }
+    );
+    return new map.TrieMap<V> { .nodes, free: 0, count: 0 };
+}
+
+pub fn entries<V: Copy>(m: map.TrieMap<V>) -> array.InternalArray<map.TrieMapEntry<V>> {
+    return prefix<V>(.m, key: b"");
+}
+
+pub fn get<V: Copy>(m: map.TrieMap<V>, key: bytes) -> optional.Optional<V> {
+    let found = traverse<V>(.m, .key);
+    if found == 0 {
+        return optional.none<V>();
+    }
+    assert(found - 1 < len(m.nodes));
+    return array.at(m.nodes, found - 1).value;
+}
+
+// Complete entries in lexicographic unsigned-byte order, including the prefix.
+pub fn prefix<V: Copy>(m: map.TrieMap<V>, key: bytes) -> array.InternalArray<map.TrieMapEntry<V>> {
+    var result: array.InternalArray<map.TrieMapEntry<V>> = array.of();
+    let found = traverse<V>(.m, .key);
+    if found != 0 {
+        var path = key;
+        collect_entries<V>(.m, node: found - 1, borrow .path, borrow .result);
+    }
+    return result;
+}
+
+// Returns true on insertion, false when replacing an existing value.
+pub fn put<V: Copy>(m: borrow map.TrieMap<V>, key: bytes, value: V) -> bool {
+    var node: uint64 = 0;
+    for part in key {
+        assert(node < len(m.nodes));
+        var edge = array.at(m.nodes, node).child;
+        var previous: uint64 = 0;
+        while edge != 0 {
+            assert(edge - 1 < len(m.nodes));
+            let item = array.at(m.nodes, edge - 1);
+            if item.key >= part {
+                break;
+            }
+            previous = edge;
+            edge = item.next;
+        }
+        var found = false;
+        if edge != 0 {
+            assert(edge - 1 < len(m.nodes));
+            found = array.at(m.nodes, edge - 1).key == part;
+        }
+        if !found {
+            let added = allocate<V>(borrow .m, key: part, next: edge);
+            if previous == 0 {
+                assert(node < len(m.nodes));
+                array.at(m.nodes, node).child = added;
+            } else {
+                assert(previous - 1 < len(m.nodes));
+                array.at(m.nodes, previous - 1).next = added;
+            }
+            edge = added;
+        }
+        assert(edge > 0);
+        node = edge - 1;
+    }
+    assert(node < len(m.nodes));
+    var fresh = true;
+    if let .Some(_) = array.at(m.nodes, node).value {
+        fresh = false;
+    }
+    array.at(m.nodes, node).value = optional.some<V>(value);
+    if fresh {
+        m.count += 1;
+    }
+    return fresh;
+}
+
+pub fn remove<V: Copy>(m: borrow map.TrieMap<V>, key: bytes) -> bool {
+    var path: array.InternalArray<uint64> = array.of();
+    var node: uint64 = 0;
+    grow.append(borrow path, node);
+    for part in key {
+        let next = child<V>(.m, .node, key: part);
+        if next == 0 {
+            return false;
+        }
+        node = next - 1;
+        grow.append(borrow path, node);
+    }
+    assert(node < len(m.nodes));
+    if let .None = array.at(m.nodes, node).value {
+        return false;
+    }
+    array.at(m.nodes, node).value = optional.none<V>();
+    m.count -= 1;
+    var depth = len(path) - 1;
+    while depth > 0 {
+        assert(depth < len(path));
+        let dead = array.at(path, depth);
+        assert(dead < len(m.nodes));
+        let item = array.at(m.nodes, dead);
+        if item.child != 0 {
+            break;
+        }
+        if let .Some(_) = item.value {
+            break;
+        }
+        assert(depth - 1 < len(path));
+        let parent = array.at(path, depth - 1);
+        assert(parent < len(m.nodes));
+        var edge = array.at(m.nodes, parent).child;
+        var previous: uint64 = 0;
+        while edge != dead + 1 {
+            assert(edge > 0 && edge - 1 < len(m.nodes));
+            previous = edge;
+            edge = array.at(m.nodes, edge - 1).next;
+        }
+        if previous == 0 {
+            array.at(m.nodes, parent).child = item.next;
+        } else {
+            assert(previous - 1 < len(m.nodes));
+            array.at(m.nodes, previous - 1).next = item.next;
+        }
+        array.at(m.nodes, dead) = new map.TrieMapNode<V> {
+            key: 0,
+            value: optional.none<V>(),
+            child: 0,
+            next: m.free,
+        };
+        m.free = dead + 1;
+        depth -= 1;
+    }
+    return true;
+}
+
+fn traverse<V: Copy>(m: map.TrieMap<V>, key: bytes) -> uint64 {
+    var node: uint64 = 0;
+    for value in key {
+        let next = child<V>(.m, .node, key: value);
+        if next == 0 {
+            return 0;
+        }
+        node = next - 1;
+    }
+    return node + 1;
+}

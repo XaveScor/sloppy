@@ -8,6 +8,7 @@ import keys;
 import lexer;
 import std.collections.grow;
 import std.map;
+import std.map.btree_map;
 
 // Only proof trees are expanded. The runtime and inspect always see the
 // original expression. One budget covers every clause of the declaration.
@@ -29,8 +30,8 @@ pub struct Problem {
 
 #[derive(Copy)]
 struct Scope {
-    templates: map.Map<Template>,
-    values: map.Map<ast.Expr>,
+    templates: map.BtreeMap<bytes, Template>,
+    values: map.BtreeMap<bytes, ast.Expr>,
     file: bytes,
     body: bool,
 }
@@ -71,7 +72,7 @@ fn bind(
     var value = try expr(.scope, .item, borrow .fuel);
     let declaration = op == "";
     if !declaration && op != "=" {
-        let .Some(old) = map.get<ast.Expr>(m: scope.values, key: name) else {
+        let .Some(old) = btree_map.get<bytes, ast.Expr, map.bytes_before>(m: scope.values, key: name) else {
             return err(unsupported(at));
         }
         let operator = match op {
@@ -80,7 +81,7 @@ fn bind(
         };
         value = binary(.at, left: old, op: operator, right: value);
     }
-    if map.put<ast.Expr>(m: borrow scope.values, key: name, .value) != declaration {
+    if btree_map.put<bytes, ast.Expr, map.bytes_before>(m: borrow scope.values, key: name, .value) != declaration {
         return err(unsupported(at));
     }
 }
@@ -227,14 +228,14 @@ fn execute(
 }
 
 pub fn expand(
-    templates: map.Map<Template>,
+    templates: map.BtreeMap<bytes, Template>,
     item: ast.Expr,
     fuel: borrow Budget,
     file: bytes
 ) -> Result<ast.Expr, Problem> {
     let scope = new Scope {
         .templates,
-        values: map.empty<ast.Expr>(),
+        values: btree_map.empty<bytes, ast.Expr>(),
         .file,
         body: false,
     };
@@ -245,7 +246,7 @@ fn expr(scope: Scope, item: ast.Expr, fuel: borrow Budget) -> Result<ast.Expr, P
     let at = located(at: item.at, file: scope.file);
     try charge(borrow .fuel, .at, count: 1);
     if let v: ast.Variable = item.kind {
-        if let .Some(hit) = map.get<ast.Expr>(m: scope.values, key: v.name) {
+        if let .Some(hit) = btree_map.get<bytes, ast.Expr, map.bytes_before>(m: scope.values, key: v.name) {
             try charge(borrow .fuel, .at, count: size(hit) - 1);
             return hit;
         }
@@ -314,18 +315,20 @@ fn invoke(scope: Scope, at: lexer.Cursor, call: ast.Call, fuel: borrow Budget) -
         array.at(result.arguments_list, 0).value = try expr(.scope, item: array.at(items, 0).value, borrow .fuel);
         return new ast.Expr { .at, kind: ast.Expression(result) };
     }
-    let .Some(hit) = map.get<Template>(m: scope.templates, key: call.name) else {
+    let .Some(hit) = btree_map.get<bytes, Template, map.bytes_before>(m: scope.templates, key: call.name) else {
         return err(issue(.at, message: "satisfies requires a pure function"));
     }
     let def = hit;
     let indices = try order(.at, name: call.name, .items, labels: def.labels);
-    var values = map.empty<ast.Expr>();
+    var values = btree_map.empty<bytes, ast.Expr>();
     for i, label in def.labels {
         assert(i < len(indices));
         let j = array.at(indices, i);
         assert(j < len(items));
         let actual = try expr(.scope, item: array.at(items, j).value, borrow .fuel);
-        assert(map.put<ast.Expr>(m: borrow values, key: label, value: actual));
+        assert(
+            btree_map.put<bytes, ast.Expr, map.bytes_before>(m: borrow values, key: label, value: actual)
+        );
     }
     let nested = new Scope {
         templates: scope.templates,
@@ -373,7 +376,7 @@ fn iteration(
             magnitude: bytes(text(lo.magnitude)),
         };
         let index = new ast.Expr { .at, kind: ast.Expression(ast.Literal(n)) };
-        if !map.put<ast.Expr>(m: borrow scope.values, key: loop_item.name, value: index) {
+        if !btree_map.put<bytes, ast.Expr, map.bytes_before>(m: borrow scope.values, key: loop_item.name, value: index) {
             return err(unsupported(site));
         }
         for update in loop_item.body {
@@ -387,11 +390,13 @@ fn iteration(
                 return err(unsupported(site));
             }
             let value = try expr(.scope, item: a.value, borrow .fuel);
-            if map.put<ast.Expr>(m: borrow scope.values, key: v.name, .value) {
+            if btree_map.put<bytes, ast.Expr, map.bytes_before>(m: borrow scope.values, key: v.name, .value) {
                 return err(unsupported(site));
             }
         }
-        assert(map.remove<ast.Expr>(m: borrow scope.values, key: loop_item.name));
+        assert(
+            btree_map.remove<bytes, ast.Expr, map.bytes_before>(m: borrow scope.values, key: loop_item.name)
+        );
         if integer.same(a: lo, b: hi) {
             break;
         }
@@ -469,10 +474,10 @@ fn permitted(b: ast.Binary, body: bool) -> bool {
 
 // Substitution is simultaneous. Never re-enter an actual argument, even
 // if a caller's local has the same spelling as another formal.
-pub fn replace(item: ast.Expr, bindings: map.Map<ast.Expr>) -> Result<ast.Expr, Problem> {
+pub fn replace(item: ast.Expr, bindings: map.BtreeMap<bytes, ast.Expr>) -> Result<ast.Expr, Problem> {
     let at = item.at;
     if let v: ast.Variable = item.kind {
-        if let .Some(hit) = map.get<ast.Expr>(m: bindings, key: v.name) {
+        if let .Some(hit) = btree_map.get<bytes, ast.Expr, map.bytes_before>(m: bindings, key: v.name) {
             if let loan: ast.Borrow = hit.kind {
                 return loan.value;
             }
@@ -544,8 +549,10 @@ fn size(item: ast.Expr) -> uint64 {
 }
 
 pub fn substitute(item: ast.Expr, binder: bytes, actual: ast.Expr) -> Result<ast.Expr, Problem> {
-    var bindings = map.empty<ast.Expr>();
-    assert(map.put<ast.Expr>(m: borrow bindings, key: binder, value: actual));
+    var bindings = btree_map.empty<bytes, ast.Expr>();
+    assert(
+        btree_map.put<bytes, ast.Expr, map.bytes_before>(m: borrow bindings, key: binder, value: actual)
+    );
     return try replace(.item, .bindings);
 }
 

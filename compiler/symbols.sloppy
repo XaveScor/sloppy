@@ -11,6 +11,7 @@ import properties;
 import std.byteops;
 import std.collections.grow;
 import std.map;
+import std.map.btree_map;
 import std.set;
 
 #[derive(Copy)]
@@ -60,15 +61,17 @@ pub struct Sum {
 #[derive(Copy)]
 pub struct Table {
     info: properties.Info,
-    records: map.Map<Record>,
-    sums: map.Map<Sum>,
-    functions: map.Map<Signature>,
-    refinements: map.Map<ir.Type>,
+    records: map.BtreeMap<bytes, Record>,
+    sums: map.BtreeMap<bytes, Sum>,
+    functions: map.BtreeMap<bytes, Signature>,
+    refinements: map.BtreeMap<bytes, ir.Type>,
     drop_fn: set.Set,
 }
 
 fn add_record(table: borrow Table, r: Record) -> void {
-    assert(map.put<Record>(m: borrow table.records, key: r.name, value: r));
+    assert(
+        btree_map.put<bytes, Record, map.bytes_before>(m: borrow table.records, key: r.name, value: r)
+    );
     if r.drop_fn != "" && !set.contains(s: table.drop_fn, key: r.drop_fn) {
         assert(set.insert(s: borrow table.drop_fn, key: r.drop_fn));
     }
@@ -84,14 +87,14 @@ pub fn aggregate(table: Table, ty: ir.Type) -> bool {
     if n.parameter {
         return true;
     }
-    if let .Some(sum) = map.get<Sum>(m: table.sums, key: n.name) {
+    if let .Some(sum) = btree_map.get<bytes, Sum, map.bytes_before>(m: table.sums, key: n.name) {
         let items = sum.variants;
         if len(items) == 1 && array.at(items, 0).label == "" {
             return aggregate(.table, ty: array.at(items, 0).ty);
         }
         return true;
     }
-    return map.contains<Record>(m: table.records, key: n.name);
+    return btree_map.contains<bytes, Record, map.bytes_before>(m: table.records, key: n.name);
 }
 
 pub fn build_table(
@@ -102,24 +105,28 @@ pub fn build_table(
 ) -> Table {
     var table = new Table {
         info: properties.empty(),
-        records: map.empty<Record>(),
-        sums: map.empty<Sum>(),
-        functions: map.empty<Signature>(),
-        refinements: map.empty<ir.Type>(),
+        records: btree_map.empty<bytes, Record>(),
+        sums: btree_map.empty<bytes, Sum>(),
+        functions: btree_map.empty<bytes, Signature>(),
+        refinements: btree_map.empty<bytes, ir.Type>(),
         drop_fn: set.empty(),
     };
     for r in records {
         add_record(borrow .table, .r);
     }
     for s in sums {
-        assert(map.put<Sum>(m: borrow table.sums, key: s.name, value: s));
+        assert(
+            btree_map.put<bytes, Sum, map.bytes_before>(m: borrow table.sums, key: s.name, value: s)
+        );
     }
     for f in functions {
-        assert(map.put<Signature>(m: borrow table.functions, key: f.name, value: f));
+        assert(
+            btree_map.put<bytes, Signature, map.bytes_before>(m: borrow table.functions, key: f.name, value: f)
+        );
     }
     for t in refinements {
         assert(
-            map.put<ir.Type>(m: borrow table.refinements, key: ir.display(t), value: t)
+            btree_map.put<bytes, ir.Type, map.bytes_before>(m: borrow table.refinements, key: ir.display(t), value: t)
         );
     }
     return table;
@@ -206,7 +213,7 @@ pub fn errors(items: array.InternalArray<ast.ErrorType>) -> Result<array.Interna
 pub fn field(table: Table, caller: bytes, at: lexer.Cursor, ty: ir.Type, name: bytes) -> Result<ir.Type, predicate.Problem> {
     if let n: ir.Name = ty {
         if !n.parameter {
-            if let .Some(rec) = map.get<Record>(m: table.records, key: n.name) {
+            if let .Some(rec) = btree_map.get<bytes, Record, map.bytes_before>(m: table.records, key: n.name) {
                 for member in rec.fields {
                     if member.name == name {
                         if member.hidden && !properties.accessible(owner: n.name, .caller) {
@@ -359,7 +366,9 @@ pub fn prepare(
             };
             let base = resolve(.table, item: array.at(n.variants, 0), .file);
             let value = ir.Type(new ir.Refined { .base, .layer, local: false });
-            assert(map.put<ir.Type>(m: borrow table.refinements, key: n.name, .value));
+            assert(
+                btree_map.put<bytes, ir.Type, map.bytes_before>(m: borrow table.refinements, key: n.name, .value)
+            );
             continue;
         }
         var variants: array.InternalArray<Alternative> = collect {
@@ -384,7 +393,7 @@ pub fn prepare(
             }
         }
         assert(
-            map.put<Sum>(
+            btree_map.put<bytes, Sum, map.bytes_before>(
                 m: borrow table.sums,
                 key: n.name,
                 value: new Sum { name: n.name, .variants }
@@ -429,7 +438,7 @@ pub fn prepare(
             );
         }
     }
-    for entry in table.functions.entries {
+    for entry in btree_map.entries<bytes, Signature>(table.functions) {
         statuses(borrow .table, failures: entry.value.failures);
     }
     return table;
@@ -460,7 +469,7 @@ pub fn resolve(table: Table, item: ast.Type, file: bytes) -> ir.Type {
                 return ir.Type(parts);
             }
             if !n.parameter {
-                if let .Some(ref) = map.get<ir.Type>(m: table.refinements, key: n.name) {
+                if let .Some(ref) = btree_map.get<bytes, ir.Type, map.bytes_before>(m: table.refinements, key: n.name) {
                     return ref;
                 }
             }
@@ -475,7 +484,7 @@ pub fn resolve(table: Table, item: ast.Type, file: bytes) -> ir.Type {
 pub fn scalar(table: Table, ty: ir.Type) -> ir.Type {
     if let n: ir.Name = ty {
         if !n.parameter {
-            if let .Some(sum) = map.get<Sum>(m: table.sums, key: n.name) {
+            if let .Some(sum) = btree_map.get<bytes, Sum, map.bytes_before>(m: table.sums, key: n.name) {
                 let items = sum.variants;
                 if len(items) == 1 && array.at(items, 0).label == "" {
                     let t = array.at(items, 0).ty;
@@ -511,7 +520,9 @@ fn signature(
         output: resolve(.table, item: proto.output, .file),
         failures: try errors(proto.failures),
     };
-    assert(map.put<Signature>(m: borrow table.functions, key: name, value: sig));
+    assert(
+        btree_map.put<bytes, Signature, map.bytes_before>(m: borrow table.functions, key: name, value: sig)
+    );
 }
 
 pub fn status(failures: array.InternalArray<bytes>, group: bool) -> bytes {
@@ -528,7 +539,7 @@ fn statuses(table: borrow Table, failures: array.InternalArray<bytes>) -> void {
     }
     for group in array.of(false, true) {
         let name = status(.failures, .group);
-        if map.contains<Sum>(m: table.sums, key: name) {
+        if btree_map.contains<bytes, Sum, map.bytes_before>(m: table.sums, key: name) {
             continue;
         }
         let variants: array.InternalArray<Alternative> = collect {
@@ -540,7 +551,7 @@ fn statuses(table: borrow Table, failures: array.InternalArray<bytes>) -> void {
             }
         };
         assert(
-            map.put<Sum>(m: borrow table.sums, key: name, value: new Sum { .name, .variants })
+            btree_map.put<bytes, Sum, map.bytes_before>(m: borrow table.sums, key: name, value: new Sum { .name, .variants })
         );
     }
 }
@@ -555,7 +566,7 @@ pub fn validate(table: Table, at: lexer.Cursor, ty: ir.Type) -> Result<void, pre
     } else if let l: ir.ArrayType = ty {
         try validate(.table, .at, ty: l.item);
     } else if let n: ir.Name = ty {
-        if !n.parameter && !map.contains<Record>(m: table.records, key: n.name) && !map.contains<Sum>(m: table.sums, key: n.name) {
+        if !n.parameter && !btree_map.contains<bytes, Record, map.bytes_before>(m: table.records, key: n.name) && !btree_map.contains<bytes, Sum, map.bytes_before>(m: table.sums, key: n.name) {
             return err(error(.at, message: b"unknown type '" + n.name + "'"));
         }
     } else if ir.is(.ty, name: "void") {

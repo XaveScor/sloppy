@@ -5,6 +5,7 @@ import internal.array;
 import lexer;
 import std.collections.grow;
 import std.map;
+import std.map.btree_map;
 import std.optional;
 import types;
 
@@ -22,19 +23,9 @@ pub struct Indirect {
 }
 
 pub fn check(program: generics.Output, registry: types.Registry) -> Result<Checked, generics.Failure> {
-    var order = array.allocate<uint64>(map.count<uint64>(registry.nominal));
-    for index in registry.nominal.order {
-        if index >= len(registry.nominal.entries) {
-            return err(
-                types.issue(
-                    file: 0,
-                    at: lexer.start(),
-                    code: "E0100",
-                    message: "invalid nominal type index"
-                )
-            );
-        }
-        let position = array.at(registry.nominal.entries, index).value;
+    var order = array.allocate<uint64>(btree_map.count<bytes, uint64>(registry.nominal));
+    for entry in btree_map.entries<bytes, uint64>(registry.nominal) {
+        let position = entry.value;
         if position >= len(program.nominal) {
             return err(
                 types.issue(file: 0, at: lexer.start(), code: "E0100", message: "missing nominal type")
@@ -43,16 +34,18 @@ pub fn check(program: generics.Output, registry: types.Registry) -> Result<Check
         grow.append(borrow order, position);
     }
     var indirect: array.InternalArray<Indirect> = array.of();
-    var known = map.empty<uint64>();
+    var known = btree_map.empty<bytes, uint64>();
     for builtin_name in types.builtin_records() {
-        assert(map.put<uint64>(m: borrow known, key: builtin_name, value: 1));
+        assert(
+            btree_map.put<bytes, uint64, map.bytes_before>(m: borrow known, key: builtin_name, value: 1)
+        );
     }
-    let count = map.count<uint64>(known) + len(program.records) + len(order);
-    while map.count<uint64>(known) < count {
-        let before = map.count<uint64>(known);
+    let count = btree_map.count<bytes, uint64>(known) + len(program.records) + len(order);
+    while btree_map.count<bytes, uint64>(known) < count {
+        let before = btree_map.count<bytes, uint64>(known);
         for r in program.records {
             let name = r.item.name;
-            if map.contains<uint64>(m: known, key: name) {
+            if btree_map.contains<bytes, uint64, map.bytes_before>(m: known, key: name) {
                 continue;
             }
             if let .Some(w) = record_width(.known, fields: r.item.fields) {
@@ -66,16 +59,18 @@ pub fn check(program: generics.Output, registry: types.Registry) -> Result<Check
                         )
                     );
                 }
-                assert(map.put<uint64>(m: borrow known, key: name, value: w));
+                assert(
+                    btree_map.put<bytes, uint64, map.bytes_before>(m: borrow known, key: name, value: w)
+                );
             }
         }
         sums(.program, .order, borrow .known, borrow .indirect, stalled: false);
-        if map.count<uint64>(known) == before {
+        if btree_map.count<bytes, uint64>(known) == before {
             sums(.program, .order, borrow .known, borrow .indirect, stalled: true);
         }
-        if map.count<uint64>(known) == before {
+        if btree_map.count<bytes, uint64>(known) == before {
             for pending in program.records {
-                if !map.contains<uint64>(m: known, key: pending.item.name) {
+                if !btree_map.contains<bytes, uint64, map.bytes_before>(m: known, key: pending.item.name) {
                     return err(
                         types.issue(
                             file: pending.file,
@@ -87,7 +82,7 @@ pub fn check(program: generics.Output, registry: types.Registry) -> Result<Check
                 }
             }
             for n in program.nominal {
-                if !map.contains<uint64>(m: known, key: n.item.name) {
+                if !btree_map.contains<bytes, uint64, map.bytes_before>(m: known, key: n.item.name) {
                     return err(
                         types.issue(
                             file: n.file,
@@ -111,7 +106,10 @@ pub fn check(program: generics.Output, registry: types.Registry) -> Result<Check
     return new Checked { .program, .indirect };
 }
 
-fn record_width(known: map.Map<uint64>, fields: array.InternalArray<ast.Binding>) -> optional.Optional<uint64> {
+fn record_width(
+    known: map.BtreeMap<bytes, uint64>,
+    fields: array.InternalArray<ast.Binding>
+) -> optional.Optional<uint64> {
     var total: uint64 = 0;
     for field in fields {
         let .Some(w) = width(.known, item: field.ty) else {
@@ -127,14 +125,14 @@ fn record_width(known: map.Map<uint64>, fields: array.InternalArray<ast.Binding>
 fn sums(
     program: generics.Output,
     order: array.InternalArray<uint64>,
-    known: borrow map.Map<uint64>,
+    known: borrow map.BtreeMap<bytes, uint64>,
     indirect: borrow array.InternalArray<Indirect>,
     stalled: bool
 ) -> void {
     for index in order {
         assert(index < len(program.nominal));
         let n = array.at(program.nominal, index).item;
-        if map.contains<uint64>(m: known, key: n.name) {
+        if btree_map.contains<bytes, uint64, map.bytes_before>(m: known, key: n.name) {
             continue;
         }
         var largest: uint64 = 0;
@@ -163,7 +161,9 @@ fn sums(
         if len(n.variants) > 1 {
             largest += 1;
         }
-        assert(map.put<uint64>(m: borrow known, key: n.name, value: largest));
+        assert(
+            btree_map.put<bytes, uint64, map.bytes_before>(m: borrow known, key: n.name, value: largest)
+        );
         if stalled {
             return;
         }
@@ -171,7 +171,7 @@ fn sums(
 }
 
 // An empty record has width zero. An array always has a finite empty value.
-fn width(known: map.Map<uint64>, item: ast.Type) -> optional.Optional<uint64> {
+fn width(known: map.BtreeMap<bytes, uint64>, item: ast.Type) -> optional.Optional<uint64> {
     if let n: ast.Named = item {
         if ast.variant(n.name) || n.name == "$tuple" {
             var total: uint64 = 0;
@@ -184,7 +184,7 @@ fn width(known: map.Map<uint64>, item: ast.Type) -> optional.Optional<uint64> {
             return optional.some<uint64>(total);
         }
         if !n.parameter && !ast.is_array(n) {
-            return map.get<uint64>(m: known, key: n.name);
+            return btree_map.get<bytes, uint64, map.bytes_before>(m: known, key: n.name);
         }
     }
     return optional.some<uint64>(1);

@@ -4,6 +4,7 @@ import internal.array;
 import lexer;
 import std.collections.grow;
 import std.map;
+import std.map.btree_map;
 
 // Bump when a serialized declaration or the interpretation of an old
 // ownership summary changes, including in long-lived compiler sessions.
@@ -17,8 +18,8 @@ pub struct Invalid {
 // cannot replace the last good summaries or accumulate abandoned imports.
 #[derive(Copy)]
 pub struct Memory {
-    saved: map.Map<Slot>,
-    pending: map.Map<Slot>,
+    saved: map.BtreeMap<bytes, Slot>,
+    pending: map.BtreeMap<bytes, Slot>,
 }
 
 #[derive(Copy)]
@@ -48,7 +49,7 @@ pub fn candidates(peers: array.InternalArray<Memory>, keys: array.InternalArray<
     return collect {
         for peer in peers {
             for key in keys {
-                if let .Some(slot) = map.get<Slot>(m: peer.saved, .key) {
+                if let .Some(slot) = btree_map.get<bytes, Slot, map.bytes_before>(m: peer.saved, .key) {
                     yield slot.data;
                 }
             }
@@ -60,20 +61,22 @@ pub fn finish(m: borrow Memory, success: bool) -> void {
     if success {
         m.saved = m.pending;
     }
-    m.pending = map.empty<Slot>();
+    m.pending = btree_map.empty<bytes, Slot>();
 }
 
 pub fn lookup(m: borrow Memory, key: bytes, input: bytes) -> Result<bytes, Invalid> {
-    let entry = map.get<Slot>(m: m.pending, .key);
+    let entry = btree_map.get<bytes, Slot, map.bytes_before>(m: m.pending, .key);
     if let .Some(hit) = entry {
         if hit.input == input {
             return hit.data;
         }
         return err(new Invalid {});
     }
-    if let .Some(old) = map.get<Slot>(m: m.saved, .key) {
+    if let .Some(old) = btree_map.get<bytes, Slot, map.bytes_before>(m: m.saved, .key) {
         if old.input == input {
-            assert(map.put<Slot>(m: borrow m.pending, .key, value: old));
+            assert(
+                btree_map.put<bytes, Slot, map.bytes_before>(m: borrow m.pending, .key, value: old)
+            );
             return old.data;
         }
     }
@@ -91,7 +94,7 @@ pub fn lookup_shared(
     return try lookup(borrow .m, .key, .input) match {
         (_: Invalid) => {
             for peer in peers {
-                if let .Some(slot) = map.get<Slot>(m: peer.saved, .key) {
+                if let .Some(slot) = btree_map.get<bytes, Slot, map.bytes_before>(m: peer.saved, .key) {
                     if slot.input == input {
                         store(borrow .m, .key, .input, data: slot.data);
                         return slot.data;
@@ -104,7 +107,10 @@ pub fn lookup_shared(
 }
 
 pub fn memory() -> Memory {
-    return new Memory { saved: map.empty<Slot>(), pending: map.empty<Slot>() };
+    return new Memory {
+        saved: btree_map.empty<bytes, Slot>(),
+        pending: btree_map.empty<bytes, Slot>(),
+    };
 }
 
 pub fn read_array<T: Copy, get: fn(r: borrow Reader) -> Result<T, Invalid>>(r: borrow Reader) -> Result<array.InternalArray<T>, Invalid> {
@@ -195,7 +201,7 @@ pub fn refinement(w: borrow Writer, expr: ast.Expr) -> void {
 }
 
 pub fn store(m: borrow Memory, key: bytes, input: bytes, data: bytes) -> void {
-    if !map.put<Slot>(m: borrow m.pending, .key, value: new Slot { .input, .data }) {
+    if !btree_map.put<bytes, Slot, map.bytes_before>(m: borrow m.pending, .key, value: new Slot { .input, .data }) {
         return;
     }
 }

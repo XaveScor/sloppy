@@ -1,0 +1,138 @@
+module btree_multi_map;
+import internal.array;
+import std.collections.grow;
+import std.map;
+import std.map.btree_map;
+
+pub fn clear<K: Copy, V: Copy>(m: borrow map.BtreeMultiMap<K, V>) -> void {
+    m = empty<K, V>();
+}
+
+pub fn contains<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMultiMap<K, V>, key: K) -> bool {
+    return btree_map.contains<K, uint64, before>(m: m.index, .key);
+}
+
+// Number of associations, including repeated values.
+pub fn count<K: Copy, V: Copy>(m: map.BtreeMultiMap<K, V>) -> uint64 {
+    return m.total;
+}
+
+pub fn distinct_count<K: Copy, V: Copy>(m: map.BtreeMultiMap<K, V>) -> uint64 {
+    return btree_map.count<K, uint64>(m.index);
+}
+
+// Every operation on one map must use the same strict weak ordering.
+// Equivalent keys share an entry. Values preserve insertion order and duplicates.
+
+pub fn empty<K: Copy, V: Copy>() -> map.BtreeMultiMap<K, V> {
+    return new map.BtreeMultiMap<K, V> {
+        index: btree_map.empty<K, uint64>(),
+        buckets: array.of(),
+        free: array.of(),
+        total: 0,
+    };
+}
+
+pub fn entries<K: Copy, V: Copy>(m: map.BtreeMultiMap<K, V>) -> array.InternalArray<map.BtreeMultiMapEntry<K, V>> {
+    var out: array.InternalArray<map.BtreeMultiMapEntry<K, V>> = array.of();
+    for item in btree_map.entries<K, uint64>(m.index) {
+        assert(item.value < len(m.buckets));
+        grow.append(
+            borrow out,
+            new map.BtreeMultiMapEntry<K, V> { key: item.key, values: array.at(m.buckets, item.value) }
+        );
+    }
+    return out;
+}
+
+pub fn get<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMultiMap<K, V>, key: K) -> array.InternalArray<V> {
+    if let .Some(index) = btree_map.get<K, uint64, before>(m: m.index, .key) {
+        assert(index < len(m.buckets));
+        return array.at(m.buckets, index);
+    }
+    return array.of();
+}
+
+// Return true if this creates a distinct key.
+pub fn insert<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMultiMap<K, V>, key: K, value: V) -> bool {
+    if let .Some(index) = btree_map.get<K, uint64, before>(m: m.index, .key) {
+        assert(index < len(m.buckets));
+        grow.append(borrow array.at(m.buckets, index), value);
+        m.total += 1;
+        return false;
+    }
+    var fresh = len(m.buckets);
+    if len(m.free) > 0 {
+        fresh = array.take_last(borrow m.free);
+        assert(fresh < len(m.buckets));
+        array.at(m.buckets, fresh) = array.of(value);
+    } else {
+        grow.append(borrow m.buckets, array.of(value));
+    }
+    let inserted = btree_map.put<K, uint64, before>(m: borrow m.index, .key, value: fresh);
+    assert(inserted);
+    m.total += 1;
+    return true;
+}
+
+// Range is half-open: [start, end), in key order.
+pub fn range<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMultiMap<K, V>, start: K, end: K) -> array.InternalArray<map.BtreeMultiMapEntry<K, V>> {
+    var out: array.InternalArray<map.BtreeMultiMapEntry<K, V>> = array.of();
+    for item in btree_map.range<K, uint64, before>(m: m.index, .start, .end) {
+        assert(item.value < len(m.buckets));
+        grow.append(
+            borrow out,
+            new map.BtreeMultiMapEntry<K, V> { key: item.key, values: array.at(m.buckets, item.value) }
+        );
+    }
+    return out;
+}
+
+pub fn remove_key<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMultiMap<K, V>, key: K) -> uint64 {
+    let .Some(index) = btree_map.get<K, uint64, before>(m: m.index, .key) else {
+        return 0;
+    }
+    assert(index < len(m.buckets));
+    let n = len(array.at(m.buckets, index));
+    assert(n > 0);
+    let removed = btree_map.remove<K, uint64, before>(m: borrow m.index, .key);
+    assert(removed);
+    array.at(m.buckets, index) = array.of();
+    grow.append(borrow m.free, index);
+    m.total -= n;
+    return n;
+}
+
+// Remove the earliest occurrence of value, preserving the order of the rest.
+pub fn remove_one<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool, equal_value: fn(a: V, b: V) -> bool>(m: borrow map.BtreeMultiMap<K, V>, key: K, value: V) -> bool {
+    let .Some(index) = btree_map.get<K, uint64, before>(m: m.index, .key) else {
+        return false;
+    }
+    assert(index < len(m.buckets));
+    let values = array.at(m.buckets, index);
+    var pos: uint64 = 0;
+    while pos < len(values) {
+        assert(pos < len(values));
+        if equal_value(a: array.at(values, pos), b: value) {
+            break;
+        }
+        pos += 1;
+    }
+    if pos == len(values) {
+        return false;
+    }
+    if len(values) == 1 {
+        let removed = remove_key<K, V, before>(borrow .m, .key);
+        assert(removed == 1);
+    } else {
+        var next: array.InternalArray<V> = array.of();
+        for i, item in values {
+            if i != pos {
+                grow.append(borrow next, item);
+            }
+        }
+        array.at(m.buckets, index) = next;
+        m.total -= 1;
+    }
+    return true;
+}

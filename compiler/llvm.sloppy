@@ -13,6 +13,7 @@ import std.byteops;
 import std.collections.grow;
 import std.collections.queue;
 import std.map;
+import std.map.btree_map;
 import std.set;
 import symbols;
 
@@ -44,10 +45,10 @@ struct Sink {
 struct State {
     sink: Sink,
     block: bytes,
-    wrappers: map.Map<bytes>,
-    results: map.Map<representation.Storage>,
+    wrappers: map.BtreeMap<bytes, bytes>,
+    results: map.BtreeMap<bytes, representation.Storage>,
     layouts: representation.Layouts,
-    plans: map.Map<representation.Plan>,
+    plans: map.BtreeMap<bytes, representation.Plan>,
     cleanup: bool,
     regions: array.InternalArray<bytes>,
     loop_region: uint64,
@@ -62,9 +63,9 @@ struct State {
     globals: bytes,
     next: uint64,
     file: bytes,
-    paths: map.Map<bytes>,
-    visitors: map.Map<bytes>,
-    scratch: map.Map<bytes>,
+    paths: map.BtreeMap<bytes, bytes>,
+    visitors: map.BtreeMap<bytes, bytes>,
+    scratch: map.BtreeMap<bytes, bytes>,
     loop_roots: bytes,
     loop_locals: uint64,
     loop_depth: bytes,
@@ -156,7 +157,9 @@ fn aggregate_visitor(
         name = b"@sl.visit." + fresh(borrow s);
         s.globals += b"define internal void " + name + "(ptr %value, i8 %mode) {\n" + code + "  ret void\n}\n";
     }
-    assert(map.put<bytes>(m: borrow s.visitors, key: t, value: name));
+    assert(
+        btree_map.put<bytes, bytes, map.bytes_before>(m: borrow s.visitors, key: t, value: name)
+    );
     return name;
 }
 
@@ -767,7 +770,7 @@ fn cancel_calls(s: borrow State) -> void {
 // One-field records and single-word sums have a lossless SSA projection.
 // An empty record has no payload at all.
 fn carrier(s: State, t: bytes) -> bytes {
-    if let .Some(field) = map.get<bytes>(m: s.wrappers, key: t) {
+    if let .Some(field) = btree_map.get<bytes, bytes, map.bytes_before>(m: s.wrappers, key: t) {
         return field;
     }
     return t;
@@ -1079,15 +1082,15 @@ fn decimal(n: integer.Int) -> bytes {
 fn declarations(
     table: symbols.Table,
     layouts: representation.Layouts,
-    wrappers: borrow map.Map<bytes>,
-    plans: borrow map.Map<representation.Plan>
+    wrappers: borrow map.BtreeMap<bytes, bytes>,
+    plans: borrow map.BtreeMap<bytes, representation.Plan>
 ) -> Result<bytes, Unsupported> {
     return collect {
-        for key in map.keys<symbols.Record>(table.records) {
+        for key in btree_map.keys<bytes, symbols.Record>(table.records) {
             if generics.symbolic(key) {
                 continue;
             }
-            let .Some(rec) = map.get<symbols.Record>(m: table.records, .key) else {
+            let .Some(rec) = btree_map.get<bytes, symbols.Record, map.bytes_before>(m: table.records, .key) else {
                 return err(new Unsupported { message: "missing record declaration" });
             }
             let fields: array.InternalArray<bytes> = collect {
@@ -1098,18 +1101,22 @@ fn declarations(
             var t = named(key);
             if rec.drop_fn != "" {
                 yield ..t + " = type { ptr }\n";
-                assert(map.put<bytes>(m: borrow wrappers, key: t, value: "ptr"));
+                assert(
+                    btree_map.put<bytes, bytes, map.bytes_before>(m: borrow wrappers, key: t, value: "ptr")
+                );
                 t = fields_type(key);
             } else if len(fields) == 1 {
                 assert(
-                    map.put<bytes>(m: borrow wrappers, key: t, value: array.at(fields, 0))
+                    btree_map.put<bytes, bytes, map.bytes_before>(m: borrow wrappers, key: t, value: array.at(fields, 0))
                 );
             } else if len(fields) == 0 {
-                assert(map.put<bytes>(m: borrow wrappers, key: t, value: ""));
+                assert(
+                    btree_map.put<bytes, bytes, map.bytes_before>(m: borrow wrappers, key: t, value: "")
+                );
             }
             yield ..t + " = type " + aggregate(fields) + "\n";
         }
-        for entry in layouts.sums.entries {
+        for entry in btree_map.entries<bytes, representation.Plan>(layouts.sums) {
             let name = named(entry.key);
             var plan = entry.value;
             let items: array.InternalArray<bytes> = collect {
@@ -1119,7 +1126,7 @@ fn declarations(
                 if plan.storage.ty != "" {
                     // Keep single-payload values in SSA when the native type fits.
                     if len(plan.sentinels) == 0 {
-                        let .Some(sum) = map.get<symbols.Sum>(m: table.sums, key: entry.key) else {
+                        let .Some(sum) = btree_map.get<bytes, symbols.Sum, map.bytes_before>(m: table.sums, key: entry.key) else {
                             return err(new Unsupported { message: b"missing sum declaration " + entry.key });
                         }
                         var common = b"";
@@ -1147,10 +1154,12 @@ fn declarations(
             };
             if len(items) == 1 {
                 assert(
-                    map.put<bytes>(m: borrow wrappers, key: name, value: array.at(items, 0))
+                    btree_map.put<bytes, bytes, map.bytes_before>(m: borrow wrappers, key: name, value: array.at(items, 0))
                 );
             }
-            assert(map.put<representation.Plan>(m: borrow plans, key: name, value: plan));
+            assert(
+                btree_map.put<bytes, representation.Plan, map.bytes_before>(m: borrow plans, key: name, value: plan)
+            );
             yield ..name + " = type " + aggregate(items) + "\n";
         }
     };
@@ -1168,7 +1177,7 @@ fn destructor(table: symbols.Table, ty: ir.Type) -> bytes {
     let n: ir.Name = ir.base(ty) else {
         return b"";
     }
-    let .Some(rec) = map.get<symbols.Record>(m: table.records, key: n.name) else {
+    let .Some(rec) = btree_map.get<bytes, symbols.Record, map.bytes_before>(m: table.records, key: n.name) else {
         return b"";
     }
     return rec.drop_fn;
@@ -1284,12 +1293,14 @@ pub fn emit(
         assert(set.insert(s: borrow external, key: name));
     }
     var s = initial(.table, .external);
-    var wrappers = map.empty<bytes>();
+    var wrappers = btree_map.empty<bytes, bytes>();
     let definitions = try declarations(.table, layouts: s.layouts, borrow .wrappers, plans: borrow s.plans);
     s.wrappers = wrappers;
-    var index = map.empty<uint64>();
+    var index = btree_map.empty<bytes, uint64>();
     for i, f in functions {
-        assert(map.put<uint64>(m: borrow index, key: f.name, value: i));
+        assert(
+            btree_map.put<bytes, uint64, map.bytes_before>(m: borrow index, key: f.name, value: i)
+        );
         // On every normal return transfer restores the callee's entry
         // depth before handing the result to its caller. Scalar results
         // enqueue no release. Restrict this to internal, shared signatures.
@@ -1303,7 +1314,7 @@ pub fn emit(
     for pos, path in sources {
         if path != array.at(shown, pos) {
             assert(
-                map.put<bytes>(m: borrow s.paths, key: path, value: array.at(shown, pos))
+                btree_map.put<bytes, bytes, map.bytes_before>(m: borrow s.paths, key: path, value: array.at(shown, pos))
             );
         }
     }
@@ -1318,7 +1329,7 @@ pub fn emit(
         let .Some(key) = queue.pop<bytes>(borrow s.queue) else {
             break;
         }
-        let .Some(hit) = map.get<uint64>(m: index, .key) else {
+        let .Some(hit) = btree_map.get<bytes, uint64, map.bytes_before>(m: index, .key) else {
             return err(new Unsupported { message: b"missing LLVM function '" + key + "'" });
         }
         assert(hit < len(functions));
@@ -1797,7 +1808,7 @@ fn fail(s: borrow State, at: lexer.Cursor, message: bytes) -> void {
 }
 
 fn field_index(table: symbols.Table, ty: ir.Type, name: bytes) -> Result<uint64, Unsupported> {
-    let .Some(hit) = map.get<symbols.Record>(m: table.records, key: ir.display(ir.base(ty))) else {
+    let .Some(hit) = btree_map.get<bytes, symbols.Record, map.bytes_before>(m: table.records, key: ir.display(ir.base(ty))) else {
         return err(new Unsupported { message: "missing record declaration" });
     }
     for i, f in hit.fields {
@@ -2048,7 +2059,7 @@ fn function(s: borrow State, f: ir.Function) -> Result<bytes, Unsupported> {
     );
     s.cleanup = plan.may_defer || f.asynchronous || len(f.failures) > 0 || !lifetime.scalar_type(f.output);
     enter_region(borrow s);
-    s.scratch = map.empty<bytes>();
+    s.scratch = btree_map.empty<bytes, bytes>();
     s.code = "";
     s.locals = array.of();
     s.live = true;
@@ -2239,10 +2250,10 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
     return new State {
         sink: empty_sink(),
         block: "entry",
-        wrappers: map.empty<bytes>(),
-        results: map.empty<representation.Storage>(),
+        wrappers: btree_map.empty<bytes, bytes>(),
+        results: btree_map.empty<bytes, representation.Storage>(),
         layouts: representation.build(table),
-        plans: map.empty<representation.Plan>(),
+        plans: btree_map.empty<bytes, representation.Plan>(),
         cleanup: true,
         regions: array.of(),
         loop_region: 0,
@@ -2257,9 +2268,9 @@ fn initial(table: symbols.Table, external: set.Set) -> State {
         globals: "",
         next: 0,
         file: "",
-        paths: map.empty<bytes>(),
-        visitors: map.empty<bytes>(),
-        scratch: map.empty<bytes>(),
+        paths: btree_map.empty<bytes, bytes>(),
+        visitors: btree_map.empty<bytes, bytes>(),
+        scratch: btree_map.empty<bytes, bytes>(),
         loop_roots: "",
         loop_locals: 0,
         loop_depth: "",
@@ -2432,7 +2443,7 @@ fn invoke_raw(
             message: "buffer length out of bounds"
         );
     }
-    let .Some(sig) = map.get<symbols.Signature>(m: s.table.functions, key: name) else {
+    let .Some(sig) = btree_map.get<bytes, symbols.Signature, map.bytes_before>(m: s.table.functions, key: name) else {
         return err(new Unsupported { message: b"missing callee " + name });
     }
     assert(op.asynchronous == sig.asynchronous);
@@ -2748,11 +2759,13 @@ fn num(n: uint64) -> bytes {
 // arrays and boxed alternatives so recursive types refer to the same helper.
 fn owner_visitor(s: borrow State, ty: ir.Type) -> Result<bytes, Unsupported> {
     let key = b"owner:" + ir.display(ty);
-    if let .Some(hit) = map.get<bytes>(m: s.visitors, .key) {
+    if let .Some(hit) = btree_map.get<bytes, bytes, map.bytes_before>(m: s.visitors, .key) {
         return hit;
     }
     let name = b"@sl.owners." + fresh(borrow s);
-    assert(map.put<bytes>(m: borrow s.visitors, .key, value: name));
+    assert(
+        btree_map.put<bytes, bytes, map.bytes_before>(m: borrow s.visitors, .key, value: name)
+    );
     let base = ir.base(ty);
     var code = b"define internal void " + name + "(ptr %p, ptr %scope) {\nentry:\n";
     var t = try layout(ty);
@@ -2770,11 +2783,11 @@ fn owner_visitor(s: borrow State, ty: ir.Type) -> Result<bytes, Unsupported> {
     } else if let tuple: array.InternalArray<ir.Type> = base {
         fields = tuple;
     } else if let n: ir.Name = base {
-        if let .Some(rec) = map.get<symbols.Record>(m: s.table.records, key: n.name) {
+        if let .Some(rec) = btree_map.get<bytes, symbols.Record, map.bytes_before>(m: s.table.records, key: n.name) {
             for member in rec.fields {
                 grow.append(borrow fields, member.ty);
             }
-        } else if let .Some(sum) = map.get<symbols.Sum>(m: s.table.sums, key: n.name) {
+        } else if let .Some(sum) = btree_map.get<bytes, symbols.Sum, map.bytes_before>(m: s.table.sums, key: n.name) {
             code += visitor_tag(plan: sum_plan(.s, .t), address: "%p") + "  switch i32 %tag, label %end [\n";
             let arms: bytes = collect {
                 for i, alt in sum.variants {
@@ -3077,15 +3090,15 @@ fn read_field(s: borrow State, ty: ir.Type, value: bytes, name: bytes) -> Result
 }
 
 fn record_visitor(s: borrow State, t: bytes, name: bytes) -> Result<bytes, Unsupported> {
-    if let .Some(known) = map.get<bytes>(m: s.visitors, key: t) {
+    if let .Some(known) = btree_map.get<bytes, bytes, map.bytes_before>(m: s.visitors, key: t) {
         return known;
     }
     var fields: array.InternalArray<bytes> = array.of();
-    if let .Some(record) = map.get<symbols.Record>(m: s.table.records, key: name) {
+    if let .Some(record) = btree_map.get<bytes, symbols.Record, map.bytes_before>(m: s.table.records, key: name) {
         for member in record.fields {
             grow.append(borrow fields, try visitor(borrow .s, ty: member.ty));
         }
-    } else if let .Some(sum) = map.get<symbols.Sum>(m: s.table.sums, key: name) {
+    } else if let .Some(sum) = btree_map.get<bytes, symbols.Sum, map.bytes_before>(m: s.table.sums, key: name) {
         grow.append(borrow fields, "null");
         for alt in sum.variants {
             if alt.indirect {
@@ -3228,7 +3241,7 @@ fn remap(
     let ty: ir.Name = array.at(node.inputs, 0).ty else {
         return err(new Unsupported { message: "expected named status type" });
     }
-    let .Some(hit) = map.get<symbols.Sum>(m: s.table.sums, key: ty.name) else {
+    let .Some(hit) = btree_map.get<bytes, symbols.Sum, map.bytes_before>(m: s.table.sums, key: ty.name) else {
         return err(new Unsupported { message: b"unknown status type " + ty.name });
     }
     let from = named(ty.name);
@@ -3275,7 +3288,7 @@ fn require(s: borrow State, at: lexer.Cursor, cond: bytes, message: bytes) -> vo
 }
 
 fn result_payload(s: State, t: bytes) -> representation.Storage {
-    let .Some(storage) = map.get<representation.Storage>(m: s.results, key: t) else {
+    let .Some(storage) = btree_map.get<bytes, representation.Storage, map.bytes_before>(m: s.results, key: t) else {
         panic(b"missing result layout " + t);
     }
     return storage;
@@ -3306,9 +3319,9 @@ fn result_type(s: borrow State, output: ir.Type, failures: array.InternalArray<b
         storage = representation.native("i8");
     }
     let t = aggregate(array.of(b"i32", storage.ty));
-    if !map.contains<representation.Storage>(m: s.results, key: t) {
+    if !btree_map.contains<bytes, representation.Storage, map.bytes_before>(m: s.results, key: t) {
         assert(
-            map.put<representation.Storage>(m: borrow s.results, key: t, value: storage)
+            btree_map.put<bytes, representation.Storage, map.bytes_before>(m: borrow s.results, key: t, value: storage)
         );
     }
     return t;
@@ -3434,7 +3447,7 @@ fn single_array(table: symbols.Table, ty: ir.Type) -> bool {
     let n: ir.Name = base else {
         return false;
     }
-    let .Some(record) = map.get<symbols.Record>(m: table.records, key: n.name) else {
+    let .Some(record) = btree_map.get<bytes, symbols.Record, map.bytes_before>(m: table.records, key: n.name) else {
         return false;
     }
     let fields = record.fields;
@@ -3446,12 +3459,12 @@ fn single_array(table: symbols.Table, ty: ir.Type) -> bool {
     return false;
 }
 
-fn site(file: bytes, at: lexer.Cursor, paths: map.Map<bytes>) -> bytes {
+fn site(file: bytes, at: lexer.Cursor, paths: map.BtreeMap<bytes, bytes>) -> bytes {
     var path = file;
     if at.file != "" {
         path = at.file;
     }
-    if let .Some(shown) = map.get<bytes>(m: paths, key: path) {
+    if let .Some(shown) = btree_map.get<bytes, bytes, map.bytes_before>(m: paths, key: path) {
         path = shown;
     }
     return b"panic: " + path + ":" + num(at.line) + ":" + num(at.column) + ": ";
@@ -3706,7 +3719,7 @@ fn stride(t: bytes) -> bytes {
 }
 
 fn sum_plan(s: State, t: bytes) -> representation.Plan {
-    let .Some(plan) = map.get<representation.Plan>(m: s.plans, key: t) else {
+    let .Some(plan) = btree_map.get<bytes, representation.Plan, map.bytes_before>(m: s.plans, key: t) else {
         panic(b"missing sum layout " + t);
     }
     return plan;
@@ -3739,11 +3752,13 @@ fn temp(s: borrow State, rhs: bytes) -> bytes {
 // A visitor never escapes this call. Share temporary spill space between
 // visits of the same type to bound stack growth in recursive walkers.
 fn temporary_slot(s: borrow State, t: bytes, key: bytes) -> bytes {
-    if let .Some(known) = map.get<bytes>(m: s.scratch, .key) {
+    if let .Some(known) = btree_map.get<bytes, bytes, map.bytes_before>(m: s.scratch, .key) {
         return known;
     }
     let address = slot(borrow .s, .t);
-    assert(map.put<bytes>(m: borrow s.scratch, .key, value: address));
+    assert(
+        btree_map.put<bytes, bytes, map.bytes_before>(m: borrow s.scratch, .key, value: address)
+    );
     return address;
 }
 
@@ -3753,7 +3768,7 @@ fn temporary_slot(s: borrow State, t: bytes, key: bytes) -> bytes {
 fn test_runner(
     s: borrow State,
     tests: array.InternalArray<bytes>,
-    index: map.Map<uint64>,
+    index: map.BtreeMap<bytes, uint64>,
     functions: array.InternalArray<ir.Function>
 ) -> Result<bytes, Unsupported> {
     s.live = true;
@@ -3765,7 +3780,7 @@ fn test_runner(
     let size = temp(borrow .s, rhs: b"call i64 @strlen(ptr " + name + ")");
     let selected = byte_view(borrow .s, data: name, count: size);
     for key in tests {
-        let .Some(hit) = map.get<uint64>(m: index, .key) else {
+        let .Some(hit) = btree_map.get<bytes, uint64, map.bytes_before>(m: index, .key) else {
             return err(new Unsupported { message: b"missing test " + key });
         }
         assert(hit < len(functions));
@@ -3856,7 +3871,7 @@ fn visitor(s: borrow State, ty: ir.Type) -> Result<bytes, Unsupported> {
         return try record_visitor(borrow .s, .t, name: n.name);
     }
     if let parts: array.InternalArray<ir.Type> = ir.base(ty) {
-        if let .Some(hit) = map.get<bytes>(m: s.visitors, key: t) {
+        if let .Some(hit) = btree_map.get<bytes, bytes, map.bytes_before>(m: s.visitors, key: t) {
             return hit;
         }
         let fields: array.InternalArray<bytes> = collect {

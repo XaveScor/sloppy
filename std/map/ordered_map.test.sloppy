@@ -1,0 +1,141 @@
+fn check_height(set: map.OrderedMap<uint64, uint64>, node: uint64) -> uint64 {
+    if node == 0 {
+        return 0;
+    }
+    assert(node - 1 < len(set.nodes));
+    let item = array.at(set.nodes, node - 1);
+    let left = check_height(.set, node: item.left);
+    let right = check_height(.set, node: item.right);
+    assert(left <= right + 1 && right <= left + 1);
+    var maximum = left;
+    if right > maximum {
+        maximum = right;
+    }
+    assert(item.height == maximum + 1);
+    return maximum + 1;
+}
+
+fn less(a: uint64, b: uint64) -> bool {
+    return a < b;
+}
+
+fn shorter(a: bytes, b: bytes) -> bool {
+    return len(a) < len(b);
+}
+
+test balanced_order_ranges_replacement_and_snapshots {
+    var set = empty<uint64, uint64>();
+    for i in uint64(0)..100 {
+        assert(put<uint64, uint64, less>(borrow .set, key: i, value: i + 1));
+    }
+    let snapshot = set;
+    assert(!put<uint64, uint64, less>(borrow .set, key: 40, value: 999));
+    assert(
+        optional.value_or<uint64>(item: get<uint64, uint64, less>(.set, key: 40), fallback: 0) == 999
+    );
+    assert(
+        optional.value_or<uint64>(item: get<uint64, uint64, less>(set: snapshot, key: 40), fallback: 0) == 41
+    );
+    for j in uint64(0)..100 {
+        if j % 2 == 0 {
+            assert(remove<uint64, uint64, less>(borrow .set, key: j));
+        }
+    }
+    assert(!remove<uint64, uint64, less>(borrow .set, key: 40));
+    assert(count<uint64, uint64>(set) == 50);
+    let ordered = entries<uint64, uint64>(set);
+    for k in uint64(0)..50 {
+        assert(k < len(ordered));
+        assert(array.at(ordered, k).key == k * 2 + 1);
+        assert(array.at(ordered, k).value == k * 2 + 2);
+    }
+    assert(check_height(.set, node: set.root) <= 8);
+    let .Some(lower_item) = lower_bound<uint64, uint64, less>(.set, key: 40) else {
+        panic("missing lower bound");
+    }
+    let .Some(upper_item) = upper_bound<uint64, uint64, less>(.set, key: 41) else {
+        panic("missing upper bound");
+    }
+    assert(lower_item.key == 41 && upper_item.key == 43);
+    let subset = range<uint64, uint64, less>(.set, start: 10, end: 18);
+    assert(len(subset) == 4 && array.at(subset, 0).key == 11 && array.at(subset, 3).key == 17);
+    clear<uint64, uint64>(borrow set);
+    assert(
+        count<uint64, uint64>(set) == 0 && count<uint64, uint64>(snapshot) == 100
+    );
+}
+
+test churn_matches_reference {
+    var set = empty<uint64, uint64>();
+    var expected = array.allocate<uint64>(64);
+    while len(expected) < array.capacity(expected) {
+        array.initialize_next(borrow expected, 0);
+    }
+    var seed: uint64 = 17;
+    var total: uint64 = 0;
+    for step in uint64(0)..3000 {
+        seed = (seed * 37 + 11) % 997;
+        let key = seed % 64;
+        assert(key < len(expected));
+        let old = array.at(expected, key);
+        if seed % 3 == 0 {
+            assert(remove<uint64, uint64, less>(borrow .set, .key) == old > 0);
+            if old > 0 {
+                total -= 1;
+                array.at(expected, key) = 0;
+            }
+        } else {
+            assert(
+                put<uint64, uint64, less>(borrow .set, .key, value: step + 1) == (old == 0)
+            );
+            if old == 0 {
+                total += 1;
+            }
+            array.at(expected, key) = step + 1;
+        }
+        if step % 37 == 0 {
+            assert(count<uint64, uint64>(set) == total);
+            let ordered = entries<uint64, uint64>(set);
+            var cursor: uint64 = 0;
+            for item in uint64(0)..64 {
+                assert(item < len(expected));
+                let value = array.at(expected, item);
+                assert(
+                    optional.value_or<uint64>(item: get<uint64, uint64, less>(.set, key: item), fallback: 0) == value
+                );
+                if value > 0 {
+                    assert(cursor < len(ordered));
+                    assert(
+                        array.at(ordered, cursor).key == item && array.at(ordered, cursor).value == value
+                    );
+                    cursor += 1;
+                }
+            }
+            assert(cursor == len(ordered));
+            assert(check_height(.set, node: set.root) <= 10);
+        }
+    }
+}
+
+test equivalent_keys_and_recycled_nodes {
+    var set = empty<bytes, uint64>();
+    assert(put<bytes, uint64, shorter>(borrow .set, key: "aa", value: 1));
+    assert(!put<bytes, uint64, shorter>(borrow .set, key: "bb", value: 2));
+    assert(count<bytes, uint64>(set) == 1);
+    let saved = entries<bytes, uint64>(set);
+    assert(len(saved) == 1 && array.at(saved, 0).key == "aa" && array.at(saved, 0).value == 2);
+    assert(remove<bytes, uint64, shorter>(borrow .set, key: "zz"));
+    assert(set.free > 0 && set.free - 1 < len(set.nodes));
+    if let .Some(_) = array.at(set.nodes, set.free - 1).entry {
+        panic("removed entry retained");
+    }
+    assert(put<bytes, uint64, shorter>(borrow .set, key: "long", value: 3));
+    assert(len(set.nodes) == 1);
+    assert(!contains<bytes, uint64, shorter>(.set, key: "x"));
+    if let .Some(_) = lower_bound<bytes, uint64, shorter>(.set, key: "longer") {
+        panic("unexpected lower bound");
+    }
+    if let .Some(_) = upper_bound<bytes, uint64, shorter>(.set, key: "long") {
+        panic("unexpected upper bound");
+    }
+}

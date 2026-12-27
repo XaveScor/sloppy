@@ -27,7 +27,7 @@ cd "$out"
         "$compiler" --version
         cksum "$compiler"
     done
-    cksum *.sloppy growth.c "$SLOPPY_STD"/*.sloppy "$SLOPPY_STD"/collections/*.sloppy "$SLOPPY_STD"/*.c "$SLOPPY_STD"/*.h
+    cksum *.sloppy growth.c "$SLOPPY_STD"/*.sloppy "$SLOPPY_STD"/collections/*.sloppy "$SLOPPY_STD"/map/*.sloppy "$SLOPPY_STD"/*.c "$SLOPPY_STD"/*.h
 } >environment.txt
 chunk=0123456789abcdef
 awk -v s="$chunk" 'BEGIN {for (i=0; i<30000; i++) printf "%s",s}' >expected

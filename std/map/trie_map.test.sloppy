@@ -1,0 +1,98 @@
+test binary_prefix_order_and_snapshots {
+    var m = empty<uint64>();
+    assert(put<uint64>(borrow .m, key: b"a\xff", value: 4));
+    assert(put<uint64>(borrow .m, key: b"a\x00", value: 2));
+    assert(put<uint64>(borrow .m, key: b"", value: 1));
+    assert(put<uint64>(borrow .m, key: b"a", value: 3));
+    assert(put<uint64>(borrow .m, key: b"\xff", value: 5));
+    let snapshot = m;
+    assert(!put<uint64>(borrow .m, key: b"a", value: 30));
+    assert(remove<uint64>(borrow .m, key: b"a\x00"));
+    assert(!remove<uint64>(borrow .m, key: b"a\x00"));
+    assert(count<uint64>(m) == 4 && count<uint64>(snapshot) == 5);
+    assert(
+        optional.value_or<uint64>(item: get<uint64>(m: snapshot, key: b"a"), fallback: 0) == 3
+    );
+    assert(
+        optional.value_or<uint64>(item: get<uint64>(.m, key: b"a"), fallback: 0) == 30
+    );
+    let all = entries<uint64>(snapshot);
+    assert(len(all) == 5);
+    assert(array.at(all, 0).key == b"" && array.at(all, 1).key == b"a");
+    assert(array.at(all, 2).key == b"a\x00" && array.at(all, 3).key == b"a\xff");
+    assert(array.at(all, 4).key == b"\xff");
+    let subset = prefix<uint64>(m: snapshot, key: b"a");
+    assert(len(subset) == 3 && array.at(subset, 0).key == b"a" && array.at(subset, 2).key == b"a\xff");
+    assert(len(prefix<uint64>(.m, key: b"missing")) == 0);
+    assert(contains<uint64>(.m, key: b"a\xff"));
+    clear<uint64>(borrow m);
+    assert(count<uint64>(m) == 0 && count<uint64>(snapshot) == 5);
+}
+
+test churn_matches_reference {
+    var m = empty<uint64>();
+    var reference: array.InternalArray<uint64> = array.of();
+    while len(reference) < 64 {
+        grow.append(borrow reference, 0);
+    }
+    var seed: uint64 = 19;
+    var total: uint64 = 0;
+    for step in uint64(0)..1000 {
+        seed = (seed * 37 + 11) % 997;
+        let index = seed % 64;
+        let key: bytes = array.of(byte(index / 8), byte(index % 8));
+        assert(index < len(reference));
+        if seed % 3 == 0 {
+            let existed = array.at(reference, index) != 0;
+            assert(remove<uint64>(borrow .m, .key) == existed);
+            if existed {
+                total -= 1;
+            }
+            array.at(reference, index) = 0;
+        } else {
+            let fresh = array.at(reference, index) == 0;
+            assert(put<uint64>(borrow .m, .key, value: step + 1) == fresh);
+            if fresh {
+                total += 1;
+            }
+            array.at(reference, index) = step + 1;
+        }
+        if step % 29 == 0 {
+            assert(count<uint64>(m) == total);
+            let all = entries<uint64>(m);
+            assert(len(all) == total);
+            var previous: uint64 = 0;
+            for i, entry in all {
+                assert(len(entry.key) == 2);
+                let current = uint64(array.at(entry.key, 0)) * 8 + uint64(array.at(entry.key, 1));
+                if i > 0 {
+                    assert(previous < current);
+                }
+                assert(current < len(reference) && array.at(reference, current) == entry.value);
+                previous = current;
+            }
+            for n in uint64(0)..64 {
+                assert(n < len(reference));
+                let k: bytes = array.of(byte(n / 8), byte(n % 8));
+                assert(
+                    optional.value_or<uint64>(item: get<uint64>(.m, key: k), fallback: 0) == array.at(reference, n)
+                );
+            }
+        }
+    }
+}
+
+test removed_suffixes_are_reused {
+    var m = empty<uint64>();
+    for i in uint64(0)..100 {
+        let key: bytes = array.of(byte(i), byte(i + 1));
+        assert(put<uint64>(borrow .m, .key, value: i));
+        assert(remove<uint64>(borrow .m, .key));
+        assert(!contains<uint64>(.m, .key));
+    }
+    assert(len(m.nodes) == 3 && count<uint64>(m) == 0);
+    assert(put<uint64>(borrow .m, key: b"abc", value: 1));
+    assert(put<uint64>(borrow .m, key: b"ab", value: 2));
+    assert(remove<uint64>(borrow .m, key: b"abc"));
+    assert(contains<uint64>(.m, key: b"ab"));
+}

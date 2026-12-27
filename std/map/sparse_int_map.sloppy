@@ -1,0 +1,167 @@
+module sparse_int_map;
+import internal.array;
+import std.collections.grow;
+import std.map;
+import std.optional;
+
+pub fn clear<V: Copy>(m: borrow map.SparseIntMap<V>) -> void {
+    m = empty<V>();
+}
+
+pub fn contains<V: Copy>(m: map.SparseIntMap<V>, key: uint64) -> bool {
+    return find<V>(.m, .key) < len(m.slots);
+}
+
+pub fn count<V: Copy>(m: map.SparseIntMap<V>) -> uint64 {
+    return len(m.dense);
+}
+
+// Sparse integer IDs are indexed by a hash table; dense entries contain only
+// live elements. map.SparseIntMapEntry iteration order is unspecified and may change on removal.
+
+pub fn empty<V: Copy>() -> map.SparseIntMap<V> {
+    return new map.SparseIntMap<V> { dense: array.of(), slots: array.of(), used: 0 };
+}
+
+pub fn entries<V: Copy>(m: map.SparseIntMap<V>) -> array.InternalArray<map.SparseIntMapEntry<V>> {
+    return m.dense;
+}
+
+fn find<V: Copy>(m: map.SparseIntMap<V>, key: uint64) -> uint64 {
+    let capacity = len(m.slots);
+    if capacity == 0 {
+        return 0;
+    }
+    var pos = hash(.key) % capacity;
+    var visited: uint64 = 0;
+    while visited < capacity {
+        assert(pos < len(m.slots));
+        match array.at(m.slots, pos) {
+            .Empty => {
+                return capacity;
+            },
+            .Deleted => {
+            },
+            .Full(index) => {
+                assert(index < len(m.dense));
+                if array.at(m.dense, index).key == key {
+                    return pos;
+                }
+            },
+        }
+        pos = (pos + 1) % capacity;
+        visited += 1;
+    }
+    return capacity;
+}
+
+pub fn get<V: Copy>(m: map.SparseIntMap<V>, key: uint64) -> optional.Optional<V> {
+    let pos = find<V>(.m, .key);
+    if pos < len(m.slots) {
+        let .Full(index) = array.at(m.slots, pos) else {
+            panic("invalid sparse map");
+        }
+        assert(index < len(m.dense));
+        return optional.some<V>(array.at(m.dense, index).value);
+    }
+    return optional.none<V>();
+}
+
+fn hash(key: uint64) -> uint64 {
+    return key ^ key >> 16 ^ key >> 32 ^ key >> 48;
+}
+
+// Returns true on insertion and false on replacement.
+pub fn put<V: Copy>(m: borrow map.SparseIntMap<V>, key: uint64, value: V) -> bool {
+    let found = find<V>(.m, .key);
+    if found < len(m.slots) {
+        let .Full(existing_index) = array.at(m.slots, found) else {
+            panic("invalid sparse map");
+        }
+        assert(existing_index < len(m.dense));
+        array.at(m.dense, existing_index) = new map.SparseIntMapEntry<V> { .key, .value };
+        return false;
+    }
+    let old_capacity = len(m.slots);
+    if old_capacity == 0 {
+        rehash<V>(borrow .m, capacity: 8);
+    } else if m.used >= old_capacity - old_capacity / 4 {
+        var new_capacity = old_capacity;
+        if len(m.dense) >= old_capacity / 2 {
+            assert(old_capacity <= 9223372036854775807);
+            new_capacity = old_capacity * 2;
+        }
+        rehash<V>(borrow .m, capacity: new_capacity);
+    }
+    let capacity = len(m.slots);
+    var pos = hash(.key) % capacity;
+    var deleted = capacity;
+    while true {
+        assert(pos < len(m.slots));
+        match array.at(m.slots, pos) {
+            .Empty => {
+                break;
+            },
+            .Deleted => {
+                if deleted == capacity {
+                    deleted = pos;
+                }
+            },
+            .Full(_) => {
+            },
+        }
+        pos = (pos + 1) % capacity;
+    }
+    if deleted < capacity {
+        pos = deleted;
+    } else {
+        m.used += 1;
+    }
+    let index = len(m.dense);
+    grow.append(borrow m.dense, new map.SparseIntMapEntry<V> { .key, .value });
+    assert(pos < len(m.slots));
+    array.at(m.slots, pos) = map.SparseIntMapSlot.Full(index);
+    return true;
+}
+
+fn rehash<V: Copy>(m: borrow map.SparseIntMap<V>, capacity: uint64) -> void {
+    var slots: array.InternalArray<map.SparseIntMapSlot> = array.allocate<map.SparseIntMapSlot>(capacity);
+    while len(slots) < array.capacity(slots) {
+        array.initialize_next(borrow slots, map.SparseIntMapSlot.Empty);
+    }
+    for index, item in m.dense {
+        var pos = hash(key: item.key) % capacity;
+        while true {
+            assert(pos < len(slots));
+            if let .Empty = array.at(slots, pos) {
+                array.at(slots, pos) = map.SparseIntMapSlot.Full(index);
+                break;
+            }
+            pos = (pos + 1) % capacity;
+        }
+    }
+    m.slots = slots;
+    m.used = len(m.dense);
+}
+
+pub fn remove<V: Copy>(m: borrow map.SparseIntMap<V>, key: uint64) -> bool {
+    let pos = find<V>(.m, .key);
+    if pos >= len(m.slots) {
+        return false;
+    }
+    let .Full(index) = array.at(m.slots, pos) else {
+        panic("invalid sparse map");
+    }
+    assert(index < len(m.dense));
+    let last = len(m.dense) - 1;
+    array.at(m.slots, pos) = map.SparseIntMapSlot.Deleted;
+    if index != last {
+        let moved = array.at(m.dense, last);
+        let moved_pos = find<V>(.m, key: moved.key);
+        assert(moved_pos < len(m.slots));
+        array.at(m.dense, index) = moved;
+        array.at(m.slots, moved_pos) = map.SparseIntMapSlot.Full(index);
+    }
+    m.dense = array.section(m.dense, end: last);
+    return true;
+}

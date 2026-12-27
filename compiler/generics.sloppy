@@ -10,6 +10,7 @@ import resolve;
 import std.byteops;
 import std.collections.grow;
 import std.map;
+import std.map.btree_map;
 import std.set;
 import trees;
 import walk;
@@ -23,10 +24,10 @@ struct Batch {
 
 #[derive(Copy)]
 struct Bindings {
-    receivers: map.Map<ast.Type>,
+    receivers: map.BtreeMap<bytes, ast.Type>,
     requirements: array.InternalArray<ast.Requirement>,
-    types: map.Map<ast.Type>,
-    functions: map.Map<bytes>,
+    types: map.BtreeMap<bytes, ast.Type>,
+    functions: map.BtreeMap<bytes, bytes>,
 }
 
 #[derive(Copy)]
@@ -78,13 +79,13 @@ pub struct Replay {
 
 #[derive(Copy)]
 struct State {
-    protocols: map.Map<ast.Protocol>,
+    protocols: map.BtreeMap<bytes, ast.Protocol>,
     caller: bytes,
-    records: map.Map<Located<ast.Record>>,
-    nominal: map.Map<Located<ast.Nominal>>,
-    functions: map.Map<Located<ast.Function>>,
-    callbacks: map.Map<Located<ast.Prototype>>,
-    active: map.Map<bytes>,
+    records: map.BtreeMap<bytes, Located<ast.Record>>,
+    nominal: map.BtreeMap<bytes, Located<ast.Nominal>>,
+    functions: map.BtreeMap<bytes, Located<ast.Function>>,
+    callbacks: map.BtreeMap<bytes, Located<ast.Prototype>>,
+    active: map.BtreeMap<bytes, bytes>,
     seen: set.Set,
     file: uint64,
     env: Bindings,
@@ -92,10 +93,10 @@ struct State {
 }
 
 fn actual_callback(s: borrow State, at: lexer.Cursor, name: bytes) -> Result<Located<ast.Prototype>, parser.ParseError> {
-    if let .Some(hit) = map.get<Located<ast.Prototype>>(m: s.callbacks, key: name) {
+    if let .Some(hit) = btree_map.get<bytes, Located<ast.Prototype>, map.bytes_before>(m: s.callbacks, key: name) {
         return hit;
     }
-    let .Some(def) = map.get<Located<ast.Function>>(m: s.functions, key: name) else {
+    let .Some(def) = btree_map.get<bytes, Located<ast.Function>, map.bytes_before>(m: s.functions, key: name) else {
         return err(issue(.at, message: b"unknown callback '" + name + "'"));
     }
     let f = def.item;
@@ -134,7 +135,7 @@ fn append(s: borrow State, all: borrow Output, part: Output, restored: bool) -> 
     for cb in part.callbacks {
         if restored {
             assert(
-                map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: cb.name, value: cb.proto)
+                btree_map.put<bytes, Located<ast.Prototype>, map.bytes_before>(m: borrow s.callbacks, key: cb.name, value: cb.proto)
             );
         }
         grow.append(borrow all.callbacks, cb);
@@ -186,7 +187,7 @@ fn bind(
         if let _: ast.Prototype = p.callback {
             let target_name = try target(env: s.env, .at, name: p.name, item: array.at(items, i));
             assert(
-                map.put<bytes>(m: borrow env.functions, key: p.name, value: target_name)
+                btree_map.put<bytes, bytes, map.bytes_before>(m: borrow env.functions, key: p.name, value: target_name)
             );
         } else {
             let value = try ty(borrow .s, .at, item: array.at(items, i));
@@ -200,7 +201,9 @@ fn bind(
                     }
                 }
             }
-            assert(map.put<ast.Type>(m: borrow env.types, key: p.name, .value));
+            assert(
+                btree_map.put<bytes, ast.Type, map.bytes_before>(m: borrow env.types, key: p.name, .value)
+            );
         }
     }
     // A callback can refer to a type parameter declared later.
@@ -229,11 +232,11 @@ fn binding(s: borrow State, at: lexer.Cursor, local: walk.Local) -> Result<void,
         receiver = try ty(borrow .s, .at, item: pattern);
     }
     if let _: ast.Named = receiver {
-        if !map.put<ast.Type>(m: borrow s.env.receivers, key: name, value: receiver) {
+        if !btree_map.put<bytes, ast.Type, map.bytes_before>(m: borrow s.env.receivers, key: name, value: receiver) {
             return err(issue(.at, message: b"duplicate binding '" + name + "'"));
         }
     }
-    if map.contains<ast.Type>(m: s.env.types, key: name) || map.contains<bytes>(m: s.env.functions, key: name) {
+    if btree_map.contains<bytes, ast.Type, map.bytes_before>(m: s.env.types, key: name) || btree_map.contains<bytes, bytes, map.bytes_before>(m: s.env.functions, key: name) {
         return err(issue(.at, message: b"binding shadows generic parameter '" + name + "'"));
     }
 }
@@ -275,14 +278,14 @@ fn called(
     name: bytes,
     items: array.InternalArray<ast.Type>
 ) -> Result<bytes, parser.ParseError> {
-    if let .Some(hit) = map.get<bytes>(m: s.env.functions, key: name) {
+    if let .Some(hit) = btree_map.get<bytes, bytes, map.bytes_before>(m: s.env.functions, key: name) {
         try arity(.at, .name, expected: 0, got: len(items));
         return hit;
     }
-    if map.contains<ast.Type>(m: s.env.types, key: name) {
+    if btree_map.contains<bytes, ast.Type, map.bytes_before>(m: s.env.types, key: name) {
         return err(issue(.at, message: b"'" + name + "' is not a function parameter"));
     }
-    if let .Some(nominal_def) = map.get<Located<ast.Nominal>>(m: s.nominal, key: name) {
+    if let .Some(nominal_def) = btree_map.get<bytes, Located<ast.Nominal>, map.bytes_before>(m: s.nominal, key: name) {
         let nominal_env = try bind(
             borrow .s,
             .at,
@@ -293,7 +296,7 @@ fn called(
         );
         return try nominal(borrow .s, .at, def: nominal_def, env: nominal_env);
     }
-    if let .Some(def) = map.get<Located<ast.Function>>(m: s.functions, key: name) {
+    if let .Some(def) = btree_map.get<bytes, Located<ast.Function>, map.bytes_before>(m: s.functions, key: name) {
         if len(def.item.generics) > 0 {
             let env = try bind(
                 borrow .s,
@@ -339,7 +342,7 @@ fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Cal
             base = loan.value;
         }
         if let local: ast.Variable = base.kind {
-            if let .Some(hit) = map.get<ast.Type>(m: s.env.receivers, key: local.name) {
+            if let .Some(hit) = btree_map.get<bytes, ast.Type, map.bytes_before>(m: s.env.receivers, key: local.name) {
                 receiver = hit;
                 if let ref: ast.Loan = receiver {
                     receiver = ref.target;
@@ -353,7 +356,7 @@ fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Cal
     assert(split > 0 && split < len(parts));
     let id = array.section(parts, start: 1, end: split);
     let method = array.section(parts, start: split + 1);
-    let .Some(protocol) = map.get<ast.Protocol>(m: s.protocols, key: id) else {
+    let .Some(protocol) = btree_map.get<bytes, ast.Protocol, map.bytes_before>(m: s.protocols, key: id) else {
         return err(issue(.at, message: b"unknown interface '" + id + "'"));
     }
     for op in protocol.methods {
@@ -385,14 +388,14 @@ fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Cal
                     file: origin
                 );
                 assert(
-                    map.put<ast.Type>(m: borrow args_env.types, key: "Self", value: receiver)
+                    btree_map.put<bytes, ast.Type, map.bytes_before>(m: borrow args_env.types, key: "Self", value: receiver)
                 );
                 let abstract_name = try instance(
                     env: args_env,
                     name: b"@{" + s.caller + "}" + owner.name + parts,
                     params: op.generics
                 );
-                if !map.contains<Located<ast.Prototype>>(m: s.callbacks, key: abstract_name) {
+                if !btree_map.contains<bytes, Located<ast.Prototype>, map.bytes_before>(m: s.callbacks, key: abstract_name) {
                     let abstract_op = new ast.Prototype {
                         params: op.params,
                         output: op.output,
@@ -400,7 +403,7 @@ fn dispatch(s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ast.Cal
                     };
                     let proto = try prototype(borrow .s, .at, item: abstract_op, env: args_env, file: origin);
                     assert(
-                        map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: abstract_name, value: proto)
+                        btree_map.put<bytes, Located<ast.Prototype>, map.bytes_before>(m: borrow s.callbacks, key: abstract_name, value: proto)
                     );
                     grow.append(borrow s.out.callbacks, new Callback { name: abstract_name, .proto });
                 }
@@ -450,17 +453,17 @@ fn emitted(part: Output) -> bytes {
 
 fn empty() -> Bindings {
     return new Bindings {
-        receivers: map.empty<ast.Type>(),
+        receivers: btree_map.empty<bytes, ast.Type>(),
         requirements: array.of(),
-        types: map.empty<ast.Type>(),
-        functions: map.empty<bytes>(),
+        types: btree_map.empty<bytes, ast.Type>(),
+        functions: btree_map.empty<bytes, bytes>(),
     };
 }
 
 // Check active templates before the cache. A recursive edge can only refer
 // to the same instance, even when another instance was already emitted.
 fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> Result<bool, parser.ParseError> {
-    if let .Some(active) = map.get<bytes>(m: s.active, key: base) {
+    if let .Some(active) = btree_map.get<bytes, bytes, map.bytes_before>(m: s.active, key: base) {
         if active != name {
             return err(
                 issue(
@@ -474,7 +477,9 @@ fn enter(s: borrow State, at: lexer.Cursor, base: bytes, name: bytes) -> Result<
     if !set.insert(s: borrow s.seen, key: name) {
         return false;
     }
-    assert(map.put<bytes>(m: borrow s.active, key: base, value: name));
+    assert(
+        btree_map.put<bytes, bytes, map.bytes_before>(m: borrow s.active, key: base, value: name)
+    );
     return true;
 }
 
@@ -629,7 +634,7 @@ fn function(
     v.params = try bindings(borrow .s, items: v.params, callback: false);
     for arg in v.params {
         assert(
-            map.put<ast.Type>(m: borrow s.env.receivers, key: arg.name, value: arg.ty)
+            btree_map.put<bytes, ast.Type, map.bytes_before>(m: borrow s.env.receivers, key: arg.name, value: arg.ty)
         );
     }
     v.output = try ty(borrow .s, at: v.at, item: v.output);
@@ -646,7 +651,9 @@ fn function(
     );
     s.env = outer;
     s.file = caller;
-    assert(map.remove<bytes>(m: borrow s.active, key: def.item.name));
+    assert(
+        btree_map.remove<bytes, bytes, map.bytes_before>(m: borrow s.active, key: def.item.name)
+    );
     return name;
 }
 
@@ -659,7 +666,7 @@ fn functions(s: borrow State, file: uint64, unit: ast.File) -> Result<void, pars
                 let proto = try prototype(borrow .s, at: p.at, item: original, .env, .file);
                 let callback_name = try lookup<bytes>(m: env.functions, key: p.name, at: p.at);
                 assert(
-                    map.put<Located<ast.Prototype>>(m: borrow s.callbacks, key: callback_name, value: proto)
+                    btree_map.put<bytes, Located<ast.Prototype>, map.bytes_before>(m: borrow s.callbacks, key: callback_name, value: proto)
                 );
                 grow.append(borrow s.out.callbacks, new Callback { name: callback_name, .proto });
             }
@@ -716,13 +723,13 @@ fn head(s: borrow State, at: lexer.Cursor, kind: ast.Expression) -> Result<ast.E
 
 fn index(files: array.InternalArray<ast.File>) -> State {
     var s = new State {
-        protocols: map.empty<ast.Protocol>(),
+        protocols: btree_map.empty<bytes, ast.Protocol>(),
         caller: "",
-        nominal: map.empty<Located<ast.Nominal>>(),
-        records: map.empty<Located<ast.Record>>(),
-        functions: map.empty<Located<ast.Function>>(),
-        callbacks: map.empty<Located<ast.Prototype>>(),
-        active: map.empty<bytes>(),
+        nominal: btree_map.empty<bytes, Located<ast.Nominal>>(),
+        records: btree_map.empty<bytes, Located<ast.Record>>(),
+        functions: btree_map.empty<bytes, Located<ast.Function>>(),
+        callbacks: btree_map.empty<bytes, Located<ast.Prototype>>(),
+        active: btree_map.empty<bytes, bytes>(),
         seen: set.empty(),
         file: 0,
         env: empty(),
@@ -732,24 +739,24 @@ fn index(files: array.InternalArray<ast.File>) -> State {
         for item in unit.nominal {
             let value = new Located<ast.Nominal> { .file, .item };
             assert(
-                map.put<Located<ast.Nominal>>(m: borrow s.nominal, key: item.name, .value)
+                btree_map.put<bytes, Located<ast.Nominal>, map.bytes_before>(m: borrow s.nominal, key: item.name, .value)
             );
         }
         for declared in unit.protocols {
             assert(
-                map.put<ast.Protocol>(m: borrow s.protocols, key: declared.name, value: declared)
+                btree_map.put<bytes, ast.Protocol, map.bytes_before>(m: borrow s.protocols, key: declared.name, value: declared)
             );
         }
         for rec in unit.records {
             let record_value = new Located<ast.Record> { .file, item: rec };
             assert(
-                map.put<Located<ast.Record>>(m: borrow s.records, key: rec.name, value: record_value)
+                btree_map.put<bytes, Located<ast.Record>, map.bytes_before>(m: borrow s.records, key: rec.name, value: record_value)
             );
         }
         for func in unit.functions {
             let function_value = new Located<ast.Function> { .file, item: func };
             assert(
-                map.put<Located<ast.Function>>(m: borrow s.functions, key: func.name, value: function_value)
+                btree_map.put<bytes, Located<ast.Function>, map.bytes_before>(m: borrow s.functions, key: func.name, value: function_value)
             );
         }
     }
@@ -779,8 +786,8 @@ fn issue(at: lexer.Cursor, message: bytes) -> parser.ParseError {
     return new parser.ParseError { .at, code: "E0901", .message };
 }
 
-fn lookup<T: Copy>(m: map.Map<T>, key: bytes, at: lexer.Cursor) -> Result<T, parser.ParseError> {
-    let .Some(hit) = map.get<T>(.m, .key) else {
+fn lookup<T: Copy>(m: map.BtreeMap<bytes, T>, key: bytes, at: lexer.Cursor) -> Result<T, parser.ParseError> {
+    let .Some(hit) = btree_map.get<bytes, T, map.bytes_before>(.m, .key) else {
         return err(issue(.at, message: b"missing specialization argument " + key));
     }
     return hit;
@@ -830,7 +837,9 @@ fn nominal(
     );
     s.env = outer;
     s.file = caller;
-    assert(map.remove<bytes>(m: borrow s.active, key: def.item.name));
+    assert(
+        btree_map.remove<bytes, bytes, map.bytes_before>(m: borrow s.active, key: def.item.name)
+    );
     return name;
 }
 
@@ -839,13 +848,15 @@ fn opaque(name: bytes, params: array.InternalArray<ast.Generic>) -> Bindings {
     for p in params {
         if let _: ast.Prototype = p.callback {
             assert(
-                map.put<bytes>(m: borrow env.functions, key: p.name, value: b"@{" + name + "}" + p.name)
+                btree_map.put<bytes, bytes, map.bytes_before>(m: borrow env.functions, key: p.name, value: b"@{" + name + "}" + p.name)
             );
         } else {
             let value = ast.Type(
                 new ast.Named { name: p.name, parameter: true, arguments_list: array.of() }
             );
-            assert(map.put<ast.Type>(m: borrow env.types, key: p.name, .value));
+            assert(
+                btree_map.put<bytes, ast.Type, map.bytes_before>(m: borrow env.types, key: p.name, .value)
+            );
         }
     }
     return env;
@@ -914,7 +925,7 @@ fn receiver_type(s: borrow State, item: ast.Expr) -> Result<ast.Type, parser.Par
         return try receiver_type(borrow .s, item: b.value);
     }
     if let v: ast.Variable = item.kind {
-        if let .Some(hit) = map.get<ast.Type>(m: s.env.receivers, key: v.name) {
+        if let .Some(hit) = btree_map.get<bytes, ast.Type, map.bytes_before>(m: s.env.receivers, key: v.name) {
             if let loan: ast.Loan = hit {
                 return loan.target;
             }
@@ -937,7 +948,7 @@ fn receiver_type(s: borrow State, item: ast.Expr) -> Result<ast.Type, parser.Par
                 let pos = uint64(split);
                 assert(pos > 0 && pos < len(parts));
                 let id = array.section(parts, start: 1, end: pos);
-                if let .Some(proto) = map.get<ast.Protocol>(m: s.protocols, key: id) {
+                if let .Some(proto) = btree_map.get<bytes, ast.Protocol, map.bytes_before>(m: s.protocols, key: id) {
                     for op in proto.methods {
                         if op.name == array.section(parts, start: pos + 1) && spelling(item: op.output, key: true) == "@{}Self" {
                             if array.at(name, 0) == '!' && len(call.types) > 0 {
@@ -951,7 +962,7 @@ fn receiver_type(s: borrow State, item: ast.Expr) -> Result<ast.Type, parser.Par
                 }
             }
         }
-        if let .Some(f) = map.get<Located<ast.Function>>(m: s.functions, key: name) {
+        if let .Some(f) = btree_map.get<bytes, Located<ast.Function>, map.bytes_before>(m: s.functions, key: name) {
             if len(f.item.generics) == 0 {
                 return try ty(borrow .s, .at, item: f.item.output);
             }
@@ -1001,7 +1012,9 @@ fn record(
     );
     s.env = outer;
     s.file = caller;
-    assert(map.remove<bytes>(m: borrow s.active, key: def.item.name));
+    assert(
+        btree_map.remove<bytes, bytes, map.bytes_before>(m: borrow s.active, key: def.item.name)
+    );
     return name;
 }
 
@@ -1115,7 +1128,7 @@ pub fn symbolic(name: bytes) -> bool {
 fn target(env: Bindings, at: lexer.Cursor, name: bytes, item: ast.Type) -> Result<bytes, parser.ParseError> {
     if let n: ast.Named = item {
         if n.parameter {
-            if let .Some(hit) = map.get<bytes>(m: env.functions, key: n.name) {
+            if let .Some(hit) = btree_map.get<bytes, bytes, map.bytes_before>(m: env.functions, key: n.name) {
                 return hit;
             }
         } else if len(n.arguments_list) == 0 {
@@ -1158,16 +1171,16 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, par
         return ast.Type(new ast.Named { name: n.name, parameter: false, .arguments_list });
     }
     if n.parameter {
-        let .Some(hit) = map.get<ast.Type>(m: s.env.types, key: n.name) else {
+        let .Some(hit) = btree_map.get<bytes, ast.Type, map.bytes_before>(m: s.env.types, key: n.name) else {
             return err(issue(.at, message: b"'" + n.name + "' is not a type parameter"));
         }
         return hit;
     }
-    if let .Some(def) = map.get<Located<ast.Nominal>>(m: s.nominal, key: n.name) {
+    if let .Some(def) = btree_map.get<bytes, Located<ast.Nominal>, map.bytes_before>(m: s.nominal, key: n.name) {
         if len(n.arguments_list) == 0 {
             try arity(.at, name: n.name, expected: len(def.item.generics), got: 0);
             if len(def.item.conditions) > 0 {
-                if map.contains<bytes>(m: s.active, key: n.name) {
+                if btree_map.contains<bytes, bytes, map.bytes_before>(m: s.active, key: n.name) {
                     return err(issue(.at, message: "recursive refinement"));
                 }
                 return reference(try nominal(borrow .s, .at, .def, env: empty()));
@@ -1184,7 +1197,7 @@ fn ty(s: borrow State, at: lexer.Cursor, item: ast.Type) -> Result<ast.Type, par
         );
         return reference(try nominal(borrow .s, .at, .def, .env));
     }
-    if let .Some(record_def) = map.get<Located<ast.Record>>(m: s.records, key: n.name) {
+    if let .Some(record_def) = btree_map.get<bytes, Located<ast.Record>, map.bytes_before>(m: s.records, key: n.name) {
         if len(n.arguments_list) == 0 {
             try arity(.at, name: n.name, expected: len(record_def.item.generics), got: 0);
             return item;
@@ -1224,7 +1237,7 @@ fn type_templates(s: borrow State, files: array.InternalArray<ast.File>) -> Resu
                 let own = ast.Type(
                     new ast.Named { name: "Self", parameter: true, arguments_list: array.of() }
                 );
-                if !map.put<ast.Type>(m: borrow signature_env.types, key: "Self", value: own) {
+                if !btree_map.put<bytes, ast.Type, map.bytes_before>(m: borrow signature_env.types, key: "Self", value: own) {
                     return err(issue(at: method.at, message: "reserved Self parameter"));
                 }
                 for param in method.generics {
@@ -1326,10 +1339,10 @@ fn value_type(s: State, at: lexer.Cursor, item: ast.Type) -> Result<void, parser
         if n.parameter || contains_byte(data: n.name, needle: '<') {
             return;
         }
-        if map.contains<Located<ast.Record>>(m: s.records, key: n.name) {
+        if btree_map.contains<bytes, Located<ast.Record>, map.bytes_before>(m: s.records, key: n.name) {
             return;
         } else {
-            if map.contains<Located<ast.Nominal>>(m: s.nominal, key: n.name) || n.name == "BufferError" || n.name == "Utf8Error" || n.name == "Success" {
+            if btree_map.contains<bytes, Located<ast.Nominal>, map.bytes_before>(m: s.nominal, key: n.name) || n.name == "BufferError" || n.name == "Utf8Error" || n.name == "Success" {
                 return;
             }
             return err(issue(.at, message: b"unknown type argument '" + n.name + "'"));

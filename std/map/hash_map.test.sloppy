@@ -1,0 +1,109 @@
+fn bytes_equal(a: bytes, b: bytes) -> bool {
+    return a == b;
+}
+
+fn bytes_hash(value: bytes) -> uint64 {
+    return len(value);
+}
+
+fn collide(value: uint64) -> uint64 {
+    return value * 0;
+}
+
+fn same(a: uint64, b: uint64) -> bool {
+    return a == b;
+}
+
+test bytes_keys {
+    var m = empty<bytes, uint64>();
+    assert(
+        put<bytes, uint64, bytes_hash, bytes_equal>(borrow .m, key: "", value: 1)
+    );
+    assert(
+        put<bytes, uint64, bytes_hash, bytes_equal>(borrow .m, key: "a\x00", value: 2)
+    );
+    assert(
+        put<bytes, uint64, bytes_hash, bytes_equal>(borrow .m, key: b"\xff\x00", value: 3)
+    );
+    assert(
+        optional.value_or<uint64>(
+            item: get<bytes, uint64, bytes_hash, bytes_equal>(.m, key: "a\x00"),
+            fallback: 0
+        ) == 2
+    );
+    assert(remove<bytes, uint64, bytes_hash, bytes_equal>(borrow .m, key: "a\x00"));
+    assert(contains<bytes, uint64, bytes_hash, bytes_equal>(.m, key: b"\xff\x00"));
+}
+
+test churn_against_reference {
+    var m = empty<uint64, uint64>();
+    var present = array.allocate<uint64>(64);
+    while len(present) < array.capacity(present) {
+        array.initialize_next(borrow present, 0);
+    }
+    var seed: uint64 = 11;
+    var total: uint64 = 0;
+    for step in uint64(0)..1500 {
+        seed = (seed * 37 + 11) % 997;
+        let key = seed % 64;
+        assert(key < len(present));
+        if seed % 3 == 0 {
+            let existed = array.at(present, key) != 0;
+            assert(remove<uint64, uint64, collide, same>(borrow .m, .key) == existed);
+            if existed {
+                total -= 1;
+            }
+            array.at(present, key) = 0;
+        } else {
+            let fresh = array.at(present, key) == 0;
+            assert(
+                put<uint64, uint64, collide, same>(borrow .m, .key, value: step + 1) == fresh
+            );
+            if fresh {
+                total += 1;
+            }
+            array.at(present, key) = step + 1;
+        }
+        if step % 31 == 0 {
+            assert(count<uint64, uint64>(m) == total);
+            for k in uint64(0)..64 {
+                assert(k < len(present));
+                assert(
+                    optional.value_or<uint64>(item: get<uint64, uint64, collide, same>(.m, key: k), fallback: 0) == array.at(present, k)
+                );
+            }
+        }
+    }
+}
+
+// Every key collides, exercising probing, tombstones, growth and snapshots.
+test collisions_and_snapshots {
+    var m = empty<uint64, uint64>();
+    for i in uint64(0)..80 {
+        assert(put<uint64, uint64, collide, same>(borrow .m, key: i, value: i + 1));
+    }
+    let saved = m;
+    for j in uint64(0)..40 {
+        assert(remove<uint64, uint64, collide, same>(borrow .m, key: j));
+    }
+    for k in uint64(80)..120 {
+        assert(put<uint64, uint64, collide, same>(borrow .m, key: k, value: k + 1));
+    }
+    assert(!put<uint64, uint64, collide, same>(borrow .m, key: 41, value: 1000));
+    assert(
+        optional.value_or<uint64>(item: get<uint64, uint64, collide, same>(.m, key: 41), fallback: 0) == 1000
+    );
+    assert(
+        optional.value_or<uint64>(
+            item: get<uint64, uint64, collide, same>(m: saved, key: 41),
+            fallback: 0
+        ) == 42
+    );
+    assert(contains<uint64, uint64, collide, same>(m: saved, key: 0));
+    assert(!contains<uint64, uint64, collide, same>(.m, key: 0));
+    assert(!remove<uint64, uint64, collide, same>(borrow .m, key: 0));
+    assert(count<uint64, uint64>(m) == 80 && count<uint64, uint64>(saved) == 80);
+    assert(len(entries<uint64, uint64>(m)) == 80);
+    clear<uint64, uint64>(borrow m);
+    assert(count<uint64, uint64>(m) == 0 && count<uint64, uint64>(saved) == 80);
+}
