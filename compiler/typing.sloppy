@@ -203,6 +203,7 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     var result = ir.primitive("void");
     if name == "internal.array.initialize_next" {
         assert(len(args_list) == 2);
+        try require_owner(item: array.at(args_list, 1).value);
         try array_bound(s: s.proof, .at, a: count_key, op: "<", b: keys.capacity(target));
         grow.append(
             borrow inputs,
@@ -236,6 +237,7 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         facts.transferred(s: borrow s.proof, source: target, destination: other.value);
     } else {
         assert(len(args_list) == 3);
+        try require_owner(item: array.at(args_list, 2).value);
         let key = new ast.Subscript { base: target, index: array.at(args_list, 1).value };
         grow.append(borrow inputs, try subscript(.scope, borrow .s, .at, idx: key));
         grow.append(
@@ -271,6 +273,7 @@ fn array_literal(
         element = l.item;
     }
     for e in items {
+        try require_owner(item: e);
         if let _: ast.Absent = element {
             let head = try inferred(.scope, borrow .s, item: e);
             element = head.ty;
@@ -317,6 +320,9 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
     } else if op != "=" {
         write = ir.Write(new ir.Update {});
     }
+    if op == "=" || appending {
+        try require_owner(item: rhs);
+    }
     let value = match write {
         (_: ir.Update) => try compound(.scope, borrow .s, item: rhs, .lhs, assignment: op, target: ty),
         (_: ir.Replace) => try typed(.scope, borrow .s, item: rhs, .ty),
@@ -331,7 +337,7 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
         }
         facts.resize(s: borrow s.proof, target: lhs, growing: true);
     } else if local && (ir.numeric(ty) && (op != "=" || self_offset(.lhs, .rhs)) || len(contracts.clauses(ctx: scope.ctx, name: scope.caller, post: true)) > 0) && !places.has_borrow(rhs) {
-        var computed = rhs;
+        var computed = copy_source(item: rhs, .value);
         if op != "=" {
             assert(len(op) == 2);
             computed = predicate.binary(.at, left: lhs, op: array.section(op, end: 1), right: rhs);
@@ -349,7 +355,12 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
         if let _: ast.Variable = lhs.kind {
             try assume_binding(ctx: scope.ctx, borrow .s, .at, .name, .ty);
             if op == "=" {
-                facts.rebind(s: borrow s.proof, .name, value: rhs, aggregate: aggregate(ty));
+                facts.rebind(
+                    s: borrow s.proof,
+                    .name,
+                    value: copy_source(item: rhs, .value),
+                    aggregate: aggregate(ty)
+                );
             }
         }
     }
@@ -664,6 +675,7 @@ fn branch(
                 }
             },
             (item: ast.Expr) => {
+                try require_owner(.item);
                 var expected = hint;
                 if let _: ast.Absent = expected {
                     expected = output;
@@ -821,8 +833,6 @@ fn capture(
     return binding;
 }
 
-// A hint guides literals. A destination also requires a proof at the
-// assignment site, including each value-producing arm of a match.
 fn check(
     scope: Scope,
     s: borrow State,
@@ -837,7 +847,7 @@ fn check(
             table: scope.table,
             ctx: scope.ctx,
             s: s.proof,
-            .item,
+            item: copy_source(.item, value: result),
             value: result,
             target: expected
         );
@@ -1036,6 +1046,31 @@ fn contextual(item: ast.Expr) -> bool {
     return false;
 }
 
+// A hint guides literals. A destination also requires a proof at the
+// assignment site, including each value-producing arm of a match.
+// A derived copy preserves facts. A user-defined implementation is a call
+// and must establish facts about its own result.
+fn copy_source(item: ast.Expr, value: ir.Node) -> ast.Expr {
+    if let call: ast.Call = item.kind {
+        if call.name == "$tuple" && len(call.arguments_list) == len(value.inputs) {
+            var tuple_call = call;
+            for i, input in value.inputs {
+                assert(i < len(tuple_call.arguments_list));
+                let part = array.at(tuple_call.arguments_list, i).value;
+                array.at(tuple_call.arguments_list, i).value = copy_source(item: part, value: input);
+            }
+            return new ast.Expr { at: item.at, kind: ast.Expression(tuple_call) };
+        }
+        if call.name == "$#Copy$copy" && len(call.arguments_list) == 1 {
+            if let _: ir.Invoke = value.op {
+                return item;
+            }
+            return array.at(call.arguments_list, 0).value;
+        }
+    }
+    return item;
+}
+
 fn data_operation(
     scope: Scope,
     s: borrow State,
@@ -1150,11 +1185,6 @@ pub fn define(
 
 fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Unpack) -> Result<ir.Statement, predicate.Problem> {
     if len(u.record) > 0 {
-        let _: ast.Move = u.value.kind else {
-            return err(
-                symbols.issue(.at, code: "E0703", message: "record destructuring requires move")
-            );
-        }
         let target = symbols.resolve(table: scope.table, item: array.at(u.record, 0), file: scope.file);
         let .Some(rec) = btree_map.get<bytes, symbols.Record, map.bytes_before>(m: scope.table.records, key: ir.display(target)) else {
             return err(symbols.error(.at, message: "expected a struct pattern"));
@@ -1176,7 +1206,11 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
         };
         let results: array.InternalArray<ir.Binding> = collect {
             for field in rec.fields {
-                yield try capture(borrow .scope, borrow .s, .at, name: field.name, ty: field.ty);
+                var field_binding = try capture(borrow .scope, borrow .s, .at, name: field.name, ty: field.ty);
+                if places.root(u.value) != "" {
+                    field_binding.needs_drop = false;
+                }
+                yield field_binding;
             }
         };
         remember(borrow .s, table: scope.table, .at, items: field_types);
@@ -1206,7 +1240,11 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
             if name != "_" && ir.is(.ty, name: "void") {
                 return err(symbols.error(.at, message: "cannot bind void"));
             }
-            yield try capture(borrow .scope, borrow .s, .at, .name, .ty);
+            var part = try capture(borrow .scope, borrow .s, .at, .name, .ty);
+            if places.root(u.value) != "" {
+                part.needs_drop = false;
+            }
+            yield part;
         }
     };
     try contracts.after(ctx: scope.ctx, s: borrow s.proof, item: u.value, outputs: u.names);
@@ -1317,6 +1355,9 @@ fn emission(scope: Scope, s: borrow State, at: lexer.Cursor, emit: ast.Yield) ->
     if !s.collecting {
         return err(symbols.error(.at, message: "yield outside collect"));
     }
+    if !emit.spread {
+        try require_owner(item: emit.value);
+    }
     let expected = s.emitted;
     let value = try emitted_value(.scope, borrow .s, .emit, .expected);
     var element = value.ty;
@@ -1389,27 +1430,10 @@ fn evaluate(
     wrapping: bool
 ) -> Result<ir.Node, predicate.Problem> {
     var out = try dispatch(.scope, borrow .s, .item, .hint, .destination, .wrapping);
-    if !symbols.copyable(table: scope.table, ty: out.ty, proofs: scope.proofs) {
-        var read = false;
-        if let _: ir.Read = out.op {
-            read = true;
-        }
-        if let _: ir.Field = out.op {
-            read = true;
-        }
-        if let _: ir.Index = out.op {
-            read = true;
-        }
-        if let _: ast.Slice = item.kind {
-            read = true;
-        }
-        if read {
+    if let _: ast.Slice = item.kind {
+        if !symbols.copyable(table: scope.table, ty: out.ty, proofs: scope.proofs) {
             return err(
-                symbols.issue(
-                    at: item.at,
-                    code: "E0703",
-                    message: b"cannot copy " + ir.display(out.ty) + ", use move on a whole binding or require Copy"
-                )
+                symbols.issue(at: item.at, code: "E0703", message: "slice requires Copy elements")
             );
         }
     }
@@ -1524,7 +1548,8 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
         element = l.item;
     }
     let entry = s.proof;
-    let binding = try define(scope: borrow inner, .at, .name, ty: element, mutable: false);
+    var binding = try define(scope: borrow inner, .at, .name, ty: element, mutable: false);
+    binding.needs_drop = false;
     record_local(borrow .s, .binding);
     declare(borrow .s, .name, ty: element);
     if f.index != "" {
@@ -1592,7 +1617,21 @@ fn function_call(
             assert(source_index < len(formals));
             let k = array.at(formals, source_index);
             assert(k < len(sig.params) && k < len(ranges));
+            if name == "freeze" || k < len(sig.consuming) && array.at(sig.consuming, k) {
+                try require_owner(item: arg.value);
+            }
             let child = try parameter(.scope, borrow .s, item: arg.value, target: array.at(sig.params, k));
+            if let _: ast.Move = arg.value.kind {
+                if name != "freeze" && (k >= len(sig.consuming) || !array.at(sig.consuming, k)) {
+                    return err(
+                        symbols.issue(
+                            at: arg.value.at,
+                            code: "E0703",
+                            message: "move requires a consuming parameter"
+                        )
+                    );
+                }
+            }
             array.at(ranges, k) = child.range;
             yield child;
         }
@@ -1759,13 +1798,24 @@ fn initialize(
     value: ir.Node,
     implicit: bool
 ) -> Result<ir.Statement, predicate.Problem> {
+    if mutable {
+        try require_owner(.item);
+    }
     let ty = value.ty;
-    let binding = try define(borrow .scope, .at, .name, .ty, .mutable);
+    var binding = try define(borrow .scope, .at, .name, .ty, .mutable);
+    if places.root(item) != "" {
+        binding.needs_drop = false;
+    }
     if implicit {
         record_local(borrow .s, .binding);
     }
     declare(borrow .s, .name, .ty);
-    facts.bind(s: borrow s.proof, .name, value: item, aggregate: aggregate(ty));
+    facts.bind(
+        s: borrow s.proof,
+        .name,
+        value: copy_source(.item, .value),
+        aggregate: aggregate(ty)
+    );
     try assume_binding(ctx: scope.ctx, borrow .s, .at, .name, .ty);
     try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: array.of(name));
     if value.range.known {
@@ -1783,6 +1833,7 @@ fn inject(
 ) -> Result<ir.Node, predicate.Problem> {
     var tag = try alternatives.select(.sum, .arg, caller: scope.caller);
     let item = arg.value;
+    try require_owner(.item);
     let inputs: array.InternalArray<ir.Node> = collect {
         if tag < len(sum.variants) {
             yield try typed(.scope, borrow .s, .item, ty: array.at(sum.variants, tag).ty);
@@ -1816,6 +1867,36 @@ fn invoke(
     hint: ir.Type,
     handled: bool
 ) -> Result<ir.Node, predicate.Problem> {
+    if original.name == "$#Copy$copy" {
+        if len(original.arguments_list) != 1 || len(original.types) != 0 || original.propagate || original.awaited {
+            return err(symbols.error(.at, message: "expected value.Copy.copy()"));
+        }
+        let source = array.at(original.arguments_list, 0).value;
+        if let _: ast.Move = source.kind {
+            return err(symbols.issue(.at, code: "E0703", message: "Copy.copy reads its receiver"));
+        }
+        let value = try inferred(.scope, borrow .s, item: source);
+        if !symbols.copyable(table: scope.table, ty: value.ty, proofs: scope.proofs) {
+            return err(
+                symbols.issue(
+                    .at,
+                    code: "E0703",
+                    message: b"cannot copy " + ir.display(value.ty) + ", type does not implement Copy"
+                )
+            );
+        }
+        // Derived copies use the existing value representation (including COW arrays).
+        let copy_owner = ir.display(value.ty);
+        let start = byteops.find(data: copy_owner, pattern: "<", start: 0);
+        var operation = copy_owner + original.name;
+        if start >= 0 {
+            assert(uint64(start) < len(copy_owner));
+            operation = array.section(copy_owner, end: uint64(start)) + original.name + array.section(copy_owner, start: uint64(start));
+        }
+        if !btree_map.contains<bytes, symbols.Signature, map.bytes_before>(m: scope.table.functions, key: operation) {
+            return value;
+        }
+    }
     if ast.variant(original.name) {
         var owner = hint;
         if len(original.types) == 1 {
@@ -1840,6 +1921,7 @@ fn invoke(
             inputs: array.of()
         );
         if len(payload_args) == 1 {
+            try require_owner(item: array.at(payload_args, 0).value);
             input = try typed(.scope, borrow .s, item: array.at(payload_args, 0).value, ty: payload);
         }
         let injection = new ir.Inject { tag: variant.tag, indirect: variant.indirect };
@@ -2473,6 +2555,7 @@ fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -
         }
         let target = try symbols.field(.table, caller: scope.caller, at: arg.value.at, .ty, .name);
         grow.append(borrow fields, name);
+        try require_owner(item: arg.value);
         grow.append(borrow inputs, try typed(.scope, borrow .s, item: arg.value, ty: target));
     }
     for required in def.fields {
@@ -2560,6 +2643,20 @@ fn require_bound(
     }
 }
 
+// A place is readable without a transfer. Only a fresh expression or a
+// whole-binding move may initialize storage that outlives the read.
+fn require_owner(item: ast.Expr) -> Result<void, predicate.Problem> {
+    if places.root(item) != "" {
+        return err(
+            symbols.issue(
+                at: item.at,
+                code: "E0703",
+                message: "expected owned value, use move or .Copy.copy()"
+            )
+        );
+    }
+}
+
 fn returned(scope: Scope, s: borrow State, at: lexer.Cursor, r: ast.Return) -> Result<ir.Return, predicate.Problem> {
     let ty = s.output;
     let void_result = ir.is(.ty, name: "void");
@@ -2574,6 +2671,7 @@ fn returned(scope: Scope, s: borrow State, at: lexer.Cursor, r: ast.Return) -> R
     if void_result {
         return err(wrong);
     }
+    try require_owner(.item);
     var value = try typed(.scope, borrow .s, .item, .ty);
     if scope.caller == "main" {
         value = try operators.restrict(.at, .value, limits: ir.limits(ir.primitive("uint8"))) match {
@@ -2586,7 +2684,7 @@ fn returned(scope: Scope, s: borrow State, at: lexer.Cursor, r: ast.Return) -> R
         ctx: scope.ctx,
         state: s.proof,
         name: scope.caller,
-        .item,
+        item: copy_source(.item, .value),
         range: value.range,
         aggregate: aggregate(ty)
     );
@@ -2734,6 +2832,7 @@ fn statement(scope: borrow Scope, s: borrow State, stmt: ast.Stmt) -> Result<(ir
             return (ir.Statement(try returned(.scope, borrow .s, .at, .r)), false);
         },
         (e: ast.ReturnError) => {
+            try require_owner(item: e.value);
             return (
                 ir.Statement(try raise(.scope, borrow .s, .at, item: e.value)),
                 false
@@ -2871,6 +2970,7 @@ fn tuple(
     let parts: array.InternalArray<ir.Type> = collect {
         for i, arg in items {
             let e = arg.value;
+            try require_owner(item: e);
             if let target: array.InternalArray<ir.Type> = hint {
                 assert(i < len(target));
                 grow.append(

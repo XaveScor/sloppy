@@ -13,6 +13,7 @@ struct Analysis {
     input: flow.Input,
     outputs: Live,
     drops: set.Set,
+    views: array.InternalArray<ownership.View>,
     loops: array.InternalArray<Edges>,
     errors: array.InternalArray<Problem>,
 }
@@ -60,6 +61,7 @@ fn assign(
     value: ast.Expr,
     replace: bool
 ) -> void {
+    exclusive(borrow .a, .live, item: target);
     let name = places.root(target);
     let path = flow.local_path(target);
     var key = name;
@@ -306,6 +308,7 @@ pub fn check(input: flow.Input, f: ast.Function, writes: ownership.Writes) -> ar
         .input,
         .outputs,
         drops: writes.drops,
+        views: writes.views,
         loops: array.of(),
         errors: array.of(),
     };
@@ -343,6 +346,21 @@ pub fn check(input: flow.Input, f: ast.Function, writes: ownership.Writes) -> ar
 
 fn empty() -> Live {
     return new Live { reads: set.empty(), mutations: set.empty() };
+}
+
+fn exclusive(a: borrow Analysis, live: Live, item: ast.Expr) -> void {
+    let root = places.root(item);
+    for view in a.views {
+        if view.source == root && used(.live, name: view.name) {
+            grow.append(
+                borrow a.errors,
+                new Problem {
+                    at: item.at,
+                    message: b"exclusive access to '" + root + "' conflicts with live view '" + view.name + "'",
+                }
+            );
+        }
+    }
 }
 
 fn expr(a: borrow Analysis, live: borrow Live, item: ast.Expr) -> void {
@@ -388,6 +406,7 @@ fn expr(a: borrow Analysis, live: borrow Live, item: ast.Expr) -> void {
             }
         },
         (loan: ast.Borrow) => {
+            exclusive(borrow .a, .live, item: loan.value);
             flow.add(s: borrow live.mutations, key: places.root(loan.value));
             expr(borrow .a, borrow .live, item: loan.value);
         },
@@ -403,6 +422,7 @@ fn expr(a: borrow Analysis, live: borrow Live, item: ast.Expr) -> void {
             expr(borrow .a, borrow .live, item: unary.value);
         },
         (moved: ast.Move) => {
+            exclusive(borrow .a, .live, item: moved.value);
             expr(borrow .a, borrow .live, item: moved.value);
         },
         (binary: ast.Binary) => {

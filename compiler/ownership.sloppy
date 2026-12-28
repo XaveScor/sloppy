@@ -32,6 +32,7 @@ pub struct Related {
 struct Slot {
     name: bytes,
     origin: lexer.Cursor,
+    source: bytes,
     owned: bool,
     moved: optional.Optional<lexer.Cursor>,
     loan: optional.Optional<lexer.Cursor>,
@@ -48,7 +49,14 @@ struct State {
 }
 
 #[derive(Copy)]
+pub struct View {
+    name: bytes,
+    source: bytes,
+}
+
+#[derive(Copy)]
 pub struct Writes {
+    views: array.InternalArray<View>,
     visible: set.Set,
     drops: set.Set,
 }
@@ -63,6 +71,18 @@ fn access(s: borrow State, place: ast.Expr, at: lexer.Cursor, moving: bool) -> R
     for i, slot in s.slots {
         if slot.name == name {
             try available(.slot, .at);
+            if moving && slot.source != "" {
+                return err(
+                    problem(
+                        .slot,
+                        .at,
+                        code: "E0703",
+                        message: b"cannot move view '" + name + "'",
+                        label: "view",
+                        site: slot.origin
+                    )
+                );
+            }
             if moving {
                 array.at(s.slots, i).moved = optional.some<lexer.Cursor>(at);
             } else {
@@ -117,6 +137,7 @@ fn bind(s: borrow State, at: lexer.Cursor, name: bytes, kind: flow.Kind) -> void
         new Slot {
             .name,
             origin: at,
+            source: "",
             owned: kind.owned && s.input.pure_fn,
             moved: optional.none<lexer.Cursor>(),
             loan: optional.none<lexer.Cursor>(),
@@ -148,6 +169,7 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                     if name != "_" {
                         assert(i < len(kinds));
                         bind(borrow .s, .at, .name, kind: array.at(kinds, i));
+                        view(borrow .s, source: places.root(v.value));
                     }
                 }
             },
@@ -172,6 +194,7 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                 try expr(borrow .s, item: bound.value);
                 let kind = flow.classify(input: s.input, item: bound.ty);
                 bind(borrow .s, .at, name: bound.name, .kind);
+                view(borrow .s, source: places.root(bound.value));
             },
             (assignment: ast.Assign) => {
                 try write(borrow .s, place: assignment.target);
@@ -219,6 +242,7 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                 s.slots = success;
                 let guard_kind = flow.classify(input: s.input, item: guarded.binding.ty);
                 bind(borrow .s, .at, name: guarded.binding.name, kind: guard_kind);
+                view(borrow .s, source: places.root(guarded.value));
             },
             (selection: ast.Choice) => {
                 if !try choice(borrow .s, v: selection, .at, expression: false) {
@@ -260,6 +284,9 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                 let loop_slots = s.slots;
                 let counter = new flow.Kind { tracked: true, owned: false };
                 bind(borrow .s, .at, name: for_loop.name, kind: counter);
+                if let _: ast.Absent = for_loop.end {
+                    view(borrow .s, source: places.root(for_loop.value));
+                }
                 if for_loop.index != "" {
                     bind(borrow .s, .at, name: for_loop.index, kind: counter);
                 }
@@ -312,6 +339,7 @@ fn branches(
         if arm.name != "_" {
             let kind = flow.classify(input: s.input, item: arm.ty);
             bind(borrow .s, at: arm.at, name: arm.name, .kind);
+            view(borrow .s, source: places.root(condition));
         }
     }
     let first = try block(borrow .s, body: yes);
@@ -337,7 +365,11 @@ pub fn check(input: flow.Input, f: ast.Function) -> Result<Writes, Problem> {
         slots: array.of(),
         loops: array.of(),
         loans: set.empty(),
-        writes: new Writes { visible: set.empty(), drops: set.empty() },
+        writes: new Writes {
+            views: array.of(),
+            visible: set.empty(),
+            drops: set.empty(),
+        },
     };
     for p in f.params {
         if let loan: ast.Loan = p.ty {
@@ -352,6 +384,9 @@ pub fn check(input: flow.Input, f: ast.Function) -> Result<Writes, Problem> {
             name: p.name,
             kind: flow.classify(.input, item: p.ty)
         );
+        if !p.consuming {
+            view(borrow .s, source: p.name);
+        }
     }
     if try block(borrow .s, body: f.body) {
         try finish(borrow .s, at: f.at);
@@ -374,7 +409,12 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
                 array.at(s.slots, index).loan = optional.none<lexer.Cursor>();
             }
         }
-        pattern(borrow .s, at: arm.at, item: arm.selector);
+        pattern(
+            borrow .s,
+            at: arm.at,
+            item: arm.selector,
+            source: places.root(v.value)
+        );
         match arm.action {
             (body: array.InternalArray<ast.Stmt>) => {
                 if !try block(borrow .s, .body) {
@@ -590,15 +630,16 @@ fn merge(
     }
 }
 
-fn pattern(s: borrow State, at: lexer.Cursor, item: ast.Selector) -> void {
+fn pattern(s: borrow State, at: lexer.Cursor, item: ast.Selector, source: bytes) -> void {
     if let b: ast.Binding = item {
         if b.name != "_" {
             let kind = flow.classify(input: s.input, item: b.ty);
             bind(borrow .s, .at, name: b.name, .kind);
+            view(borrow .s, .source);
         }
     } else if let parts: ast.Product = item {
         for p in parts.items {
-            pattern(borrow .s, .at, item: p);
+            pattern(borrow .s, .at, item: p, .source);
         }
     } else if let values: array.InternalArray<ast.Pattern> = item {
         if len(values) == 1 {
@@ -610,6 +651,7 @@ fn pattern(s: borrow State, at: lexer.Cursor, item: ast.Selector) -> void {
                         name: v.name,
                         kind: new flow.Kind { owned: false, tracked: true }
                     );
+                    view(borrow .s, .source);
                 }
             }
         }
@@ -637,6 +679,31 @@ fn truncate(s: borrow State, offset: uint64, at: lexer.Cursor) -> Result<void, P
             try consumed(slot: array.at(s.slots, i), .at);
         }
         s.slots = array.section(s.slots, end: offset);
+    }
+}
+
+// Resolve chains while the declaring scope is still available.
+fn view(s: borrow State, source: bytes) -> void {
+    if source == "" {
+        return;
+    }
+    let index = len(s.slots) - 1;
+    assert(index < len(s.slots));
+    let name = array.at(s.slots, index).name;
+    var root = source;
+    for slot in s.slots {
+        if slot.name == source && slot.source != "" {
+            root = slot.source;
+            break;
+        }
+    }
+    array.at(s.slots, index).source = root;
+    array.at(s.slots, index).owned = false;
+    if set.contains(s: s.writes.drops, key: name) {
+        assert(set.remove(s: borrow s.writes.drops, key: name));
+    }
+    if root != name {
+        grow.append(borrow s.writes.views, new View { .name, source: root });
     }
 }
 

@@ -587,7 +587,7 @@ fn binary(
     return try arithmetic(borrow .s, .at, .ty, binary_op: op, .a, .b);
 }
 
-fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> Result<void, Unsupported> {
+fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes, owning: bool) -> Result<void, Unsupported> {
     if let loan: ir.Loan = ty {
         var scope = b"";
         if symbols.drops(table: s.table, ty: loan.target) {
@@ -607,7 +607,7 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> Result<void,
         );
         return;
     }
-    if name == "_" && symbols.drops(table: s.table, .ty) {
+    if owning && name == "_" && symbols.drops(table: s.table, .ty) {
         try dispose(borrow .s, .ty, .value);
         return;
     }
@@ -615,7 +615,7 @@ fn bind(s: borrow State, name: bytes, ty: ir.Type, value: bytes) -> Result<void,
     let address = slot(borrow .s, .t);
     store_value(borrow .s, .t, .value, .address);
     var token = b"";
-    if symbols.drops(table: s.table, .ty) {
+    if owning && symbols.drops(table: s.table, .ty) {
         token = active_region(borrow s);
         try adopt(borrow .s, .ty, .address, region: token);
     }
@@ -682,7 +682,7 @@ fn bind_variant(
         }
         return;
     }
-    try bind(borrow .s, .name, .ty, .value);
+    try bind(borrow .s, .name, .ty, .value, owning: true);
 }
 
 fn bit(v: bool) -> bytes {
@@ -1472,6 +1472,7 @@ fn evaluate(s: borrow State, node: ir.Node, immediate: bool) -> Result<bytes, Un
         try bind(
             borrow .s,
             name: probe.binder,
+            owning: false,
             ty: array.at(inputs, 0).ty,
             value: subject
         );
@@ -1912,10 +1913,16 @@ fn for_loop(s: borrow State, item: ir.For, iteration: bool) -> Result<void, Unsu
         let address = pointer(borrow .s, t: elem, .data, .index);
         value = load(borrow .s, t: elem, .address);
         if item.index != "" {
-            try bind(borrow .s, name: item.index, .ty, value: index);
+            try bind(borrow .s, name: item.index, .ty, value: index, owning: true);
         }
     }
-    try bind(borrow .s, name: item.item.name, ty: item.item.ty, .value);
+    try bind(
+        borrow .s,
+        name: item.item.name,
+        ty: item.item.ty,
+        .value,
+        owning: item.item.needs_drop
+    );
     try loop_body(
         borrow .s,
         .roots,
@@ -2147,7 +2154,7 @@ fn function(s: borrow State, f: ir.Function) -> Result<bytes, Unsupported> {
                     );
                 } else {
                     let copy = load(borrow .s, .t, address: value);
-                    try bind(borrow .s, name: p.name, ty: p.ty, value: copy);
+                    try bind(borrow .s, name: p.name, ty: p.ty, value: copy, owning: p.needs_drop);
                 }
                 continue;
             }
@@ -2168,7 +2175,7 @@ fn function(s: borrow State, f: ir.Function) -> Result<bytes, Unsupported> {
                     }
                 );
             } else {
-                try bind(borrow .s, name: p.name, ty: p.ty, .value);
+                try bind(borrow .s, name: p.name, ty: p.ty, .value, owning: p.needs_drop);
             }
         }
     };
@@ -2742,7 +2749,7 @@ fn narrow(
         guard(borrow .s, cond: valid, .reject);
     }
     let candidate = try cast(borrow .s, .value, source: node.ty, target: ty);
-    try bind(borrow .s, .name, .ty, value: candidate);
+    try bind(borrow .s, .name, .ty, value: candidate, owning: true);
     if let ref: ir.Refine = mode {
         for check in ref.checks {
             let ok = try expr(borrow .s, node: check);
@@ -2848,7 +2855,7 @@ fn pattern(
 ) -> Result<void, Unsupported> {
     match item {
         (capture: ir.Capture) => {
-            try bind(borrow .s, name: capture.name, ty: capture.ty, .value);
+            try bind(borrow .s, name: capture.name, ty: capture.ty, .value, owning: true);
         },
         (alt: ir.Alternative) => {
             try guard_variant(borrow .s, variant: alt.variant, .value, .reject);
@@ -3512,7 +3519,13 @@ fn statement(s: borrow State, item: ir.Statement, step: lifetime.Step) -> Result
                 );
                 return;
             }
-            try bind(borrow .s, name: b.binding.name, ty: b.binding.ty, value: init);
+            try bind(
+                borrow .s,
+                name: b.binding.name,
+                ty: b.binding.ty,
+                value: init,
+                owning: b.binding.needs_drop
+            );
             if b.binding.mutable && single_array(table: s.table, ty: b.binding.ty) {
                 let storage_flag = slot(borrow .s, t: "i1");
                 var fresh_storage = false;
@@ -3531,7 +3544,13 @@ fn statement(s: borrow State, item: ir.Statement, step: lifetime.Step) -> Result
             if let _: ir.Name = u.value.ty {
                 for member in u.bindings {
                     let part = try read_field(borrow .s, ty: u.value.ty, value: tuple, name: member.name);
-                    try bind(borrow .s, name: member.name, ty: member.ty, value: part);
+                    try bind(
+                        borrow .s,
+                        name: member.name,
+                        ty: member.ty,
+                        value: part,
+                        owning: member.needs_drop
+                    );
                 }
                 if destructor(table: s.table, ty: u.value.ty) != "" {
                     let handle = extract(borrow .s, t: try layout(u.value.ty), value: tuple, index: 0);
@@ -3541,7 +3560,13 @@ fn statement(s: borrow State, item: ir.Statement, step: lifetime.Step) -> Result
             }
             for i, entry in u.bindings {
                 let field = extract(borrow .s, t: try layout(u.value.ty), value: tuple, index: i);
-                try bind(borrow .s, name: entry.name, ty: entry.ty, value: field);
+                try bind(
+                    borrow .s,
+                    name: entry.name,
+                    ty: entry.ty,
+                    value: field,
+                    owning: entry.needs_drop
+                );
             }
         },
         (w: ir.Store) => {
