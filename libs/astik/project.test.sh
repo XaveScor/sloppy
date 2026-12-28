@@ -240,7 +240,7 @@ pub fn schema() -> bytes {
     let value = try process.env("ASTIK_TEST_SCHEMA") match {
         (_: process.ProcessError) => return original(),
     };
-    return value;
+    return move value;
 }
 EOF
 sed -e 's/^module fmt;/module fmt; import std.process;/' -e 's/^pub fn format(/fn baseline_format(/' -e 's/^pub fn print_tree(/fn baseline_print_tree(/' next/fmt.sloppy >next/fmt.tmp
@@ -259,7 +259,7 @@ pub fn format(source: bytes, tests: bool) -> Result<bytes, parser.ParseError | C
     let value = try process.env("ASTIK_TEST_PRINTER") match {
         (_: process.ProcessError) => { return try baseline_format(.source, .tests); },
     };
-    return value;
+    return move value;
 }
 EOF
 "$sloppy" build "$tmp/next/main.sloppy" -o "$tmp/next/astik"

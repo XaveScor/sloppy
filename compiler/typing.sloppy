@@ -71,14 +71,14 @@ fn action_body(action: ast.Consequence) -> ast.Consequence {
         if let c: ast.Call = e.kind {
             if c.name == "panic" {
                 let stmt = new ast.Stmt {
-                    at: e.at,
-                    kind: ast.Statement(new ast.Invoke { value: e }),
+                    at: e.at.Copy.copy(),
+                    kind: ast.Statement(new ast.Invoke { value: e.Copy.copy() }),
                 };
-                return ast.Consequence(array.of(stmt));
+                return ast.Consequence(array.of(stmt.Copy.copy()));
             }
         }
     }
-    return action;
+    return action.Copy.copy();
 }
 
 fn aggregate(ty: ir.Type) -> bool {
@@ -104,10 +104,19 @@ fn annotation(
 ) -> ir.Type {
     let base = symbols.resolve(table: scope.table, .item, file: scope.file);
     if len(conditions) == 0 {
-        return base;
+        return base.Copy.copy();
     }
-    let layer = new contracts.Layer { file: scope.file, name: "<local>", .binder, .conditions };
-    return ir.Type(new ir.Refined { .base, .layer, local: true });
+    let layer = new contracts.Layer {
+        file: scope.file.Copy.copy(),
+        name: "<local>",
+        binder: binder.Copy.copy(),
+        conditions: conditions.Copy.copy(),
+    };
+    return ir.Type(new ir.Refined {
+        base: base.Copy.copy(),
+        layer: layer.Copy.copy(),
+        local: true,
+    });
 }
 
 fn array_bound(
@@ -117,8 +126,8 @@ fn array_bound(
     op: bytes,
     b: keys.Key
 ) -> Result<void, predicate.Problem> {
-    let left = new facts.Bound { key: a, range: facts.bounds(.s, k: a) };
-    let right = new facts.Bound { key: b, range: facts.bounds(.s, k: b) };
+    let left = new facts.Bound { key: a.Copy.copy(), range: facts.bounds(.s, k: a) };
+    let right = new facts.Bound { key: b.Copy.copy(), range: facts.bounds(.s, k: b) };
     try require_bound(.s, .at, a: left, .op, b: right);
 }
 
@@ -127,7 +136,7 @@ fn array_bound(
 fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call) -> Result<ir.Node, predicate.Problem> {
     let name = call.name;
     let args_list = call.arguments_list;
-    let op = ir.Operation(new ir.Builtin { .name });
+    let op = ir.Operation(new ir.Builtin { name: name.Copy.copy() });
     var declared = ir.absent();
     if len(call.types) == 1 {
         declared = symbols.resolve(table: scope.table, item: array.at(call.types, 0), file: scope.file);
@@ -137,7 +146,12 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     if name == "internal.array.allocate" {
         let count = try one(.at, .call, label: "capacity");
         let n = try typed(.scope, borrow .s, item: count, ty: size);
-        return ir.node(.at, ty: ir.array_type(declared), .op, inputs: array.of(n));
+        return ir.node(
+            .at,
+            ty: ir.array_type(declared),
+            .op,
+            inputs: array.of(n.Copy.copy())
+        );
     }
     let labels = match name {
         "internal.array.get" => array.of(b"xs", "index"),
@@ -165,14 +179,14 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     assert(len(args_list) > 0);
     let first = array.at(args_list, 0).value;
     let reading = name == "internal.array.length" || name == "internal.array.capacity" || name == "internal.array.get";
-    var target = first;
+    var target = first.Copy.copy();
     if !reading {
         let loan: ast.Borrow = first.kind else {
             return err(
                 symbols.issue(.at, code: "E0704", message: "expected an explicit borrow argument")
             );
         }
-        target = loan.value;
+        target = loan.value.Copy.copy();
     }
     let base = try view(.scope, borrow .s, item: target);
     let sequence: ir.ArrayType = base.ty else {
@@ -184,22 +198,25 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     if reading {
         if name == "internal.array.get" {
             assert(len(args_list) == 2);
-            let idx = new ast.Subscript { base: target, index: array.at(args_list, 1).value };
+            let idx = new ast.Subscript {
+                base: target.Copy.copy(),
+                index: array.at(args_list, 1).value.Copy.copy(),
+            };
             let pos = try subscript(.scope, borrow .s, .at, .idx);
             return ir.node(
                 .at,
                 ty: sequence.item,
                 op: ir.Operation(new ir.Index {}),
-                inputs: array.of(base, pos)
+                inputs: array.of(base.Copy.copy(), pos.Copy.copy())
             );
         }
-        return ir.node(.at, ty: size, .op, inputs: array.of(base));
+        return ir.node(.at, ty: size, .op, inputs: array.of(base.Copy.copy()));
     }
-    let ref = ir.Type(new ir.Loan { target: base.ty });
+    let ref = ir.Type(new ir.Loan { target: base.ty.Copy.copy() });
     let location = try parameter(.scope, borrow .s, item: first, target: ref);
     let count_key = keys.length(target);
     let zero = keys.Key(integer.natural(0));
-    var inputs = array.of(location);
+    var inputs = array.of(location.Copy.copy());
     var result = ir.primitive("void");
     if name == "internal.array.initialize_next" {
         assert(len(args_list) == 2);
@@ -217,7 +234,7 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         facts.resize(s: borrow s.proof, .target, growing: true);
     } else if name == "internal.array.take_last" {
         try array_bound(s: s.proof, .at, a: zero, op: "<", b: count_key);
-        result = sequence.item;
+        result = sequence.item.Copy.copy();
         facts.resize(s: borrow s.proof, .target, growing: false);
     } else if name == "internal.array.transfer" {
         assert(len(args_list) == 2);
@@ -238,7 +255,10 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
     } else {
         assert(len(args_list) == 3);
         try require_owner(item: array.at(args_list, 2).value);
-        let key = new ast.Subscript { base: target, index: array.at(args_list, 1).value };
+        let key = new ast.Subscript {
+            base: target.Copy.copy(),
+            index: array.at(args_list, 1).value.Copy.copy(),
+        };
         grow.append(borrow inputs, try subscript(.scope, borrow .s, .at, idx: key));
         grow.append(
             borrow inputs,
@@ -251,10 +271,13 @@ fn array_builtin(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call
         );
         facts.write(
             s: borrow s.proof,
-            target: new ast.Expr { .at, kind: ast.Expression(key) }
+            target: new ast.Expr {
+                at: at.Copy.copy(),
+                kind: ast.Expression(key.Copy.copy()),
+            }
         );
         if name == "internal.array.replace" {
-            result = sequence.item;
+            result = sequence.item.Copy.copy();
         }
     }
     return ir.node(.at, ty: result, .op, .inputs);
@@ -270,14 +293,14 @@ fn array_literal(
     var inputs: array.InternalArray<ir.Node> = array.of();
     var element = ir.absent();
     if let l: ir.ArrayType = hint {
-        element = l.item;
+        element = l.item.Copy.copy();
     }
     for e in items {
         try require_owner(item: e);
         if let _: ast.Absent = element {
             let head = try inferred(.scope, borrow .s, item: e);
-            element = head.ty;
-            grow.append(borrow inputs, head);
+            element = head.ty.Copy.copy();
+            grow.append(borrow inputs, head.Copy.copy());
         } else {
             grow.append(borrow inputs, try typed(.scope, borrow .s, item: e, ty: element));
         }
@@ -306,14 +329,14 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
     }
     let name = places.root(lhs);
     let root = try symbols.lookup(locals: scope.locals, .at, .name);
-    var ty = target.ty;
+    var ty = target.ty.Copy.copy();
     var write = ir.Write(new ir.Replace {});
     let appending = ast.is_append(op);
     if appending {
         let l: ir.ArrayType = ty else {
             return err(symbols.error(.at, message: "append requires a mutable array"));
         }
-        ty = l.item;
+        ty = l.item.Copy.copy();
         write = ir.Write(new ir.AppendElement { spare: false });
     } else if op == "+=" && ir.string(ty) && local && !keys.changes(item: rhs, base: lhs) {
         write = ir.Write(new ir.AppendBytes {});
@@ -364,7 +387,11 @@ fn assign(scope: Scope, s: borrow State, lhs: ast.Expr, op: bytes, rhs: ast.Expr
             }
         }
     }
-    return ir.Statement(new ir.Store { .target, .write, .value });
+    return ir.Statement(new ir.Store {
+        target: target.Copy.copy(),
+        write: write.Copy.copy(),
+        value: value.Copy.copy(),
+    });
 }
 
 pub fn assume_binding(
@@ -400,8 +427,8 @@ fn attempt(
     var inputs: array.InternalArray<ir.Node> = array.of();
     var statuses: array.InternalArray<ir.Type> = array.of();
     var all_void = true;
-    var inner = scope;
-    inner.in_group = group;
+    var inner = scope.Copy.copy();
+    inner.in_group = group.Copy.copy();
     let outputs: array.InternalArray<ir.Type> = collect {
         for arg in items {
             let site = arg.value.at;
@@ -436,8 +463,8 @@ fn attempt(
                 hint: ir.absent(),
                 handled: true
             );
-            grow.append(borrow inputs, value);
-            yield value.ty;
+            grow.append(borrow inputs, value.Copy.copy());
+            yield value.ty.Copy.copy();
             all_void = all_void && ir.is(ty: value.ty, name: "void");
             grow.append(
                 borrow statuses,
@@ -451,20 +478,20 @@ fn attempt(
     assert(len(statuses) > 0);
     if !group {
         return new Subject {
-            .inputs,
-            domain: array.at(statuses, 0),
-            output: array.at(outputs, 0),
+            inputs: inputs.Copy.copy(),
+            domain: array.at(statuses, 0).Copy.copy(),
+            output: array.at(outputs, 0).Copy.copy(),
             handled: true,
         };
     }
-    var output = ir.Type(outputs);
+    var output = ir.Type(outputs.Copy.copy());
     if all_void {
         output = ir.primitive("void");
     }
     return new Subject {
-        .inputs,
-        domain: ir.Type(statuses),
-        .output,
+        inputs: inputs.Copy.copy(),
+        domain: ir.Type(statuses.Copy.copy()),
+        output: output.Copy.copy(),
         handled: true,
     };
 }
@@ -480,7 +507,7 @@ fn binary(
     let op = b.op;
     var expected = ir.absent();
     if operators.arithmetic(op) || operators.bitwise(op) {
-        expected = hint;
+        expected = hint.Copy.copy();
     }
     if contextual(b.left) && !contextual(b.right) {
         let y = try expr(.scope, borrow .s, item: b.right, hint: expected);
@@ -498,14 +525,14 @@ fn binary(
         return checked_arithmetic(s: borrow s.proof, .b, value: contextual_value);
     }
     let a = try expr(.scope, borrow .s, item: b.left, hint: expected);
-    let saved = s.proof;
+    let saved = s.proof.Copy.copy();
     let short = op == "&&" || op == "||";
     if short {
         try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: b.left, value: op == "&&");
     }
     let rhs = try expr(.scope, borrow .s, item: b.right, hint: a.ty);
     if short {
-        s.proof = saved;
+        s.proof = saved.Copy.copy();
         facts.forget_borrows(s: borrow s.proof, item: b.right);
     }
     let result = try operators.binary(
@@ -533,7 +560,12 @@ fn bind(
     if let _: ast.Absent = ty {
         let v = try inferred(.scope, borrow .s, .item);
         try symbols.validate(table: scope.table, .at, ty: v.ty);
-        remember(borrow .s, table: scope.table, .at, items: array.of(v.ty));
+        remember(
+            borrow .s,
+            table: scope.table,
+            .at,
+            items: array.of(v.ty.Copy.copy())
+        );
         return try initialize(
             borrow .scope,
             borrow .s,
@@ -573,7 +605,11 @@ fn bind_arm(scope: borrow Scope, s: borrow State, header: ir.Arm) -> Result<void
         },
         (parts: array.InternalArray<ir.Pattern>) => {
             for part in parts {
-                try bind_arm(borrow .scope, borrow .s, header: new ir.Arm { .at, pattern: part });
+                try bind_arm(
+                    borrow .scope,
+                    borrow .s,
+                    header: new ir.Arm { at: at.Copy.copy(), pattern: part.Copy.copy() }
+                );
             }
         },
         (_: ir.Values) => {
@@ -582,12 +618,12 @@ fn bind_arm(scope: borrow Scope, s: borrow State, header: ir.Arm) -> Result<void
 }
 
 fn brackets(scope: Scope, s: borrow State, at: lexer.Cursor, part: ast.Slice) -> Result<ir.Node, predicate.Problem> {
-    var items = array.of(new ast.Arg { label: "data", value: part.base });
+    var items = array.of(new ast.Arg { label: "data", value: part.base.Copy.copy() });
     if let start: ast.Expr = part.start {
-        grow.append(borrow items, new ast.Arg { label: "start", value: start });
+        grow.append(borrow items, new ast.Arg { label: "start", value: start.Copy.copy() });
     }
     if let end: ast.Expr = part.end {
-        grow.append(borrow items, new ast.Arg { label: "end", value: end });
+        grow.append(borrow items, new ast.Arg { label: "end", value: end.Copy.copy() });
     }
     return try data_operation(.scope, borrow .s, .at, name: "slice", .items, inclusive: part.inclusive);
 }
@@ -601,8 +637,8 @@ fn branch(
     destination: bool
 ) -> Result<ir.Node, predicate.Problem> {
     let subject = try subject_value(.scope, borrow .s, .at, .choice);
-    var inputs = subject.inputs;
-    var output = subject.output;
+    var inputs = subject.inputs.Copy.copy();
+    var output = subject.output.Copy.copy();
     var range = ir.range(output);
     let count = len(subject.inputs);
     let coverage = try patterns.check(
@@ -625,7 +661,7 @@ fn branch(
                 flow: borrow s.flow,
                 callee: call.name,
                 explicit: true,
-                errors: array.of(array.at(call.failures, tag))
+                errors: array.of(array.at(call.failures, tag).Copy.copy())
             ) match {
                 (problem: effects.Problem) => {
                     return err(
@@ -641,13 +677,13 @@ fn branch(
         try contracts.exit_state(ctx: scope.ctx, s: s.proof, name: scope.caller, .at);
         escape(borrow .s, at: array.at(inputs, 0).at);
     }
-    let entry = s.proof;
-    var after = entry;
-    var falls = subject.handled;
+    let entry = s.proof.Copy.copy();
+    var after = entry.Copy.copy();
+    var falls = subject.handled.Copy.copy();
     for index_in_cases, arm in choice.cases {
         assert(index_in_cases < len(coverage.arms));
-        var inner = scope;
-        s.proof = entry;
+        var inner = scope.Copy.copy();
+        s.proof = entry.Copy.copy();
         try bind_arm(
             scope: borrow inner,
             borrow .s,
@@ -665,7 +701,11 @@ fn branch(
                 }
                 grow.append(
                     borrow inputs,
-                    ir.leaf(at: arm.at, ty: ir.primitive("void"), op: ir.Operation(block))
+                    ir.leaf(
+                        at: arm.at,
+                        ty: ir.primitive("void"),
+                        op: ir.Operation(block.Copy.copy())
+                    )
                 );
                 if !block.falls {
                     if subject.handled {
@@ -676,12 +716,12 @@ fn branch(
             },
             (item: ast.Expr) => {
                 try require_owner(.item);
-                var expected = hint;
+                var expected = hint.Copy.copy();
                 if let _: ast.Absent = expected {
-                    expected = output;
+                    expected = output.Copy.copy();
                 }
                 if subject.handled {
-                    expected = output;
+                    expected = output.Copy.copy();
                 }
                 let value = try check(
                     scope: inner,
@@ -690,7 +730,7 @@ fn branch(
                     .expected,
                     destination: subject.handled || destination
                 );
-                grow.append(borrow inputs, value);
+                grow.append(borrow inputs, value.Copy.copy());
                 if !subject.handled {
                     if let _: ast.Absent = output {
                         output = ir.base(value.ty);
@@ -699,13 +739,13 @@ fn branch(
                     }
                     if value.range.known {
                         if !range.known {
-                            range = value.range;
+                            range = value.range.Copy.copy();
                         }
                         if integer.less(a: value.range.bounds.lo, b: range.bounds.lo) {
-                            range.bounds.lo = value.range.bounds.lo;
+                            range.bounds.lo = value.range.bounds.lo.Copy.copy();
                         }
                         if integer.less(a: range.bounds.hi, b: value.range.bounds.hi) {
-                            range.bounds.hi = value.range.bounds.hi;
+                            range.bounds.hi = value.range.bounds.hi.Copy.copy();
                         }
                     }
                 }
@@ -715,29 +755,27 @@ fn branch(
         if falls {
             facts.intersect(s: borrow after, other: s.proof);
         } else {
-            after = s.proof;
+            after = s.proof.Copy.copy();
             falls = true;
         }
     }
     if !falls {
         return err(symbols.error(.at, message: "match expression has no value"));
     }
-    s.proof = after;
+    s.proof = after.Copy.copy();
     var status = ir.absent();
     if subject.handled {
-        status = subject.domain;
+        status = subject.domain.Copy.copy();
     }
-    let op = ir.Operation(
-        new ir.Branch {
-            cases: coverage.arms,
-            .status,
-            .count,
-            missing: coverage.missing,
-        }
-    );
+    let op = ir.Operation(new ir.Branch {
+        cases: coverage.arms.Copy.copy(),
+        status: status.Copy.copy(),
+        count: count.Copy.copy(),
+        missing: coverage.missing.Copy.copy(),
+    });
     var out = ir.node(.at, ty: output, .op, .inputs);
-    out.range = range;
-    return out;
+    out.range = range.Copy.copy();
+    return out.Copy.copy();
 }
 
 fn builtin(
@@ -768,7 +806,7 @@ fn builtin(
         let arg = try one(.at, .call, label: "value");
         var expected = ir.absent();
         if ir.numeric(target) || ir.raw(target) {
-            expected = target;
+            expected = target.Copy.copy();
         }
         let child = try expr(.scope, borrow .s, item: arg, hint: expected);
         return try operators.convert(table: scope.table, .at, .target, value: child);
@@ -785,11 +823,16 @@ fn builtin(
         assert(len(order) == len(items));
         return try data_operation(.scope, borrow .s, .at, .name, .items, inclusive: false);
     }
-    let op = ir.Operation(new ir.Builtin { .name });
+    let op = ir.Operation(new ir.Builtin { name: name.Copy.copy() });
     if name == "text" {
         let input = try one(.at, .call, label: "value");
         let n = try number(.scope, borrow .s, item: input);
-        return ir.node(.at, ty: ir.primitive("str"), .op, inputs: array.of(n));
+        return ir.node(
+            .at,
+            ty: ir.primitive("str"),
+            .op,
+            inputs: array.of(n.Copy.copy())
+        );
     }
     if name == "len" || name == "lower" || name == "panic" {
         let label = match name {
@@ -809,9 +852,9 @@ fn builtin(
         let ty = match name {
             "len" => ir.primitive("uint64"),
             "panic" => ir.primitive("void"),
-            else => data.ty,
+            else => data.ty.Copy.copy(),
         };
-        return ir.node(.at, .ty, .op, inputs: array.of(data));
+        return ir.node(.at, .ty, .op, inputs: array.of(data.Copy.copy()));
     }
     return err(symbols.error(.at, message: b"unknown function '" + name + "'"));
 }
@@ -824,13 +867,18 @@ fn capture(
     ty: ir.Type
 ) -> Result<ir.Binding, predicate.Problem> {
     if name == "_" {
-        return new ir.Binding { .name, .ty, mutable: false, needs_drop: false };
+        return new ir.Binding {
+            name: name.Copy.copy(),
+            ty: ty.Copy.copy(),
+            mutable: false,
+            needs_drop: false,
+        };
     }
     let binding = try define(borrow .scope, .at, .name, .ty, mutable: false);
     record_local(borrow .s, .binding);
     declare(borrow .s, .name, .ty);
     try assume_binding(ctx: scope.ctx, borrow .s, .at, .name, .ty);
-    return binding;
+    return binding.Copy.copy();
 }
 
 fn check(
@@ -852,7 +900,7 @@ fn check(
             target: expected
         );
     }
-    return result;
+    return result.Copy.copy();
 }
 
 // Discarding a result is a statement rule. For a try match, check it only
@@ -865,32 +913,32 @@ fn check_discard(at: lexer.Cursor, ty: ir.Type) -> Result<void, predicate.Proble
 
 fn checked_arithmetic(s: borrow facts.State, b: ast.Binary, value: ir.Node) -> ir.Node {
     if b.op != "+" && b.op != "-" && b.op != "%" {
-        return value;
+        return value.Copy.copy();
     }
     let original: ir.Binary = value.op else {
-        return value;
+        return value.Copy.copy();
     }
     if original.wrapping || !ir.numeric(value.ty) || !original.guard_overflow && b.op == "-" {
-        return value;
+        return value.Copy.copy();
     }
     assert(len(value.inputs) == 2);
     if array.at(value.inputs, 0).range.bounds.lo.negative || array.at(value.inputs, 1).range.bounds.lo.negative {
-        return value;
+        return value.Copy.copy();
     }
     let left = keys.key(b.left);
     let right = keys.key(b.right);
     let limit = ir.limits(value.ty).hi;
     if facts.safe_arithmetic(borrow .s, op: b.op, a: left, b: right, .limit) && original.guard_overflow {
-        var operation = original;
+        var operation = original.Copy.copy();
         operation.guard_overflow = false;
-        var result = value;
-        result.op = ir.Operation(operation);
-        return result;
+        var result = value.Copy.copy();
+        result.op = ir.Operation(operation.Copy.copy());
+        return result.Copy.copy();
     }
     if b.op == "+" && original.guard_overflow {
         facts.checked_offset(borrow .s, a: left, b: right, .limit);
     }
-    return value;
+    return value.Copy.copy();
 }
 
 // Check both the source clause and its expanded proof. Strict arithmetic
@@ -899,10 +947,10 @@ pub fn clause(scope: Scope, s: borrow State, item: contracts.Check) -> Result<vo
     let ty = ir.primitive("bool");
     // Both trees describe the same evaluation. A successful runtime
     // guard in the source cannot justify the expanded proof.
-    let entry = s.proof;
+    let entry = s.proof.Copy.copy();
     let source = try typed(.scope, borrow .s, item: item.original, .ty);
-    s.proof = entry;
-    var strict = scope;
+    s.proof = entry.Copy.copy();
+    var strict = scope.Copy.copy();
     strict.strict = true;
     let expanded = try typed(scope: strict, borrow .s, item: item.expanded, .ty);
     assert(ir.same(a: source.ty, b: expanded.ty));
@@ -916,20 +964,20 @@ fn collection(
     build: ast.Collect,
     hint: ir.Type
 ) -> Result<ir.Node, predicate.Problem> {
-    let outer = s.collecting;
-    let previous = s.emitted;
-    let depth = s.depth;
+    let outer = s.collecting.Copy.copy();
+    let previous = s.emitted.Copy.copy();
+    let depth = s.depth.Copy.copy();
     s.depth = 0;
     s.collecting = true;
     s.emitted = ir.absent();
     if let expected: ir.ArrayType = hint {
-        s.emitted = expected.item;
+        s.emitted = expected.item.Copy.copy();
     }
     let body = try statements(.scope, borrow .s, body: build.body);
-    let element = s.emitted;
-    s.collecting = outer;
-    s.emitted = previous;
-    s.depth = depth;
+    let element = s.emitted.Copy.copy();
+    s.collecting = outer.Copy.copy();
+    s.emitted = previous.Copy.copy();
+    s.depth = depth.Copy.copy();
     if !body.falls {
         return err(symbols.error(.at, message: "collect has no fallthrough path"));
     }
@@ -953,12 +1001,12 @@ fn collection(
         }
     }
     let op = new ir.Collect {
-        .body,
-        count: bound.count,
-        exact: bound.exact,
-        loop_bound: bound.loop_bound,
+        body: body.Copy.copy(),
+        count: bound.count.Copy.copy(),
+        exact: bound.exact.Copy.copy(),
+        loop_bound: bound.loop_bound.Copy.copy(),
     };
-    return ir.leaf(.at, .ty, op: ir.Operation(op));
+    return ir.leaf(.at, .ty, op: ir.Operation(op.Copy.copy()));
 }
 
 fn compound(
@@ -994,8 +1042,15 @@ fn compound(
         wrapping: false,
         strict: scope.strict
     );
-    let operation = new ast.Binary { left: lhs, .op, right: item };
-    let computed = new ast.Expr { .at, kind: ast.Expression(operation) };
+    let operation = new ast.Binary {
+        left: lhs.Copy.copy(),
+        op: op.Copy.copy(),
+        right: item.Copy.copy(),
+    };
+    let computed = new ast.Expr {
+        at: at.Copy.copy(),
+        kind: ast.Expression(operation.Copy.copy()),
+    };
     if ir.numeric(ty) && !places.has_borrow(item) {
         value = checked_arithmetic(s: borrow s.proof, b: operation, .value);
     }
@@ -1018,20 +1073,24 @@ fn condition(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, p
             );
         }
     }
-    return value;
+    return value.Copy.copy();
 }
 
 fn conditional(scope: Scope, s: borrow State, item: ast.If) -> Result<ir.If, predicate.Problem> {
     let flag = try condition(.scope, borrow .s, item: item.condition);
-    let entry = s.proof;
+    let entry = s.proof.Copy.copy();
     try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: item.condition, value: true);
     let yes = try statements(.scope, borrow .s, body: item.yes);
-    let saved = s.proof;
-    s.proof = entry;
+    let saved = s.proof.Copy.copy();
+    s.proof = entry.Copy.copy();
     try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: item.condition, value: false);
     let no = try statements(.scope, borrow .s, body: item.no);
     join(borrow .s, .yes, .saved, .no);
-    return new ir.If { condition: flag, .yes, .no };
+    return new ir.If {
+        condition: flag.Copy.copy(),
+        yes: yes.Copy.copy(),
+        no: no.Copy.copy(),
+    };
 }
 
 fn contextual(item: ast.Expr) -> bool {
@@ -1053,22 +1112,25 @@ fn contextual(item: ast.Expr) -> bool {
 fn copy_source(item: ast.Expr, value: ir.Node) -> ast.Expr {
     if let call: ast.Call = item.kind {
         if call.name == "$tuple" && len(call.arguments_list) == len(value.inputs) {
-            var tuple_call = call;
+            var tuple_call = call.Copy.copy();
             for i, input in value.inputs {
                 assert(i < len(tuple_call.arguments_list));
                 let part = array.at(tuple_call.arguments_list, i).value;
                 array.at(tuple_call.arguments_list, i).value = copy_source(item: part, value: input);
             }
-            return new ast.Expr { at: item.at, kind: ast.Expression(tuple_call) };
+            return new ast.Expr {
+                at: item.at.Copy.copy(),
+                kind: ast.Expression(tuple_call.Copy.copy()),
+            };
         }
         if call.name == "$#Copy$copy" && len(call.arguments_list) == 1 {
             if let _: ir.Invoke = value.op {
-                return item;
+                return item.Copy.copy();
             }
-            return array.at(call.arguments_list, 0).value;
+            return array.at(call.arguments_list, 0).value.Copy.copy();
         }
     }
-    return item;
+    return item.Copy.copy();
 }
 
 fn data_operation(
@@ -1091,7 +1153,7 @@ fn data_operation(
     let labels: array.InternalArray<bytes> = collect {
         for arg in items {
             let item = arg.value;
-            yield arg.label;
+            yield arg.label.Copy.copy();
             if arg.label == "data" {
                 let data = try expr(.scope, borrow .s, .item, hint: ir.absent());
                 if !ir.string(data.ty) {
@@ -1101,10 +1163,10 @@ fn data_operation(
                     if name != "slice" {
                         return err(symbols.error(.at, message: b"'" + name + "' requires str or bytes"));
                     }
-                    ty = data.ty;
+                    ty = data.ty.Copy.copy();
                 }
                 length = OptionalBound(contracts.collection(ctx: scope.ctx, s: s.proof, .item, .stable));
-                grow.append(borrow inputs, data);
+                grow.append(borrow inputs, data.Copy.copy());
             } else if arg.label == "needle" {
                 grow.append(
                     borrow inputs,
@@ -1117,11 +1179,11 @@ fn data_operation(
                     bound = facts.unstable(bound);
                 }
                 if arg.label == "start" {
-                    start = OptionalBound(bound);
+                    start = OptionalBound(bound.Copy.copy());
                 } else {
-                    end = OptionalBound(bound);
+                    end = OptionalBound(bound.Copy.copy());
                 }
-                grow.append(borrow inputs, n);
+                grow.append(borrow inputs, n.Copy.copy());
             }
         }
     };
@@ -1129,9 +1191,9 @@ fn data_operation(
         return err(symbols.error(.at, message: "missing collection"));
     }
     if let lo: facts.Bound = start {
-        var upper = limit;
+        var upper = limit.Copy.copy();
         if let high: facts.Bound = end {
-            upper = high;
+            upper = high.Copy.copy();
         }
         try require_bound(s: s.proof, .at, a: lo, op: "<=", b: upper);
     }
@@ -1151,7 +1213,11 @@ fn data_operation(
     return ir.node(
         .at,
         .ty,
-        op: ir.Operation(new ir.Data { .name, .labels, .inclusive }),
+        op: ir.Operation(new ir.Data {
+            name: name.Copy.copy(),
+            labels: labels.Copy.copy(),
+            inclusive: inclusive.Copy.copy(),
+        }),
         .inputs
     );
 }
@@ -1174,11 +1240,18 @@ pub fn define(
             return err(symbols.error(.at, message: b"duplicate binding '" + name + "'"));
         }
     }
-    grow.append(borrow scope.locals, new symbols.Local { .name, .ty, .mutable });
+    grow.append(
+        borrow scope.locals,
+        new symbols.Local {
+            name: name.Copy.copy(),
+            ty: ty.Copy.copy(),
+            mutable: mutable.Copy.copy(),
+        }
+    );
     return new ir.Binding {
-        .name,
-        .ty,
-        .mutable,
+        name: name.Copy.copy(),
+        ty: ty.Copy.copy(),
+        mutable: mutable.Copy.copy(),
         needs_drop: symbols.drops(table: scope.table, .ty),
     };
 }
@@ -1210,11 +1283,14 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
                 if places.root(u.value) != "" {
                     field_binding.needs_drop = false;
                 }
-                yield field_binding;
+                yield field_binding.Copy.copy();
             }
         };
         remember(borrow .s, table: scope.table, .at, items: field_types);
-        return ir.Statement(new ir.Unpack { bindings: results, value: source });
+        return ir.Statement(new ir.Unpack {
+            bindings: results.Copy.copy(),
+            value: source.Copy.copy(),
+        });
     }
     if len(u.names) == 1 {
         return try bind(
@@ -1244,12 +1320,15 @@ fn destructure(scope: borrow Scope, s: borrow State, at: lexer.Cursor, u: ast.Un
             if places.root(u.value) != "" {
                 part.needs_drop = false;
             }
-            yield part;
+            yield part.Copy.copy();
         }
     };
     try contracts.after(ctx: scope.ctx, s: borrow s.proof, item: u.value, outputs: u.names);
     remember(borrow .s, table: scope.table, .at, items: parts);
-    return ir.Statement(new ir.Unpack { .bindings, .value });
+    return ir.Statement(new ir.Unpack {
+        bindings: bindings.Copy.copy(),
+        value: value.Copy.copy(),
+    });
 }
 
 fn discarded(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
@@ -1269,7 +1348,7 @@ fn discarded(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, p
         try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: test_expr, value: true);
     }
     try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: array.of());
-    return result;
+    return result.Copy.copy();
 }
 
 fn dispatch(
@@ -1292,7 +1371,7 @@ fn dispatch(
             return ir.leaf(
                 .at,
                 ty: ir.primitive(c.base),
-                op: ir.Operation(ast.Literal(c.value))
+                op: ir.Operation(ast.Literal(c.value.Copy.copy()))
             );
         },
         (v: ast.Variable) => {
@@ -1360,12 +1439,12 @@ fn emission(scope: Scope, s: borrow State, at: lexer.Cursor, emit: ast.Yield) ->
     }
     let expected = s.emitted;
     let value = try emitted_value(.scope, borrow .s, .emit, .expected);
-    var element = value.ty;
+    var element = value.ty.Copy.copy();
     if emit.spread {
         let sequence: ir.ArrayType = ir.base(value.ty) else {
             return err(symbols.error(.at, message: "yield .. requires an array"));
         }
-        element = sequence.item;
+        element = sequence.item.Copy.copy();
         if !symbols.copyable(table: scope.table, ty: element, proofs: scope.proofs) {
             return err(symbols.error(.at, message: "yield .. requires Copy elements"));
         }
@@ -1374,11 +1453,14 @@ fn emission(scope: Scope, s: borrow State, at: lexer.Cursor, emit: ast.Yield) ->
         return err(symbols.error(.at, message: "cannot yield void"));
     }
     if let _: ast.Absent = s.emitted {
-        s.emitted = element;
+        s.emitted = element.Copy.copy();
     } else {
         try operators.expect(.at, actual: element, expected: s.emitted);
     }
-    return ir.Statement(new ir.Yield { .value, spread: emit.spread });
+    return ir.Statement(new ir.Yield {
+        value: value.Copy.copy(),
+        spread: emit.spread.Copy.copy(),
+    });
 }
 
 fn emitted_value(scope: Scope, s: borrow State, emit: ast.Yield, expected: ir.Type) -> Result<ir.Node, predicate.Problem> {
@@ -1394,15 +1476,12 @@ fn emitted_value(scope: Scope, s: borrow State, emit: ast.Yield, expected: ir.Ty
 fn endpoints(scope: Scope, s: borrow State, first: ast.Expr, last: ast.Expr) -> Result<(ir.Node, ir.Node), predicate.Problem> {
     if literal_number(last) && !literal_number(first) {
         let left = try number(.scope, borrow .s, item: first);
-        return (
-            left,
-            try typed(.scope, borrow .s, item: last, ty: ir.base(left.ty))
-        );
+        return (left.Copy.copy(), try typed(.scope, borrow .s, item: last, ty: ir.base(left.ty)));
     }
     let right = try number(.scope, borrow .s, item: last);
     return (
         try typed(.scope, borrow .s, item: first, ty: ir.base(right.ty)),
-        right
+        right.Copy.copy()
     );
 }
 
@@ -1414,11 +1493,21 @@ fn error_route(table: symbols.Table, name: bytes, indirect: bool) -> ir.ErrorRou
             }
         }
     };
-    return new ir.ErrorRoute { .name, .indirect, .children };
+    return new ir.ErrorRoute {
+        name: name.Copy.copy(),
+        indirect: indirect.Copy.copy(),
+        children: children.Copy.copy(),
+    };
 }
 
 fn escape(s: borrow State, at: lexer.Cursor) -> void {
-    grow.append(borrow s.exits, new flow.Exit { line: at.line, column: at.column });
+    grow.append(
+        borrow s.exits,
+        new flow.Exit {
+            line: at.line.Copy.copy(),
+            column: at.column.Copy.copy(),
+        }
+    );
 }
 
 fn evaluate(
@@ -1450,7 +1539,7 @@ fn evaluate(
                     actual: predicate.variable(at: item.at, name: path)
                 );
             }
-            out.refinement = out.ty;
+            out.refinement = out.ty.Copy.copy();
         }
         out.ty = ir.base(out.ty);
     }
@@ -1458,7 +1547,7 @@ fn evaluate(
         let bounds = facts.read(s: borrow s.proof, .item, declared: out.range.bounds);
         out = operators.constrain(value: out, .bounds);
     }
-    return out;
+    return out.Copy.copy();
 }
 
 fn expr(scope: Scope, s: borrow State, item: ast.Expr, hint: ir.Type) -> Result<ir.Node, predicate.Problem> {
@@ -1471,15 +1560,15 @@ fn failure_block(
     at: lexer.Cursor,
     body: array.InternalArray<ast.Stmt>
 ) -> Result<ir.Block, predicate.Problem> {
-    let success = s.proof;
+    let success = s.proof.Copy.copy();
     let failure = try statements(.scope, borrow .s, .body);
     if failure.falls {
         return err(
             symbols.issue(.at, code: "E0402", message: "let else must exit the current block")
         );
     }
-    s.proof = success;
-    return failure;
+    s.proof = success.Copy.copy();
+    return failure.Copy.copy();
 }
 
 // Traverse every layer: a length constraint on a subtype must never hide
@@ -1502,7 +1591,7 @@ fn fixed_shape(ty: ir.Type) -> bool {
 }
 
 fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Result<ir.For, predicate.Problem> {
-    var inner = scope;
+    var inner = scope.Copy.copy();
     let name = f.name;
     facts.forget_borrows(s: borrow s.proof, item: f.value);
     if let end: ast.Expr = f.end {
@@ -1514,7 +1603,7 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
         let ty = ir.base(last.ty);
         let item = try define(scope: borrow inner, .at, .name, .ty, mutable: false);
         record_local(borrow .s, binding: item);
-        let after = s.proof;
+        let after = s.proof.Copy.copy();
         declare(borrow .s, .name, .ty);
         facts.loop_range(
             s: borrow s.proof,
@@ -1531,12 +1620,15 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
         }
         let (body, reserve) = try iteration(scope: inner, borrow .s, .after, body: f.body, .count);
         return new ir.For {
-            .reserve,
+            reserve: reserve.Copy.copy(),
             index: "",
-            .item,
-            source: first,
-            iteration: ir.Iteration(new ir.Range { end: last, inclusive: f.inclusive }),
-            .body,
+            item: item.Copy.copy(),
+            source: first.Copy.copy(),
+            iteration: ir.Iteration(new ir.Range {
+                end: last.Copy.copy(),
+                inclusive: f.inclusive.Copy.copy(),
+            }),
+            body: body.Copy.copy(),
         };
     }
     let source = try expr(.scope, borrow .s, item: f.value, hint: ir.absent());
@@ -1545,9 +1637,9 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
         let l: ir.ArrayType = source.ty else {
             return err(symbols.error(.at, message: "for requires an array, bytes, str or range"));
         }
-        element = l.item;
+        element = l.item.Copy.copy();
     }
-    let entry = s.proof;
+    let entry = s.proof.Copy.copy();
     var binding = try define(scope: borrow inner, .at, .name, ty: element, mutable: false);
     binding.needs_drop = false;
     record_local(borrow .s, .binding);
@@ -1572,12 +1664,12 @@ fn for_loop(scope: Scope, s: borrow State, at: lexer.Cursor, f: ast.For) -> Resu
         count: keys.length(f.value)
     );
     return new ir.For {
-        reserve: storage,
-        index: f.index,
-        item: binding,
-        .source,
+        reserve: storage.Copy.copy(),
+        index: f.index.Copy.copy(),
+        item: binding.Copy.copy(),
+        source: source.Copy.copy(),
         iteration: ir.Iteration(new ir.Elements {}),
-        body: block,
+        body: block.Copy.copy(),
     };
 }
 
@@ -1604,11 +1696,11 @@ fn function_call(
     let name = call.name;
     let items = call.arguments_list;
     let order = try predicate.order(.at, .name, .items, labels: sig.labels);
-    var formals = order;
+    var formals = order.Copy.copy();
     var ranges: array.InternalArray<contracts.Range> = collect {
         for i, j in order {
             assert(j < len(formals));
-            array.at(formals, j) = i;
+            array.at(formals, j) = i.Copy.copy();
             yield ir.range(ir.absent());
         }
     };
@@ -1632,8 +1724,8 @@ fn function_call(
                     );
                 }
             }
-            array.at(ranges, k) = child.range;
-            yield child;
+            array.at(ranges, k) = child.range.Copy.copy();
+            yield child.Copy.copy();
         }
     };
     try contracts.before(
@@ -1645,15 +1737,13 @@ fn function_call(
         indices: order,
         .ranges
     );
-    let op = ir.Operation(
-        new ir.Invoke {
-            .name,
-            .order,
-            asynchronous: sig.asynchronous,
-            propagate: call.propagate && !handled,
-            failures: sig.failures,
-        }
-    );
+    let op = ir.Operation(new ir.Invoke {
+        name: name.Copy.copy(),
+        order: order.Copy.copy(),
+        asynchronous: sig.asynchronous.Copy.copy(),
+        propagate: call.propagate && !handled,
+        failures: sig.failures.Copy.copy(),
+    });
     let value = ir.node(.at, ty: sig.output, .op, .inputs);
     if value.range.known {
         return operators.constrain(
@@ -1661,7 +1751,7 @@ fn function_call(
             bounds: contracts.result_bounds(ctx: scope.ctx, .name, length: false)
         );
     }
-    return value;
+    return value.Copy.copy();
 }
 
 // Once the effects scan has found a single write, distinguish unconditional
@@ -1704,10 +1794,10 @@ fn guarded(scope: borrow Scope, s: borrow State, at: lexer.Cursor, g: ast.Guard)
             facts.found(s: borrow s.proof, .name, value: g.value);
         }
         return new ir.Guard {
-            value: candidate,
-            binding: bound,
-            narrow: refined,
-            failure: bad,
+            value: candidate.Copy.copy(),
+            binding: bound.Copy.copy(),
+            narrow: refined.Copy.copy(),
+            failure: bad.Copy.copy(),
         };
     }
     let value = try expr(.scope, borrow .s, item: g.value, hint: ir.absent());
@@ -1721,7 +1811,12 @@ fn guarded(scope: borrow Scope, s: borrow State, at: lexer.Cursor, g: ast.Guard)
     );
     let failure = try failure_block(.scope, borrow .s, .at, body: g.failure);
     let binding = try capture(borrow .scope, borrow .s, .at, .name, ty: payload);
-    return new ir.Guard { .value, .binding, .narrow, .failure };
+    return new ir.Guard {
+        value: value.Copy.copy(),
+        binding: binding.Copy.copy(),
+        narrow: narrow.Copy.copy(),
+        failure: failure.Copy.copy(),
+    };
 }
 
 fn if_let(scope: Scope, s: borrow State, item: ast.IfLet) -> Result<ir.IfLet, predicate.Problem> {
@@ -1735,11 +1830,11 @@ fn if_let(scope: Scope, s: borrow State, item: ast.IfLet) -> Result<ir.IfLet, pr
         source: value.ty,
         item: arm.ty
     );
-    let entry = s.proof;
-    var narrow = mode;
+    let entry = s.proof.Copy.copy();
+    var narrow = mode.Copy.copy();
     if let _: ir.Numeric = narrow {
         if let _: ir.Refined = ty {
-            var evidence = s;
+            var evidence = s.Copy.copy();
             narrow = try refine(
                 .scope,
                 s: borrow evidence,
@@ -1750,22 +1845,28 @@ fn if_let(scope: Scope, s: borrow State, item: ast.IfLet) -> Result<ir.IfLet, pr
             );
         }
     }
-    var inner = scope;
+    var inner = scope.Copy.copy();
     let binding = try capture(scope: borrow inner, borrow .s, at: arm.at, name: arm.name, .ty);
     let yes = try statements(scope: inner, borrow .s, body: arm.body);
     forget(borrow .s, locals: inner.locals, start: len(scope.locals));
-    let saved = s.proof;
-    s.proof = entry;
+    let saved = s.proof.Copy.copy();
+    s.proof = entry.Copy.copy();
     let no = try statements(.scope, borrow .s, body: item.no);
     join(borrow .s, .yes, .saved, .no);
-    return new ir.IfLet { .value, .binding, .narrow, .yes, .no };
+    return new ir.IfLet {
+        value: value.Copy.copy(),
+        binding: binding.Copy.copy(),
+        narrow: narrow.Copy.copy(),
+        yes: yes.Copy.copy(),
+        no: no.Copy.copy(),
+    };
 }
 
 fn index(scope: Scope, s: borrow State, at: lexer.Cursor, idx: ast.Subscript) -> Result<ir.Node, predicate.Problem> {
     let sequence = try view(.scope, borrow .s, item: idx.base);
     var ty = ir.primitive("uint8");
     if let l: ir.ArrayType = sequence.ty {
-        ty = l.item;
+        ty = l.item.Copy.copy();
     } else if !ir.string(sequence.ty) {
         return err(symbols.error(.at, message: "only arrays and strings can be indexed"));
     }
@@ -1774,7 +1875,7 @@ fn index(scope: Scope, s: borrow State, at: lexer.Cursor, idx: ast.Subscript) ->
         .at,
         .ty,
         op: ir.Operation(new ir.Index {}),
-        inputs: array.of(sequence, i)
+        inputs: array.of(sequence.Copy.copy(), i.Copy.copy())
     );
 }
 
@@ -1782,10 +1883,10 @@ fn inferred(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, pr
     var result = try expr(.scope, borrow .s, .item, hint: ir.absent());
     if let r: ir.Refined = result.refinement {
         if r.layer.name != "<element>" {
-            result.ty = result.refinement;
+            result.ty = result.refinement.Copy.copy();
         }
     }
-    return result;
+    return result.Copy.copy();
 }
 
 fn initialize(
@@ -1817,11 +1918,16 @@ fn initialize(
         aggregate: aggregate(ty)
     );
     try assume_binding(ctx: scope.ctx, borrow .s, .at, .name, .ty);
-    try contracts.after(ctx: scope.ctx, s: borrow s.proof, .item, outputs: array.of(name));
+    try contracts.after(
+        ctx: scope.ctx,
+        s: borrow s.proof,
+        .item,
+        outputs: array.of(name.Copy.copy())
+    );
     if value.range.known {
         facts.restrict(s: borrow s.proof, .name, range: value.range.bounds);
     }
-    return ir.Statement(new ir.Bind { .binding, .value });
+    return ir.Statement(new ir.Bind { binding: binding.Copy.copy(), value: value.Copy.copy() });
 }
 
 fn inject(
@@ -1851,12 +1957,15 @@ fn inject(
             );
         }
     };
-    let op = ir.Operation(new ir.Inject { .tag, indirect: array.at(sum.variants, tag).indirect });
+    let op = ir.Operation(new ir.Inject {
+        tag: tag.Copy.copy(),
+        indirect: array.at(sum.variants, tag).indirect.Copy.copy(),
+    });
     var out = ir.node(.at, ty: ir.named(sum.name), .op, .inputs);
     if len(sum.variants) == 1 {
-        out.range = array.at(inputs, 0).range;
+        out.range = array.at(inputs, 0).range.Copy.copy();
     }
-    return out;
+    return out.Copy.copy();
 }
 
 fn invoke(
@@ -1894,11 +2003,11 @@ fn invoke(
             operation = array.section(copy_owner, end: uint64(start)) + original.name + array.section(copy_owner, start: uint64(start));
         }
         if !btree_map.contains<bytes, symbols.Signature, map.bytes_before>(m: scope.table.functions, key: operation) {
-            return value;
+            return value.Copy.copy();
         }
     }
     if ast.variant(original.name) {
-        var owner = hint;
+        var owner = hint.Copy.copy();
         if len(original.types) == 1 {
             owner = symbols.resolve(
                 table: scope.table,
@@ -1924,8 +2033,16 @@ fn invoke(
             try require_owner(item: array.at(payload_args, 0).value);
             input = try typed(.scope, borrow .s, item: array.at(payload_args, 0).value, ty: payload);
         }
-        let injection = new ir.Inject { tag: variant.tag, indirect: variant.indirect };
-        return ir.node(.at, ty: owner, op: ir.Operation(injection), inputs: array.of(input));
+        let injection = new ir.Inject {
+            tag: variant.tag.Copy.copy(),
+            indirect: variant.indirect.Copy.copy(),
+        };
+        return ir.node(
+            .at,
+            ty: owner,
+            op: ir.Operation(injection.Copy.copy()),
+            inputs: array.of(input.Copy.copy())
+        );
     }
     let call = try method_call(.scope, borrow .s, .at, call: original);
     let name = call.name;
@@ -1942,7 +2059,7 @@ fn invoke(
             symbols.issue(.at, code: "E0705", message: "Drop cannot be called directly")
         );
     }
-    var inner = scope;
+    var inner = scope.Copy.copy();
     if call.propagate || handled {
         if scope.in_attempt {
             return err(symbols.issue(.at, code: "E0202", message: "nested try is not allowed"));
@@ -1973,9 +2090,9 @@ fn invoke(
                 (e: effects.Problem) => {
                     var problem = symbols.issue(.at, code: e.code, message: e.message);
                     if e.code == "E0201" {
-                        problem.via = array.of(scope.caller, name);
+                        problem.via = array.of(scope.caller.Copy.copy(), name.Copy.copy());
                     }
-                    return err(problem);
+                    return err(problem.Copy.copy());
                 },
             };
         }
@@ -1984,7 +2101,7 @@ fn invoke(
             effects.record_call(flow: borrow s.flow, callee: name, errors: sig.failures);
             escape(borrow .s, .at);
         }
-        return out;
+        return out.Copy.copy();
     }
     let result = try builtin(scope: inner, borrow .s, .at, .call, .hint);
     if call.awaited {
@@ -1997,7 +2114,7 @@ fn invoke(
             symbols.issue(.at, code: "E0202", message: b"'" + name + "' does not return Result")
         );
     }
-    return result;
+    return result.Copy.copy();
 }
 
 fn is_exit(kind: ast.Statement) -> bool {
@@ -2038,11 +2155,11 @@ fn iteration(
                 op: "==",
                 b: keys.Key(integer.natural(0))
             ) {
-                name = v.name;
+                name = v.name.Copy.copy();
                 exact = kind == "always" && !changes.exits && !changes.skips;
                 reserved = facts.proven(s: after, a: count, op: "<=", b: keys.capacity(dest));
                 if !reserved {
-                    reserve = name;
+                    reserve = name.Copy.copy();
                 }
             }
         }
@@ -2060,7 +2177,7 @@ fn iteration(
         }
     }
     let out = try loop_body(.scope, borrow .s, .body);
-    s.proof = after;
+    s.proof = after.Copy.copy();
     loop_writes(.scope, s: borrow s.proof, .changes);
     if name != "" {
         let op = match exact {
@@ -2077,14 +2194,14 @@ fn iteration(
             );
         }
     }
-    return (out, reserve);
+    return (out.Copy.copy(), reserve.Copy.copy());
 }
 
 fn join(s: borrow State, yes: ir.Block, saved: facts.State, no: ir.Block) -> void {
     if yes.falls && no.falls {
         facts.intersect(s: borrow s.proof, other: saved);
     } else if yes.falls {
-        s.proof = saved;
+        s.proof = saved.Copy.copy();
     }
 }
 
@@ -2101,7 +2218,7 @@ fn loop_body(scope: Scope, s: borrow State, body: array.InternalArray<ast.Stmt>)
     s.depth += 1;
     let block = try statements(.scope, borrow .s, .body);
     s.depth -= 1;
-    return block;
+    return block.Copy.copy();
 }
 
 // A local refinement is checked on every assignment. Restore only relations
@@ -2110,7 +2227,7 @@ fn loop_writes(scope: Scope, s: borrow facts.State, changes: places.Effects) -> 
     if len(changes.writes) == 0 {
         return;
     }
-    let entry = s;
+    let entry = s.Copy.copy();
     for i, dest in changes.writes {
         assert(i < len(changes.origins));
         contracts.loop_change(
@@ -2167,9 +2284,9 @@ fn loop_writes(scope: Scope, s: borrow facts.State, changes: places.Effects) -> 
 fn member(scope: Scope, s: borrow State, at: lexer.Cursor, field: ast.Field) -> Result<ir.Node, predicate.Problem> {
     if let v: ast.Variable = field.base.kind {
         let binding = try symbols.lookup(locals: scope.locals, at: field.base.at, name: v.name);
-        var owner = binding.ty;
+        var owner = binding.ty.Copy.copy();
         if let ref: ir.Loan = owner {
-            owner = ref.target;
+            owner = ref.target.Copy.copy();
         }
         let member_ty = try symbols.field(
             table: scope.table,
@@ -2181,7 +2298,10 @@ fn member(scope: Scope, s: borrow State, at: lexer.Cursor, field: ast.Field) -> 
         return ir.leaf(
             .at,
             ty: member_ty,
-            op: ir.Operation(new ir.Field { root: v.name, name: field.name })
+            op: ir.Operation(new ir.Field {
+                root: v.name.Copy.copy(),
+                name: field.name.Copy.copy(),
+            })
         );
     }
     let value = try view(.scope, borrow .s, item: field.base);
@@ -2195,8 +2315,8 @@ fn member(scope: Scope, s: borrow State, at: lexer.Cursor, field: ast.Field) -> 
     return ir.node(
         .at,
         .ty,
-        op: ir.Operation(new ir.Field { root: "", name: field.name }),
-        inputs: array.of(value)
+        op: ir.Operation(new ir.Field { root: "", name: field.name.Copy.copy() }),
+        inputs: array.of(value.Copy.copy())
     );
 }
 
@@ -2204,16 +2324,16 @@ fn method_call(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call) 
     let name = call.name;
     if len(name) > 2 && array.at(name, 0) == '$' && contains_byte(data: array.section(name, start: 1), needle: '$') {
         assert(len(call.arguments_list) > 0);
-        var base = array.at(call.arguments_list, 0).value;
+        var base = array.at(call.arguments_list, 0).value.Copy.copy();
         if let moved: ast.Move = base.kind {
-            base = moved.value;
+            base = moved.value.Copy.copy();
         } else if let loan: ast.Borrow = base.kind {
-            base = loan.value;
+            base = loan.value.Copy.copy();
         }
         let receiver = try view(.scope, borrow .s, item: base);
         let owner = ir.display(receiver.ty);
         let start = byteops.find(data: owner, pattern: "<", start: 0);
-        var resolved = call;
+        var resolved = call.Copy.copy();
         resolved.name = owner + name;
         if start >= 0 {
             assert(uint64(start) < len(owner));
@@ -2224,9 +2344,9 @@ fn method_call(scope: Scope, s: borrow State, at: lexer.Cursor, call: ast.Call) 
                 symbols.issue(.at, code: "E0901", message: owner + " does not implement " + name)
             );
         }
-        return resolved;
+        return resolved.Copy.copy();
     }
-    return call;
+    return call.Copy.copy();
 }
 
 // A signed interval can straddle zero even when a guard excludes zero itself.
@@ -2244,7 +2364,7 @@ fn nonzero_divisor(s: facts.State, item: ast.Expr) -> bool {
     ) else {
         return false;
     }
-    return known;
+    return known.Copy.copy();
 }
 
 fn number(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
@@ -2254,7 +2374,7 @@ fn number(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, pred
             symbols.error(at: item.at, message: b"expected integer, got " + ir.display(out.ty))
         );
     }
-    return out;
+    return out.Copy.copy();
 }
 
 fn offset(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
@@ -2267,7 +2387,7 @@ fn offset(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, pred
             symbols.issue(at: item.at, code: "E0103", message: "cannot prove index is nonnegative")
         );
     }
-    return n;
+    return n.Copy.copy();
 }
 
 fn one(at: lexer.Cursor, call: ast.Call, label: bytes) -> Result<ast.Expr, predicate.Problem> {
@@ -2275,10 +2395,10 @@ fn one(at: lexer.Cursor, call: ast.Call, label: bytes) -> Result<ast.Expr, predi
         .at,
         name: call.name,
         items: call.arguments_list,
-        labels: array.of(label)
+        labels: array.of(label.Copy.copy())
     );
     assert(len(order) == 1 && len(call.arguments_list) == 1);
-    return array.at(call.arguments_list, 0).value;
+    return array.at(call.arguments_list, 0).value.Copy.copy();
 }
 
 fn overflow(
@@ -2329,14 +2449,14 @@ fn parameter(scope: Scope, s: borrow State, item: ast.Expr, target: ir.Type) -> 
 fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir.Node, predicate.Problem> {
     let at = item.at;
     var path: array.InternalArray<ast.Expr> = array.of();
-    var base = item;
+    var base = item.Copy.copy();
     while true {
         if let field: ast.Field = base.kind {
-            grow.append(borrow path, base);
-            base = field.base;
+            grow.append(borrow path, base.Copy.copy());
+            base = field.base.Copy.copy();
         } else if let idx: ast.Subscript = base.kind {
-            grow.append(borrow path, base);
-            base = idx.base;
+            grow.append(borrow path, base.Copy.copy());
+            base = idx.base.Copy.copy();
         } else {
             break;
         }
@@ -2351,10 +2471,10 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
     }
     let binding = try symbols.lookup(locals: scope.locals, .at, name: root.name);
     let table = scope.table;
-    var ty = binding.ty;
+    var ty = binding.ty.Copy.copy();
     var through_loan = false;
     if let ref: ir.Loan = ty {
-        ty = ref.target;
+        ty = ref.target.Copy.copy();
         through_loan = true;
     }
     if !binding.mutable && !through_loan {
@@ -2379,16 +2499,19 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
         }
         var name = b"";
         if let f: ast.Field = e.kind {
-            name = f.name;
+            name = f.name.Copy.copy();
             ty = try symbols.field(.table, caller: scope.caller, at: e.at, .ty, .name);
         } else if let sub: ast.Subscript = e.kind {
             let l: ir.ArrayType = ty else {
                 return err(symbols.error(at: e.at, message: "index assignment requires an array"));
             }
             grow.append(borrow inputs, try subscript(.scope, borrow .s, at: e.at, idx: sub));
-            ty = l.item;
+            ty = l.item.Copy.copy();
         }
-        grow.append(borrow steps, new ir.Projection { field: name, .ty });
+        grow.append(
+            borrow steps,
+            new ir.Projection { field: name.Copy.copy(), ty: ty.Copy.copy() }
+        );
     }
     if let _: ir.Refined = ty {
         if !fixed_shape(.ty) {
@@ -2405,12 +2528,16 @@ fn place(scope: Scope, s: borrow State, item: ast.Expr, loan: bool) -> Result<ir
                 )
             );
         }
-        ty = ir.Type(new ir.Loan { target: ty });
+        ty = ir.Type(new ir.Loan { target: ty.Copy.copy() });
     }
     return ir.node(
         .at,
         .ty,
-        op: ir.Operation(new ir.Place { root: root.name, .through_loan, .steps }),
+        op: ir.Operation(new ir.Place {
+            root: root.name.Copy.copy(),
+            through_loan: through_loan.Copy.copy(),
+            steps: steps.Copy.copy(),
+        }),
         .inputs
     );
 }
@@ -2430,20 +2557,29 @@ fn probe(scope: Scope, s: borrow State, at: lexer.Cursor, b: ast.Binary) -> Resu
     }
     let binder = b"__checked_value";
     let actual = predicate.variable(at: b.left.at, name: binder);
-    var inner = scope;
+    var inner = scope.Copy.copy();
     grow.append(
         borrow inner.locals,
-        new symbols.Local { name: binder, ty: base, mutable: false }
+        new symbols.Local {
+            name: binder.Copy.copy(),
+            ty: base.Copy.copy(),
+            mutable: false,
+        }
     );
-    var evidence = s;
+    var evidence = s.Copy.copy();
     let inputs = collect {
-        yield subject;
+        yield subject.Copy.copy();
         for guard in try contracts.guards(.ctx, .layers, .actual) {
             yield try typed(scope: inner, s: borrow evidence, item: guard.original, .ty);
             try contracts.accept(s: borrow evidence.proof, check: guard);
         }
     };
-    return ir.node(.at, .ty, op: ir.Operation(new ir.Test { .binder }), .inputs);
+    return ir.node(
+        .at,
+        .ty,
+        op: ir.Operation(new ir.Test { binder: binder.Copy.copy() }),
+        .inputs
+    );
 }
 
 fn proved_length_test(s: facts.State, item: ast.Expr) -> bool {
@@ -2471,7 +2607,10 @@ fn raise(scope: Scope, s: borrow State, at: lexer.Cursor, item: ast.Expr) -> Res
         named = !n.parameter;
     }
     let name = ir.display(value.ty);
-    try effects.raise(flow: borrow s.flow, ty: new effects.Payload { .name, .named }) match {
+    try effects.raise(
+        flow: borrow s.flow,
+        ty: new effects.Payload { name: name.Copy.copy(), named: named.Copy.copy() }
+    ) match {
         (problem: effects.Problem) => {
             return err(symbols.issue(.at, code: problem.code, message: problem.message));
         },
@@ -2479,7 +2618,7 @@ fn raise(scope: Scope, s: borrow State, at: lexer.Cursor, item: ast.Expr) -> Res
     try contracts.exit_state(ctx: scope.ctx, s: s.proof, name: scope.caller, .at);
     escape(borrow .s, .at);
     return new ir.Raise {
-        .value,
+        value: value.Copy.copy(),
         route: error_route(table: scope.table, .name, indirect: false),
     };
 }
@@ -2492,11 +2631,15 @@ fn read_local(scope: Scope, at: lexer.Cursor, name: bytes) -> Result<ir.Node, pr
             return ir.leaf(
                 .at,
                 ty: ref.target,
-                op: ir.Operation(new ir.Read { .name, through_loan: true })
+                op: ir.Operation(new ir.Read { name: name.Copy.copy(), through_loan: true })
             );
         }
     } else if !ir.is(.ty, name: "Buffer") {
-        return ir.leaf(.at, .ty, op: ir.Operation(new ir.Read { .name, through_loan: false }));
+        return ir.leaf(
+            .at,
+            .ty,
+            op: ir.Operation(new ir.Read { name: name.Copy.copy(), through_loan: false })
+        );
     }
     return err(
         symbols.issue(.at, code: "E0703", message: b"cannot copy '" + name + "', use move or borrow")
@@ -2554,7 +2697,7 @@ fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -
             );
         }
         let target = try symbols.field(.table, caller: scope.caller, at: arg.value.at, .ty, .name);
-        grow.append(borrow fields, name);
+        grow.append(borrow fields, name.Copy.copy());
         try require_owner(item: arg.value);
         grow.append(borrow inputs, try typed(.scope, borrow .s, item: arg.value, ty: target));
     }
@@ -2563,16 +2706,21 @@ fn record(scope: Scope, s: borrow State, at: lexer.Cursor, rec: ast.Construct) -
             return err(symbols.error(.at, message: b"missing field '" + required.name + "'"));
         }
     }
-    return ir.node(.at, .ty, op: ir.Operation(new ir.Record { .fields }), .inputs);
+    return ir.node(
+        .at,
+        .ty,
+        op: ir.Operation(new ir.Record { fields: fields.Copy.copy() }),
+        .inputs
+    );
 }
 
 fn record_local(s: borrow State, binding: ir.Binding) -> void {
     grow.append(
         borrow s.inferred,
         new query.Inferred {
-            name: binding.name,
+            name: binding.name.Copy.copy(),
             ty: ir.display(visible(binding.ty)),
-            needs_drop: binding.needs_drop,
+            needs_drop: binding.needs_drop.Copy.copy(),
         }
     );
 }
@@ -2587,7 +2735,7 @@ fn refine(
     ty: ir.Type,
     source: ir.Type
 ) -> Result<ir.Narrow, predicate.Problem> {
-    var inner = scope;
+    var inner = scope.Copy.copy();
     let actual = predicate.variable(.at, .name);
     let raw = try define(scope: borrow inner, .at, .name, ty: ir.base(ty), mutable: false);
     let checks: array.InternalArray<ir.Node> = collect {
@@ -2597,7 +2745,10 @@ fn refine(
         }
     };
     let convert = !ir.same(a: ir.base(source), b: raw.ty);
-    return ir.Narrow(new ir.Refine { .convert, .checks });
+    return ir.Narrow(new ir.Refine {
+        convert: convert.Copy.copy(),
+        checks: checks.Copy.copy(),
+    });
 }
 
 fn remember(
@@ -2613,12 +2764,16 @@ fn remember(
             if let _: ir.Loan = ty {
                 tracked = true;
             }
-            yield new flow.Kind { .owned, .tracked };
+            yield new flow.Kind { owned: owned.Copy.copy(), tracked: tracked.Copy.copy() };
         }
     };
     grow.append(
         borrow s.unpacked,
-        new flow.Unpack { line: at.line, column: at.column, items: kinds }
+        new flow.Unpack {
+            line: at.line.Copy.copy(),
+            column: at.column.Copy.copy(),
+            items: kinds.Copy.copy(),
+        }
     );
 }
 
@@ -2658,18 +2813,18 @@ fn require_owner(item: ast.Expr) -> Result<void, predicate.Problem> {
 }
 
 fn returned(scope: Scope, s: borrow State, at: lexer.Cursor, r: ast.Return) -> Result<ir.Return, predicate.Problem> {
-    let ty = s.output;
+    let ty = s.output.Copy.copy();
     let void_result = ir.is(.ty, name: "void");
     let wrong = symbols.error(.at, message: b"expected return type " + ir.display(ty));
     let item: ast.Expr = r.value else {
         if !void_result {
-            return err(wrong);
+            return err(wrong.Copy.copy());
         }
         try contracts.exit_state(ctx: scope.ctx, s: s.proof, name: scope.caller, .at);
         return new ir.Return { value: ir.ResultValue(new ast.Absent {}) };
     }
     if void_result {
-        return err(wrong);
+        return err(wrong.Copy.copy());
     }
     try require_owner(.item);
     var value = try typed(.scope, borrow .s, .item, .ty);
@@ -2688,7 +2843,7 @@ fn returned(scope: Scope, s: borrow State, at: lexer.Cursor, r: ast.Return) -> R
         range: value.range,
         aggregate: aggregate(ty)
     );
-    return new ir.Return { value: ir.ResultValue(value) };
+    return new ir.Return { value: ir.ResultValue(value.Copy.copy()) };
 }
 
 fn select(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -> Result<(ir.Select, bool), predicate.Problem> {
@@ -2703,40 +2858,44 @@ fn select(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -
         group: false,
         partial: false
     );
-    let entry = s.proof;
+    let entry = s.proof.Copy.copy();
     var after = facts.empty();
     var falls = false;
     let arms: array.InternalArray<ir.Case> = collect {
         for i, arm in choice.cases {
             assert(i < len(coverage.arms));
             let header = array.at(coverage.arms, i);
-            var inner = scope;
-            s.proof = entry;
+            var inner = scope.Copy.copy();
+            s.proof = entry.Copy.copy();
             try bind_arm(scope: borrow inner, borrow .s, .header);
             let items = match arm.action {
-                (body: array.InternalArray<ast.Stmt>) => body,
-                (e: ast.Expr) => array.of(
-                    new ast.Stmt {
-                        at: e.at,
-                        kind: ast.Statement(new ast.Invoke { value: e }),
-                    }
-                ),
+                (body: array.InternalArray<ast.Stmt>) => body.Copy.copy(),
+                (e: ast.Expr) => array.of(new ast.Stmt {
+                    at: e.at.Copy.copy(),
+                    kind: ast.Statement(new ast.Invoke { value: e.Copy.copy() }),
+                }),
             };
             let block = try statements(scope: inner, borrow .s, body: items);
-            yield new ir.Case { .header, body: block };
+            yield new ir.Case { header: header.Copy.copy(), body: block.Copy.copy() };
             if block.falls {
                 forget(borrow .s, locals: inner.locals, start: len(scope.locals));
                 if falls {
                     facts.intersect(s: borrow after, other: s.proof);
                 } else {
-                    after = s.proof;
+                    after = s.proof.Copy.copy();
                     falls = true;
                 }
             }
         }
     };
-    s.proof = after;
-    return (new ir.Select { subject: array.at(subject.inputs, 0), .arms }, falls);
+    s.proof = after.Copy.copy();
+    return (
+        new ir.Select {
+            subject: array.at(subject.inputs, 0).Copy.copy(),
+            arms: arms.Copy.copy(),
+        },
+        falls.Copy.copy()
+    );
 }
 
 fn self_offset(lhs: ast.Expr, rhs: ast.Expr) -> bool {
@@ -2768,11 +2927,11 @@ fn shape_test(item: ast.Expr, binder: bytes) -> bool {
 pub fn state(routes: effects.Flow, output: ir.Type) -> State {
     return new State {
         proof: facts.empty(),
-        flow: routes,
+        flow: routes.Copy.copy(),
         exits: array.of(),
         unpacked: array.of(),
         inferred: array.of(),
-        .output,
+        output: output.Copy.copy(),
         collecting: false,
         emitted: ir.absent(),
         depth: 0,
@@ -2826,7 +2985,7 @@ fn statement(scope: borrow Scope, s: borrow State, stmt: ast.Stmt) -> Result<(ir
         (c: ast.Invoke) => {
             let value = try discarded(.scope, borrow .s, item: c.value);
             try check_discard(at: value.at, ty: value.ty);
-            return (ir.Statement(new ir.Eval { .value }), !flow.calls(item: c.value, name: "panic"));
+            return (ir.Statement(new ir.Eval { value: value.Copy.copy() }), !flow.calls(item: c.value, name: "panic"));
         },
         (r: ast.Return) => {
             return (ir.Statement(try returned(.scope, borrow .s, .at, .r)), false);
@@ -2843,15 +3002,15 @@ fn statement(scope: borrow Scope, s: borrow State, stmt: ast.Stmt) -> Result<(ir
         },
         (i: ast.If) => {
             let cond = try conditional(.scope, borrow .s, item: i);
-            return (ir.Statement(cond), cond.yes.falls || cond.no.falls);
+            return (ir.Statement(cond.Copy.copy()), cond.yes.falls || cond.no.falls);
         },
         (l: ast.IfLet) => {
             let narrowed = try if_let(.scope, borrow .s, item: l);
-            return (ir.Statement(narrowed), narrowed.yes.falls || narrowed.no.falls);
+            return (ir.Statement(narrowed.Copy.copy()), narrowed.yes.falls || narrowed.no.falls);
         },
         (choice: ast.Choice) => {
             let (selected, falls) = try select(.scope, borrow .s, .at, .choice);
-            return (ir.Statement(selected), falls);
+            return (ir.Statement(selected.Copy.copy()), falls.Copy.copy());
         },
         (w: ast.While) => {
             return (ir.Statement(try while_loop(.scope, borrow .s, item: w)), true);
@@ -2875,7 +3034,7 @@ fn statement(scope: borrow Scope, s: borrow State, stmt: ast.Stmt) -> Result<(ir
 }
 
 pub fn statements(scope: Scope, s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<ir.Block, predicate.Problem> {
-    var inner = scope;
+    var inner = scope.Copy.copy();
     var out = new ir.Block { statements: array.of(), falls: true };
     for stmt in body {
         let at = stmt.at;
@@ -2892,11 +3051,14 @@ pub fn statements(scope: Scope, s: borrow State, body: array.InternalArray<ast.S
             return err(symbols.issue(.at, code: "E0402", message: "unreachable statement"));
         }
         let (kind, falls) = try statement(scope: borrow inner, borrow .s, .stmt);
-        grow.append(borrow out.statements, new ir.Stmt { .at, .kind });
-        out.falls = falls;
+        grow.append(
+            borrow out.statements,
+            new ir.Stmt { at: at.Copy.copy(), kind: kind.Copy.copy() }
+        );
+        out.falls = falls.Copy.copy();
     }
     forget(borrow .s, locals: inner.locals, start: len(scope.locals));
-    return out;
+    return out.Copy.copy();
 }
 
 fn subject_value(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Choice) -> Result<Subject, predicate.Problem> {
@@ -2910,8 +3072,8 @@ fn subject_value(scope: Scope, s: borrow State, at: lexer.Cursor, choice: ast.Ch
     }
     let subject = try expr(.scope, borrow .s, item: choice.value, hint: ir.absent());
     return new Subject {
-        inputs: array.of(subject),
-        domain: subject.ty,
+        inputs: array.of(subject.Copy.copy()),
+        domain: subject.ty.Copy.copy(),
         output: ir.absent(),
         handled: false,
     };
@@ -2932,7 +3094,7 @@ fn subscript(scope: Scope, s: borrow State, at: lexer.Cursor, idx: ast.Subscript
         op: "<",
         b: limit
     );
-    return i;
+    return i.Copy.copy();
 }
 
 fn take(scope: Scope, at: lexer.Cursor, item: ast.Expr) -> Result<ir.Node, predicate.Problem> {
@@ -2947,7 +3109,11 @@ fn take(scope: Scope, at: lexer.Cursor, item: ast.Expr) -> Result<ir.Node, predi
                 )
             );
         }
-        return ir.leaf(.at, ty: binding.ty, op: ir.Operation(new ir.Take { name: v.name }));
+        return ir.leaf(
+            .at,
+            ty: binding.ty,
+            op: ir.Operation(new ir.Take { name: v.name.Copy.copy() })
+        );
     }
     return err(
         symbols.issue(at: item.at, code: "E0703", message: "move requires a binding")
@@ -2977,10 +3143,10 @@ fn tuple(
                     borrow inputs,
                     try typed(.scope, borrow .s, item: e, ty: array.at(target, i))
                 );
-                yield array.at(target, i);
+                yield array.at(target, i).Copy.copy();
             } else {
                 let child = try expr(.scope, borrow .s, item: e, hint: ir.absent());
-                grow.append(borrow inputs, child);
+                grow.append(borrow inputs, child.Copy.copy());
                 yield ir.base(child.ty);
             }
             assert(i < len(inputs));
@@ -2995,7 +3161,7 @@ fn tuple(
     };
     return ir.node(
         .at,
-        ty: ir.Type(parts),
+        ty: ir.Type(parts.Copy.copy()),
         op: ir.Operation(new ir.Tuple {}),
         .inputs
     );
@@ -3022,7 +3188,7 @@ pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predi
             copyable = false;
         }
         let checks = try contracts.refinement(ctx: scope.ctx, layers: ir.layers(ty), .copyable);
-        var inner = scope;
+        var inner = scope.Copy.copy();
         if !r.local {
             inner.locals = array.of();
         }
@@ -3035,18 +3201,18 @@ pub fn validate(scope: Scope, ty: ir.Type, initial: State) -> Result<void, predi
             mutable: false
         );
         assert(!binding.mutable);
-        var evidence = initial;
+        var evidence = initial.Copy.copy();
         evidence.proof = facts.empty();
         for item in checks {
             // Subexpressions can have file-relative cursors. Keep the
             // declaration's path even when there is no enclosing function.
             try clause(scope: inner, s: borrow evidence, .item) match {
                 (e: predicate.Problem) => {
-                    var problem = e;
+                    var problem = e.Copy.copy();
                     if problem.at.file == "" {
-                        problem.at.file = item.original.at.file;
+                        problem.at.file = item.original.at.file.Copy.copy();
                     }
-                    return err(problem);
+                    return err(problem.Copy.copy());
                 },
             };
         }
@@ -3063,7 +3229,7 @@ fn view(scope: Scope, s: borrow State, item: ast.Expr) -> Result<ir.Node, predic
         wrapping: false
     );
     n.ty = ir.base(n.ty);
-    return n;
+    return n.Copy.copy();
 }
 
 fn visible(ty: ir.Type) -> ir.Type {
@@ -3081,9 +3247,9 @@ fn visible(ty: ir.Type) -> ir.Type {
                 yield visible(part);
             }
         };
-        return ir.Type(out);
+        return ir.Type(out.Copy.copy());
     }
-    return ty;
+    return ty.Copy.copy();
 }
 
 fn while_loop(scope: Scope, s: borrow State, item: ast.While) -> Result<ir.While, predicate.Problem> {
@@ -3100,17 +3266,17 @@ fn while_loop(scope: Scope, s: borrow State, item: ast.While) -> Result<ir.While
     loop_writes(.scope, s: borrow s.proof, .changes);
     // A break skips the final condition evaluation. Its calls can
     // establish facts that no longer hold after writes in the body.
-    let invariant = s.proof;
+    let invariant = s.proof.Copy.copy();
     let flag = try condition(.scope, borrow .s, item: cond);
     let after = match changes.exits {
-        true => invariant,
-        false => s.proof,
+        true => invariant.Copy.copy(),
+        false => s.proof.Copy.copy(),
     };
     try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: cond, value: true);
     let body = try loop_body(.scope, borrow .s, body: item.body);
-    s.proof = after;
+    s.proof = after.Copy.copy();
     if !changes.exits {
         try contracts.assume(ctx: scope.ctx, s: borrow s.proof, item: cond, value: false);
     }
-    return new ir.While { condition: flag, .body };
+    return new ir.While { condition: flag.Copy.copy(), body: body.Copy.copy() };
 }

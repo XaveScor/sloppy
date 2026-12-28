@@ -20,11 +20,11 @@ fn fixture(source: bytes) -> Result<Checked, parser.ParseError | generics.Failur
     var registry = resolve.begin(registry: registry_for_test, prefix: "", table: imports);
     try resolve.register(s: borrow registry, .file);
     let resolved = try resolve.rewrite(s: borrow registry, .file);
-    let expanded = try generics.expand(array.of(resolved));
+    let expanded = try generics.expand(array.of(resolved.Copy.copy()));
     let names = try types.build_registry(expanded);
     let checked = try layout.check(program: expanded, registry: names);
     try signatures.check(program: expanded, registry: names);
-    var program = checked.program;
+    var program = checked.program.Copy.copy();
     let graph = try effects.prepare(borrow .program, registry: names);
     let paths: array.InternalArray<bytes> = array.of("unit.sloppy");
     let ctx = try contracts.prepare(.program, .paths);
@@ -44,7 +44,7 @@ fn fixture(source: bytes) -> Result<Checked, parser.ParseError | generics.Failur
 }
 
 test all_collection_writes_and_void_exit_are_distinct -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
-    let checked = try fixture(b"async fn run(n:uint8)->void{var xs:bytes=b\"\"; grow.append(borrow xs,n); xs+=b\"z\"; assert(len(xs)>0); array.at(xs, 0)=n; assert(len(xs)==2); return;}");
+    let checked = try fixture(b"async fn run(n:uint8)->void{var xs:bytes=b\"\"; grow.append(borrow xs,n.Copy.copy()); xs+=b\"z\"; assert(len(xs)>0); array.at(xs, 0)=n.Copy.copy(); assert(len(xs)==2); return;}");
     let stmts = checked.function.body.statements;
     assert(checked.function.asynchronous && !checked.function.body.falls && len(stmts) == 7);
     let inserted: ir.Store = array.at(stmts, 1).kind else {
@@ -94,7 +94,7 @@ test declaration_error_keeps_the_file_without_a_caller -> Result<void, parser.Pa
 }
 
 test error_routes_follow_nested_sum_tags -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
-    let checked = try fixture(b"struct A{} struct B{} struct C{} type Pair=| A|B; type All=| C|Pair;" + "fn run(e:All)->Result<void,All>{return err(move e);}");
+    let checked = try fixture(b"struct A{} struct B{} struct C{} type Pair=| A|B; type All=| C|Pair;" + "fn run(e:move All)->Result<void,All>{return err(move e);}");
     let body = checked.function.body;
     assert(!body.falls && len(body.statements) == 1 && len(checked.exits) == 1);
     let raised: ir.Raise = array.at(body.statements, 0).kind else {
@@ -109,7 +109,7 @@ test error_routes_follow_nested_sum_tags -> Result<void, parser.ParseError | gen
 }
 
 test guard_range_destructuring_and_statement_match -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
-    let checked = try fixture(source: b"fn run(x:uint64)->uint8{let i:uint8 satisfies i<10=x else{return 11;}" + "let (a,b)=(i,true); for j in uint8(0)..=a { if j==2 {return j;} }" + "match (a,b) { (0,true)=>return 1, (_,false)=>return 2, else=>return a, }}");
+    let checked = try fixture(source: b"fn run(x:uint64)->uint8{let i:uint8 satisfies i<10=x else{return 11;}" + "let (a,b)=(i.Copy.copy(),true); for j in uint8(0)..=a { if j==2 {return j.Copy.copy();} }" + "match (a.Copy.copy(),b.Copy.copy()) { (0,true)=>return 1, (_,false)=>return 2, else=>return a.Copy.copy(), }}");
     let body = checked.function.body;
     assert(!body.falls && len(body.statements) == 4);
     let guarded: ir.Guard = array.at(body.statements, 0).kind else {
@@ -188,7 +188,7 @@ test if_let_keeps_all_refinement_predicates -> Result<void, parser.ParseError | 
 }
 
 test loop_edges_and_updates_are_fully_typed -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
-    let checked = try fixture(source: b"fn run(xs:borrow array.InternalArray<uint8>,limit:uint8)->uint8{var n=uint8(0);" + "for i,x in xs { if x==0 {continue;} array.at(xs, i)+=x; n+=x; }" + "while n<limit { n+=1; if n==42 {break;} } return n;}");
+    let checked = try fixture(source: b"fn run(xs:borrow array.InternalArray<uint8>,limit:uint8)->uint8{var n=uint8(0);" + "for i,x in xs { if x==0 {continue;} array.at(xs, i)+=x; n+=x; }" + "while n<limit { n+=1; if n==42 {break;} } return n.Copy.copy();}");
     let f = checked.function;
     assert(!f.body.falls && f.name == "run" && f.file == "unit.sloppy");
     assert(len(f.params) == 2 && array.at(f.params, 0).mutable && !array.at(f.params, 0).needs_drop);
@@ -248,7 +248,7 @@ test loop_edges_and_updates_are_fully_typed -> Result<void, parser.ParseError | 
 }
 
 test nested_return_and_checked_narrowing -> Result<void, parser.ParseError | generics.Failure | predicate.Problem> {
-    let checked = try fixture(b"fn run(x:uint64,flag:bool)->uint8{if let small:uint8=x {" + "return match flag{true=>small,false=>{return 2;}};} return 3;}");
+    let checked = try fixture(b"fn run(x:uint64,flag:bool)->uint8{if let small:uint8=x {" + "return match flag{true=>small.Copy.copy(),false=>{return 2;}};} return 3;}");
     let stmts = checked.function.body.statements;
     assert(len(stmts) == 2);
     let branch: ir.IfLet = array.at(stmts, 0).kind else {
@@ -280,7 +280,7 @@ test nested_return_and_checked_narrowing -> Result<void, parser.ParseError | gen
 
 test overlapping_and_incomplete_products_are_rejected -> Result<void, parser.ParseError | generics.Failure> {
     for i, cases in array.of(b"(true,_)=>1,(true,1)=>2,else=>3", b"(_,0)=>1,(false,_)=>2") {
-        let checked = try fixture(b"fn run(b:bool,x:uint8)->uint8{return match (b,x){" + cases + "};}") match {
+        let checked = try fixture(b"fn run(b:bool,x:uint8)->uint8{return match (b.Copy.copy(),x.Copy.copy()){" + cases + "};}") match {
             (e: predicate.Problem) => {
                 if i == 0 {
                     assert(e.code == "E0402" && e.message == "unreachable match arm");

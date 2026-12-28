@@ -30,15 +30,15 @@ test arguments_are_independent_array_snapshots {
 test arithmetic_bounds_follow_their_operands {
     let prefix = b"import internal.array;fn section_of(xs:bytes,i:uint64,n:uint64)->bytes{if i>len(xs)||n>len(xs)-i{return b\"\";}let end=i+n;";
     check.accepts(prefix + "return array.section(xs,start:i,.end);}");
-    check.accepts("import internal.array;fn at(xs:bytes,i:uint64)->byte satisfies len(xs)>0{let k=i%len(xs);return array.at(xs,k);}");
+    check.accepts("import internal.array;fn at(xs:bytes,i:uint64)->byte satisfies len(xs)>0{let k=i%len(xs);return array.at(xs,k).Copy.copy();}");
     check.accepts("import internal.array;fn scan(xs:bytes,i:uint64,n:uint64)->bool{if i>=len(xs)||n>len(xs)-i{return false;}for k in uint64(0)..n{let j=i+k;if array.at(xs,j)==0{return true;}}return false;}");
-    check.rejects(src: prefix + "return array.of(array.at(xs,end));}", message: "E0103");
+    check.rejects(src: prefix + "return array.of(array.at(xs,end).Copy.copy());}", message: "E0103");
     check.rejects(
-        src: "import internal.array;fn bad(xs:bytes,i:uint64,n:uint64)->byte satisfies n>0{return array.at(xs,i%n);}",
+        src: "import internal.array;fn bad(xs:bytes,i:uint64,n:uint64)->byte satisfies n>0{return array.at(xs,i%n).Copy.copy();}",
         message: "E0103"
     );
     check.rejects(
-        src: "import internal.array;fn bad(xs:borrow bytes,i:uint64)->byte{if len(xs)==0{return 0;}let k=i%len(xs);xs=b\"\";return array.at(xs,k);}",
+        src: "import internal.array;fn bad(xs:borrow bytes,i:uint64)->byte{if len(xs)==0{return 0;}let k=i%len(xs);xs=b\"\";return array.at(xs,k).Copy.copy();}",
         message: "E0101"
     );
 }
@@ -74,13 +74,13 @@ test bounds_and_ownership_are_checked {
         src: full + "let n = array.take_last(borrow xs);assert(array.get(xs,0)==n);}",
         message: "E0101"
     );
-    check.rejects(src: seed() + "array.initialize_next(borrow xs, false);}", message: "expected uint64");
+    check.rejects(src: seed() + "array.initialize_next(borrow xs, false.Copy.copy());}", message: "expected uint64");
     check.rejects(
         src: "import internal.array; fn f(xs: borrow array.InternalArray<uint64>)->void {array.initialize_next(borrow xs,1);}",
         message: "E0103"
     );
     check.rejects(
-        src: "import internal.array; fn f()->Buffer {var xs=array.allocate<Buffer>(1);array.initialize_next(borrow xs,buffer(1));return array.get(xs,0);}",
+        src: "import internal.array; fn f()->Buffer {var xs=array.allocate<Buffer>(1);array.initialize_next(borrow xs,buffer(1));return array.get(xs,0).Copy.copy();}",
         message: "E0703"
     );
     check.rejects(
@@ -121,7 +121,7 @@ test byte_search_bounds_are_conditional_on_success {
 test byte_storage_reserves_without_exposing_uninitialized_bytes {
     var data = array.allocate<byte>(64);
     array.initialize_next(borrow data, 'a');
-    let before = data;
+    let before = data.Copy.copy();
     array.initialize_next(borrow data, 'b');
     var other = array.allocate<byte>(128);
     array.transfer(borrow data, borrow other);
@@ -141,7 +141,7 @@ test collect_and_yield_are_reserved_everywhere {
 
 test collect_checks_context_spread_and_moves {
     check.accepts("fn f()->bytes{return collect{};}");
-    check.accepts("fn f()->bytes{let xs=collect{yield 'a';yield ..b\"bc\";};return xs;}");
+    check.accepts("fn f()->bytes{let xs=collect{yield 'a';yield ..b\"bc\";};return xs.Copy.copy();}");
     check.rejects(src: "fn f()->void{yield 1;}", message: "yield outside collect");
     check.rejects(
         src: "fn f()->void{let xs=collect{};}",
@@ -153,7 +153,10 @@ test collect_checks_context_spread_and_moves {
         message: "expected int64"
     );
     check.rejects(src: "fn f()->void{let xs=collect{yield ..1;};}", message: "requires an array");
-    check.rejects(src: "fn f()->void{let b=buffer(0);let xs=collect{yield b;};}", message: "E0703");
+    check.rejects(
+        src: "fn f()->void{let b=buffer(0);let xs=collect{yield b.Copy.copy();};}",
+        message: "E0703"
+    );
     check.rejects(
         src: "fn f()->void{let a=collect{yield buffer(0);};let xs=collect{yield ..move a;};}",
         message: "requires Copy"
@@ -164,18 +167,18 @@ test collect_proves_only_sound_length_bounds {
     check.accepts("fn f(n:uint64)->out:bytes satisfies len(out)==n{return collect{for i in 0..n{yield byte(i);}};}");
     check.accepts("fn f(xs:bytes)->out:bytes satisfies len(out)==len(xs){return collect{yield ..xs;};}");
     check.accepts("fn f()->out:bytes satisfies len(out)==6{return collect{for i in 0..3{yield byte(i);yield 0;}};}");
-    check.accepts("fn f(xs:bytes)->out:bytes satisfies len(out)>=len(xs){return collect{for c in xs{yield c;yield c;}};}");
+    check.accepts("fn f(xs:bytes)->out:bytes satisfies len(out)>=len(xs){return collect{for c in xs{yield c.Copy.copy();yield c.Copy.copy();}};}");
     let prefix = b"fn f(xs:bytes)->out:bytes satisfies len(out)";
-    check.accepts(prefix + "==len(xs){return collect{for c in xs{if c==0{yield 1;}else{yield c;}}};}");
-    check.accepts(prefix + "<=len(xs){return collect{for c in xs{if c!=0{yield c;}}};}");
+    check.accepts(prefix + "==len(xs){return collect{for c in xs{if c==0{yield 1;}else{yield c.Copy.copy();}}};}");
+    check.accepts(prefix + "<=len(xs){return collect{for c in xs{if c!=0{yield c.Copy.copy();}}};}");
     check.accepts(prefix + "==len(xs){return collect{for i in 0..len(xs){yield byte(i);}};}");
-    check.accepts("import internal.array;fn f(xs:bytes,i:uint64)->byte satisfies i<len(xs){let ys=collect{for c in xs{yield c;}};return array.at(ys,i);}");
+    check.accepts("import internal.array;fn f(xs:bytes,i:uint64)->byte satisfies i<len(xs){let ys=collect{for c in xs{yield c.Copy.copy();}};return array.at(ys,i).Copy.copy();}");
     check.accepts("fn f()->out:bytes satisfies len(out)==2{return collect{yield 1;yield 2;};}");
     for body in array.of(
-        b"if c!=0{yield c;}",
-        b"if c==0{break;}yield c;",
-        b"if c==0{continue;}yield c;",
-        b"yield c;yield c;",
+        b"if c!=0{yield c.Copy.copy();}",
+        b"if c==0{break;}yield c.Copy.copy();",
+        b"if c==0{continue;}yield c.Copy.copy();",
+        b"yield c.Copy.copy();yield c.Copy.copy();",
         b"yield ..xs;"
     ) {
         check.rejects(
@@ -184,7 +187,7 @@ test collect_proves_only_sound_length_bounds {
         );
     }
     check.rejects(
-        src: "fn f(xs:borrow bytes)->out:bytes satisfies len(out)==len(xs'){return collect{for c in xs{xs=b\"\";yield c;}};}",
+        src: "fn f(xs:borrow bytes)->out:bytes satisfies len(out)==len(xs'){return collect{for c in xs{xs=b\"\";yield c.Copy.copy();}};}",
         message: "E0501"
     );
 }
@@ -198,8 +201,8 @@ test collect_unwinds_initialized_resources_on_try_and_moves_on_success {
                 ticket(),
                 "struct Bad{} fn fail()->Result<Ticket,Bad>{return err(new Bad{});}",
                 "fn attempt()->Result<array.InternalArray<Ticket>,Bad>{",
-                "return collect{for i in uint64(1)..uint64(4){let v=new Ticket{id:i};yield move v;}yield try fail();};}",
-                "fn ok()->array.InternalArray<Ticket>{return collect{for j in uint64(0)..uint64(2){yield new Ticket{id:j};}};}",
+                "return collect{for i in uint64(1)..uint64(4){let v=new Ticket{id:i.Copy.copy()};yield move v;}yield try fail();};}",
+                "fn ok()->array.InternalArray<Ticket>{return collect{for j in uint64(0)..uint64(2){yield new Ticket{id:j.Copy.copy()};}};}",
                 "fn main()->uint8{let a=try attempt() match {(_:Bad)=>ok()};assert(len(a)==2);return 0;}"
             )
         )
@@ -231,12 +234,12 @@ test counted_fills_track_the_initialized_prefix {
     let imports = b"import internal.array;";
     let growing = b"import std.collections.grow;";
     let prefix = imports + "fn fill(xs:bytes)->out:bytes satisfies len(out)==len(xs){var dest=array.allocate<byte>(len(xs));for x in xs{";
-    let append = b"grow.append(borrow dest,x);";
-    let finish = b"}return dest;}";
+    let append = b"grow.append(borrow dest,x.Copy.copy());";
+    let finish = b"}return dest.Copy.copy();}";
     check.accepts(growing + prefix + append + finish);
-    check.accepts(prefix + "array.initialize_next(borrow dest,x);" + finish);
+    check.accepts(prefix + "array.initialize_next(borrow dest,x.Copy.copy());" + finish);
     check.accepts(
-        check.replace(src: prefix, old: "==", value: "<=") + "if x==0{continue;}if x==1{break;}if x>2{array.initialize_next(borrow dest,x);}" + finish
+        check.replace(src: prefix, old: "==", value: "<=") + "if x==0{continue;}if x==1{break;}if x>2{array.initialize_next(borrow dest,x.Copy.copy());}" + finish
     );
     for body in array.of(
         b"if x>0{" + append + "}",
@@ -247,13 +250,13 @@ test counted_fills_track_the_initialized_prefix {
         check.rejects(src: growing + prefix + body + finish, message: "E0501");
     }
     let limited = imports + "fn fill(n:uint64)->bytes{var dest=array.allocate<byte>(n);";
-    check.accepts(limited + "for i in uint64(0)..n{array.initialize_next(borrow dest,byte(i&255));}" + "return dest;}");
+    check.accepts(limited + "for i in uint64(0)..n{array.initialize_next(borrow dest,byte(i&255));}" + "return dest.Copy.copy();}");
     check.rejects(
-        src: limited + "for i in uint64(0)..=n{array.initialize_next(borrow dest,byte(i&255));}return dest;}",
+        src: limited + "for i in uint64(0)..=n{array.initialize_next(borrow dest,byte(i&255));}return dest.Copy.copy();}",
         message: "E0103"
     );
     check.rejects(
-        src: growing + prefix + append + "array.initialize_next(borrow dest,x);" + finish,
+        src: growing + prefix + append + "array.initialize_next(borrow dest,x.Copy.copy());" + finish,
         message: "E0103"
     );
 }
@@ -289,7 +292,7 @@ test empty_and_nested {
     var row = array.allocate<bytes>(1000000);
     array.initialize_next(borrow row, b"ok");
     var rows = array.allocate<array.InternalArray<bytes>>(1);
-    array.initialize_next(borrow rows, row);
+    array.initialize_next(borrow rows, row.Copy.copy());
     let old = rows;
     array.set(borrow row, 0, b"new");
     let first = array.get(old, 0);
@@ -300,7 +303,7 @@ test fixed_capacity_and_value_copies {
     var xs: array.InternalArray<uint64> = array.allocate<uint64>(2);
     array.initialize_next(borrow .xs, value: 10);
     array.initialize_next(borrow xs, 20);
-    let old = xs;
+    let old = xs.Copy.copy();
     array.set(borrow xs, 0, 30);
     assert(array.get(old, 0) == 10);
     assert(array.replace(borrow xs, 1, 21) == 20);
@@ -316,7 +319,7 @@ test fixed_capacity_and_value_copies {
 
 test fixed_shape_allows_only_length_preserving_mutations {
     let prefix = b"import internal.array;type Bits=xs:array.InternalArray<bool> satisfies len(xs)==256;";
-    check.accepts(prefix + "fn set(xs:borrow Bits,b:byte)->void{array.at(xs,b)=true;}fn edit(src:Bits)->Bits{var bits:Bits=src;set(xs:borrow bits,b:255);return bits;}");
+    check.accepts(prefix + "fn set(xs:borrow Bits,b:byte)->void{array.at(xs,b)=true;}fn edit(src:Bits)->Bits{var bits:Bits=src.Copy.copy();set(xs:borrow bits,b:255);return bits.Copy.copy();}");
     check.rejects(
         src: prefix + "fn bad(xs:borrow Bits)->void{array.at(xs,256)=true;}",
         message: "E0101"
@@ -338,7 +341,7 @@ test fixed_shape_allows_only_length_preserving_mutations {
 test indexed_byte_writes_preserve_the_reserve_when_shared {
     var xs = array.allocate<byte>(16);
     array.initialize_next(borrow xs, 'a');
-    let previous = xs;
+    let previous = xs.Copy.copy();
     assert(len(xs) == 1);
     array.at(xs, 0) = 'b';
     assert(array.capacity(xs) == 16);
@@ -350,7 +353,7 @@ test library_growth_preserves_views_and_uses_the_same_policy_for_bytes {
     var xs = array.allocate<byte>(0);
     grow.append(borrow xs, 'a');
     assert(array.capacity(xs) == grow.next_capacity(current: 0, minimum: 1));
-    let snapshot = xs;
+    let snapshot = xs.Copy.copy();
     grow.append(borrow xs, 'b');
     assert(snapshot == b"a" && xs == b"ab");
     var tail = array.section(xs, start: 1);
@@ -367,21 +370,21 @@ test library_growth_preserves_views_and_uses_the_same_policy_for_bytes {
 }
 
 test local_index_invariants_require_an_unchanged_bound {
-    let prefix = b"import internal.array;fn pick(xs:bytes,i:uint64)->byte satisfies i<len(xs){var best:uint64 satisfies best<len(xs)=i;";
-    check.accepts(prefix + "for j in uint64(0)..len(xs){if array.at(xs,j)<array.at(xs,best){best=j;}}return array.at(xs,best);}");
-    check.accepts(prefix + "while best>0 {best=0;}return array.at(xs,best);}");
+    let prefix = b"import internal.array;fn pick(xs:bytes,i:uint64)->byte satisfies i<len(xs){var best:uint64 satisfies best<len(xs)=i.Copy.copy();";
+    check.accepts(prefix + "for j in uint64(0)..len(xs){if array.at(xs,j)<array.at(xs,best){best=j.Copy.copy();}}return array.at(xs,best).Copy.copy();}");
+    check.accepts(prefix + "while best>0 {best=0;}return array.at(xs,best).Copy.copy();}");
     check.rejects(
-        src: prefix + "for j in uint64(0)..=len(xs){best=j;}return array.at(xs,best);}",
+        src: prefix + "for j in uint64(0)..=len(xs){best=j.Copy.copy();}return array.at(xs,best).Copy.copy();}",
         message: "E0501"
     );
     check.rejects(
-        src: "import internal.array;fn bad(data:bytes)->byte satisfies len(data)>0{var xs=data;assert(len(xs)>0);var best:uint64 satisfies best<len(xs)=0;best=0;for x in data{if x==0{xs=b\"\";}}return array.at(xs,best);}",
+        src: "import internal.array;fn bad(data:bytes)->byte satisfies len(data)>0{var xs=data.Copy.copy();assert(len(xs)>0);var best:uint64 satisfies best<len(xs)=0;best=0;for x in data{if x==0{xs=b\"\";}}return array.at(xs,best).Copy.copy();}",
         message: "E0103"
     );
 }
 
 test only_the_qualified_array_type_is_intrinsic {
-    check.accepts("#[derive(Copy)]struct InternalArray<T>{value:T,} fn push(xs:InternalArray<int64>)->int64{return xs.value;}");
+    check.accepts("#[derive(Copy)]struct InternalArray<T>{value:T,} fn push(xs:InternalArray<int64>)->int64{return xs.value.Copy.copy();}");
 }
 
 test public_array_works_through_the_standard_module {
@@ -396,7 +399,7 @@ test public_array_works_through_the_standard_module {
                 "var xs=array.with_capacity<uint64>(1);",
                 "assert(first_or_zero(xs)==0);",
                 "array.append<uint64>(xs:borrow xs,value:12);",
-                "let saved=xs;",
+                "let saved=xs.Copy.copy();",
                 "array.append<uint64>(xs:borrow xs,value:34);",
                 "assert(array.length<uint64>(saved)==1 && array.length<uint64>(xs)==2);",
                 "assert(array.capacity<uint64>(xs)>=2);",
@@ -423,8 +426,8 @@ test specialized_append_matches_the_library_across_reallocations {
     var fast = array.allocate<uint64>(3);
     var generic = array.allocate<uint64>(3);
     for i in uint64(0)..65 {
-        grow.append(borrow fast, i);
-        grow.append<uint64>(xs: borrow generic, value: i);
+        grow.append(borrow fast, i.Copy.copy());
+        grow.append<uint64>(xs: borrow generic, value: i.Copy.copy());
         assert(array.length(fast) == array.length(generic));
         assert(array.capacity(fast) == array.capacity(generic));
     }

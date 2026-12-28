@@ -6,7 +6,7 @@ test an_exclusive_loan_reserves_the_entire_root {
         array.of(
             "import internal.array; import std.collections.grow; struct S{xs:array.InternalArray<uint64>,ys:array.InternalArray<uint64>}",
             "fn pair(a:borrow array.InternalArray<uint64>, b:borrow array.InternalArray<uint64>)->void{grow.append(borrow a,1);grow.append(borrow b,2);}",
-            "fn add(a:borrow array.InternalArray<uint64>, n:uint64)->void{grow.append(borrow a,n);}",
+            "fn add(a:borrow array.InternalArray<uint64>, n:uint64)->void{grow.append(borrow a,n.Copy.copy());}",
             "fn length(a:borrow array.InternalArray<uint64>)->uint64{return len(a);}"
         )
     );
@@ -22,7 +22,7 @@ test an_exclusive_loan_reserves_the_entire_root {
     for src in invalid {
         check.rejects(src: prefix + src, message: "E0704");
     }
-    check.accepts(prefix + "fn f()->void{var a:array.InternalArray<uint64>=array.of();var b:array.InternalArray<uint64>=a;pair(a:borrow a,b:borrow b);}");
+    check.accepts(prefix + "fn f()->void{var a:array.InternalArray<uint64>=array.of();var b:array.InternalArray<uint64>=a.Copy.copy();pair(a:borrow a,b:borrow b);}");
 }
 
 test arguments_evaluate_in_source_order_before_the_loan {
@@ -35,7 +35,7 @@ test arguments_evaluate_in_source_order_before_the_loan {
 
 test borrow_updates_struct_fields_and_nested_lists {
     var s: State = new State { count: 0, rows: array.of(array.of(1)) };
-    let original: State = s;
+    let original: State = s.Copy.copy();
     record(borrow .s, value: 2);
     assert(s.count == 1 && len(s.rows) == 1 && len(array.at(s.rows, 0)) == 2);
     assert(first(i: 0, xs: borrow array.at(s.rows, 0)) == 1);
@@ -56,7 +56,7 @@ test borrowed_writes_invalidate_facts_on_all_paths {
             "import internal.array; import std.collections.grow; struct E{}",
             "fn expand_values(xs:borrow array.InternalArray<uint64>)->bool{grow.append(borrow xs, 7);return true;}",
             "fn fail(xs:borrow array.InternalArray<uint64>)->Result<void,E>{xs=array.of(7);return err(new E{});}",
-            "fn read(xs:borrow array.InternalArray<uint64>)->uint64{if len(xs)>0{return array.at(xs, 0);}return 0;}"
+            "fn read(xs:borrow array.InternalArray<uint64>)->uint64{if len(xs)>0{return array.at(xs, 0).Copy.copy();}return 0;}"
         )
     );
     let before: bytes = prefix + "fn f()->uint64{var xs:array.InternalArray<uint64>=array.of();";
@@ -64,16 +64,16 @@ test borrowed_writes_invalidate_facts_on_all_paths {
     let valid: array.InternalArray<bytes> = array.of(
         "assert(expand_values(borrow xs));",
         "while expand_values(borrow xs){if len(xs)>1{break;}}",
-        "while expand_values(borrow xs) && len(xs)>0 {return array.at(xs, 0);}"
+        "while expand_values(borrow xs) && len(xs)>0 {return array.at(xs, 0).Copy.copy();}"
     );
     for change in valid {
         check.accepts(before + change + after);
     }
     let invalid: array.InternalArray<bytes> = array.of(
-        "if len(xs)==0 && expand_values(borrow xs){return array.at(xs, 0);}",
-        "try fail(borrow xs) match {(_:E)=>return array.at(xs, 0)};",
-        "for n in 0..2 {if n==1{return array.at(xs, 0);}assert(expand_values(borrow xs));}",
-        "if expand_values(borrow xs) || len(xs)>1 {return array.at(xs, 0);}"
+        "if len(xs)==0 && expand_values(borrow xs){return array.at(xs, 0).Copy.copy();}",
+        "try fail(borrow xs) match {(_:E)=>return array.at(xs, 0).Copy.copy()};",
+        "for n in 0..2 {if n==1{return array.at(xs, 0).Copy.copy();}assert(expand_values(borrow xs));}",
+        "if expand_values(borrow xs) || len(xs)>1 {return array.at(xs, 0).Copy.copy();}"
     );
     for invalid_change in invalid {
         check.rejects(src: before + invalid_change + after, message: "E0103");
@@ -102,7 +102,7 @@ test borrows_require_mutable_aggregate_places {
         "fn f(s:borrow S)->void{clear(s);}",
         "fn f(s:borrow S)->S{return move s;}",
         "fn f(s:borrow S)->S{return borrow s;}",
-        "fn f(s:borrow S)->borrow S{return s;}",
+        "fn f(s:borrow S)->borrow S{return s.Copy.copy();}",
         "fn f(s:borrow S)->void{let other:borrow S=borrow s;}",
         "struct Holder{s:borrow S}",
         "fn f(t:borrow array.InternalArray<borrow S>)->void{}",
@@ -128,8 +128,8 @@ test borrows_require_mutable_aggregate_places {
 
 test break_skips_the_final_mutating_condition {
     let pre = b"import internal.array;fn cond(xs:borrow bytes)->bool satisfies len(xs')==1{xs=b\"a\";return true;}fn f(xs:borrow bytes)->byte{while cond(borrow xs){xs=b\"\";";
-    check.rejects(src: pre + "break;}return array.at(xs,0);}", message: "E0103");
-    check.accepts(pre + "continue;}return array.at(xs,0);}");
+    check.rejects(src: pre + "break;}return array.at(xs,0).Copy.copy();}", message: "E0103");
+    check.accepts(pre + "continue;}return array.at(xs,0).Copy.copy();}");
 }
 
 async test changes_survive_failure_and_the_loan_ends_before_match -> Result<void, time.TimerError> {
@@ -197,7 +197,7 @@ test explicit_copy_and_move {
 
 test loan_contracts_are_the_only_cross_call_state_proof {
     let prefix = b"import internal.array;fn touch(xs:borrow bytes)->void satisfies len(xs)>0";
-    let caller = b"{array.at(xs,0)='a';}fn read(xs:borrow bytes)->byte satisfies len(xs)>0{touch(borrow xs);return array.at(xs,0);}";
+    let caller = b"{array.at(xs,0)='a';}fn read(xs:borrow bytes)->byte satisfies len(xs)>0{touch(borrow xs);return array.at(xs,0).Copy.copy();}";
     check.accepts(prefix + " satisfies len(xs')==len(xs)" + caller);
     check.rejects(src: prefix + caller, message: "E0103");
     check.accepts("import internal.array;fn pop(xs:borrow bytes)->byte satisfies len(xs)>0 satisfies len(xs')==len(xs)-1{return array.take_last(borrow xs);}");
@@ -210,7 +210,7 @@ test loan_contracts_are_the_only_cross_call_state_proof {
 test loan_growth_requires_a_safe_offset_and_preserves_the_old_end {
     let prefix = b"import internal.array;import std.collections.grow;fn push(xs:borrow bytes)->void ";
     let body = b"satisfies len(xs')==len(xs)+1{grow.append(borrow xs,'q');}";
-    let caller = b"fn read(xs:borrow bytes)->byte{let i=len(xs);push(borrow xs);return array.at(xs,i);}";
+    let caller = b"fn read(xs:borrow bytes)->byte{let i=len(xs);push(borrow xs);return array.at(xs,i).Copy.copy();}";
     check.accepts(prefix + "satisfies len(xs')>len(xs) " + body + caller);
     check.rejects(src: prefix + body + caller, message: "integer overflow");
 }
@@ -230,8 +230,8 @@ test loan_guarantees_reach_handlers_and_projected_arguments {
         check.source(
             array.of(
                 "import internal.array;",
-                "fn set<T>(xs:borrow array.InternalArray<T>,i:uint64,v:T)->void satisfies i<len(xs) satisfies len(xs')==len(xs){array.set(borrow xs,i,move v);}",
-                "fn use(xs:borrow bytes)->byte satisfies len(xs)>0{set<byte>(borrow .xs,i:0,v:'a');return array.at(xs,0);}"
+                "fn set<T>(xs:borrow array.InternalArray<T>,i:uint64,v:move T)->void satisfies i<len(xs) satisfies len(xs')==len(xs){array.set(borrow xs,i,move v);}",
+                "fn use(xs:borrow bytes)->byte satisfies len(xs)>0{set<byte>(borrow .xs,i:0,v:'a');return array.at(xs,0).Copy.copy();}"
             )
         )
     );
@@ -240,8 +240,8 @@ test loan_guarantees_reach_handlers_and_projected_arguments {
 test loan_states_are_checked_at_entry_and_every_exit {
     let prefix = b"struct C{n:uint64,}struct Bad{}";
     check.accepts(prefix + "fn advance(c:borrow C)->void satisfies c.n<100 satisfies c'.n==c.n+1{c.n+=1;}fn forward(y:borrow C)->void satisfies y.n<100 satisfies y'.n==y.n+1{advance(borrow y);}");
-    check.accepts(prefix + "fn swap(x:borrow C,y:borrow C)->void satisfies x'.n==y.n satisfies y'.n==x.n{let saved=x.n;x.n=y.n;y.n=saved;}");
-    check.accepts(prefix + "fn reset(c:borrow C)->old:uint64 satisfies old==c.n satisfies c'.n==0{let prior=c.n;c.n=0;return prior;}");
+    check.accepts(prefix + "fn swap(x:borrow C,y:borrow C)->void satisfies x'.n==y.n satisfies y'.n==x.n{let saved=x.n.Copy.copy();x.n=y.n.Copy.copy();y.n=saved.Copy.copy();}");
+    check.accepts(prefix + "fn reset(c:borrow C)->old:uint64 satisfies old==c.n satisfies c'.n==0{let prior=c.n.Copy.copy();c.n=0;return prior.Copy.copy();}");
     check.accepts(prefix + "fn reset(c:borrow C)->Result<out:uint64,Bad> satisfies out>0 satisfies c'.n==0{c.n=0;return err(new Bad{});}");
     check.accepts(prefix + "fn reset(c:borrow C)->void satisfies c'.n==0{c.n=0;return;}");
     for body in array.of(
@@ -258,15 +258,15 @@ test loan_states_are_checked_at_entry_and_every_exit {
 }
 
 test loop_bounds_follow_induction_and_all_exits {
-    check.accepts("import internal.array;fn f(xs:borrow bytes)->byte satisfies len(xs)>0 satisfies len(xs')==len(xs)-1{let n=len(xs);var carry=array.take_last(borrow xs);var i=n-1;while i>0{i-=1;carry=array.replace(borrow xs,i,carry);}return carry;}");
+    check.accepts("import internal.array;fn f(xs:borrow bytes)->byte satisfies len(xs)>0 satisfies len(xs')==len(xs)-1{let n=len(xs);var carry=array.take_last(borrow xs);var i=n-1;while i>0{i-=1;carry=array.replace(borrow xs,i,move carry);}return carry.Copy.copy();}");
     check.accepts("import internal.array;fn f(xs:borrow bytes)->void{var i=len(xs);while i>0{i=i-1;array.set(borrow xs,i,0);}}");
-    check.accepts("import internal.array;import std.collections.grow;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==2{continue;}grow.append(borrow xs,0);}return array.at(xs,i);}");
+    check.accepts("import internal.array;import std.collections.grow;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==2{continue;}grow.append(borrow xs,0);}return array.at(xs,i).Copy.copy();}");
     check.rejects(
-        src: "import internal.array;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==1{xs=b\"\";break;}array.set(borrow xs,i,0);}return array.at(xs,i);}",
+        src: "import internal.array;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==1{xs=b\"\";break;}array.set(borrow xs,i,0);}return array.at(xs,i).Copy.copy();}",
         message: "E0103"
     );
     check.rejects(
-        src: "import internal.array;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==1{xs=b\"\";continue;}array.set(borrow xs,i,0);}return array.at(xs,i);}",
+        src: "import internal.array;fn f(xs:borrow bytes,n:uint64,i:uint64)->byte satisfies i<len(xs){for j in 0..n{if j==1{xs=b\"\";continue;}array.set(borrow xs,i,0);}return array.at(xs,i).Copy.copy();}",
         message: "E0103"
     );
 }
@@ -277,18 +277,18 @@ test loop_effects_preserve_only_declared_projections {
     check.accepts(prefix + "satisfies len(c'.xs)==len(c.xs)" + body);
     check.rejects(src: prefix + body, message: "E0103");
     check.rejects(
-        src: prefix + "satisfies len(c'.xs)==len(c.xs){c.i=100;}fn f(c:borrow C)->byte satisfies c.i<len(c.xs){while c.i<5{mark(borrow c);break;}return array.at(c.xs,c.i);}",
+        src: prefix + "satisfies len(c'.xs)==len(c.xs){c.i=100;}fn f(c:borrow C)->byte satisfies c.i<len(c.xs){while c.i<5{mark(borrow c);break;}return array.at(c.xs,c.i).Copy.copy();}",
         message: "E0103"
     );
-    check.accepts("import internal.array;fn f(xs:borrow bytes,i:uint64)->byte satisfies i<len(xs){var j:uint64 satisfies j<len(xs)=i;for k in 0..len(xs){array.set(borrow xs,k,0);if array.at(xs,k)<array.at(xs,j){j=k;}}return array.at(xs,j);}");
+    check.accepts("import internal.array;fn f(xs:borrow bytes,i:uint64)->byte satisfies i<len(xs){var j:uint64 satisfies j<len(xs)=i.Copy.copy();for k in 0..len(xs){array.set(borrow xs,k,0);if array.at(xs,k)<array.at(xs,j){j=k.Copy.copy();}}return array.at(xs,j).Copy.copy();}");
 }
 
 test prime_requires_a_mutable_parameter_in_a_contract {
     let prefix = b"struct C{n:uint64,}";
     for invalid in array.of(
-        b"fn f(x:C)->uint64 satisfies x'.n==0{return x.n;}",
+        b"fn f(x:C)->uint64 satisfies x'.n==0{return x.n.Copy.copy();}",
         b"fn f(x:borrow C)->uint64{return x'.n;}",
-        b"fn f(x:C)->r:uint64 satisfies r'==0{return x.n;}"
+        b"fn f(x:C)->r:uint64 satisfies r'==0{return x.n.Copy.copy();}"
     ) {
         check.rejects(src: prefix + invalid, message: "prime requires");
     }
@@ -300,7 +300,7 @@ test projected_loan_evaluates_the_index_once {
         new State { count: 4, rows: array.of(array.of()) },
         new State { count: 7, rows: array.of(array.of()) }
     );
-    let original: array.InternalArray<State> = states;
+    let original: array.InternalArray<State> = states.Copy.copy();
     var index: State = new State { count: 0, rows: array.of() };
     record(value: 9, s: borrow array.at(states, next(borrow index)));
     assert(index.count == 1 && array.at(states, 1).count == 8);
@@ -318,7 +318,7 @@ test public_borrow_signatures_and_private_fields {
         src: check.source(
             array.of(
                 "module state;import internal.array; import std.collections.grow; ",
-                "interface Data{fn make()->Self;fn update(s:borrow Self)->uint64;} pub struct S{private xs:array.InternalArray<uint64>,impl Data{fn make()->Self{return new Self{xs:array.of()};}fn update(s:borrow Self)->uint64{fill(borrow s.xs);assert(len(s.xs)>0);return array.at(s.xs, 0);}}}",
+                "interface Data{fn make()->Self;fn update(s:borrow Self)->uint64;} pub struct S{private xs:array.InternalArray<uint64>,impl Data{fn make()->Self{return new Self{xs:array.of()};}fn update(s:borrow Self)->uint64{fill(borrow s.xs);assert(len(s.xs)>0);return array.at(s.xs, 0).Copy.copy();}}}",
                 "pub fn make()->S{return S.Data.make();}",
                 "pub fn fill(xs:borrow array.InternalArray<uint64>)->void {grow.append(borrow xs,42);}",
                 "pub fn update(s:borrow S)->uint64{return S.Data.update(borrow s);}"
@@ -348,7 +348,7 @@ test stale_indices_are_rejected_after_a_loan {
     let prefix: bytes = check.source(
         array.of(
             "import internal.array; fn clear(xs:borrow array.InternalArray<uint64>)->uint64{xs=array.of();return 0;}",
-            "fn accept(xs:array.InternalArray<uint64>, i:uint64)->uint64 satisfies i<len(xs) {return i;}",
+            "fn accept(xs:array.InternalArray<uint64>, i:uint64)->uint64 satisfies i<len(xs) {return i.Copy.copy();}",
             "fn f()->uint64{var data:array.InternalArray<uint64>=array.of(3);"
         )
     );
@@ -357,7 +357,7 @@ test stale_indices_are_rejected_after_a_loan {
         message: "E0501"
     );
     check.rejects(
-        src: prefix + "let j:uint64 satisfies j<len(data) =clear(borrow data);return j;}",
+        src: prefix + "let j:uint64 satisfies j<len(data) =clear(borrow data);return j.Copy.copy();}",
         message: "E0501"
     );
 }
@@ -382,7 +382,7 @@ test views_end_at_last_use {
 
 test whole_list_replacement_and_dependent_indices {
     var xs: array.InternalArray<uint64> = array.of(5);
-    let old: array.InternalArray<uint64> = xs;
+    let old: array.InternalArray<uint64> = xs.Copy.copy();
     let end: uint64 = replace(borrow xs);
     assert(end < len(xs));
     assert(array.at(xs, end) == 20 && end == 1);

@@ -39,7 +39,7 @@ pub fn commit(
     var included = set.empty();
     let sources: array.InternalArray<bytes> = collect {
         for f in files {
-            grow.append(borrow paths, f.name);
+            grow.append(borrow paths, f.name.Copy.copy());
             if !portable.managed(name: f.name) {
                 yield b"./" + f.name;
             }
@@ -105,7 +105,14 @@ pub fn commit(
     }
     let overwritten = try command(
         .repo,
-        argv: array.of("diff", "--cached", "--no-renames", "--name-only", "-z", tree_id)
+        argv: array.of(
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            tree_id.Copy.copy()
+        )
     );
     for overwritten_name in store.split(data: overwritten, sep: 0) {
         if set.contains(s: changes, key: overwritten_name) {
@@ -123,7 +130,7 @@ pub fn commit(
     }
     let output = try gitwork.run(
         .repo,
-        argv: array.of("commit", "--quiet", "--cleanup=verbatim", "-m", message),
+        argv: array.of("commit", "--quiet", "--cleanup=verbatim", "-m", message.Copy.copy()),
         input: "",
         .env
     );
@@ -141,7 +148,9 @@ pub fn publish(
     native: bool
 ) -> Result<bytes, objects.Failure> {
     let ref = b"refs/heads/" + branch;
-    if len(try command(.repo, argv: array.of("check-ref-format", ref))) > 0 {
+    if len(
+        try command(.repo, argv: array.of("check-ref-format", ref.Copy.copy()))
+    ) > 0 {
         return err(store.error("bad ref"));
     }
     let worktrees = try command(.repo, argv: array.of("worktree", "list", "--porcelain"));
@@ -153,25 +162,38 @@ pub fn publish(
     var previous = b"";
     let refs = try command(
         .repo,
-        argv: array.of("for-each-ref", "--format=%(refname) %(objectname)", ref)
+        argv: array.of("for-each-ref", "--format=%(refname) %(objectname)", ref.Copy.copy())
     );
     for ref_line in store.split(data: refs, sep: '\n') {
         let parts = store.split(data: ref_line, sep: ' ');
         if len(parts) == 2 && array.at(parts, 0) == ref {
-            previous = array.at(parts, 1);
+            previous = array.at(parts, 1).Copy.copy();
         }
     }
     var written = wire.empty();
     let key = try write(borrow .db, .repo, .rev, .native, borrow .written);
     if len(previous) > 0 && len(
-        try command(.repo, argv: array.of("merge-base", "--is-ancestor", previous, key))
+        try command(
+            .repo,
+            argv: array.of("merge-base", "--is-ancestor", previous.Copy.copy(), key.Copy.copy())
+        )
     ) > 0 {
         return err(store.error("not a fast-forward"));
     }
-    if len(try command(.repo, argv: array.of("update-ref", ref, key, previous))) > 0 {
+    if len(
+        try command(
+            .repo,
+            argv: array.of(
+                "update-ref",
+                ref.Copy.copy(),
+                key.Copy.copy(),
+                previous.Copy.copy()
+            )
+        )
+    ) > 0 {
         return err(store.error("cannot update ref"));
     }
-    return key;
+    return key.Copy.copy();
 }
 
 pub fn read(
@@ -187,7 +209,7 @@ pub fn read(
 // ls-tree -z preserves tabs and newlines in paths. Batch output is length
 // delimited, so neither empty blobs nor embedded NULs require escaping.
 pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<array.InternalArray<checkout.File>, vault.Error> {
-    let listing = try command(.repo, argv: array.of("ls-tree", "-rz", key));
+    let listing = try command(.repo, argv: array.of("ls-tree", "-rz", key.Copy.copy()));
     var missing = set.empty();
     let entries: array.InternalArray<checkout.File> = collect {
         for row in store.split(data: listing, sep: 0) {
@@ -203,8 +225,8 @@ pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<a
             }
             yield new checkout.File {
                 name: array.section(row, start: tab + 1),
-                mode: array.at(meta, 0),
-                data: array.at(meta, 2),
+                mode: array.at(meta, 0).Copy.copy(),
+                data: array.at(meta, 2).Copy.copy(),
             };
             if len(wire.get(t: blobs, k: array.at(meta, 2))) == 0 && !set.insert(s: borrow missing, key: array.at(meta, 2)) {
                 continue;
@@ -253,8 +275,8 @@ pub fn read_files(repo: bytes, key: bytes, blobs: borrow wire.Table) -> Result<a
             let blob = wire.get(t: blobs, k: e.data);
             assert(len(blob) > 0);
             yield new checkout.File {
-                name: e.name,
-                mode: e.mode,
+                name: e.name.Copy.copy(),
+                mode: e.mode.Copy.copy(),
                 data: array.section(blob, start: 1),
             };
         }
@@ -278,7 +300,7 @@ pub fn receive(
         yield "--reverse";
         yield "--topo-order";
         yield "--parents";
-        yield tip;
+        yield tip.Copy.copy();
         if len(exclude) > 0 {
             yield b"^" + exclude;
         }
@@ -302,13 +324,13 @@ pub fn receive(
                     if len(parent) == 0 {
                         return err(store.error("missing parent"));
                     }
-                    yield parent;
+                    yield parent.Copy.copy();
                 }
             }
         };
         let raw = try command(
             .repo,
-            argv: array.of("show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", key)
+            argv: array.of("show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", key.Copy.copy())
         );
         let fields = store.split(data: raw, sep: 0);
         if len(fields) != 4 {
@@ -335,7 +357,7 @@ pub fn receive(
             let original = try portable.restore(borrow .db, files: items);
             var record = try snapshots.load(borrow .db, kind: "commit", id: original);
             let declared = snapshots.parents(c: record);
-            var rev = original;
+            var rev = original.Copy.copy();
             // astik init has an empty synthetic root. The first git commit
             // has no Git parent, but its native snapshot still names that root.
             if len(parents) == 0 && len(declared) == 1 {
@@ -365,7 +387,7 @@ pub fn receive(
                 let published: array.InternalArray<checkout.File> = collect {
                     for source_file in items {
                         if portable.managed(name: source_file.name) {
-                            yield source_file;
+                            yield source_file.Copy.copy();
                         }
                     }
                 };
@@ -378,7 +400,7 @@ pub fn receive(
                 if len(known) > 0 && known != key {
                     return err(store.error("different Git commits for the same Astik revision"));
                 }
-                let payload = try command(.repo, argv: array.of("cat-file", "commit", key));
+                let payload = try command(.repo, argv: array.of("cat-file", "commit", key.Copy.copy()));
                 try objects.update(borrow .db, key: b"G" + key, value: payload + "\n");
                 try objects.update(borrow .db, key: b"B" + rev, value: key);
             }
@@ -403,12 +425,12 @@ pub fn receive(
     if len(previous) > 0 {
         for ancestor in try snapshots.history(borrow .db, rev: mapped_rev) {
             if ancestor == previous {
-                return mapped_rev;
+                return mapped_rev.Copy.copy();
             }
         }
         return err(store.error("divergent history"));
     }
-    return mapped_rev;
+    return mapped_rev.Copy.copy();
 }
 
 fn remember(db: borrow sqlite.Database, key: bytes, rev: bytes) -> Result<void, sqlite.Error> {
@@ -452,8 +474,8 @@ pub fn tree(
                     if len(child_entry.name) > len(prefix) && array.section(child_entry.name, end: len(prefix)) == prefix {
                         yield new checkout.File {
                             name: array.section(child_entry.name, start: len(prefix)),
-                            mode: child_entry.mode,
-                            data: child_entry.data,
+                            mode: child_entry.mode.Copy.copy(),
+                            data: child_entry.data.Copy.copy(),
                         };
                     }
                 }
@@ -472,7 +494,9 @@ pub fn tree(
 
 pub fn verify_head(repo: bytes) -> Result<void, vault.Error> {
     let head = try command(.repo, argv: array.of("rev-parse", "--revs-only", "HEAD"));
-    if len(head) == 0 || len(try command(.repo, argv: array.of("ls-tree", head, "--", ".astik"))) == 0 {
+    if len(head) == 0 || len(
+        try command(.repo, argv: array.of("ls-tree", head.Copy.copy(), "--", ".astik"))
+    ) == 0 {
         return;
     }
     var blobs = wire.empty();
@@ -501,24 +525,24 @@ fn write(
         );
         let parts = store.split(data: info, sep: ' ');
         if len(parts) == 3 && array.at(parts, 1) == "commit" {
-            return existing;
+            return existing.Copy.copy();
         }
     }
     let c = try snapshots.load(borrow .db, kind: "commit", id: rev);
     var entries = try snapshots.materialize(borrow .db, .rev);
     if native {
         for f in try portable.render(borrow .db, .rev, sources: entries) {
-            grow.append(borrow entries, f);
+            grow.append(borrow entries, f.Copy.copy());
         }
     }
     let root = try tree(.repo, .entries, borrow .written);
     let argv: array.InternalArray<bytes> = collect {
         yield b"commit-tree";
-        yield root;
+        yield root.Copy.copy();
         for parent in snapshots.parents(c) {
             let id = try write(borrow .db, .repo, rev: parent, .native, borrow .written);
             yield "-p";
-            yield id;
+            yield id.Copy.copy();
         }
     };
     let env: array.InternalArray<bytes> = collect {
@@ -536,5 +560,5 @@ fn write(
     } else {
         try remember(borrow .db, .key, .rev);
     }
-    return key;
+    return key.Copy.copy();
 }

@@ -34,7 +34,7 @@ Sloppy остаётся процедурным языком. Структуры 
 ### Владение значениями структур
 
 За копирование и очистку отвечают два фундаментальных интерфейса.
-`Copy` разрешает неявное копирование. `Drop` задаёт дополнительные действия
+`Copy` разрешает вызов `x.Copy.copy()`. `Drop` задаёт дополнительные действия
 при уничтожении значения. Одна структура не может реализовать оба интерфейса.
 
 По умолчанию значения структур можно перемещать и заимствовать.
@@ -42,15 +42,14 @@ Sloppy остаётся процедурным языком. Структуры 
 оставшиеся у владельца значения. Явно завершать или передавать каждое
 значение перед выходом не требуется.
 
-| Объявление структуры | Неявное копирование | Автоматическая очистка |
+| Объявление структуры | Явное копирование | Автоматическая очистка |
 | --- | --- | --- |
 | У конкретного типа нет `Copy` и собственного `Drop` | Запрещено | Только поля, которым нужна очистка |
 | Конкретный тип реализует `Copy` | Разрешено | Нет обработчиков ни у структуры, ни у её полей |
 | `impl Drop` | Запрещено | Сначала свой обработчик, затем поля |
 
 Явный `move` передаёт владение и для типов с `Copy`.
-Для некопируемого значения из переменной он обязателен при передаче
-владения. После `move` исходная переменная больше не владеет значением.
+После `move` исходная переменная больше не владеет значением.
 До повторной инициализации её нельзя читать, заимствовать или снова
 использовать в `move`. Повторная инициализация разрешена только для `var`.
 При `borrow` владение сохраняется. Перемещать заимствованное значение нельзя.
@@ -74,9 +73,10 @@ test document_move {
 
 ### Явная реализация `Copy`
 
-`Copy` — фундаментальный интерфейс без методов. Даже если все поля
+`Copy` — фундаментальный интерфейс с операцией `fn copy(self: Self) -> Self`. Даже если все поля
 структуры копируемы, автор явно указывает `#[derive(Copy)]` перед
 `struct` или `pub struct`. Равнозначная запись внутри структуры — `impl Copy {}`.
+Вместо автоматической реализации можно определить тело `copy` в `impl Copy`.
 Указывать обе формы или повторять атрибут запрещено.
 
 В `derive` допускается только встроенный `Copy`. Компилятор отклоняет
@@ -100,7 +100,7 @@ struct Point {
 
 test point_copy {
     let a = new Point { x: 1, y: 2 };
-    var b = a;
+    var b = a.Copy.copy();
     assert(b.x == 1);
     b.x = 42;
     assert(a.x == 1 && b.x == 42);
@@ -109,8 +109,8 @@ test point_copy {
 }
 ```
 
-Значение типа с `Copy` можно неявно копировать при присваивании,
-передаче аргумента по значению и возврате из функции. Копию и оригинал
+Обычная привязка `let b = a;` даёт доступ для чтения. Для независимого значения
+нужно вызвать `a.Copy.copy()`. Копию и оригинал
 можно изменять независимо друг от друга. В тесте `b` получает копию,
 а `c` — исходное значение. После `move a` доступны `b` и `c`.
 
@@ -152,7 +152,7 @@ test move_pair {
 владения соответствующего поля.
 
 ```sloppy
-fn swap_documents(pair: Pair) -> Pair {
+fn swap_documents(pair: move Pair) -> Pair {
     let Pair { left, right } = move pair;
     return new Pair { left: move right, right: move left };
 }
@@ -229,7 +229,7 @@ interface Factory {
 }
 
 interface Redeem {
-    fn redeem(self: Self) -> uint64;
+    fn redeem(self: move Self) -> uint64;
 }
 
 struct Ticket {
@@ -243,14 +243,14 @@ struct Ticket {
 
     impl Factory {
         fn issue(number: uint64) -> Self {
-            return new Ticket { number: number };
+            return new Ticket { number: number.Copy.copy() };
         }
     }
 
     impl Redeem {
-        fn redeem(self: Self) -> uint64 {
+        fn redeem(self: move Self) -> uint64 {
             let Ticket { number } = move self;
-            return number;
+            return move number;
         }
     }
 }
@@ -391,14 +391,14 @@ test reinitialize_ticket {
 
 ```sloppy
 interface FromFile {
-    fn open(file: File) -> Self;
+    fn open(file: move File) -> Self;
 }
 
 struct Archive {
     private file: File,
 
     impl FromFile {
-        fn open(file: File) -> Self {
+        fn open(file: move File) -> Self {
             return new Archive { file: move file };
         }
     }
@@ -420,7 +420,7 @@ struct Archive {
 подстановке `T` функция `identity` передаёт значение обратно вызывающему коду.
 
 ```sloppy
-fn identity<T>(value: T) -> T {
+fn identity<T>(value: move T) -> T {
     return move value;
 }
 ```
@@ -430,10 +430,8 @@ fn identity<T>(value: T) -> T {
 При каждом явном вызове операции нужно указать интерфейс, даже если
 только один интерфейс объявляет операцию с таким именем.
 
-- Для `self: Self` метод получает значение. Если `Point` реализует `Copy`
-  и `Display`, то `point.Display.format()` передаёт копию, а
-  `(move point).Display.format()` передаёт владение. Для некопируемого
-  значения из переменной нужен `move`, например `(move user).Display.format()`.
+- Для `self: Self` метод читает получателя через `point.Display.format()`.
+- Для `self: move Self` метод получает владение через `(move ticket).Redeem.redeem()`.
 - Для `self: borrow Self` заимствование указывают явно и заключают
   в скобки вместе с получателем, например `(borrow playlist).Reversible.reverse()`.
   Действуют те же правила, что и для аргумента `borrow` обычной функции.
@@ -461,9 +459,9 @@ interface Debug {
 
 fn describe<T: Display & Debug>(value: T, debug: bool) -> str {
     if debug {
-        return (move value).Debug.format();
+        return value.Debug.format();
     }
-    return (move value).Display.format();
+    return value.Display.format();
 }
 ```
 
@@ -486,9 +484,9 @@ HTTP-сервер отдаёт один и тот же ответ в JSON или
 ```sloppy
 interface Serializer {
     fn begin_object(name: str) -> Self;
-    fn write_uint64(self: Self, key: str, value: uint64) -> Self;
-    fn write_str(self: Self, key: str, value: str) -> Self;
-    fn finish(self: Self) -> bytes;
+    fn write_uint64(self: move Self, key: str, value: uint64) -> Self;
+    fn write_str(self: move Self, key: str, value: str) -> Self;
+    fn finish(self: move Self) -> bytes;
 }
 
 interface Serialize {
@@ -517,9 +515,9 @@ struct User {
 type Format = | Json | Xml;
 
 fn encode<T: Serialize>(value: T, format: Format) -> bytes {
-    return match move format {
-        (_: Json) => (move value).Serialize.serialize<Json>(),
-        (_: Xml) => (move value).Serialize.serialize<Xml>(),
+    return match format {
+        (_: Json) => value.Serialize.serialize<Json>(),
+        (_: Xml) => value.Serialize.serialize<Xml>(),
     };
 }
 ```
@@ -703,8 +701,8 @@ struct Playlist {
   свойств фундаментального интерфейса. Компилятор различает их и при
   проверке конкретного типа, и в ограничении обобщённой функции.
 - Тест `document_move` проходит без явного освобождения `saved`.
-  Компилятор отклоняет замену `let saved = move draft;` на `let saved = draft;`,
-  а также чтение, заимствование и повторное перемещение `draft` до новой записи.
+  Привязка `let saved = draft;` сохраняет владельца. После `move draft`
+  компилятор отклоняет чтение, заимствование и повторное перемещение `draft` до новой записи.
 - После `move draft` запись `draft.revision = 2;` запрещена. Присваивание
   `draft = new Document { revision: 2 };` разрешает прочитать `draft.revision`,
   вызвать `reset_revision(borrow draft)` и снова переместить `draft`.
@@ -875,7 +873,7 @@ struct Playlist {
   `S.begin_object("User")` при `S: Serializer`.
 - `describe<User>` требует обе реализации даже при `debug: false`.
   Перестановка `Display` и `Debug` сохраняет поведение. При ограничении
-  `T: Display` вызов `(move value).Debug.format()` в теле функции запрещён.
+  `T: Display` вызов `value.Debug.format()` в теле функции запрещён.
 - Компилятор отклоняет `T: Display & Display`, `T: Display + Debug`
   и `type Both = Display & Debug;`.
 - Компилятор отклоняет `T: Display | Debug` и `type Either = | Display | Debug;`,
@@ -903,7 +901,7 @@ struct Playlist {
   `playlist` снова доступна.
 - Для `self: borrow Self` компилятор отклоняет `playlist.Reversible.reverse()`
   и `borrow playlist.Reversible.reverse()`. Для `self: Self` и некопируемого
-  `User` допускается `(move user).Display.format()`. Вызовы
-  `user.Display.format()` и `(borrow user).Display.format()` отклоняются.
+  `User` допускается `user.Display.format()`. Вызовы
+  `(move user).Display.format()` и `(borrow user).Display.format()` отклоняются.
 - В свободной функции с параметром `playlist: borrow Playlist` вызов
   `algorithms.reverse<str>(borrow playlist.tracks)` отклоняется из-за `private`.

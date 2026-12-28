@@ -42,7 +42,7 @@ fn args_text(xs: array.InternalArray<ast.Arg>, fields: bool) -> bytes {
             } else {
                 v = label(x.label) + v;
             }
-            yield v;
+            yield v.Copy.copy();
         }
     };
     return comma(parts);
@@ -128,10 +128,10 @@ fn expression(x: ast.Expr) -> bytes {
             return literal(v);
         },
         (variable: ast.Variable) => {
-            return variable.name;
+            return variable.name.Copy.copy();
         },
         (const_ref: ast.Constant) => {
-            return const_ref.name;
+            return const_ref.name.Copy.copy();
         },
         (moved: ast.Move) => {
             return b"move " + operand(x: moved.value, level: 12);
@@ -212,7 +212,7 @@ fn expression(x: ast.Expr) -> bytes {
                 return types(call.types) + call.name + when(flag: len(call.arguments_list) > 0, value: parameters_text);
             }
             if call.name == "$tuple" {
-                return parameters_text;
+                return parameters_text.Copy.copy();
             }
             if call.name == "$try" {
                 if len(call.arguments_list) == 1 {
@@ -239,14 +239,14 @@ fn generics(xs: array.InternalArray<ast.Generic>) -> Result<bytes, parser.ParseE
     }
     let parts: array.InternalArray<bytes> = collect {
         for x in xs {
-            var value = x.name;
+            var value = x.name.Copy.copy();
             if len(x.bounds) > 0 {
                 value += b": " + byteops.join(parts: x.bounds, separator: " & ");
             }
             if let p: ast.Prototype = x.callback {
                 value += ": fn(" + bindings(p.params) + ")" + try output(at: x.at, t: p.output, names: array.of(), failures: p.failures);
             }
-            yield value;
+            yield value.Copy.copy();
         }
     };
     return b"<" + comma(parts) + ">";
@@ -274,7 +274,7 @@ fn literal(v: ast.Literal) -> bytes {
             return b"b" + quote(data: raw, delimiter: '"', binary: true);
         },
         (c: byte) => {
-            return quote(data: array.of(c), delimiter: '\'', binary: true);
+            return quote(data: array.of(c.Copy.copy()), delimiter: '\'', binary: true);
         },
     }
 }
@@ -313,7 +313,7 @@ fn operand(x: ast.Expr, level: uint64) -> bytes {
     if rank < level {
         return b"(" + value + ")";
     }
-    return value;
+    return value.Copy.copy();
 }
 
 fn optional_expr(x: ast.OptionalExpr) -> bytes {
@@ -335,7 +335,11 @@ fn output(
     }
     if len(names) > 1 {
         let tuple: ast.Named = t else {
-            return err(new parser.ParseError { .at, code: "E0001", message: "expected tuple output" });
+            return err(new parser.ParseError {
+                at: at.Copy.copy(),
+                code: "E0001",
+                message: "expected tuple output",
+            });
         }
         let parts: array.InternalArray<bytes> = collect {
             for i, part in tuple.arguments_list {
@@ -392,11 +396,11 @@ fn quote(data: bytes, delimiter: byte, binary: bool) -> bytes {
     let hex = b"0123456789abcdef";
     let escape_high = binary && non_utf8(data);
     return collect {
-        yield delimiter;
+        yield delimiter.Copy.copy();
         for c in data {
             if c == delimiter || c == '\\' {
                 yield '\\';
-                yield c;
+                yield c.Copy.copy();
             } else if c == '\n' {
                 yield .."\\n";
             } else if c == '\r' {
@@ -408,13 +412,13 @@ fn quote(data: bytes, delimiter: byte, binary: bool) -> bytes {
                 let lo = uint64(c) % 16;
                 assert(hi < len(hex) && lo < len(hex));
                 yield .."\\x";
-                yield array.at(hex, hi);
-                yield array.at(hex, lo);
+                yield array.at(hex, hi).Copy.copy();
+                yield array.at(hex, lo).Copy.copy();
             } else {
-                yield c;
+                yield c.Copy.copy();
             }
         }
-        yield delimiter;
+        yield delimiter.Copy.copy();
     };
 }
 
@@ -474,19 +478,23 @@ pub fn signature(f: ast.Function) -> Result<bytes, parser.ParseError> {
 pub fn source(file: ast.File) -> Result<bytes, parser.ParseError> {
     var items: array.InternalArray<Item> = collect {
         if let h: ast.Header = file.header {
-            yield new Item { key: "0", at: h.at.offset, data: b"module " + h.name + ";" };
+            yield new Item {
+                key: "0",
+                at: h.at.offset.Copy.copy(),
+                data: b"module " + h.name + ";",
+            };
         }
         for imported in file.imports {
             yield new Item {
                 key: b"1" + imported.name,
-                at: imported.at.offset,
+                at: imported.at.offset.Copy.copy(),
                 data: b"import " + imported.name + ";",
             };
         }
         for c in file.constants {
             yield new Item {
                 key: b"2" + c.name,
-                at: c.at.offset,
+                at: c.at.offset.Copy.copy(),
                 data: when(flag: c.public, value: "pub ") + "const " + label(c.name) + c.base + " = " + actions.decimal(c.value) + ";",
             };
         }
@@ -498,7 +506,7 @@ pub fn source(file: ast.File) -> Result<bytes, parser.ParseError> {
             };
             yield new Item {
                 key: b"2" + n.name,
-                at: n.at.offset,
+                at: n.at.offset.Copy.copy(),
                 data: when(flag: n.public, value: "pub ") + "type " + n.name + try generics(n.generics) + " = " + when(flag: ast.sum(n), value: "| ") + label(n.binder) + byteops.join(parts: variant_parts, separator: " | ") + restrictions(n.conditions) + ";",
             };
         }
@@ -509,13 +517,13 @@ pub fn source(file: ast.File) -> Result<bytes, parser.ParseError> {
             }
             yield new Item {
                 key: b"2" + proto.name,
-                at: proto.at.offset,
+                at: proto.at.offset.Copy.copy(),
                 data: declaration + "}",
             };
         }
         for r in file.records {
             var head = b"";
-            var impls = r.implementations;
+            var impls = r.implementations.Copy.copy();
             if len(impls) > 0 && array.at(impls, 0).name == "#Copy" {
                 head = "#[derive(Copy)]";
                 impls = array.section(impls, start: 1);
@@ -533,12 +541,16 @@ pub fn source(file: ast.File) -> Result<bytes, parser.ParseError> {
                 }
                 head += "}";
             }
-            yield new Item { key: b"2" + r.name, at: r.at.offset, data: head + "}" };
+            yield new Item {
+                key: b"2" + r.name,
+                at: r.at.offset.Copy.copy(),
+                data: head + "}",
+            };
         }
         for f in file.functions {
             yield new Item {
                 key: when(flag: !f.testing, value: "2") + when(flag: f.testing, value: "3") + f.name,
-                at: f.at.offset,
+                at: f.at.offset.Copy.copy(),
                 data: try function(f),
             };
         }
@@ -546,7 +558,7 @@ pub fn source(file: ast.File) -> Result<bytes, parser.ParseError> {
     algorithms.sort<Item, earlier>(xs: borrow items);
     let parts: array.InternalArray<bytes> = collect {
         for item in items {
-            yield item.data;
+            yield item.data.Copy.copy();
         }
     };
     return byteops.join(.parts, separator: "\n");
@@ -621,7 +633,7 @@ fn statement(s: ast.Statement) -> bytes {
 pub fn ty(t: ast.Type) -> bytes {
     match t {
         (p: ast.Primitive) => {
-            return p.name;
+            return p.name.Copy.copy();
         },
         (l: ast.Loan) => {
             return b"borrow " + ty(l.target);
@@ -649,7 +661,7 @@ fn types(xs: array.InternalArray<ast.Type>) -> bytes {
 
 fn when(flag: bool, value: bytes) -> bytes {
     if flag {
-        return value;
+        return value.Copy.copy();
     }
     return "";
 }

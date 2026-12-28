@@ -84,21 +84,19 @@ fn access(s: borrow State, place: ast.Expr, at: lexer.Cursor, moving: bool) -> R
                 );
             }
             if moving {
-                array.at(s.slots, i).moved = optional.some<lexer.Cursor>(at);
+                array.at(s.slots, i).moved = optional.some<lexer.Cursor>(at.Copy.copy());
             } else {
-                array.at(s.slots, i).loan = optional.some<lexer.Cursor>(at);
+                array.at(s.slots, i).loan = optional.some<lexer.Cursor>(at.Copy.copy());
             }
             return;
         }
     }
-    return err(
-        new Problem {
-            .at,
-            code: "E0701",
-            message: b"missing owner " + name,
-            related: array.of(),
-        }
-    );
+    return err(new Problem {
+        at: at.Copy.copy(),
+        code: "E0701",
+        message: b"missing owner " + name,
+        related: array.of(),
+    });
 }
 
 fn available(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
@@ -135,8 +133,8 @@ fn bind(s: borrow State, at: lexer.Cursor, name: bytes, kind: flow.Kind) -> void
     grow.append(
         borrow s.slots,
         new Slot {
-            .name,
-            origin: at,
+            name: name.Copy.copy(),
+            origin: at.Copy.copy(),
             source: "",
             owned: kind.owned && s.input.pure_fn,
             moved: optional.none<lexer.Cursor>(),
@@ -155,14 +153,12 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                 try expr(borrow .s, item: v.value);
                 let kinds = try flow.inferred(input: s.input, .at) match {
                     (_: flow.Missing) => {
-                        return err(
-                            new Problem {
-                                .at,
-                                code: "E0701",
-                                message: "missing inferred bindings",
-                                related: array.of(),
-                            }
-                        );
+                        return err(new Problem {
+                            at: at.Copy.copy(),
+                            code: "E0701",
+                            message: "missing inferred bindings",
+                            related: array.of(),
+                        });
                     },
                 };
                 for i, name in v.names {
@@ -177,14 +173,12 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                 try expr(borrow .s, item: variable.value);
                 let inferred = try flow.inferred(input: s.input, .at) match {
                     (_: flow.Missing) => {
-                        return err(
-                            new Problem {
-                                .at,
-                                code: "E0701",
-                                message: "missing inferred bindings",
-                                related: array.of(),
-                            }
-                        );
+                        return err(new Problem {
+                            at: at.Copy.copy(),
+                            code: "E0701",
+                            message: "missing inferred bindings",
+                            related: array.of(),
+                        });
                     },
                 };
                 assert(len(inferred) == 1);
@@ -237,9 +231,9 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
             },
             (guarded: ast.Guard) => {
                 try expr(borrow .s, item: guarded.value);
-                let success = s.slots;
+                let success = s.slots.Copy.copy();
                 assert(!try block(borrow .s, body: guarded.failure));
-                s.slots = success;
+                s.slots = success.Copy.copy();
                 let guard_kind = flow.classify(input: s.input, item: guarded.binding.ty);
                 bind(borrow .s, .at, name: guarded.binding.name, kind: guard_kind);
                 view(borrow .s, source: places.root(guarded.value));
@@ -252,7 +246,7 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
             (narrowed: ast.IfLet) => {
                 if !try branches(
                     borrow .s,
-                    captures: array.of(narrowed.yes),
+                    captures: array.of(narrowed.yes.Copy.copy()),
                     condition: narrowed.value,
                     yes: narrowed.yes.body,
                     no: narrowed.no,
@@ -274,14 +268,14 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                 }
             },
             (while_loop: ast.While) => {
-                let next = s.slots;
+                let next = s.slots.Copy.copy();
                 try expr(borrow .s, item: while_loop.condition);
                 try loop_body(borrow .s, body: while_loop.body, .at, .next);
             },
             (for_loop: ast.For) => {
                 try expr(borrow .s, item: for_loop.value);
                 try maybe(borrow .s, item: for_loop.end);
-                let loop_slots = s.slots;
+                let loop_slots = s.slots.Copy.copy();
                 let counter = new flow.Kind { tracked: true, owned: false };
                 bind(borrow .s, .at, name: for_loop.name, kind: counter);
                 if let _: ast.Absent = for_loop.end {
@@ -291,7 +285,7 @@ fn block(s: borrow State, body: array.InternalArray<ast.Stmt>) -> Result<bool, P
                     bind(borrow .s, .at, name: for_loop.index, kind: counter);
                 }
                 try loop_body(borrow .s, body: for_loop.body, .at, next: loop_slots);
-                s.slots = loop_slots;
+                s.slots = loop_slots.Copy.copy();
             },
             (_: ast.Break) => {
                 assert(len(s.loops) > 0);
@@ -334,7 +328,7 @@ fn branches(
     at: lexer.Cursor
 ) -> Result<bool, Problem> {
     try expr(borrow .s, item: condition);
-    let before = s.slots;
+    let before = s.slots.Copy.copy();
     for arm in captures {
         if arm.name != "_" {
             let kind = flow.classify(input: s.input, item: arm.ty);
@@ -346,22 +340,22 @@ fn branches(
     if first {
         try truncate(borrow .s, offset: len(before), .at);
     }
-    let after = s.slots;
-    s.slots = before;
+    let after = s.slots.Copy.copy();
+    s.slots = before.Copy.copy();
     let second = try block(borrow .s, body: no);
     if first {
         if second {
             try merge(before: after, after: s.slots, .at, looping: false);
         }
-        s.slots = after;
+        s.slots = after.Copy.copy();
     }
     return first || second;
 }
 
 pub fn check(input: flow.Input, f: ast.Function) -> Result<Writes, Problem> {
     var s = new State {
-        .input,
-        post: f.post,
+        input: input.Copy.copy(),
+        post: f.post.Copy.copy(),
         slots: array.of(),
         loops: array.of(),
         loans: set.empty(),
@@ -391,17 +385,17 @@ pub fn check(input: flow.Input, f: ast.Function) -> Result<Writes, Problem> {
     if try block(borrow .s, body: f.body) {
         try finish(borrow .s, at: f.at);
     }
-    return s.writes;
+    return s.writes.Copy.copy();
 }
 
 fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) -> Result<bool, Problem> {
     try expr(borrow .s, item: v.value);
-    let before = s.slots;
-    var after = before;
+    let before = s.slots.Copy.copy();
+    var after = before.Copy.copy();
     // A successful try skips every error handler.
     var falls = expression && flow.calls(item: v.value, name: "$try");
     for arm in v.cases {
-        s.slots = before;
+        s.slots = before.Copy.copy();
         if flow.escapes(input: s.input, at: arm.at) {
             // This handler leaves the enclosing expression, so none of
             // the loans reserved for the cancelled call survive.
@@ -436,12 +430,12 @@ fn choice(s: borrow State, v: ast.Choice, at: lexer.Cursor, expression: bool) ->
                 try merge(before: after, after: s.slots, .at, looping: false);
             }
         } else {
-            after = s.slots;
+            after = s.slots.Copy.copy();
             falls = true;
         }
     }
-    s.slots = after;
-    return falls;
+    s.slots = after.Copy.copy();
+    return falls.Copy.copy();
 }
 
 fn consumed(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
@@ -463,10 +457,10 @@ fn consumed(slot: Slot, at: lexer.Cursor) -> Result<void, Problem> {
 
 fn difference(left: Slot, right: Slot) -> optional.Optional<lexer.Cursor> {
     if let .None = left.moved {
-        return right.moved;
+        return right.moved.Copy.copy();
     }
     if let .None = right.moved {
-        return left.moved;
+        return left.moved.Copy.copy();
     }
     return optional.none<lexer.Cursor>();
 }
@@ -522,7 +516,7 @@ fn expr(s: borrow State, item: ast.Expr) -> Result<void, Problem> {
         },
         (binary: ast.Binary) => {
             try expr(borrow .s, item: binary.left);
-            let before = s.slots;
+            let before = s.slots.Copy.copy();
             try expr(borrow .s, item: binary.right);
             if binary.op == "&&" || binary.op == "||" {
                 try merge(.before, after: s.slots, at: item.at, looping: false);
@@ -577,14 +571,17 @@ fn loop_body(
     at: lexer.Cursor,
     next: array.InternalArray<Slot>
 ) -> Result<void, Problem> {
-    let done = s.slots;
-    let outer = s.loops;
-    grow.append(borrow s.loops, new Edges { .next, .done });
+    let done = s.slots.Copy.copy();
+    let outer = s.loops.Copy.copy();
+    grow.append(
+        borrow s.loops,
+        new Edges { next: next.Copy.copy(), done: done.Copy.copy() }
+    );
     if try block(borrow .s, .body) {
         try edge(slots: s.slots, expected: next, .at);
     }
-    s.loops = outer;
-    s.slots = done;
+    s.loops = outer.Copy.copy();
+    s.slots = done.Copy.copy();
 }
 
 fn maybe(s: borrow State, item: ast.OptionalExpr) -> Result<void, Problem> {
@@ -666,11 +663,19 @@ fn problem(
     label: str,
     site: lexer.Cursor
 ) -> Problem {
-    var related = array.of(new Related { label: "binding", at: slot.origin });
+    var related = array.of(new Related { label: "binding", at: slot.origin.Copy.copy() });
     if label != "" {
-        grow.append(borrow related, new Related { .label, at: site });
+        grow.append(
+            borrow related,
+            new Related { label: label.Copy.copy(), at: site.Copy.copy() }
+        );
     }
-    return new Problem { .at, .code, .message, .related };
+    return new Problem {
+        at: at.Copy.copy(),
+        code: code.Copy.copy(),
+        message: message.Copy.copy(),
+        related: related.Copy.copy(),
+    };
 }
 
 fn truncate(s: borrow State, offset: uint64, at: lexer.Cursor) -> Result<void, Problem> {
@@ -689,21 +694,24 @@ fn view(s: borrow State, source: bytes) -> void {
     }
     let index = len(s.slots) - 1;
     assert(index < len(s.slots));
-    let name = array.at(s.slots, index).name;
-    var root = source;
+    let name = array.at(s.slots, index).name.Copy.copy();
+    var root = source.Copy.copy();
     for slot in s.slots {
         if slot.name == source && slot.source != "" {
-            root = slot.source;
+            root = slot.source.Copy.copy();
             break;
         }
     }
-    array.at(s.slots, index).source = root;
+    array.at(s.slots, index).source = root.Copy.copy();
     array.at(s.slots, index).owned = false;
     if set.contains(s: s.writes.drops, key: name) {
         assert(set.remove(s: borrow s.writes.drops, key: name));
     }
     if root != name {
-        grow.append(borrow s.writes.views, new View { .name, source: root });
+        grow.append(
+            borrow s.writes.views,
+            new View { name: name.Copy.copy(), source: root.Copy.copy() }
+        );
     }
 }
 
@@ -712,14 +720,12 @@ fn view(s: borrow State, source: bytes) -> void {
 fn write(s: borrow State, place: ast.Expr) -> Result<void, Problem> {
     let name = places.root(place);
     if name == "" {
-        return err(
-            new Problem {
-                at: place.at,
-                code: "E0701",
-                message: "invalid assignment or borrow target",
-                related: array.of(),
-            }
-        );
+        return err(new Problem {
+            at: place.at.Copy.copy(),
+            code: "E0701",
+            message: "invalid assignment or borrow target",
+            related: array.of(),
+        });
     }
     if set.contains(s: s.loans, key: name) {
         let path = flow.local_path(place);

@@ -40,14 +40,17 @@ pub fn binding(
     if let n: ast.Named = item {
         if ast.variant(n.name) {
             let (selected, payload) = try labeled(.table, .at, .source, label: n.name, arity: len(n.arguments_list));
-            return (ir.Narrow(selected), payload);
+            return (ir.Narrow(selected.Copy.copy()), payload.Copy.copy());
         }
     }
     let target = symbols.resolve(.table, .item, .file);
     if only_variant {
-        return (ir.Narrow(try variant(.table, .at, .source, .target)), target);
+        return (
+            ir.Narrow(try variant(.table, .at, .source, .target)),
+            target.Copy.copy()
+        );
     }
-    return (try narrow(.table, .at, .source, .target), target);
+    return (try narrow(.table, .at, .source, .target), target.Copy.copy());
 }
 
 pub fn check(
@@ -60,8 +63,8 @@ pub fn check(
     partial: bool
 ) -> Result<Coverage, predicate.Problem> {
     var m = new Matrix {
-        .table,
-        .file,
+        table: table.Copy.copy(),
+        file: file.Copy.copy(),
         strings: btree_map.empty<bytes, uint128>(),
     };
     var whole = new Row { axes: array.of() };
@@ -75,7 +78,7 @@ pub fn check(
         }
         assert(subtract(row: whole, mask: success, out: borrow remaining));
     } else {
-        grow.append(borrow remaining, whole);
+        grow.append(borrow remaining, whole.Copy.copy());
     }
     let arms: array.InternalArray<ir.Arm> = collect {
         for arm in cases {
@@ -89,17 +92,20 @@ pub fn check(
                 borrow .row,
                 borrow .extra
             );
-            yield new ir.Arm { at: arm.at, pattern: selected };
+            yield new ir.Arm {
+                at: arm.at.Copy.copy(),
+                pattern: selected.Copy.copy(),
+            };
             let masks = collect {
-                yield row;
+                yield row.Copy.copy();
                 for alt in extra {
-                    yield alt;
+                    yield alt.Copy.copy();
                 }
             };
             for mask in masks {
                 let unreachable_arm = symbols.issue(at: arm.at, code: "E0402", message: "unreachable match arm");
                 if len(remaining) == 0 {
-                    return err(unreachable_arm);
+                    return err(unreachable_arm.Copy.copy());
                 }
                 if let _: ir.Values = selected {
                     var fits = false;
@@ -121,9 +127,9 @@ pub fn check(
                     reached = subtract(row: previous, .mask, out: borrow rest) || reached;
                 }
                 if !reached {
-                    return err(unreachable_arm);
+                    return err(unreachable_arm.Copy.copy());
                 }
-                remaining = rest;
+                remaining = rest.Copy.copy();
             }
         }
     };
@@ -137,11 +143,11 @@ pub fn check(
             assert(len(uncovered.axes) == 1);
             let tags = array.at(uncovered.axes, 0);
             for tag in uint64(tags.lo.magnitude)..=uint64(tags.hi.magnitude) {
-                yield tag;
+                yield tag.Copy.copy();
             }
         }
     };
-    return new Coverage { .arms, .missing };
+    return new Coverage { arms: arms.Copy.copy(), missing: missing.Copy.copy() };
 }
 
 fn domain(table: symbols.Table, ty: ir.Type, row: borrow Row) -> void {
@@ -218,7 +224,11 @@ pub fn labeled(
                 if unit != (arity == 0) {
                     return err(symbols.error(.at, message: b"wrong payload arity for " + label));
                 }
-                return (new ir.Variant { owner: source, tag: i, indirect: alt.indirect }, alt.ty);
+                return (new ir.Variant {
+                    owner: source.Copy.copy(),
+                    tag: i.Copy.copy(),
+                    indirect: alt.indirect.Copy.copy(),
+                }, alt.ty.Copy.copy());
             }
         }
     }
@@ -231,7 +241,7 @@ fn literal(m: borrow Matrix, ty: ir.Type, p: ast.Pattern) -> Result<(ir.Literal,
     let at = p.start.at;
     if ir.numeric(ty) {
         let lo = try endpoint(item: p.start, .ty);
-        var hi = lo;
+        var hi = lo.Copy.copy();
         if let end: ast.Expr = p.end {
             hi = try endpoint(item: end, .ty);
             if !p.inclusive {
@@ -255,15 +265,15 @@ fn literal(m: borrow Matrix, ty: ir.Type, p: ast.Pattern) -> Result<(ir.Literal,
         if integer.less(a: hi, b: lo) {
             return err(symbols.issue(.at, code: "E0101", message: "empty match range"));
         }
-        let span = new integer.Interval { .lo, .hi };
-        return (ir.Literal(span), span);
+        let span = new integer.Interval { lo: lo.Copy.copy(), hi: hi.Copy.copy() };
+        return (ir.Literal(span.Copy.copy()), span.Copy.copy());
     }
     let bad = symbols.error(.at, message: b"expected a literal pattern for " + ir.display(ty));
     let _: ast.Absent = p.end else {
-        return err(bad);
+        return err(bad.Copy.copy());
     }
     let value: ast.Literal = p.start.kind else {
-        return err(bad);
+        return err(bad.Copy.copy());
     }
     if let flag: bool = value {
         if ir.is(.ty, name: "bool") {
@@ -271,39 +281,39 @@ fn literal(m: borrow Matrix, ty: ir.Type, p: ast.Pattern) -> Result<(ir.Literal,
             if flag {
                 bit = 1;
             }
-            return (ir.Literal(flag), integer.point(integer.natural(bit)));
+            return (ir.Literal(flag.Copy.copy()), integer.point(integer.natural(bit)));
         }
     }
     if !ir.string(ty) {
-        return err(bad);
+        return err(bad.Copy.copy());
     }
     let key = match value {
         (word: str) => bytes(word),
-        (data: bytes) => data,
+        (data: bytes) => data.Copy.copy(),
         (_: bool) => {
-            return err(bad);
+            return err(bad.Copy.copy());
         },
         (_: byte) => {
-            return err(bad);
+            return err(bad.Copy.copy());
         },
         (_: ast.Integer) => {
-            return err(bad);
+            return err(bad.Copy.copy());
         },
     };
     if let _: bytes = value {
         if !ir.raw(ty) {
-            return err(bad);
+            return err(bad.Copy.copy());
         }
     }
     var id = uint128(btree_map.count<bytes, uint128>(m.strings));
     if let .Some(found) = btree_map.get<bytes, uint128, map.bytes_before>(m: m.strings, .key) {
-        id = found;
+        id = found.Copy.copy();
     } else {
         assert(
             btree_map.put<bytes, uint128, map.bytes_before>(m: borrow m.strings, .key, value: id)
         );
     }
-    return (ir.Literal(key), integer.point(integer.natural(id)));
+    return (ir.Literal(key.Copy.copy()), integer.point(integer.natural(id)));
 }
 
 pub fn narrow(
@@ -351,7 +361,7 @@ fn pattern(
                     );
                 }
             };
-            return ir.Pattern(children);
+            return ir.Pattern(children.Copy.copy());
         },
         (b: ast.Binding) => {
             let (mode, target) = try binding(
@@ -366,7 +376,11 @@ fn pattern(
                 return err(symbols.error(.at, message: "expected a sum pattern"));
             }
             grow.append(borrow row.axes, integer.point(integer.natural(uint128(tag.tag))));
-            return ir.Pattern(new ir.Alternative { name: b.name, ty: target, variant: tag });
+            return ir.Pattern(new ir.Alternative {
+                name: b.name.Copy.copy(),
+                ty: target.Copy.copy(),
+                variant: tag.Copy.copy(),
+            });
         },
         (patterns_list: array.InternalArray<ast.Pattern>) => {
             if len(patterns_list) == 0 {
@@ -376,28 +390,28 @@ fn pattern(
                     }
                 }
                 domain(table: m.table, .ty, borrow .row);
-                return ir.Pattern(new ir.Capture { name: "_", .ty });
+                return ir.Pattern(new ir.Capture { name: "_", ty: ty.Copy.copy() });
             }
             if len(patterns_list) == 1 {
                 if let v: ast.Variable = array.at(patterns_list, 0).start.kind {
                     if let _: ast.Absent = array.at(patterns_list, 0).end {
                         domain(table: m.table, .ty, borrow .row);
-                        return ir.Pattern(new ir.Capture { name: v.name, .ty });
+                        return ir.Pattern(new ir.Capture { name: v.name.Copy.copy(), ty: ty.Copy.copy() });
                     }
                 }
             }
             let items: array.InternalArray<ir.Literal> = collect {
                 for j, p in patterns_list {
                     let (value, span) = try literal(borrow .m, .ty, .p);
-                    yield value;
+                    yield value.Copy.copy();
                     if j == 0 {
-                        grow.append(borrow row.axes, span);
+                        grow.append(borrow row.axes, span.Copy.copy());
                     } else {
-                        grow.append(borrow extra, new Row { axes: array.of(span) });
+                        grow.append(borrow extra, new Row { axes: array.of(span.Copy.copy()) });
                     }
                 }
             };
-            return ir.Pattern(new ir.Values { .items });
+            return ir.Pattern(new ir.Values { items: items.Copy.copy() });
         },
     }
 }
@@ -409,23 +423,23 @@ fn subtract(row: Row, mask: Row, out: borrow array.InternalArray<Row>) -> bool {
     for i, span in row.axes {
         let cut = array.at(mask.axes, i);
         if integer.less(a: span.hi, b: cut.lo) || integer.less(a: cut.hi, b: span.lo) {
-            grow.append(borrow out, row);
+            grow.append(borrow out, row.Copy.copy());
             return false;
         }
     }
-    var rest = row;
+    var rest = row.Copy.copy();
     for j, part in mask.axes {
         if integer.less(a: array.at(rest.axes, j).lo, b: part.lo) {
-            var left = rest;
+            var left = rest.Copy.copy();
             array.at(left.axes, j).hi = integer.offset(a: part.lo, delta: integer.opposite(integer.natural(1)));
-            grow.append(borrow out, left);
-            array.at(rest.axes, j).lo = part.lo;
+            grow.append(borrow out, left.Copy.copy());
+            array.at(rest.axes, j).lo = part.lo.Copy.copy();
         }
         if integer.less(a: part.hi, b: array.at(rest.axes, j).hi) {
-            var right = rest;
+            var right = rest.Copy.copy();
             array.at(right.axes, j).lo = integer.offset(a: part.hi, delta: integer.natural(1));
-            grow.append(borrow out, right);
-            array.at(rest.axes, j).hi = part.hi;
+            grow.append(borrow out, right.Copy.copy());
+            array.at(rest.axes, j).hi = part.hi.Copy.copy();
         }
     }
     return true;
@@ -441,7 +455,11 @@ pub fn variant(
         if let .Some(sum) = btree_map.get<bytes, symbols.Sum, map.bytes_before>(m: table.sums, key: n.name) {
             for i, item in sum.variants {
                 if item.label == "" && ir.same(a: item.ty, b: target) {
-                    return new ir.Variant { owner: source, tag: i, indirect: item.indirect };
+                    return new ir.Variant {
+                        owner: source.Copy.copy(),
+                        tag: i.Copy.copy(),
+                        indirect: item.indirect.Copy.copy(),
+                    };
                 }
             }
         }

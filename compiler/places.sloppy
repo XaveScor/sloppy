@@ -40,16 +40,16 @@ pub fn block(body: array.InternalArray<ast.Stmt>) -> Effects {
     var out = empty();
     out.track = true;
     statements(borrow .out, .body);
-    return out;
+    return out.Copy.copy();
 }
 
 pub fn cardinality(body: array.InternalArray<ast.Stmt>) -> Cardinality {
-    var items = body;
+    var items = body.Copy.copy();
     var loop_bound = false;
     var header_sites: uint64 = 0;
     if len(body) == 1 {
         if let f: ast.For = array.at(body, 0).kind {
-            items = f.body;
+            items = f.body.Copy.copy();
             header_sites = expression(f.value).emissions;
             if let end: ast.Expr = f.end {
                 header_sites += expression(end).emissions;
@@ -59,7 +59,7 @@ pub fn cardinality(body: array.InternalArray<ast.Stmt>) -> Cardinality {
     }
     let changes = block(items);
     var result = count_block(items);
-    result.loop_bound = loop_bound;
+    result.loop_bound = loop_bound.Copy.copy();
     // A yield hidden in an expression handler, another loop or a spread
     // invalidates the structural bound. Nested collects have their own sink.
     if result.sites != changes.emissions || header_sites != 0 {
@@ -69,7 +69,7 @@ pub fn cardinality(body: array.InternalArray<ast.Stmt>) -> Cardinality {
     if changes.exits || changes.skips {
         result.exact = false;
     }
-    return result;
+    return result.Copy.copy();
 }
 
 fn choice(out: borrow Effects, item: ast.Choice) -> void {
@@ -106,7 +106,7 @@ fn count_block(body: array.InternalArray<ast.Stmt>) -> Cardinality {
             }
         }
     }
-    return out;
+    return out.Copy.copy();
 }
 
 fn empty() -> Effects {
@@ -124,7 +124,7 @@ fn empty() -> Effects {
 pub fn expression(item: ast.Expr) -> Effects {
     var out = empty();
     visit(borrow .out, .item);
-    return out;
+    return out.Copy.copy();
 }
 
 pub fn has_borrow(item: ast.Expr) -> bool {
@@ -142,17 +142,17 @@ fn mutation(out: borrow Effects, change: ast.Assign) -> void {
     let value = change.value;
     visit(borrow .out, item: target);
     visit(borrow .out, item: value);
-    grow.append(borrow out.writes, target);
+    grow.append(borrow out.writes, target.Copy.copy());
     if out.track {
-        grow.append(borrow out.origins, Origin(change));
+        grow.append(borrow out.origins, Origin(change.Copy.copy()));
     }
 }
 
 pub fn nested(items: array.InternalArray<ast.Arg>) -> bool {
     for arg in items {
-        var item = arg.value;
+        var item = arg.value.Copy.copy();
         if let loan: ast.Borrow = item.kind {
-            item = loan.value;
+            item = loan.value.Copy.copy();
         }
         if has_borrow(item) {
             return true;
@@ -168,7 +168,7 @@ pub fn root(item: ast.Expr) -> bytes {
         }
     }
     if let v: ast.Variable = item.kind {
-        return v.name;
+        return v.name.Copy.copy();
     }
     if let f: ast.Field = item.kind {
         return root(f.base);
@@ -224,21 +224,21 @@ fn statements(out: borrow Effects, body: array.InternalArray<ast.Stmt>) -> void 
                 statements(borrow .out, body: branch.no);
             },
             (w: ast.While) => {
-                let before = out.exits;
-                let prior = out.skips;
+                let before = out.exits.Copy.copy();
+                let prior = out.skips.Copy.copy();
                 visit(borrow .out, item: w.condition);
                 statements(borrow .out, body: w.body);
-                out.exits = before;
-                out.skips = prior;
+                out.exits = before.Copy.copy();
+                out.skips = prior.Copy.copy();
             },
             (loop_item: ast.For) => {
-                let saved = out.exits;
-                let previous = out.skips;
+                let saved = out.exits.Copy.copy();
+                let previous = out.skips.Copy.copy();
                 visit(borrow .out, item: loop_item.value);
                 maybe(borrow .out, value: loop_item.end);
                 statements(borrow .out, body: loop_item.body);
-                out.exits = saved;
-                out.skips = previous;
+                out.exits = saved.Copy.copy();
+                out.skips = previous.Copy.copy();
             },
             (r: ast.Return) => {
                 maybe(borrow .out, value: r.value);
@@ -278,7 +278,7 @@ fn visit(out: borrow Effects, item: ast.Expr) -> void {
         (_: ast.Constant) => {
         },
         (v: ast.Variable) => {
-            grow.append(borrow out.reads, v.name);
+            grow.append(borrow out.reads, v.name.Copy.copy());
         },
         (xs: array.InternalArray<ast.Expr>) => {
             for x in xs {
@@ -289,7 +289,7 @@ fn visit(out: borrow Effects, item: ast.Expr) -> void {
             visit(borrow .out, item: m.value);
         },
         (loan: ast.Borrow) => {
-            grow.append(borrow out.writes, loan.value);
+            grow.append(borrow out.writes, loan.value.Copy.copy());
             if out.track {
                 grow.append(borrow out.origins, Origin(new ast.Absent {}));
             }
@@ -304,10 +304,13 @@ fn visit(out: borrow Effects, item: ast.Expr) -> void {
             for a in c.arguments_list {
                 if out.track {
                     if let ref_arg: ast.Borrow = a.value.kind {
-                        grow.append(borrow out.writes, ref_arg.value);
+                        grow.append(borrow out.writes, ref_arg.value.Copy.copy());
                         grow.append(
                             borrow out.origins,
-                            Origin(new Invocation { name: c.name, label: a.label })
+                            Origin(new Invocation {
+                                name: c.name.Copy.copy(),
+                                label: a.label.Copy.copy(),
+                            })
                         );
                         visit(borrow .out, item: ref_arg.value);
                         continue;
@@ -336,9 +339,9 @@ fn visit(out: borrow Effects, item: ast.Expr) -> void {
             maybe(borrow .out, value: s.end);
         },
         (build: ast.Collect) => {
-            let previous = out.emissions;
+            let previous = out.emissions.Copy.copy();
             statements(borrow .out, body: build.body);
-            out.emissions = previous;
+            out.emissions = previous.Copy.copy();
         },
         (cases: ast.Choice) => {
             choice(borrow .out, item: cases);

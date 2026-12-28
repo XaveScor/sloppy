@@ -14,7 +14,7 @@ test a_later_borrowed_write_keeps_the_snapshot_cleanup {
             "import internal.array;",
             "fn old(xs:array.InternalArray<uint64>,n:uint64)->uint64{return len(xs)+n;}",
             "fn clear(xs:borrow array.InternalArray<uint64>)->uint64{xs=array.of();return 0;}",
-            "fn probe(xs:borrow array.InternalArray<uint64>)->uint64{let n=old(.xs,n:clear(borrow xs));return n;}",
+            "fn probe(xs:borrow array.InternalArray<uint64>)->uint64{let n=old(.xs,n:clear(borrow xs));return n.Copy.copy();}",
             "fn main()->uint8{var xs=array.of(uint64(1));assert(probe(borrow xs)==1 && len(xs)==0);return 0;}"
         )
     );
@@ -29,7 +29,7 @@ test a_temporary_argument_is_cleaned_by_the_caller {
         array.of(
             "import internal.array;",
             "fn size(xs:array.InternalArray<uint64>)->uint64{return array.capacity(xs);}",
-            "fn probe(n:uint64)->uint64{let k=size(array.allocate<uint64>(n));return k;}",
+            "fn probe(n:uint64)->uint64{let k=size(array.allocate<uint64>(n));return k.Copy.copy();}",
             "fn main()->uint8{assert(probe(3)==3);return 0;}"
         )
     );
@@ -50,7 +50,7 @@ test allocated_temporary_is_cleaned_up {
 }
 
 test awaited_scalar_call_keeps_its_statement_mark {
-    let source = b"async fn value()->uint8{return 3;}\nasync fn probe()->uint8{let x=await value();return x;}\nasync fn main()->uint8{assert(await probe()==3);return 0;}";
+    let source = b"async fn value()->uint8{return 3;}\nasync fn probe()->uint8{let x=await value();return x.Copy.copy();}\nasync fn main()->uint8{assert(await probe()==3);return 0;}";
     codegen.runs(source);
     codegen.present(body: codegen.probe(source), pattern: "@sl.drain(i64 %v");
 }
@@ -107,7 +107,7 @@ test iteration_keeps_the_source_pin_outside_the_body {
             "fn probe(xs:array.InternalArray<uint64>)->uint64{",
             "    var n:uint64=0;",
             "    for x in xs{if x==1{continue;}if x==3{break;}n+=x;}",
-            "    return n;",
+            "    return n.Copy.copy();",
             "}",
             "fn main()->uint8{assert(probe(array.of(uint64(1),uint64(2),uint64(3)))==2);return 0;}"
         )
@@ -125,7 +125,7 @@ test last_use_of_a_local_requires_cleanup_even_on_a_metadata_read {
             "import internal.array;",
             "fn probe(n:uint64)->uint64{",
             "    let xs=array.allocate<uint64>(n);let size=array.capacity(xs);",
-            "    var i:uint64=0;while i<size{i+=1;}return i;",
+            "    var i:uint64=0;while i<size{i+=1;}return i.Copy.copy();",
             "}",
             "fn main()->uint8{assert(probe(4)==4);return 0;}"
         )
@@ -144,7 +144,7 @@ test managed_elements_are_popped_on_continue_and_break {
             "fn probe(xs:array.InternalArray<bytes>)->uint64{",
             "    var n:uint64=0;",
             "    for x in xs{if len(x)==1{continue;}n+=len(x);if n>2{break;}}",
-            "    return n;",
+            "    return n.Copy.copy();",
             "}",
             "fn main()->uint8{let xs=array.of(bytes(text(uint64(1))),bytes(text(uint64(123))));",
             "    assert(probe(xs)==3 && probe(xs)==3);return 0;}"
@@ -161,7 +161,7 @@ test managed_result_transfers_a_release_to_the_caller {
         array.of(
             "import internal.array;",
             "fn make(n:uint64)->array.InternalArray<uint64>{return array.allocate<uint64>(n);}",
-            "fn probe(n:uint64)->uint64{let k=array.capacity(make(n));return k;}",
+            "fn probe(n:uint64)->uint64{let k=array.capacity(make(n));return k.Copy.copy();}",
             "fn main()->uint8{assert(probe(3)==3);return 0;}"
         )
     );
@@ -183,27 +183,30 @@ test scalar_call_in_a_branch_drains_only_inside_the_callee {
 
 test scalar_loop_exits_need_no_cleanup {
     scalar_only(
-        statements: "var i:uint64=0;while i<n{i+=1;if i==1{continue;}if i==3{break;}}if i<n{return i;}return n;",
+        statements: "var i:uint64=0;while i<n{i+=1;if i==1{continue;}if i==3{break;}}if i<n{return i.Copy.copy();}return n.Copy.copy();",
         expected: "3"
     );
 }
 
 test scalar_loop_needs_no_drain {
     scalar_only(
-        statements: "var sum:uint64=0;for i in uint64(0)..n{sum=number_overflow(sum+i);}return sum;",
+        statements: "var sum:uint64=0;for i in uint64(0)..n{sum=number_overflow(sum+i);}return sum.Copy.copy();",
         expected: "6"
     );
 }
 
 test scalar_match_needs_no_resource_region {
-    let source = b"fn probe(n:uint64)->uint64{return match n{0=>n,else=>n-1};}fn main()->uint8{assert(probe(0)==0 && probe(4)==3);return 0;}";
+    let source = b"fn probe(n:uint64)->uint64{return match n{0=>n.Copy.copy(),else=>n-1};}fn main()->uint8{assert(probe(0)==0 && probe(4)==3);return 0;}";
     codegen.runs(source);
     let body = codegen.probe(source);
     codegen.absent(.body, pattern: "@sl.leave(");
 }
 
 test scalar_statement_needs_no_drain {
-    scalar_only(statements: "let next=number_overflow(n+1);return next;", expected: "5");
+    scalar_only(
+        statements: "let next=number_overflow(n+1);return next.Copy.copy();",
+        expected: "5"
+    );
 }
 
 test shared_get_in_a_loop_leaves_no_cleanup_in_the_caller {
@@ -213,7 +216,7 @@ test shared_get_in_a_loop_leaves_no_cleanup_in_the_caller {
             "fn probe(xs:array.Array<uint64>)->uint64{",
             "    var total:uint64=0;",
             "    for index in uint64(0)..len(xs.storage){total+=array.get<uint64>(.xs,.index);}",
-            "    return total;",
+            "    return total.Copy.copy();",
             "}",
             "fn main()->uint8{assert(probe(array.filled<uint64>(count:3,value:2))==6);return 0;}"
         )
@@ -231,7 +234,7 @@ test while_condition_is_cleaned_even_with_a_scalar_body {
             "fn probe(n:uint64)->uint64{",
             "    var i:uint64=0;",
             "    while i<array.capacity(array.allocate<uint64>(n)){i+=1;if i==2{break;}}",
-            "    return i;",
+            "    return i.Copy.copy();",
             "}",
             "fn main()->uint8{assert(probe(0)==0 && probe(3)==2);return 0;}"
         )

@@ -11,7 +11,7 @@ fn requests(file: bytes, input: bytes, stats: array.InternalArray<bytes>) -> Res
             "SLOPPY_CACHE_DIR=session-cache",
             check.compiler(),
             "session",
-            file,
+            file.Copy.copy(),
             "--cache-stats"
         ),
         .input,
@@ -19,7 +19,7 @@ fn requests(file: bytes, input: bytes, stats: array.InternalArray<bytes>) -> Res
     );
     assert(out.status.code == 0 && out.status.signal == 0);
     cli.includes(data: out.stderr, parts: stats);
-    return out.stdout;
+    return out.stdout.Copy.copy();
 }
 
 fn run_suite(dir: bytes, code: int32, parts: array.InternalArray<bytes>) -> void {
@@ -43,15 +43,15 @@ fn run_suite(dir: bytes, code: int32, parts: array.InternalArray<bytes>) -> void
 
 test cached_callback_contract_depends_on_the_actual_error_set {
     let file: bytes = "callbacks.sloppy";
-    let lib: bytes = "module ops;pub struct Failure{}pub struct Other{}pub fn read(x:byte)->Result<byte,Failure>{if x==0{return x;}return err(new Failure{});}";
-    let src: bytes = "import ops;fn apply<T,op:fn(T)->Result<T,ops.Failure>>(x:T)->Result<T,ops.Failure>{return try op(move x);}fn run(x:uint8)->Result<uint8,ops.Failure>{return try apply<uint8,ops.read>(x);}";
+    let lib: bytes = "module ops;pub struct Failure{}pub struct Other{}pub fn read(x:byte)->Result<byte,Failure>{if x==0{return x.Copy.copy();}return err(new Failure{});}";
+    let src: bytes = "import ops;fn apply<T,op:fn(T)->Result<T,ops.Failure>>(x:move T)->Result<T,ops.Failure>{return try op(x);}fn run(x:move uint8)->Result<uint8,ops.Failure>{return try apply<uint8,ops.read>(move x);}";
     check.put(name: "ops.sloppy", src: lib);
     check.put(name: file, .src);
     valid(.file, stats: "validated 1/1 effect graphs");
     valid(.file, stats: "expanded 0/2 files, validated 0/1 effect graphs");
     check.put(
         name: "ops.sloppy",
-        src: "module ops;pub struct Failure{}pub struct Other{}pub fn read(x:byte)->Result<byte,Other>{if x==0{return x;}return err(new Other{});}"
+        src: "module ops;pub struct Failure{}pub struct Other{}pub fn read(x:byte)->Result<byte,Other>{if x==0{return x.Copy.copy();}return err(new Other{});}"
     );
     invalid(.file, stats: "resolved 1/2 modules", message: "E0901");
     invalid(.file, stats: "resolved 0/2 modules", message: "E0901");
@@ -87,7 +87,7 @@ test cached_error_sources_participate_in_the_global_fixed_point {
 
 test changing_an_outer_hook_updates_drop_bounds_even_when_a_child_already_drops {
     let file = b"own_drop.sloppy";
-    let src = b"struct File{n:uint64,impl Drop{fn drop(self:borrow Self)->void{assert(self.n>0);}}}struct Outer{file:File,impl Drop{fn drop(self:borrow Self)->void{assert(self.file.n>0);}}}fn own<T:Drop>(x:T)->T{return move x;}fn f(x:Outer)->Outer{return own<Outer>(move x);}fn other()->bool{return true;}";
+    let src = b"struct File{n:uint64,impl Drop{fn drop(self:borrow Self)->void{assert(self.n>0);}}}struct Outer{file:File,impl Drop{fn drop(self:borrow Self)->void{assert(self.file.n>0);}}}fn own<T:Drop>(x:move T)->T{return move x;}fn f(x:move Outer)->Outer{return own<Outer>(move x);}fn other()->bool{return true;}";
     check.put(name: file, .src);
     valid(.file, stats: "checked 6/6 functions");
     check.put(
@@ -141,7 +141,7 @@ test contracts_pure_bodies_and_nested_types {
             "type Valid=n:int64 satisfies accept(n);",
             "struct Inner{value:Valid} struct Outer{item:Inner}",
             "fn make()->Outer{return new Outer{item:new Inner{value:1}};}",
-            "fn id(n:int64)->int64 satisfies n>0{return n;}",
+            "fn id(n:int64)->int64 satisfies n>0{return n.Copy.copy();}",
             "fn run()->int64{return id(1);}",
             "fn other()->bool{return true;}"
         )
@@ -169,7 +169,7 @@ test disabled_or_unwritable_cache_never_hides_an_error {
     let file: bytes = "invalid.sloppy";
     check.put(name: file, src: "fn f()->bool{return 2;}");
     let fresh: bytes = cli.invoke(
-        argv: array.of("check", file, "--json", "--no-cache"),
+        argv: array.of("check", file.Copy.copy(), "--json", "--no-cache"),
         code: 2,
         custom_std: false
     );
@@ -180,10 +180,10 @@ test disabled_or_unwritable_cache_never_hides_an_error {
             argv: array.of(
                 "-C",
                 check.path("."),
-                setting,
+                setting.Copy.copy(),
                 check.compiler(),
                 "check",
-                file,
+                file.Copy.copy(),
                 "--no-daemon",
                 "--json"
             )
@@ -198,16 +198,16 @@ test disk_hits_recover_all_local_types_and_original_templates {
         name: file,
         src: check.source(
             array.of(
-                "fn id<T>(x:T)->T{let y=move x;return move y;}",
-                "fn use_id(x:uint8)->uint8{let y=id<uint8>(x);return y;}"
+                "fn id<T>(x:move T)->T{let y=move x;return move y;}",
+                "fn use_id(x:uint8)->uint8{let y=id<uint8>(x.Copy.copy());return y.Copy.copy();}"
             )
         )
     );
     valid(.file, stats: "checked 3/3 functions");
     let commands = array.of(
-        array.of(b"type", file, "id.y", "--json"),
-        array.of(b"type", file, "use_id", "--locals", "--json"),
-        array.of(b"inspect", file)
+        array.of(b"type", file.Copy.copy(), "id.y", "--json"),
+        array.of(b"type", file.Copy.copy(), "use_id", "--locals", "--json"),
+        array.of(b"inspect", file.Copy.copy())
     );
     for command in commands {
         var argv = array.of(
@@ -217,12 +217,12 @@ test disk_hits_recover_all_local_types_and_original_templates {
             check.compiler()
         );
         for arg in command {
-            grow.append(borrow argv, arg);
+            grow.append(borrow argv, arg.Copy.copy());
         }
         grow.append(borrow argv, "--no-daemon");
         grow.append(borrow argv, "--cache-stats");
         let result = check.run(program: "env", .argv);
-        var cold = command;
+        var cold = command.Copy.copy();
         grow.append(borrow cold, "--no-cache");
         assert(result.code == 0 && result.stdout == cli.success(cold));
         cli.includes(
@@ -234,7 +234,7 @@ test disk_hits_recover_all_local_types_and_original_templates {
 
 test edits_to_conditional_copy_match_a_clean_check {
     let file = b"conditional_copy.sloppy";
-    let src = b"interface Tag{}struct Box<T>{value:T,impl Copy{}}fn use_box(x:Box<uint64>)->Box<uint64>{return x;}fn id<T>(x:T)->T{return move x;}";
+    let src = b"interface Tag{}struct Box<T>{value:T,impl Copy{}}fn use_box(x:move Box<uint64>)->Box<uint64>{return x.Copy.copy();}fn id<T>(x:move T)->T{return move x;}";
     check.put(name: file, .src);
     valid(.file, stats: "checked 2/2 functions");
     check.put(name: file, src: check.replace(.src, old: "impl Copy{}", value: ""));
@@ -257,7 +257,7 @@ test edits_to_conditional_copy_match_a_clean_check {
 
 test edits_to_generic_copy_bound_match_a_clean_check {
     let file = b"generic_copy_bound.sloppy";
-    let src = b"import internal.array; interface Tag{}fn first<T:Copy>(xs:array.InternalArray<T>)->T{assert(len(xs)>0);return array.at(xs, 0);}fn other()->bool{return true;}";
+    let src = b"import internal.array; interface Tag{}fn first<T:Copy>(xs:array.InternalArray<T>)->T{assert(len(xs)>0);return array.at(xs, 0).Copy.copy();}fn other()->bool{return true;}";
     check.put(name: file, .src);
     valid(.file, stats: "checked 2/2 functions");
     check.put(name: file, src: check.replace(.src, old: ":Copy", value: ""));
@@ -268,7 +268,7 @@ test edits_to_generic_copy_bound_match_a_clean_check {
 
 test edits_to_move_join_match_a_clean_check {
     let file = b"move_join.sloppy";
-    let src = b"interface Tag{}#[derive(Copy)]struct P{x:uint64,}fn f(c:bool)->P{var x=new P{x:1};if c{let y=move x;x=move y;}return x;}fn other()->bool{return true;}";
+    let src = b"interface Tag{}#[derive(Copy)]struct P{x:uint64,}fn f(c:bool)->P{var x=new P{x:1};if c{let y=move x;x=move y;}return x.Copy.copy();}fn other()->bool{return true;}";
     check.put(name: file, .src);
     valid(.file, stats: "checked 2/2 functions");
     check.put(
@@ -282,7 +282,7 @@ test edits_to_move_join_match_a_clean_check {
 
 test edits_to_private_pattern_match_a_clean_check {
     let file = b"private_pattern.sloppy";
-    let src = b"interface Tag{}struct Pair{a:uint64,b:uint64}fn f(p:Pair)->uint64{let Pair{b,a}=move p;return a+b;}fn other()->bool{return true;}";
+    let src = b"interface Tag{}struct Pair{a:uint64,b:uint64}fn f(p:move Pair)->uint64{let Pair{b,a}=move p;return a+b;}fn other()->bool{return true;}";
     check.put(name: file, .src);
     valid(.file, stats: "checked 2/2 functions");
     check.put(
@@ -318,7 +318,7 @@ test explicit_loan_guarantees_are_part_of_the_cached_signature {
     check.put(name: "editing.sloppy", src: lib);
     check.put(
         name: file,
-        src: "import internal.array;import editing;fn read(xs:borrow bytes,i:uint64)->byte{if i>=len(xs){return 0;}editing.set(.i,borrow .xs);return array.at(xs,i);}"
+        src: "import internal.array;import editing;fn read(xs:borrow bytes,i:uint64)->byte{if i>=len(xs){return 0;}editing.set(.i,borrow .xs);return array.at(xs,i).Copy.copy();}"
     );
     valid(.file, stats: "checked 2/2 functions");
     valid(.file, stats: "checked 0/2 functions");
@@ -357,7 +357,7 @@ test generic_instances_and_resolved_constants {
     let src: bytes = check.source(
         array.of(
             "const N:uint8=1;",
-            "fn id<T:Copy>(v:T)->T{return v;}",
+            "fn id<T:Copy>(v:T)->T{return v.Copy.copy();}",
             "fn one()->uint8{return id<uint8>(N);}",
             "fn two()->bool{return id<bool>(true);}"
         )
@@ -368,12 +368,12 @@ test generic_instances_and_resolved_constants {
     valid(.file, stats: "checked 1/5 functions");
     check.put(
         name: file,
-        src: check.replace(.src, old: "return v;", value: "let x:T=v;return x;")
+        src: check.replace(.src, old: "return v.Copy.copy();", value: "let x:T=v;return x.Copy.copy();")
     );
     valid(.file, stats: "checked 4/5 functions");
     check.put(
         name: file,
-        src: check.replace(.src, old: "return v;", value: "let x:T=v;return v;")
+        src: check.replace(.src, old: "return v.Copy.copy();", value: "let x:T=v;return v.Copy.copy();")
     );
     invalid(.file, stats: "checked 3/5 functions", message: "E0401");
 }
@@ -385,7 +385,7 @@ test indirect_refinement_checks_and_ownership {
             "type Valid=n:int64 satisfies n>0;",
             "fn positive(n:int64)->bool{return n satisfies Valid;}",
             "type Handle=Buffer;",
-            "fn drop_it(h:Handle)->void{let a=move h;}",
+            "fn drop_it(h:move Handle)->void{let a=move h;}",
             "fn other()->bool{return true;}"
         )
     );
@@ -405,7 +405,7 @@ test indirect_refinement_checks_and_ownership {
 
 test inferred_bindings_track_mutability_and_callee_types {
     let file: bytes = "inferred.sloppy";
-    let src: bytes = "fn get()->uint16{return 1;}fn f()->uint16{var x=get();x+=1;return x;}";
+    let src: bytes = "fn get()->uint16{return 1;}fn f()->uint16{var x=get();x+=1;return x.Copy.copy();}";
     check.put(name: file, .src);
     valid(.file, stats: "checked 2/2 functions");
     valid(.file, stats: "checked 0/2 functions");
@@ -440,7 +440,7 @@ test loop_effects_follow_the_cached_signature {
     check.put(name: "editing.sloppy", src: lib);
     check.put(
         name: file,
-        src: "import internal.array;import editing;fn read(xs:borrow bytes,i:uint64)->byte{if i>=len(xs){return 0;}for j in 0..len(xs){editing.set(i:j,borrow .xs);}return array.at(xs,i);}"
+        src: "import internal.array;import editing;fn read(xs:borrow bytes,i:uint64)->byte{if i>=len(xs){return 0;}for j in 0..len(xs){editing.set(i:j,borrow .xs);}return array.at(xs,i).Copy.copy();}"
     );
     valid(.file, stats: "checked 2/2 functions");
     valid(.file, stats: "checked 0/2 functions");
@@ -504,18 +504,24 @@ test one_check_answers_many_symbols_and_inspect -> Result<void, process.ProcessE
         src: check.source(
             array.of(
                 "#[derive(Copy)]struct Box<T>{value:T,}",
-                "fn pick<T:Copy>(b:Box<T>)->T{let item=b.value;return item;}",
-                "fn first(b:Box<uint16>)->uint16{let item=pick<uint16>(b);return item;}",
+                "fn pick<T:Copy>(b:Box<T>)->T{let item=b.value;return item.Copy.copy();}",
+                "fn first(b:Box<uint16>)->uint16{let item=pick<uint16>(b);return item.Copy.copy();}",
                 "fn second()->bytes{let item=buffer(8);return freeze(move item);}"
             )
         )
     );
-    let template = cli.success(array.of("type", file, "pick.item", "--json", "--no-cache"));
-    let first = cli.success(array.of("type", file, "first", "--locals", "--json", "--no-cache"));
-    let second = cli.success(array.of("type", file, "second.item", "--json", "--no-cache"));
-    let description = cli.success(array.of("inspect", file, "--no-cache"));
+    let template = cli.success(
+        array.of("type", file.Copy.copy(), "pick.item", "--json", "--no-cache")
+    );
+    let first = cli.success(
+        array.of("type", file.Copy.copy(), "first", "--locals", "--json", "--no-cache")
+    );
+    let second = cli.success(
+        array.of("type", file.Copy.copy(), "second.item", "--json", "--no-cache")
+    );
+    let description = cli.success(array.of("inspect", file.Copy.copy(), "--no-cache"));
     let missing = cli.invoke(
-        argv: array.of("type", file, "missing", "--json", "--no-cache"),
+        argv: array.of("type", file.Copy.copy(), "missing", "--json", "--no-cache"),
         code: 2,
         custom_std: false
     );
@@ -545,7 +551,7 @@ test predicate_body_change_invalidates_a_cached_index_proof {
     check.put(name: "bounds.sloppy", src: lib);
     check.put(
         name: file,
-        src: "import bounds;import internal.array;fn read(xs:bytes,i:uint64)->byte{if len(xs)==2 && bounds.small(i){return array.at(xs,i);}return 0;}"
+        src: "import bounds;import internal.array;fn read(xs:bytes,i:uint64)->byte{if len(xs)==2 && bounds.small(i){return array.at(xs,i).Copy.copy();}return 0;}"
     );
     valid(.file, stats: "checked 2/2 functions");
     valid(.file, stats: "checked 0/2 functions");
@@ -558,7 +564,7 @@ test predicate_body_change_invalidates_a_cached_index_proof {
 
 test proof_change_reloads_a_cached_callers_body {
     let file: bytes = "use_bounds.sloppy";
-    let lib: bytes = "module bounds;pure fn ok(n:int64)->bool{return n>0;}pub fn accept(n:int64)->int64 satisfies ok(n){return n;}";
+    let lib: bytes = "module bounds;pure fn ok(n:int64)->bool{return n>0;}pub fn accept(n:int64)->int64 satisfies ok(n){return n.Copy.copy();}";
     check.put(name: "bounds.sloppy", src: lib);
     check.put(name: file, src: "import bounds;\nfn run()->int64{return bounds.accept(1);}");
     valid(.file, stats: "checked 3/3 functions");
@@ -577,7 +583,7 @@ test proof_change_reloads_a_cached_callers_body {
 
 test proof_through_a_local_length_expires_on_edit {
     let file = b"alias.sloppy";
-    let src = b"import internal.array;fn read(xs:bytes,i:uint64)->byte satisfies i<len(xs){return array.at(xs,i);}fn f(xs:bytes,i:uint64)->byte{let n=len(xs);if i<n{return read(.xs,.i);}return 0;}";
+    let src = b"import internal.array;fn read(xs:bytes,i:uint64)->byte satisfies i<len(xs){return array.at(xs,i).Copy.copy();}fn f(xs:bytes,i:uint64)->byte{let n=len(xs);if i<n{return read(.xs,.i);}return 0;}";
     check.put(name: file, .src);
     valid(.file, stats: "checked 2/2 functions");
     valid(.file, stats: "checked 0/2 functions");
@@ -606,7 +612,7 @@ test session_diagnostics_and_test_source_are_checked -> Result<void, process.Pro
     let file = b"broken.sloppy";
     check.put(name: file, src: "fn f()->uint8{return true;}");
     let diagnostic = cli.invoke(
-        argv: array.of("check", file, "--no-cache", "--json"),
+        argv: array.of("check", file.Copy.copy(), "--no-cache", "--json"),
         code: 2,
         custom_std: false
     );
@@ -623,7 +629,7 @@ test session_diagnostics_and_test_source_are_checked -> Result<void, process.Pro
         src: "fn helper()->bool{return true;}test sample {let ok=f();assert(ok);}"
     );
     let invalid_source = cli.invoke(
-        argv: array.of("check", suite, "--no-cache", "--json"),
+        argv: array.of("check", suite.Copy.copy(), "--no-cache", "--json"),
         code: 2,
         custom_std: false
     );
@@ -635,7 +641,9 @@ test session_diagnostics_and_test_source_are_checked -> Result<void, process.Pro
         ) == invalid_source + invalid_source
     );
     check.put(name: file, src: "fn f()->bool{return true;}");
-    let valid_local = cli.success(array.of("type", suite, "sample.ok", "--no-cache", "--json"));
+    let valid_local = cli.success(
+        array.of("type", suite.Copy.copy(), "sample.ok", "--no-cache", "--json")
+    );
     let answers = try requests(
         file: suite,
         input: "type sample.ok\ncheck\n",
@@ -646,7 +654,7 @@ test session_diagnostics_and_test_source_are_checked -> Result<void, process.Pro
 
 test specialization_moves_between_files {
     let file: bytes = "shared.sloppy";
-    let lib: bytes = "module util;pub fn id<T:Copy>(v:T)->T{return v;}pub fn zero()->uint8{return 0;}";
+    let lib: bytes = "module util;pub fn id<T:Copy>(v:T)->T{return v.Copy.copy();}pub fn zero()->uint8{return 0;}";
     let mid: bytes = "module client;import util;pub fn call()->uint8{return util.id<uint8>(1);}";
     check.put(name: "util.sloppy", src: lib);
     check.put(name: "client.sloppy", src: mid);
@@ -671,7 +679,7 @@ test specialization_moves_between_files {
     valid(.file, stats: "checked 1/5 functions, resolved 1/3 modules, expanded 2/3 files");
     check.put(
         name: "util.sloppy",
-        src: check.replace(src: lib, old: "return v;", value: "let x:T=v;return v;")
+        src: check.replace(src: lib, old: "return v.Copy.copy();", value: "let x:T=v;return v.Copy.copy();")
     );
     invalid(.file, stats: "resolved 1/3 modules, expanded 3/3 files", message: "E0401");
 }

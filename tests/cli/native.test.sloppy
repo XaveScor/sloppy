@@ -8,11 +8,11 @@ test aggregate_arguments_keep_distinct_snapshots_and_visit_only_the_active_varia
                 "#[derive(Copy)]struct Values {items:array.InternalArray<bytes>,}",
                 "type Choice=| Text|Values;",
                 "fn combine(left:Text,right:Text)->Text{return new Text{value:left.value+right.value};}",
-                "fn replace(saved:Text,target:borrow Text)->Text{target.value=\"new\";return saved;}",
+                "fn replace(saved:Text,target:borrow Text)->Text{target.value=\"new\";return saved.Copy.copy();}",
                 "fn unwrap(item:Choice)->bytes {",
-                "    match item {(t:Text)=>return t.value,(v:Values)=>{assert(len(v.items)>0);return array.at(v.items, 0);}}",
+                "    match item {(t:Text)=>return t.value.Copy.copy(),(v:Values)=>{assert(len(v.items)>0);return array.at(v.items, 0).Copy.copy();}}",
                 "}",
-                "async fn pause(input:Text)->bytes{return input.value;}",
+                "async fn pause(input:Text)->bytes{return input.value.Copy.copy();}",
                 "async fn main()->uint8 {",
                 "    var a=new Text{value:bytes(text(12))};",
                 "    let b=new Text{value:bytes(text(34))};",
@@ -20,8 +20,8 @@ test aggregate_arguments_keep_distinct_snapshots_and_visit_only_the_active_varia
                 "    assert(c.value==\"1234\");",
                 "    let old=replace(saved:c,target:borrow a);",
                 "    assert(old.value==\"1234\" && a.value==\"new\");",
-                "    let items=array.of(old.value,b.value);",
-                "    let choices:array.InternalArray<Choice>=array.of(Choice(old),Choice(new Values{items:array.section(items, start: 1)}));",
+                "    let items=array.of(old.value.Copy.copy(),b.value.Copy.copy());",
+                "    let choices:array.InternalArray<Choice>=array.of(Choice(old.Copy.copy()),Choice(new Values{items:array.section(items, start: 1)}));",
                 "    assert(len(choices)==2 && unwrap(array.at(choices, 0))==\"1234\" && unwrap(array.at(choices, 1))==\"34\");",
                 "    assert(await pause(old)==\"1234\");",
                 "    return 0;",
@@ -42,11 +42,11 @@ test emits_only_concrete_specializations_once {
     let ir = emit(p: fixture.project(), source: fixture.source(
         array.of(
             "import internal.array; struct Box<T> { value: T }",
-            "fn wrap<T>(x: T) -> Box<T> { return new Box<T> { value: move x }; }",
-            "fn unused<T>(x: T) -> T { return move x; }",
-            "fn one(x: str) -> str { return wrap<str>(wrap<str>(x).value).value; }",
-            "fn two(x: bytes) -> bytes { return wrap<bytes>(x).value; }",
-            "fn three(x: array.InternalArray<byte>) -> array.InternalArray<uint8> { return wrap<array.InternalArray<uint8>>(x).value; }",
+            "fn wrap<T>(x:move T) -> Box<T> { return new Box<T> { value: move x }; }",
+            "fn unused<T>(x:move T) -> T { return move x; }",
+            "fn one(x: str) -> str { return wrap<str>(wrap<str>(x.Copy.copy()).value.Copy.copy()).value; }",
+            "fn two(x: bytes) -> bytes { return wrap<bytes>(x.Copy.copy()).value; }",
+            "fn three(x: array.InternalArray<byte>) -> array.InternalArray<uint8> { return wrap<array.InternalArray<uint8>>(x.Copy.copy()).value; }",
             "fn main()->uint8 {assert(one(\"x\")==\"x\");assert(two(\"x\")==three(\"x\"));return 0;}"
         )
     ));
@@ -96,7 +96,7 @@ test emitted_integer_storage_widths {
             let name = prefix + width;
             let ir = emit(
                 .p,
-                source: b"struct Pair {field:" + name + "} fn identity(n:" + name + ")->" + name + "{return n;}fn main()->uint8{assert(identity(0)==0);return 0;}"
+                source: b"struct Pair {field:" + name + "} fn identity(n:" + name + ")->" + name + "{return n.Copy.copy();}fn main()->uint8{assert(identity(0)==0);return 0;}"
             );
             fixture.includes(
                 data: ir,
@@ -119,7 +119,7 @@ test errors_drop_moved_owners_but_preserve_the_callers_other_handles {
                 "    try io.print(bytes(text(n))) match {(e:io.WriteError)=>{panic(e.message);}};",
                 "}",
                 "fn fail()->Result<void,Failed> {return err(new Failed{});}",
-                "fn pass(t:Ticket)->Result<void,Failed> {",
+                "fn pass(t:move Ticket)->Result<void,Failed> {",
                 "    let x=new Ticket{id:3};",
                 "    try fail();",
                 "}",
@@ -161,7 +161,7 @@ test frontend_and_backend_errors_do_not_emit_a_module {
             b"E0301"
         ),
         array.of(
-            b"async fn task(b:Buffer)->void{} async fn main()->uint8{let b=buffer(0);await task(move b);await task(move b);return 0;}",
+            b"async fn task(b:move Buffer)->void{} async fn main()->uint8{let b=buffer(0);await task(move b);await task(move b);return 0;}",
             b"E0701"
         )
     );
@@ -170,7 +170,10 @@ test frontend_and_backend_errors_do_not_emit_a_module {
         fixture.put(file: p + "/app.sloppy", data: array.at(pair, 0));
         let out = fixture.invoke(.p, argv: array.of("build", "app.sloppy", "--emit-llvm"));
         fixture.expect(.out, code: 2);
-        fixture.includes(data: out.stderr, parts: array.of(array.at(pair, 1)));
+        fixture.includes(
+            data: out.stderr,
+            parts: array.of(array.at(pair, 1).Copy.copy())
+        );
         assert(!fixture.exists(p + "/app.ll"));
     }
     fixture.put(file: p + "/app.sloppy", data: recursive());
@@ -196,7 +199,7 @@ test llvm_compiles_its_own_emitter_and_runs_its_tests {
 
 test llvm_executes_example_and_library_suites {
     for suite in array.of(b"examples", b"std", b"tests/results", b"tests/check/asynchronous.sloppy") {
-        let result = fixture.call(array.of(fixture.exe(), "test", suite, "--backend", "llvm", "--no-cache"));
+        let result = fixture.call(array.of(fixture.exe(), "test", suite.Copy.copy(), "--backend", "llvm", "--no-cache"));
         fixture.includes(data: result.stdout, parts: array.of(" ... ok"));
     }
 }
@@ -216,7 +219,7 @@ test loop_roots_survive_inner_loops_and_retire_on_every_exit {
                 "        if word==\"33\" {break;}",
                 "        count+=i;",
                 "    }",
-                "    return count;",
+                "    return count.Copy.copy();",
                 "}"
             )
         )
@@ -316,9 +319,15 @@ test test_runner_reports_panics_and_uncaught_results {
         fixture.put(file: p + "/unit.test.sloppy", data: array.at(pair, 0));
         let out = fixture.invoke(.p, argv: array.of("test", "unit.sloppy", "--backend=llvm"));
         fixture.expect(.out, code: 1);
-        fixture.includes(data: out.stderr, parts: array.of(array.at(pair, 1)));
+        fixture.includes(
+            data: out.stderr,
+            parts: array.of(array.at(pair, 1).Copy.copy())
+        );
         if fixture.has(data: array.at(pair, 1), part: "uncaught") {
-            fixture.includes(data: out.stdout, parts: array.of(array.at(pair, 1)));
+            fixture.includes(
+                data: out.stdout,
+                parts: array.of(array.at(pair, 1).Copy.copy())
+            );
         }
     }
 }
@@ -330,7 +339,7 @@ test unwinding_releases_files_before_the_process_exits {
         source: fixture.source(
             array.of(
                 "import std.fs;",
-                "fn crash(f: fs.File) -> void {panic(\"stop\");}",
+                "fn crash(f: move fs.File) -> void {panic(\"stop\");}",
                 "fn run(early: bool) -> Result<void,fs.FileError> {",
                 "    let file = try fs.open_read(\"app.ll\");",
                 "    if early {panic(\"stop\");}",
@@ -373,7 +382,7 @@ test unwinding_releases_files_before_the_process_exits {
     let options: array.InternalArray<array.InternalArray<bytes>> = array.of(array.of(), array.of("early"));
     for extra in options {
         let out = fixture.execute(
-            argv: fixture.append(argv: array.of("env", "-C", p, "./app"), .extra),
+            argv: fixture.append(argv: array.of("env", "-C", p.Copy.copy(), "./app"), .extra),
             input: ""
         );
         fixture.expect(.out, code: 101);

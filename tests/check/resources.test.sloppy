@@ -9,28 +9,31 @@ test argument_evaluation_uses_source_order_including_nested_calls {
             "fn probe(x:borrow fs.File)->bool{return len(try fs.read_all(borrow x) match {(_:fs.FileError)=>return false})>0;}",
             "fn one(a:borrow fs.File,b:bool)->bool{return probe(borrow a) && b;}",
             "fn two(a:borrow fs.File,b:borrow fs.File)->bool{return probe(borrow a) && probe(borrow b);}",
-            "fn both(a:borrow fs.File,b:fs.File)->bool{fs.close(move b);return probe(borrow a);}",
-            "fn sink(a:fs.File,b:fs.File)->void{fs.close(move a);fs.close(move b);}"
+            "fn both(a:borrow fs.File,b:move fs.File)->bool{fs.close(move b);return probe(borrow a);}",
+            "fn sink(a:move fs.File,b:move fs.File)->void{fs.close(move a);fs.close(move b);}"
         )
     );
     accepts(funcs + " fn f(x:borrow fs.File)->bool{return one(b:probe(borrow x),a:borrow x);}");
     rejects(
-        src: funcs + " fn f(owner:fs.File)->bool{var x=move owner;return one(a:borrow x,b:probe(borrow x));}",
+        src: funcs + " fn f(owner:move fs.File)->bool{var x=move owner;return one(a:borrow x,b:probe(borrow x));}",
         message: "E0704"
     );
     rejects(
-        src: funcs + " fn f(owner:fs.File)->bool{var x=move owner;return two(a:borrow x,b:borrow x);}",
+        src: funcs + " fn f(owner:move fs.File)->bool{var x=move owner;return two(a:borrow x,b:borrow x);}",
         message: "E0704"
     );
     rejects(
-        src: funcs + " fn f(owner:fs.File)->bool{var x=move owner;return both(a:borrow x,b:move x);}",
+        src: funcs + " fn f(owner:move fs.File)->bool{var x=move owner;return both(a:borrow x,b:move x);}",
         message: "E0704"
     );
     rejects(
-        src: funcs + " fn f(owner:fs.File)->bool{var x=move owner;return both(b:move x,a:borrow x);}",
+        src: funcs + " fn f(owner:move fs.File)->bool{var x=move owner;return both(b:move x,a:borrow x);}",
         message: "E0701"
     );
-    rejects(src: funcs + " fn f(x:fs.File)->void{sink(a:move x,b:move x);}", message: "E0701");
+    rejects(
+        src: funcs + " fn f(x:move fs.File)->void{sink(a:move x,b:move x);}",
+        message: "E0701"
+    );
 }
 
 test borrows_are_exclusive_temporary_and_explicit {
@@ -48,17 +51,17 @@ test borrows_are_exclusive_temporary_and_explicit {
     let invalid: array.InternalArray<bytes> = array.of(
         "fn f(x:borrow fs.File)->fs.File{return move x;}",
         "fn f(x:borrow fs.File)->void{fs.close(move x);}",
-        "fn f(x:fs.File)->fs.File{return borrow x;}",
-        "fn f(x:fs.File)->void{fs.close(borrow x);}",
-        "fn f(x:fs.File)->void{let y:fs.File=borrow x;}",
-        "fn f(x:fs.File)->void{let y:borrow fs.File=borrow x;}",
-        "fn f(x:fs.File)->borrow fs.File{return borrow x;}",
+        "fn f(x:move fs.File)->fs.File{return borrow x;}",
+        "fn f(x:move fs.File)->void{fs.close(borrow x);}",
+        "fn f(x:move fs.File)->void{let y:fs.File=borrow x;}",
+        "fn f(x:move fs.File)->void{let y:borrow fs.File=borrow x;}",
+        "fn f(x:move fs.File)->borrow fs.File{return borrow x;}",
         "struct S{x:borrow fs.File}",
         "fn f(x:bytes)->Result<bytes,fs.FileError> {return try fs.read_all(borrow x);}",
         "fn f(x:borrow fs.File)->bytes{return fs.read_all(x);}",
-        "fn f(x:fs.File)->bytes{return fs.read_all(move x);}",
-        "fn f(x:fs.File)->bytes{return fs.read_all(x);}",
-        "fn f(x:fs.File)->bytes{return fs.read_all(borrow move x);}"
+        "fn f(x:move fs.File)->bytes{return fs.read_all(move x);}",
+        "fn f(x:move fs.File)->bytes{return fs.read_all(x);}",
+        "fn f(x:move fs.File)->bytes{return fs.read_all(borrow move x);}"
     );
     for src in invalid {
         rejects(.src, message: "E0704");
@@ -135,7 +138,7 @@ test file_signatures_and_errors {
     accepts("fn f(path:bytes)->Result<fs.File,fs.FileError> {return try fs.open_read(path);}");
     accepts("fn f(x:borrow fs.File)->Result<bytes,fs.FileError> {return try fs.read_all(borrow x);}");
     accepts("fn f(x:borrow fs.File,n:uint64)->Result<fs.ReadChunk,fs.FileError> {return try fs.read_chunk(file:borrow x,limit:n);}");
-    accepts("fn f(x:fs.File)->void{fs.close(move x);}");
+    accepts("fn f(x:move fs.File)->void{fs.close(move x);}");
     rejects(
         src: "fn f()->fs.File{return fs.open_read(4);}",
         message: "expected internal.array.InternalArray<uint8>"
@@ -176,7 +179,7 @@ test file_signatures_and_errors {
 }
 
 test inferred_owners_survive_destructuring_and_branch_joins {
-    let prefix: bytes = "fn f(x:fs.File,b:bool)->void{let (y,flag)=(move x,b);";
+    let prefix: bytes = "fn f(x:move fs.File,b:bool)->void{let (y,flag)=(move x,b.Copy.copy());";
     accepts(prefix + "if flag{fs.close(move y);}else{panic(\"stop\");}}");
     rejects(
         src: prefix + "if flag{fs.close(move y);}}",
@@ -201,18 +204,18 @@ test loops_check_normal_back_edges_break_continue_and_return {
                 "            if len(data)==0 {break;}",
                 "    }",
                 "}",
-                "fn loop_outer(owner:fs.File,b:bool)->Result<void,fs.FileError> {var f=move owner;",
+                "fn loop_outer(owner:move fs.File,b:bool)->Result<void,fs.FileError> {var f=move owner;",
                 "    while b {if try fs.read_chunk(file: borrow f, limit: 1).eof {continue;}break;}",
                 "    fs.close(move f);",
                 "}",
-                "fn loop_return(f:fs.File,b:bool)->fs.File{while b {return move f;}return move f;}"
+                "fn loop_return(f:move fs.File,b:bool)->fs.File{while b {return move f;}return move f;}"
             )
         )
     );
     let outer_edges: array.InternalArray<bytes> = array.of("", "continue;", "break;");
     for edge in outer_edges {
         rejects(
-            src: "fn f(x:fs.File,b:bool)->void{while b{fs.close(move x);" + edge + "}fs.close(move x);}",
+            src: "fn f(x:move fs.File,b:bool)->void{while b{fs.close(move x);" + edge + "}fs.close(move x);}",
             message: "E0707"
         );
     }
@@ -221,7 +224,7 @@ test loops_check_normal_back_edges_break_continue_and_return {
         accepts("fn f(b:bool)->Result<void,fs.FileError> {while b{var x:fs.File=try fs.open_read(\"a\");" + inner_edge + "}}");
     }
     rejects(
-        src: "fn end(x:fs.File)->bool{fs.close(move x);return true;}fn f(x:fs.File)->void{while end(move x){continue;}}",
+        src: "fn end(x:move fs.File)->bool{fs.close(move x);return true;}fn f(x:move fs.File)->void{while end(move x){continue;}}",
         message: "E0707"
     );
     accepts("fn f(b:bool)->Result<void,fs.FileError> {while b{var x:fs.File=try fs.open_read(\"a\");while b{break;}break;}}");
@@ -230,7 +233,7 @@ test loops_check_normal_back_edges_break_continue_and_return {
 test nested_consumption_obeys_evaluation_order {
     let prelude: bytes = check.source(
         array.of(
-            "fn consume(x:fs.File)->answer:int64 satisfies answer>=0 && answer<=0 {fs.close(move x);return 0;}",
+            "fn consume(x:move fs.File)->answer:int64 satisfies answer>=0 && answer<=0 {fs.close(move x);return 0;}",
             "fn probe(x:borrow fs.File)->answer:int64 satisfies answer>=0 && answer<=0 {",
             "    let data:bytes=try fs.read_all(borrow x) match {(_:fs.FileError)=>return 0};assert(len(data)==0);return 0;",
             "}",
@@ -238,11 +241,11 @@ test nested_consumption_obeys_evaluation_order {
         )
     );
     let bodies: array.InternalArray<bytes> = array.of(
-        "let a:Pair=new Pair{b:consume(move x),a:probe(borrow x)};return a.a;",
-        "let a:array.InternalArray<int64>=array.of(consume(move x),consume(move x));return array.at(a, 0);",
-        "var a:array.InternalArray<int64>=array.of(0);array.at(a, consume(move x))=probe(borrow x);return array.at(a, 0);",
+        "let a:Pair=new Pair{b:consume(move x),a:probe(borrow x)};return a.a.Copy.copy();",
+        "let a:array.InternalArray<int64>=array.of(consume(move x),consume(move x));return array.at(a, 0).Copy.copy();",
+        "var a:array.InternalArray<int64>=array.of(0);array.at(a, consume(move x))=probe(borrow x);return array.at(a, 0).Copy.copy();",
         "var a:array.InternalArray<int64>=array.of();grow.append(borrow a,consume(move x));return probe(borrow x);",
-        "for i in consume(move x)..probe(borrow x) {return i;}return 0;",
+        "for i in consume(move x)..probe(borrow x) {return i.Copy.copy();}return 0;",
         "let a:int64=consume(move x);return consume(move x);"
     );
     for body in bodies {
@@ -255,58 +258,61 @@ test nested_consumption_obeys_evaluation_order {
             }
         };
         rejects(
-            src: imports + prelude + " fn f(owner:fs.File)->int64{var x=move owner;" + body + "}",
+            src: imports + prelude + " fn f(owner:move fs.File)->int64{var x=move owner;" + body + "}",
             message: "E0701"
         );
     }
-    accepts(prelude + " fn f(owner:fs.File)->Pair{var x=move owner;return new Pair{b:probe(borrow x),a:consume(move x)};}");
+    accepts(prelude + " fn f(owner:move fs.File)->Pair{var x=move owner;return new Pair{b:probe(borrow x),a:consume(move x)};}");
 }
 
 test ownership_at_branches_short_circuits_and_panics {
     accepts(
         check.source(
             array.of(
-                "fn end(x:fs.File)->bool{fs.close(move x);return true;}",
-                "fn direct(x:fs.File,b:bool)->void{if b {fs.close(move x);}else{fs.close(move x);}}",
-                "fn early(x:fs.File,b:bool)->void{if b {fs.close(move x);return;}fs.close(move x);}",
-                "fn die(x:fs.File,b:bool)->void{if b {panic(\"aborted\");}fs.close(move x);}"
+                "fn end(x:move fs.File)->bool{fs.close(move x);return true;}",
+                "fn direct(x:move fs.File,b:bool)->void{if b {fs.close(move x);}else{fs.close(move x);}}",
+                "fn early(x:move fs.File,b:bool)->void{if b {fs.close(move x);return;}fs.close(move x);}",
+                "fn die(x:move fs.File,b:bool)->void{if b {panic(\"aborted\");}fs.close(move x);}"
             )
         )
     );
-    rejects(src: "fn f(x:fs.File,b:bool)->void{if b{fs.close(move x);}}", message: "E0706");
+    rejects(
+        src: "fn f(x:move fs.File,b:bool)->void{if b{fs.close(move x);}}",
+        message: "E0706"
+    );
     let operators: array.InternalArray<bytes> = array.of("&&", "||");
     for op in operators {
         rejects(
             src: check.source(
                 array.of(
-                    "fn end(x:fs.File)->bool{fs.close(move x);return true;}",
-                    "fn f(x:fs.File,b:bool)->bool{return b " + op + " end(move x);}"
+                    "fn end(x:move fs.File)->bool{fs.close(move x);return true;}",
+                    "fn f(x:move fs.File,b:bool)->bool{return b " + op + " end(move x);}"
                 )
             ),
             message: "E0706"
         );
     }
     rejects(
-        src: "fn f(x:fs.File,b:bool)->void{if b{fs.close(move x);}else{fs.close(move x);}fs.close(move x);}",
+        src: "fn f(x:move fs.File,b:bool)->void{if b{fs.close(move x);}else{fs.close(move x);}fs.close(move x);}",
         message: "E0701"
     );
 }
 
 test ownership_on_error_tracks_the_exact_point_of_failure {
     let prelude: bytes = "struct E {} fn fail()->Result<void,E> {return err(new E{});} ";
-    accepts(prelude + "fn use_file(f:fs.File)->void{try fail() match {(_:E)=>{fs.close(move f);return;}};fs.close(move f);}");
-    accepts(prelude + "fn use_file(f:fs.File)->Result<void,E> {try fail();fs.close(move f);}");
+    accepts(prelude + "fn use_file(f:move fs.File)->void{try fail() match {(_:E)=>{fs.close(move f);return;}};fs.close(move f);}");
+    accepts(prelude + "fn use_file(f:move fs.File)->Result<void,E> {try fail();fs.close(move f);}");
     rejects(
-        src: prelude + "fn use_file(f:fs.File)->void{fs.close(move f);try fail() match {(_:E)=>{fs.close(move f);}};}",
+        src: prelude + "fn use_file(f:move fs.File)->void{fs.close(move f);try fail() match {(_:E)=>{fs.close(move f);}};}",
         message: "E0701"
     );
     rejects(
-        src: prelude + "fn use_file(f:fs.File)->void{try fail() match {(_:E)=>{fs.close(move f);}};fs.close(move f);}",
+        src: prelude + "fn use_file(f:move fs.File)->void{try fail() match {(_:E)=>{fs.close(move f);}};fs.close(move f);}",
         message: "E0706"
     );
-    accepts(prelude + "fn use_file(f:fs.File)->void{try fail() match {(_:E)=>return};fs.close(move f);}");
+    accepts(prelude + "fn use_file(f:move fs.File)->void{try fail() match {(_:E)=>return};fs.close(move f);}");
     rejects(
-        src: prelude + "fn use_file(f:fs.File)->void{try fail() match {(_:E)=>{fs.close(move f);}};}",
+        src: prelude + "fn use_file(f:move fs.File)->void{try fail() match {(_:E)=>{fs.close(move f);}};}",
         message: "E0706"
     );
 }
@@ -315,44 +321,44 @@ test ownership_transfers_and_unused_resources {
     accepts(
         check.source(
             array.of(
-                "fn identity(f:fs.File)->fs.File{return move f;}",
-                "fn use_file(f:fs.File)->Result<bytes,fs.FileError> {",
+                "fn identity(f:move fs.File)->fs.File{return move f;}",
+                "fn use_file(f:move fs.File)->Result<bytes,fs.FileError> {",
                 "    let a:fs.File=identity(move f);",
                 "    var b:fs.File=move a;",
                 "    let data:bytes=try fs.read_all(borrow b);",
                 "    fs.close(move b);",
-                "    return data;",
+                "    return data.Copy.copy();",
                 "}",
-                "fn forward(r:fs.File)->fs.File{return move r;}",
-                "fn direct(f:fs.File)->void{fs.close(identity(move f));}"
+                "fn forward(r:move fs.File)->fs.File{return move r;}",
+                "fn direct(f:move fs.File)->void{fs.close(identity(move f));}"
             )
         )
     );
     let implicit_drops: array.InternalArray<bytes> = array.of(
-        "fn f(x:fs.File)->void{}",
-        "fn f(x:fs.File)->void{return;}",
-        "fn f(x:fs.File)->void{let a:fs.File=move x;}",
-        "fn f(owner:fs.File)->Result<bytes,fs.FileError> {var x=move owner;return try fs.read_all(borrow x);}",
-        "fn f(x:fs.File,b:bool)->void{if b{return;}fs.close(move x);}",
+        "fn f(x:move fs.File)->void{}",
+        "fn f(x:move fs.File)->void{return;}",
+        "fn f(x:move fs.File)->void{let a:fs.File=move x;}",
+        "fn f(owner:move fs.File)->Result<bytes,fs.FileError> {var x=move owner;return try fs.read_all(borrow x);}",
+        "fn f(x:move fs.File,b:bool)->void{if b{return;}fs.close(move x);}",
         "fn unused_file()->Result<void,fs.FileError> {var f:fs.File=try fs.open_read(\"x\");}"
     );
     for src in implicit_drops {
         accepts(src);
     }
     let copies: array.InternalArray<bytes> = array.of(
-        "fn f(x:fs.File)->fs.File{return x;}",
-        "fn f(x:fs.File)->void{fs.close(x);}",
-        "fn f(x:fs.File)->fs.File{let y:fs.File=x;return move y;}",
+        "fn f(x:move fs.File)->fs.File{return x.Copy.copy();}",
+        "fn f(x:move fs.File)->void{fs.close(x);}",
+        "fn f(x:move fs.File)->fs.File{let y:fs.File=x;return move y;}",
         "fn f()->fs.File{return move fs.open_read(\"x\");}",
-        "fn f(x:fs.File)->fs.File{return move move x;}"
+        "fn f(x:move fs.File)->fs.File{return move move x;}"
     );
     for copied in copies {
         rejects(src: copied, message: "E0703");
     }
     let after_move: array.InternalArray<bytes> = array.of(
-        "fn f(x:fs.File)->void{fs.close(move x);fs.close(move x);}",
-        "fn f(owner:fs.File)->Result<bytes,fs.FileError> {var x=move owner;fs.close(move x);return try fs.read_all(borrow x);}",
-        "fn f(x:fs.File)->fs.File{let y:fs.File=move x;fs.close(move y);return move x;}"
+        "fn f(x:move fs.File)->void{fs.close(move x);fs.close(move x);}",
+        "fn f(owner:move fs.File)->Result<bytes,fs.FileError> {var x=move owner;fs.close(move x);return try fs.read_all(borrow x);}",
+        "fn f(x:move fs.File)->fs.File{let y:fs.File=move x;fs.close(move y);return move x;}"
     );
     for moved in after_move {
         rejects(src: moved, message: "E0701");
@@ -376,14 +382,14 @@ test resources_cannot_be_fabricated_or_stored_in_copyable_types {
         "import internal.array; struct S { files:array.InternalArray<array.InternalArray<fs.File>> }",
         "import internal.array; fn f(x:array.InternalArray<fs.File>)->void{}",
         "import internal.array; fn f()->array.InternalArray<fs.File>{return array.of();}",
-        "fn f(x:fs.File)->void{var y:fs.File=move x;}",
+        "fn f(x:move fs.File)->void{var y:fs.File=move x;}",
         "import internal.array; fn f()->void{let a:array.InternalArray<fs.File>=array.of();}"
     );
     for src in stored {
         accepts(src);
     }
     rejects(src: "#[derive(Copy)]struct S{file:fs.File,}", message: "prevents Copy");
-    rejects(src: "fn f(x:fs.File,y:fs.File)->void{x=move y;}", message: "immutable");
+    rejects(src: "fn f(x:move fs.File,y:move fs.File)->void{x=move y;}", message: "immutable");
 }
 
 test stream_with_multiple_files_short_final_chunk_and_io_errors {

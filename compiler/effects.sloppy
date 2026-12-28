@@ -64,8 +64,12 @@ pub struct Unused {
 
 pub fn begin(ctx: Context, owner: bytes, declared: array.InternalArray<bytes>) -> Flow {
     return new Flow {
-        .ctx,
-        summary: new Summary { .owner, .declared, sources: array.of() },
+        ctx: ctx.Copy.copy(),
+        summary: new Summary {
+            owner: owner.Copy.copy(),
+            declared: declared.Copy.copy(),
+            sources: array.of(),
+        },
     };
 }
 
@@ -88,7 +92,7 @@ pub fn call(
 // Visit in declaration order, including the first invalid alternative.
 // Reuse stack slots so popping does not copy the remaining work.
 fn cases(ctx: Context, ty: Payload) -> Result<array.InternalArray<bytes>, Problem> {
-    var pending = array.of(ty);
+    var pending = array.of(ty.Copy.copy());
     var depth: uint64 = 1;
     var seen = set.empty();
     return collect {
@@ -110,10 +114,10 @@ fn cases(ctx: Context, ty: Payload) -> Result<array.InternalArray<bytes>, Proble
                     i = i - 1;
                     let child = payload(array.at(variants, i));
                     if depth < len(pending) {
-                        array.at(pending, depth) = child;
+                        array.at(pending, depth) = child.Copy.copy();
                     } else {
                         assert(depth == len(pending));
-                        grow.append(borrow pending, child);
+                        grow.append(borrow pending, child.Copy.copy());
                     }
                     depth += 1;
                 }
@@ -121,7 +125,7 @@ fn cases(ctx: Context, ty: Payload) -> Result<array.InternalArray<bytes>, Proble
                 if current.name == "Success" || !set.contains(s: ctx.registry.records, key: current.name) {
                     return err(invalid(message: b"error must be a struct, got '" + current.name + "'"));
                 }
-                yield current.name;
+                yield current.name.Copy.copy();
             }
         }
     };
@@ -153,12 +157,18 @@ fn flatten(ctx: Context, file: uint64, items: array.InternalArray<ast.ErrorType>
                         types.issue(.file, at: e.at, code: "E0202", message: b"duplicate error '" + leaf + "'")
                     );
                 }
-                let ty = ast.Type(new ast.Named { parameter: false, name: leaf, arguments_list: array.of() });
-                yield new ast.ErrorType { at: e.at, .ty };
+                let ty = ast.Type(
+                    new ast.Named {
+                        parameter: false,
+                        name: leaf.Copy.copy(),
+                        arguments_list: array.of(),
+                    }
+                );
+                yield new ast.ErrorType { at: e.at.Copy.copy(), ty: ty.Copy.copy() };
             }
         }
     };
-    return new Declaration { items: out, names: seen };
+    return new Declaration { items: out.Copy.copy(), names: seen.Copy.copy() };
 }
 
 // These are precisely the inputs of unused(), apart from the builtin table
@@ -174,11 +184,11 @@ pub fn graph(ctx: Context, functions: array.InternalArray<Summary>) -> bytes {
             cache.write_bytes(borrow .w, v: save_sources(f));
         }
     }
-    return w.data;
+    return w.data.Copy.copy();
 }
 
 fn invalid(message: bytes) -> Problem {
-    return new Problem { code: "E0202", .message };
+    return new Problem { code: "E0202", message: message.Copy.copy() };
 }
 
 // Qualified identifiers and specialization names cannot contain a zero byte.
@@ -188,7 +198,7 @@ fn key(owner: bytes, name: bytes) -> bytes {
 
 fn payload(item: ast.Type) -> Payload {
     if let n: ast.Named = item {
-        return new Payload { name: n.name, named: !n.parameter };
+        return new Payload { name: n.name.Copy.copy(), named: !n.parameter };
     }
     return new Payload { name: generics.spelling(.item, key: false), named: false };
 }
@@ -196,8 +206,8 @@ fn payload(item: ast.Type) -> Payload {
 // Preserve original templates for inspect. Only expanded signatures use leaf types.
 pub fn prepare(program: borrow generics.Output, registry: types.Registry) -> Result<Context, generics.Failure> {
     var ctx = new Context {
-        .registry,
-        nominal: program.nominal,
+        registry: registry.Copy.copy(),
+        nominal: program.nominal.Copy.copy(),
         callbacks: set.empty(),
     };
     for c in program.checks {
@@ -220,38 +230,44 @@ pub fn prepare(program: borrow generics.Output, registry: types.Registry) -> Res
         for cb in program.callbacks {
             assert(set.insert(s: borrow ctx.callbacks, key: cb.name));
             let callback_decl = try flatten(.ctx, file: cb.proto.file, items: cb.proto.item.failures);
-            var callback = cb;
-            callback.proto.item.failures = callback_decl.items;
-            yield callback;
+            var callback = cb.Copy.copy();
+            callback.proto.item.failures = callback_decl.items.Copy.copy();
+            yield callback.Copy.copy();
         }
     };
     let functions: array.InternalArray<generics.Located<ast.Function>> = collect {
         for def in program.functions {
-            var updated = def;
+            var updated = def.Copy.copy();
             if len(def.item.failures) > 0 {
                 let decl = try flatten(.ctx, file: def.file, items: def.item.failures);
-                updated.item.failures = decl.items;
+                updated.item.failures = decl.items.Copy.copy();
             }
-            yield updated;
+            yield updated.Copy.copy();
         }
     };
     program.checks = array.of();
-    program.callbacks = callbacks;
-    program.functions = functions;
-    return ctx;
+    program.callbacks = callbacks.Copy.copy();
+    program.functions = functions.Copy.copy();
+    return ctx.Copy.copy();
 }
 
 pub fn raise(flow: borrow Flow, ty: Payload) -> Result<void, Problem> {
     let leaves = try cases(ctx: flow.ctx, .ty);
     for leaf in leaves {
         try declared_error(owner: flow.summary.owner, declared: flow.summary.declared, name: leaf);
-        grow.append(borrow flow.summary.sources, new Source { name: leaf, callee: "" });
+        grow.append(
+            borrow flow.summary.sources,
+            new Source { name: leaf.Copy.copy(), callee: "" }
+        );
     }
 }
 
 pub fn record_call(flow: borrow Flow, callee: bytes, errors: array.InternalArray<bytes>) -> void {
     for name in errors {
-        grow.append(borrow flow.summary.sources, new Source { .name, .callee });
+        grow.append(
+            borrow flow.summary.sources,
+            new Source { name: name.Copy.copy(), callee: callee.Copy.copy() }
+        );
     }
 }
 
@@ -262,12 +278,15 @@ pub fn restore_sources(flow: borrow Flow, data: bytes) -> Result<void, cache.Inv
     while len(sources) < count {
         let name = try cache.read_bytes(borrow r);
         let callee = try cache.read_bytes(borrow r);
-        grow.append(borrow sources, new Source { .name, .callee });
+        grow.append(
+            borrow sources,
+            new Source { name: name.Copy.copy(), callee: callee.Copy.copy() }
+        );
     }
     if r.pos != len(data) {
         return err(new cache.Invalid {});
     }
-    flow.summary.sources = sources;
+    flow.summary.sources = sources.Copy.copy();
 }
 
 fn same(expected: set.Set, actual: set.Set) -> bool {
@@ -291,11 +310,11 @@ pub fn save_sources(summary: Summary) -> bytes {
         cache.write_bytes(borrow .w, v: source.name);
         cache.write_bytes(borrow .w, v: source.callee);
     }
-    return w.data;
+    return w.data.Copy.copy();
 }
 
 fn unhandled(message: bytes) -> Problem {
-    return new Problem { code: "E0201", .message };
+    return new Problem { code: "E0201", message: message.Copy.copy() };
 }
 
 // A cycle of forwarding calls cannot justify a declaration. Seed the fixed
@@ -321,8 +340,8 @@ pub fn unused(ctx: Context, functions: array.InternalArray<Summary>) -> array.In
             for index, name in candidate.declared {
                 if !set.contains(s: known, key: key(owner: candidate.owner, .name)) {
                     yield new Unused {
-                        .function,
-                        .index,
+                        function: function.Copy.copy(),
+                        index: index.Copy.copy(),
                         message: b"unused error '" + name + "' in '" + candidate.owner + "'",
                     };
                 }
