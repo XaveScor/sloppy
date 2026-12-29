@@ -1,6 +1,5 @@
 module fs;
 import internal.array;
-import std.byteops;
 import std.collections.algorithms;
 import std.errno;
 
@@ -293,8 +292,8 @@ pub fn read_all(file: borrow File) -> Result<bytes, FileError> {
     return try read_chunk(borrow .file, limit: 18446744073709551615).data;
 }
 
-fn read_block(source: borrow File, data: borrow Buffer) -> int64 {
-    return sl_read(fd: (borrow source).Descriptor.raw(), borrow .data);
+fn read_block(source: borrow File, data: borrow Buffer, offset: uint64) -> int64 {
+    return sl_read(fd: (borrow source).Descriptor.raw(), borrow .data, .offset);
 }
 
 // Reads until the limit or EOF; a short successful system read is not EOF.
@@ -304,7 +303,7 @@ pub fn read_chunk(file: borrow File, limit: uint64) -> Result<ReadChunk, FileErr
     return try read_chunk_from<File, read_block>(source: borrow file, .limit);
 }
 
-fn read_chunk_from<T, receive: fn(source: borrow T, data: borrow Buffer) -> int64>(source: borrow T, limit: uint64) -> Result<ReadChunk, FileError> {
+fn read_chunk_from<T, receive: fn(source: borrow T, data: borrow Buffer, offset: uint64) -> int64>(source: borrow T, limit: uint64) -> Result<ReadChunk, FileError> {
     if limit == 0 {
         return err(new FileError { missing: false, message: "chunk size must be positive" });
     }
@@ -316,48 +315,35 @@ fn read_chunk_from<T, receive: fn(source: borrow T, data: borrow Buffer) -> int6
                 capacity = remaining.Copy.copy();
             }
             var buf = buffer(capacity);
-            let n = receive(borrow .source, data: borrow buf);
-            if n < 0 {
-                return err(os_error(n));
-            }
-            if n == 0 {
-                break;
-            }
-            let count = uint64(n);
-            if count == capacity {
-                // A complete single-block request can transfer its storage directly.
-                if count == limit {
-                    return new ReadChunk { data: freeze(move buf), eof: false };
+            // Fill this block across short reads. The final block is sized
+            // to the limit, so this never consumes the next chunk's bytes.
+            var offset: uint64 = 0;
+            while offset < capacity {
+                let n = receive(borrow .source, data: borrow buf, .offset);
+                if n < 0 {
+                    return err(os_error(n));
                 }
-                yield ..freeze(move buf);
-                remaining = remaining - count;
-                continue;
-            } else {
-                let part = try prefix(borrow .buf, n: count);
-                yield ..part;
-            }
-            remaining = remaining - count;
-            // A short read is not necessarily EOF. When the same buffer is
-            // still within the limit, reuse it for the next read instead of
-            // allocating another block merely to discover EOF.
-            if remaining >= capacity {
-                let next = receive(borrow .source, data: borrow buf);
-                if next < 0 {
-                    return err(os_error(next));
-                }
-                if next == 0 {
+                if n == 0 {
                     break;
                 }
-                let more = uint64(next);
-                if more == capacity {
-                    yield ..freeze(move buf);
-                    remaining = remaining - more;
-                    continue;
-                }
-                let extra = try prefix(borrow .buf, n: more);
-                yield ..extra;
-                remaining = remaining - more;
+                assert(uint64(n) <= capacity - offset);
+                offset += uint64(n);
             }
+            if offset < capacity {
+                if offset > 0 {
+                    let part = try prefix(borrow .buf, n: offset);
+                    if remaining == limit {
+                        return new ReadChunk { data: part.Copy.copy(), eof: false };
+                    }
+                    yield ..part;
+                }
+                break;
+            }
+            if capacity == limit {
+                return new ReadChunk { data: freeze(move buf), eof: false };
+            }
+            yield ..freeze(move buf);
+            remaining -= capacity;
         }
     };
     return new ReadChunk { data: data.Copy.copy(), eof: len(data) == 0 };
@@ -398,7 +384,7 @@ extern "C" fn sl_executable(path: bytes) -> int32;
 
 extern "C" fn sl_fchmod(fd: int32, mode: int32) -> int32;
 
-extern "C" fn sl_fs_write_once(fd: int32, data: bytes) -> int32;
+extern "C" fn sl_fs_write_all(fd: int32, data: bytes) -> int32;
 
 extern "C" fn sl_lock_dir(path: bytes) -> int32;
 
@@ -412,7 +398,7 @@ extern "C" fn sl_open_write(path: bytes, exclusive: int32) -> int32;
 
 extern "C" fn sl_opendir(path: bytes) -> int64;
 
-extern "C" fn sl_read(fd: int32, data: borrow Buffer) -> int64;
+extern "C" fn sl_read(fd: int32, data: borrow Buffer, offset: uint64) -> int64;
 
 extern "C" fn sl_readdir(handle: int64, data: borrow Buffer) -> int64;
 
@@ -454,13 +440,18 @@ pub fn write(path: bytes, data: bytes) -> Result<void, FileError> {
 }
 
 pub fn write_all(file: borrow File, data: bytes) -> Result<void, FileError> {
-    try check_code(byteops.write_all<sl_fs_write_once>(fd: (borrow file).Descriptor.raw(), .data));
+    if len(data) > 0 {
+        try check_code(sl_fs_write_all(fd: (borrow file).Descriptor.raw(), .data));
+    }
 }
 
 // File cleanup is infallible. For one-shot writes keep the descriptor
 // private here so a close failure can prevent publication. Never retry close.
 fn write_and_close(fd: int32, data: bytes, durable: bool) -> Result<void, FileError> {
-    var code = byteops.write_all<sl_fs_write_once>(.fd, .data);
+    var code: int32 = 0;
+    if len(data) > 0 {
+        code = sl_fs_write_all(.fd, .data);
+    }
     if code == 0 && durable {
         code = sl_sync(fd);
     }

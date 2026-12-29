@@ -42,18 +42,22 @@ static int remaining(uint64_t until, int *ms) {
     return 0;
 }
 
-static int ready(int fd, short events, uint64_t until) {
-    struct pollfd p = {fd, events, 0};
+static int wait_ready(struct pollfd *items, nfds_t count, uint64_t until) {
     for (;;) {
         int ms;
         int error = remaining(until, &ms);
         if (error) return error;
-        int rc = poll(&p, 1, ms);
+        int rc = poll(items, count, ms);
         // Let the next socket operation distinguish EOF from a pending error.
         if (rc > 0) return 0;
         if (rc < 0 && errno != EINTR) return -errno;
         if (!ms) return -ETIMEDOUT;
     }
+}
+
+static int ready(int fd, short events, uint64_t until) {
+    struct pollfd p = {fd, events, 0};
+    return wait_ready(&p, 1, until);
 }
 
 static int connect_to(int fd, const struct sockaddr *addr, socklen_t size, uint64_t until) {
@@ -234,9 +238,9 @@ int32_t sl_pool_add(int64_t handle) {
     return -ENOSPC;
 }
 
-int32_t sl_pool_poll(int64_t handle, int32_t timeout_ms, uint8_t *ready_bits, size_t count) {
+int32_t sl_pool_poll(int64_t handle, uint64_t until, uint8_t *ready_bits, size_t count) {
     struct pollfd items[SLOTS];
-    if (count != SLOTS || timeout_ms < 0) return -EINVAL;
+    if (count != SLOTS) return -EINVAL;
     int full = 1;
     for (int i = 0; i < SLOTS; ++i) {
         int fd = pool_of(handle)->fd[i];
@@ -244,9 +248,9 @@ int32_t sl_pool_poll(int64_t handle, int32_t timeout_ms, uint8_t *ready_bits, si
         items[i] = (struct pollfd){fd, POLLIN, 0};
     }
     if (full) items[0].fd = -1;
-    int rc = poll(items, SLOTS, timeout_ms);
-    if (rc < 0 && errno != EINTR) return -errno;
+    int rc = wait_ready(items, SLOTS, until);
+    if (rc < 0 && rc != -ETIMEDOUT) return rc;
     for (int i = 0; i < SLOTS; ++i)
-        ready_bits[i] = rc > 0 && items[i].revents != 0;
+        ready_bits[i] = rc == 0 && items[i].revents != 0;
     return 0;
 }

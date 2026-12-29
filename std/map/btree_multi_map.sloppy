@@ -34,10 +34,11 @@ pub fn empty<K: Copy, V: Copy>() -> map.BtreeMultiMap<K, V> {
 }
 
 pub fn entries<K: Copy, V: Copy>(m: map.BtreeMultiMap<K, V>) -> array.InternalArray<map.BtreeMultiMapEntry<K, V>> {
-    var out: array.InternalArray<map.BtreeMultiMapEntry<K, V>> = array.of();
+    var out = array.allocate<map.BtreeMultiMapEntry<K, V>>(btree_map.count<K, uint64>(m.index));
     for item in btree_map.entries<K, uint64>(m.index) {
         assert(item.value < len(m.buckets));
-        grow.append(
+        assert(len(out) < array.capacity(out));
+        array.initialize_next(
             borrow out,
             new map.BtreeMultiMapEntry<K, V> {
                 key: item.key.Copy.copy(),
@@ -46,6 +47,16 @@ pub fn entries<K: Copy, V: Copy>(m: map.BtreeMultiMap<K, V>) -> array.InternalAr
         );
     }
     return out.Copy.copy();
+}
+
+// Keep the read-only scan separate from mutation so it cannot force COW.
+fn find_value<V: Copy, equal_value: fn(a: V, b: V) -> bool>(items: array.InternalArray<V>, value: V) -> uint64 {
+    for i, existing in items {
+        if equal_value(a: existing, b: value) {
+            return i.Copy.copy();
+        }
+    }
+    return len(items);
 }
 
 pub fn get<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMultiMap<K, V>, key: K) -> array.InternalArray<V> {
@@ -80,10 +91,12 @@ pub fn insert<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.Bt
 
 // Range is half-open: [start, end), in key order.
 pub fn range<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMultiMap<K, V>, start: K, end: K) -> array.InternalArray<map.BtreeMultiMapEntry<K, V>> {
-    var out: array.InternalArray<map.BtreeMultiMapEntry<K, V>> = array.of();
-    for item in btree_map.range<K, uint64, before>(m: m.index, .start, .end) {
+    let selected = btree_map.range<K, uint64, before>(m: m.index, .start, .end);
+    var out = array.allocate<map.BtreeMultiMapEntry<K, V>>(len(selected));
+    for item in selected {
         assert(item.value < len(m.buckets));
-        grow.append(
+        assert(len(out) < array.capacity(out));
+        array.initialize_next(
             borrow out,
             new map.BtreeMultiMapEntry<K, V> {
                 key: item.key.Copy.copy(),
@@ -115,30 +128,23 @@ pub fn remove_one<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool, equal_value:
         return false;
     }
     assert(index < len(m.buckets));
-    let values = array.at(m.buckets, index);
-    var pos: uint64 = 0;
-    while pos < len(values) {
-        assert(pos < len(values));
-        if equal_value(a: array.at(values, pos), b: value) {
-            break;
-        }
-        pos += 1;
-    }
-    if pos == len(values) {
+    let pos = find_value<V, equal_value>(items: array.at(m.buckets, index), .value);
+    let n = len(array.at(m.buckets, index));
+    if pos == n {
         return false;
     }
-    if len(values) == 1 {
+    if n == 1 {
         let removed = remove_key<K, V, before>(borrow .m, .key);
         assert(removed == 1);
     } else {
-        var next: array.InternalArray<V> = array.of();
-        for i, item in values {
-            if i != pos {
-                grow.append(borrow next, item.Copy.copy());
-            }
-        }
-        array.at(m.buckets, index) = next.Copy.copy();
+        remove_value<V>(items: borrow array.at(m.buckets, index), .pos);
         m.total -= 1;
     }
     return true;
+}
+
+fn remove_value<V: Copy>(items: borrow array.InternalArray<V>, pos: uint64) -> void {
+    assert(pos < len(items));
+    let (prior, _) = (len(items), grow.remove_at<V>(xs: borrow items, index: pos));
+    assert(len(items) < prior);
 }

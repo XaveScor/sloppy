@@ -4,9 +4,24 @@ import std.collections.grow;
 import std.collections.ordered_multiset;
 import std.optional;
 
+type Operation = | .Union | .Intersection | .Difference;
+
 #[derive(Copy)]
 pub struct OrderedSet<T> {
     items: ordered_multiset.OrderedMultiSet<T>,
+}
+
+fn append_node<T: Copy>(nodes: borrow array.InternalArray<ordered_multiset.Node<T>>, value: T) -> void {
+    grow.append(
+        borrow nodes,
+        new ordered_multiset.Node<T> {
+            value: optional.some<T>(value.Copy.copy()),
+            multiplicity: 1,
+            left: 0,
+            right: 0,
+            height: 1,
+        }
+    );
 }
 
 pub fn clear<T: Copy>(set: borrow OrderedSet<T>) -> void {
@@ -67,14 +82,10 @@ pub fn count<T: Copy>(set: OrderedSet<T>) -> uint64 {
 }
 
 pub fn difference<T: Copy, before: fn(a: T, b: T) -> bool>(a: OrderedSet<T>, b: OrderedSet<T>) -> OrderedSet<T> {
-    var result = empty<T>();
-    for value in values<T>(a) {
-        if !contains<T, before>(set: b, .value) {
-            let added = insert<T, before>(set: borrow result, .value);
-            assert(added);
-        }
+    if a.items.distinct == 0 || b.items.distinct == 0 {
+        return a.Copy.copy();
     }
-    return result.Copy.copy();
+    return merge<T, before>(.a, .b, operation: .Difference);
 }
 
 pub fn empty<T: Copy>() -> OrderedSet<T> {
@@ -82,25 +93,93 @@ pub fn empty<T: Copy>() -> OrderedSet<T> {
 }
 
 pub fn insert<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedSet<T>, value: T) -> bool {
-    if ordered_multiset.contains<T, before>(set: set.items, .value) {
-        return false;
-    }
-    return ordered_multiset.insert<T, before>(set: borrow set.items, .value);
+    return ordered_multiset.insert_unique<T, before>(set: borrow set.items, .value);
 }
 
 pub fn intersection<T: Copy, before: fn(a: T, b: T) -> bool>(a: OrderedSet<T>, b: OrderedSet<T>) -> OrderedSet<T> {
-    var result = empty<T>();
-    for value in values<T>(a) {
-        if contains<T, before>(set: b, .value) {
-            let added = insert<T, before>(set: borrow result, .value);
-            assert(added);
-        }
+    if a.items.distinct == 0 || b.items.distinct == 0 {
+        return empty<T>();
     }
-    return result.Copy.copy();
+    return merge<T, before>(.a, .b, operation: .Intersection);
+}
+
+// Build AVL links bottom-up over the sorted range [start, end).
+fn link<T: Copy>(
+    nodes: borrow array.InternalArray<ordered_multiset.Node<T>>,
+    start: uint64,
+    end: uint64
+) -> (uint64, uint64) {
+    if start == end {
+        return (0, 0);
+    }
+    let mid = start + (end - start) / 2;
+    let (left, lh) = link<T>(borrow .nodes, .start, end: mid);
+    let (right, rh) = link<T>(borrow .nodes, start: mid + 1, .end);
+    assert(mid < len(nodes) && lh >= rh && lh <= rh + 1);
+    array.at(nodes, mid).left = left.Copy.copy();
+    array.at(nodes, mid).right = right.Copy.copy();
+    array.at(nodes, mid).height = lh + 1;
+    return (mid + 1, lh + 1);
 }
 
 pub fn lower_bound<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedSet<T>, value: T) -> optional.Optional<T> {
     return ordered_multiset.lower_bound<T, before>(set: set.items, .value);
+}
+
+// Merge sorted keys once. Equivalent keys always use A's representative.
+fn merge<T: Copy, before: fn(a: T, b: T) -> bool>(a: OrderedSet<T>, b: OrderedSet<T>, operation: Operation) -> OrderedSet<T> {
+    let (only_a, both, only_b) = match operation {
+        .Union => (true, true, true),
+        .Intersection => (false, true, false),
+        .Difference => (true, false, false),
+    };
+    let left = values<T>(a);
+    let right = values<T>(b);
+    var result = empty<T>();
+    if only_b {
+        result.items.nodes = array.allocate<ordered_multiset.Node<T>>(len(left) + len(right));
+    }
+    var i: uint64 = 0;
+    var j: uint64 = 0;
+    while i < len(left) && j < len(right) {
+        let x = array.at(left, i);
+        let y = array.at(right, j);
+        if before(a: x, b: y) {
+            if only_a {
+                append_node<T>(nodes: borrow result.items.nodes, value: x);
+            }
+            i += 1;
+        } else if before(a: y, b: x) {
+            if only_b {
+                append_node<T>(nodes: borrow result.items.nodes, value: y);
+            }
+            j += 1;
+        } else {
+            if both {
+                append_node<T>(nodes: borrow result.items.nodes, value: x);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    if only_a {
+        while i < len(left) {
+            append_node<T>(nodes: borrow result.items.nodes, value: array.at(left, i));
+            i += 1;
+        }
+    }
+    if only_b {
+        while j < len(right) {
+            append_node<T>(nodes: borrow result.items.nodes, value: array.at(right, j));
+            j += 1;
+        }
+    }
+    let n = len(result.items.nodes);
+    let (root, _) = link<T>(nodes: borrow result.items.nodes, start: 0, end: n);
+    result.items.root = root.Copy.copy();
+    result.items.distinct = n.Copy.copy();
+    result.items.total = n.Copy.copy();
+    return result.Copy.copy();
 }
 
 pub fn range<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedSet<T>, start: T, end: T) -> array.InternalArray<T> {
@@ -115,14 +194,23 @@ pub fn remove<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedSet<T>
 }
 
 pub fn union<T: Copy, before: fn(a: T, b: T) -> bool>(a: OrderedSet<T>, b: OrderedSet<T>) -> OrderedSet<T> {
-    var result = a.Copy.copy();
-    for value in values<T>(b) {
-        if !contains<T, before>(set: result, .value) {
-            let added = insert<T, before>(set: borrow result, .value);
-            assert(added);
-        }
+    if a.items.distinct == 0 {
+        return b.Copy.copy();
     }
-    return result.Copy.copy();
+    if b.items.distinct == 0 {
+        return a.Copy.copy();
+    }
+    // For a small right side, avoid copying A until the first new value.
+    if b.items.distinct <= a.items.distinct / 8 {
+        var result = a.Copy.copy();
+        for value in values<T>(b) {
+            let prior = result.items.distinct.Copy.copy();
+            let added = insert<T, before>(set: borrow result, .value);
+            assert(added == result.items.distinct > prior);
+        }
+        return result.Copy.copy();
+    }
+    return merge<T, before>(.a, .b, operation: .Union);
 }
 
 pub fn upper_bound<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedSet<T>, value: T) -> optional.Optional<T> {

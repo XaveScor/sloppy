@@ -1,0 +1,82 @@
+fn incomplete(w: Writer) -> bool {
+    try finish(w) match {
+        (_: WriteError) => {
+            return true;
+        },
+    };
+    return false;
+}
+
+fn rejected(w: borrow Writer, event: Event) -> bool {
+    let chunk = try write(writer: borrow w, .event) match {
+        (_: WriteError) => {
+            return true;
+        },
+    };
+    assert(len(chunk) > 0);
+    return false;
+}
+
+test deep_stream_without_assembled_document -> Result<void, WriteError> {
+    var w = new_writer();
+    var depth: uint64 = 0;
+    while depth < 16384 {
+        assert(try write(writer: borrow w, event: .BeginArray) == "[");
+        depth += 1;
+    }
+    while depth > 0 {
+        assert(try write(writer: borrow w, event: .EndArray) == "]");
+        depth -= 1;
+    }
+    try finish(w);
+}
+
+test nested_values_and_chunked_text -> Result<void, WriteError> {
+    var w = new_writer();
+    let events: array.InternalArray<Event> = array.of(
+        .BeginObject,
+        .Key("a\""),
+        .BeginArray,
+        .BeginString,
+        .Text("ёж\n"),
+        .Text(""),
+        .Text("\x00\\\""),
+        .EndString,
+        .Value(json.unsigned(42)),
+        .BeginArray,
+        .EndArray,
+        .EndArray,
+        .Key("b"),
+        .BeginObject,
+        .EndObject,
+        .EndObject
+    );
+    let data: bytes = collect {
+        for event in events {
+            yield ..try write(writer: borrow w, .event);
+        }
+    };
+    try finish(w);
+    assert(data == "{\"a\\\"\":[\"ёж\\n\\u0000\\\\\\\"\",42,[]],\"b\":{}}");
+}
+
+test structure_validation_is_recoverable -> Result<void, WriteError> {
+    var w = new_writer();
+    assert(incomplete(w));
+    assert(rejected(borrow .w, event: .EndObject));
+    assert(rejected(borrow .w, event: .Key("k")));
+    assert(try write(writer: borrow w, event: .BeginObject) == "{");
+    assert(rejected(borrow .w, event: .Value(json.null())));
+    assert(try write(writer: borrow w, event: .Key("k")) == "\"k\":");
+    assert(incomplete(w));
+    assert(rejected(borrow .w, event: .EndObject));
+    assert(rejected(borrow .w, event: .Key("more")));
+    assert(try write(writer: borrow w, event: .BeginString) == "\"");
+    assert(rejected(borrow .w, event: .BeginString));
+    assert(try write(writer: borrow w, event: .EndString) == "\"");
+    assert(rejected(borrow .w, event: .Text("bad")));
+    assert(rejected(borrow .w, event: .EndArray));
+    assert(try write(writer: borrow w, event: .EndObject) == "}");
+    assert(rejected(borrow .w, event: .Value(json.boolean(false))));
+    try finish(w);
+}

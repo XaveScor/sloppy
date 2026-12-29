@@ -3,129 +3,198 @@ import internal.array;
 import std.collections.grow;
 import std.optional;
 
+// Index zero is the trie root. Every other node owns its incoming key.
+// The children of each parent form an AVL tree rooted at first. Left and
+// right point to siblings, never to descendants. Zero is the null link.
 #[derive(Copy)]
-pub struct Edge<T> {
-    value: optional.Optional<T>,
-    child: uint64,
-    next: uint64,
-}
-
-// A trie of sequences. Equal must be a consistent equivalence relation.
-// Edges use one-based indices, with zero marking the end of an edge chain.
-#[derive(Copy)]
-pub struct Node {
+pub struct Node<T> {
+    key: optional.Optional<T>,
     first: uint64,
     words: uint64,
     terminal: bool,
+    left: uint64,
+    right: uint64,
+    height: uint64,
 }
 
 #[derive(Copy)]
+struct Pending {
+    node: uint64,
+    depth: uint64,
+}
+
+// Use one strict weak ordering for every operation on the trie.
+#[derive(Copy)]
 pub struct Trie<T> {
-    nodes: array.InternalArray<Node>,
-    edges: array.InternalArray<Edge<T>>,
-    free_nodes: uint64,
-    free_edges: uint64,
+    nodes: array.InternalArray<Node<T>>,
+    free: uint64,
 }
 
-fn allocate_edge<T: Copy>(trie: borrow Trie<T>, value: T, target: uint64, following: uint64) -> uint64 {
-    let item = new Edge<T> {
-        value: optional.some<T>(value.Copy.copy()),
-        child: target.Copy.copy(),
-        next: following.Copy.copy(),
+fn allocate<T: Copy>(trie: borrow Trie<T>, value: T) -> uint64 {
+    let item = new Node<T> {
+        key: optional.some<T>(value.Copy.copy()),
+        first: 0,
+        words: 0,
+        terminal: false,
+        left: 0,
+        right: 0,
+        height: 1,
     };
-    if trie.free_edges == 0 {
-        let fresh = len(trie.edges) + 1;
-        grow.append(borrow trie.edges, item.Copy.copy());
-        return fresh.Copy.copy();
-    }
-    let index = trie.free_edges.Copy.copy();
-    assert(index - 1 < len(trie.edges));
-    trie.free_edges = array.at(trie.edges, index - 1).next.Copy.copy();
-    array.at(trie.edges, index - 1) = item.Copy.copy();
-    return index.Copy.copy();
-}
-
-fn allocate_node<T: Copy>(trie: borrow Trie<T>) -> uint64 {
-    if trie.free_nodes == 0 {
+    let index = trie.free.Copy.copy();
+    if index == 0 {
         let fresh = len(trie.nodes);
-        grow.append(borrow trie.nodes, new Node { first: 0, words: 0, terminal: false });
+        grow.append(borrow trie.nodes, item.Copy.copy());
         return fresh.Copy.copy();
     }
-    let index = trie.free_nodes - 1;
     assert(index < len(trie.nodes));
-    trie.free_nodes = array.at(trie.nodes, index).first.Copy.copy();
-    array.at(trie.nodes, index) = new Node { first: 0, words: 0, terminal: false };
+    trie.free = array.at(trie.nodes, index).left.Copy.copy();
+    array.at(trie.nodes, index) = item.Copy.copy();
     return index.Copy.copy();
 }
 
-// Returns a child index plus one, or zero when the edge is absent.
-fn child<T: Copy, equal: fn(a: T, b: T) -> bool>(trie: Trie<T>, node: uint64, value: T) -> uint64 {
+// The caller has already established that the key is absent.
+fn attach<T: Copy, before: fn(a: T, b: T) -> bool>(trie: borrow Trie<T>, node: uint64, index: uint64, value: T) -> uint64 {
+    if node == 0 {
+        return index.Copy.copy();
+    }
+    assert(node < len(trie.nodes));
+    let item = array.at(trie.nodes, node);
+    if before(a: value, b: node_key<T>(item)) {
+        let left = attach<T, before>(borrow .trie, node: item.left, .index, .value);
+        assert(node < len(trie.nodes));
+        array.at(trie.nodes, node).left = left.Copy.copy();
+    } else {
+        let right = attach<T, before>(borrow .trie, node: item.right, .index, .value);
+        assert(node < len(trie.nodes));
+        array.at(trie.nodes, node).right = right.Copy.copy();
+    }
+    return balance<T>(borrow .trie, .node);
+}
+
+fn balance<T: Copy>(trie: borrow Trie<T>, node: uint64) -> uint64 {
+    assert(node > 0 && node < len(trie.nodes));
+    let left = array.at(trie.nodes, node).left.Copy.copy();
+    let right = array.at(trie.nodes, node).right.Copy.copy();
+    let lh = height<T>(.trie, node: left);
+    let rh = height<T>(.trie, node: right);
+    if lh > rh + 1 {
+        assert(left > 0 && left < len(trie.nodes));
+        let sibling = array.at(trie.nodes, left);
+        if height<T>(.trie, node: sibling.right) > height<T>(.trie, node: sibling.left) {
+            let pivot = rotate_left<T>(borrow .trie, node: left);
+            assert(node < len(trie.nodes));
+            array.at(trie.nodes, node).left = pivot.Copy.copy();
+        }
+        return rotate_right<T>(borrow .trie, .node);
+    }
+    if rh > lh + 1 {
+        assert(right > 0 && right < len(trie.nodes));
+        let neighbour = array.at(trie.nodes, right);
+        if height<T>(.trie, node: neighbour.left) > height<T>(.trie, node: neighbour.right) {
+            let centre = rotate_right<T>(borrow .trie, node: right);
+            assert(node < len(trie.nodes));
+            array.at(trie.nodes, node).right = centre.Copy.copy();
+        }
+        return rotate_left<T>(borrow .trie, .node);
+    }
+    array.at(trie.nodes, node).height = match lh > rh {
+        true => lh + 1,
+        false => rh + 1,
+    };
+    return node.Copy.copy();
+}
+
+fn child<T: Copy, before: fn(a: T, b: T) -> bool>(trie: Trie<T>, node: uint64, value: T) -> uint64 {
     assert(node < len(trie.nodes));
     var edge = array.at(trie.nodes, node).first.Copy.copy();
     while edge != 0 {
-        assert(edge - 1 < len(trie.edges));
-        let item = array.at(trie.edges, edge - 1);
-        let .Some(key) = item.value else {
-            panic("invalid trie edge");
+        assert(edge < len(trie.nodes));
+        let item = array.at(trie.nodes, edge);
+        let stored = node_key<T>(item);
+        if before(a: value, b: stored) {
+            edge = item.left.Copy.copy();
+        } else if before(a: stored, b: value) {
+            edge = item.right.Copy.copy();
+        } else {
+            return edge.Copy.copy();
         }
-        if equal(a: key, b: value) {
-            return item.child + 1;
-        }
-        edge = item.next.Copy.copy();
     }
     return 0;
 }
 
-// Removes all words and releases all retained edges.
 pub fn clear<T>(trie: borrow Trie<T>) -> void {
     trie = empty<T>();
 }
 
-fn collect_words<T: Copy>(
-    trie: Trie<T>,
-    node: uint64,
-    path: borrow array.InternalArray<T>,
-    out: borrow array.InternalArray<array.InternalArray<T>>
-) -> void {
-    assert(node < len(trie.nodes));
-    let item = array.at(trie.nodes, node);
-    if item.terminal {
-        grow.append(borrow out, path.Copy.copy());
-    }
-    var edge = item.first.Copy.copy();
-    while edge != 0 {
-        assert(edge - 1 < len(trie.edges));
-        let link = array.at(trie.edges, edge - 1);
-        let .Some(key) = link.value else {
-            panic("invalid trie edge");
+// Complete sequences use the stored representatives of equivalent keys.
+// The work stack only holds pending siblings and the next child.
+pub fn completions<T: Copy, before: fn(a: T, b: T) -> bool>(trie: Trie<T>, prefix: array.InternalArray<T>) -> array.InternalArray<array.InternalArray<T>> {
+    var path: array.InternalArray<T> = array.of();
+    var node: uint64 = 0;
+    for value in prefix {
+        node = child<T, before>(.trie, .node, .value);
+        if node == 0 {
+            return array.of();
         }
-        grow.append(borrow path, key.Copy.copy());
-        collect_words<T>(.trie, node: link.child, borrow .path, borrow .out);
-        assert(len(path) > 0);
-        let (prior, _) = (len(path), array.take_last(borrow path));
-        assert(len(path) < prior);
-        edge = link.next.Copy.copy();
+        assert(node < len(trie.nodes));
+        grow.append(borrow path, node_key<T>(array.at(trie.nodes, node)));
     }
-}
-
-// Returns complete sequences beginning with prefix; sibling order is unspecified.
-pub fn completions<T: Copy, equal: fn(a: T, b: T) -> bool>(trie: Trie<T>, prefix: array.InternalArray<T>) -> array.InternalArray<array.InternalArray<T>> {
-    var result: array.InternalArray<array.InternalArray<T>> = array.of();
-    let found = traverse<T, equal>(.trie, sequence: prefix);
-    if found != 0 {
-        var path = prefix.Copy.copy();
-        collect_words<T>(.trie, node: found - 1, borrow .path, out: borrow result);
+    assert(node < len(trie.nodes));
+    let start = array.at(trie.nodes, node);
+    var result = array.allocate<array.InternalArray<T>>(start.words);
+    if start.terminal {
+        grow.append(borrow result, array.section(path));
+    }
+    var work: array.InternalArray<Pending> = array.of();
+    if start.first != 0 {
+        grow.append(
+            borrow work,
+            new Pending { node: start.first.Copy.copy(), depth: len(path) }
+        );
+    }
+    while len(work) > 0 {
+        let pending = array.take_last(borrow work);
+        assert(pending.node < len(trie.nodes));
+        let item = array.at(trie.nodes, pending.node);
+        if item.left != 0 {
+            grow.append(
+                borrow work,
+                new Pending {
+                    node: item.left.Copy.copy(),
+                    depth: pending.depth.Copy.copy(),
+                }
+            );
+        }
+        if item.right != 0 {
+            grow.append(
+                borrow work,
+                new Pending {
+                    node: item.right.Copy.copy(),
+                    depth: pending.depth.Copy.copy(),
+                }
+            );
+        }
+        while len(path) > pending.depth {
+            let (prior, _) = (len(path), array.take_last(borrow path));
+            assert(len(path) < prior);
+        }
+        grow.append(borrow path, node_key<T>(item));
+        if item.terminal {
+            grow.append(borrow result, array.section(path));
+        }
+        if item.first != 0 {
+            grow.append(
+                borrow work,
+                new Pending { node: item.first.Copy.copy(), depth: len(path) }
+            );
+        }
     }
     return result.Copy.copy();
 }
 
-pub fn contains<T: Copy, equal: fn(a: T, b: T) -> bool>(trie: Trie<T>, sequence: array.InternalArray<T>) -> bool {
-    let found = traverse<T, equal>(.trie, .sequence);
-    if found == 0 {
-        return false;
-    }
-    assert(found - 1 < len(trie.nodes));
-    return array.at(trie.nodes, found - 1).terminal.Copy.copy();
+pub fn contains<T: Copy, before: fn(a: T, b: T) -> bool>(trie: Trie<T>, sequence: array.InternalArray<T>) -> bool {
+    let found = traverse<T, before>(.trie, .sequence);
+    return found < len(trie.nodes) && array.at(trie.nodes, found).terminal;
 }
 
 pub fn count<T: Copy>(trie: Trie<T>) -> uint64 {
@@ -133,142 +202,206 @@ pub fn count<T: Copy>(trie: Trie<T>) -> uint64 {
     return array.at(trie.nodes, 0).words.Copy.copy();
 }
 
-pub fn empty<T>() -> Trie<T> {
-    var nodes: array.InternalArray<Node> = array.of();
-    grow.append(borrow nodes, new Node { first: 0, words: 0, terminal: false });
-    return new Trie<T> {
-        nodes: nodes.Copy.copy(),
-        edges: array.of(),
-        free_nodes: 0,
-        free_edges: 0,
-    };
-}
-
-pub fn has_prefix<T: Copy, equal: fn(a: T, b: T) -> bool>(trie: Trie<T>, sequence: array.InternalArray<T>) -> bool {
-    let found = traverse<T, equal>(.trie, .sequence);
-    if found == 0 {
-        return false;
+// Re-link the successor itself so it keeps its entire descendant trie.
+fn detach<T: Copy, before: fn(a: T, b: T) -> bool>(trie: borrow Trie<T>, node: uint64, index: uint64, value: T) -> uint64 {
+    assert(node > 0 && node < len(trie.nodes));
+    let item = array.at(trie.nodes, node);
+    if node == index {
+        if item.left == 0 {
+            return item.right.Copy.copy();
+        }
+        if item.right == 0 {
+            return item.left.Copy.copy();
+        }
+        let left = item.left.Copy.copy();
+        let (right, successor) = detach_min<T>(borrow .trie, node: item.right);
+        assert(successor < len(trie.nodes));
+        array.at(trie.nodes, successor).left = left.Copy.copy();
+        array.at(trie.nodes, successor).right = right.Copy.copy();
+        return balance<T>(borrow .trie, node: successor);
     }
-    assert(found - 1 < len(trie.nodes));
-    return array.at(trie.nodes, found - 1).words > 0;
+    if before(a: value, b: node_key<T>(item)) {
+        let next_left = detach<T, before>(borrow .trie, node: item.left, .index, .value);
+        assert(node < len(trie.nodes));
+        array.at(trie.nodes, node).left = next_left.Copy.copy();
+    } else {
+        let next_right = detach<T, before>(borrow .trie, node: item.right, .index, .value);
+        assert(node < len(trie.nodes));
+        array.at(trie.nodes, node).right = next_right.Copy.copy();
+    }
+    return balance<T>(borrow .trie, .node);
 }
 
-pub fn insert<T: Copy, equal: fn(a: T, b: T) -> bool>(trie: borrow Trie<T>, sequence: array.InternalArray<T>) -> bool {
-    // Every input element contributes exactly one node, plus the root.
-    var path: array.InternalArray<uint64> = array.allocate<uint64>(len(sequence) + 1);
+fn detach_min<T: Copy>(trie: borrow Trie<T>, node: uint64) -> (uint64, uint64) {
+    assert(node > 0 && node < len(trie.nodes));
+    let left = array.at(trie.nodes, node).left;
+    if left == 0 {
+        return (array.at(trie.nodes, node).right.Copy.copy(), node.Copy.copy());
+    }
+    let (replacement, minimum) = detach_min<T>(borrow .trie, node: left);
+    assert(node < len(trie.nodes));
+    array.at(trie.nodes, node).left = replacement.Copy.copy();
+    return (balance<T>(borrow .trie, .node), minimum.Copy.copy());
+}
+
+pub fn empty<T>() -> Trie<T> {
+    var nodes: array.InternalArray<Node<T>> = array.of();
+    grow.append(
+        borrow nodes,
+        new Node<T> {
+            key: optional.none<T>(),
+            first: 0,
+            words: 0,
+            terminal: false,
+            left: 0,
+            right: 0,
+            height: 0,
+        }
+    );
+    return new Trie<T> { nodes: move nodes, free: 0 };
+}
+
+pub fn has_prefix<T: Copy, before: fn(a: T, b: T) -> bool>(trie: Trie<T>, sequence: array.InternalArray<T>) -> bool {
+    let found = traverse<T, before>(.trie, .sequence);
+    return found < len(trie.nodes) && array.at(trie.nodes, found).words > 0;
+}
+
+fn height<T: Copy>(trie: Trie<T>, node: uint64) -> uint64 {
+    if node == 0 {
+        return 0;
+    }
+    assert(node < len(trie.nodes));
+    return array.at(trie.nodes, node).height.Copy.copy();
+}
+
+pub fn insert<T: Copy, before: fn(a: T, b: T) -> bool>(trie: borrow Trie<T>, sequence: array.InternalArray<T>) -> bool {
+    var path = array.allocate<uint64>(len(sequence) + 1);
     var node: uint64 = 0;
     grow.append(borrow path, 0);
     for value in sequence {
-        var next = child<T, equal>(.trie, .node, .value);
+        var next = child<T, before>(.trie, .node, .value);
         if next == 0 {
+            next = allocate<T>(borrow .trie, .value);
             assert(node < len(trie.nodes));
-            var parent = array.at(trie.nodes, node).Copy.copy();
-            let new_node = allocate_node<T>(borrow trie);
-            let new_edge = allocate_edge<T>(borrow .trie, .value, target: new_node, following: parent.first);
-            parent.first = new_edge.Copy.copy();
+            let prior = array.at(trie.nodes, node).first;
+            let root = attach<T, before>(borrow .trie, node: prior, index: next, .value);
             assert(node < len(trie.nodes));
-            array.at(trie.nodes, node) = parent.Copy.copy();
-            next = new_node + 1;
+            array.at(trie.nodes, node).first = root.Copy.copy();
         }
-        node = next - 1;
+        node = next.Copy.copy();
         grow.append(borrow path, node.Copy.copy());
     }
     assert(node < len(trie.nodes));
-    var last = array.at(trie.nodes, node).Copy.copy();
-    if last.terminal {
+    if array.at(trie.nodes, node).terminal {
         return false;
     }
-    last.terminal = true;
-    array.at(trie.nodes, node) = last.Copy.copy();
+    array.at(trie.nodes, node).terminal = true;
     for index in path {
         assert(index < len(trie.nodes));
-        var item = array.at(trie.nodes, index).Copy.copy();
-        item.words += 1;
-        array.at(trie.nodes, index) = item.Copy.copy();
+        array.at(trie.nodes, index).words += 1;
     }
     return true;
 }
 
-pub fn remove<T: Copy, equal: fn(a: T, b: T) -> bool>(trie: borrow Trie<T>, sequence: array.InternalArray<T>) -> bool {
+fn node_key<T: Copy>(item: Node<T>) -> T {
+    let .Some(value) = item.key else {
+        panic("invalid trie node");
+    }
+    return value.Copy.copy();
+}
+
+pub fn remove<T: Copy, before: fn(a: T, b: T) -> bool>(trie: borrow Trie<T>, sequence: array.InternalArray<T>) -> bool {
     var path: array.InternalArray<uint64> = array.of();
     var node: uint64 = 0;
     grow.append(borrow path, 0);
     for value in sequence {
-        let next = child<T, equal>(.trie, .node, .value);
-        if next == 0 {
+        node = child<T, before>(.trie, .node, .value);
+        if node == 0 {
             return false;
         }
-        node = next - 1;
         grow.append(borrow path, node.Copy.copy());
     }
     assert(node < len(trie.nodes));
-    var last = array.at(trie.nodes, node).Copy.copy();
-    if !last.terminal {
+    if !array.at(trie.nodes, node).terminal {
         return false;
     }
-    last.terminal = false;
-    array.at(trie.nodes, node) = last.Copy.copy();
+    array.at(trie.nodes, node).terminal = false;
     for index in path {
         assert(index < len(trie.nodes));
-        var item = array.at(trie.nodes, index).Copy.copy();
-        item.words -= 1;
-        array.at(trie.nodes, index) = item.Copy.copy();
+        array.at(trie.nodes, index).words -= 1;
     }
-    // Prune now-empty suffixes and put their storage on free lists.
-    var depth = len(path) - 1;
-    while depth > 0 {
-        assert(depth < len(path));
-        let dead = array.at(path, depth);
+    while len(path) > 1 {
+        let dead = array.take_last(borrow path);
         assert(dead < len(trie.nodes));
         if array.at(trie.nodes, dead).words != 0 {
             break;
         }
-        let parent_depth = depth - 1;
-        assert(parent_depth < len(path));
-        let parent_node = array.at(path, parent_depth);
-        assert(parent_node < len(trie.nodes));
-        var edge = array.at(trie.nodes, parent_node).first.Copy.copy();
-        var previous: uint64 = 0;
-        while true {
-            assert(edge > 0 && edge - 1 < len(trie.edges));
-            let current = array.at(trie.edges, edge - 1);
-            if current.child == dead {
-                break;
-            }
-            previous = edge.Copy.copy();
-            edge = current.next.Copy.copy();
-        }
-        assert(edge > 0 && edge - 1 < len(trie.edges));
-        let following = array.at(trie.edges, edge - 1).next;
-        if previous == 0 {
-            array.at(trie.nodes, parent_node).first = following.Copy.copy();
-        } else {
-            assert(previous - 1 < len(trie.edges));
-            array.at(trie.edges, previous - 1).next = following.Copy.copy();
-        }
-        let free_edge = trie.free_edges;
-        array.at(trie.edges, edge - 1) = new Edge<T> {
-            value: optional.none<T>(),
-            child: 0,
-            next: free_edge.Copy.copy(),
+        assert(len(path) > 0);
+        let parent = array.at(path, len(path) - 1);
+        assert(parent < len(trie.nodes));
+        let prior = array.at(trie.nodes, parent).first;
+        let stored = node_key<T>(array.at(trie.nodes, dead));
+        let root = detach<T, before>(borrow .trie, node: prior, index: dead, value: stored);
+        assert(parent < len(trie.nodes) && dead < len(trie.nodes));
+        array.at(trie.nodes, parent).first = root.Copy.copy();
+        let free = trie.free;
+        array.at(trie.nodes, dead) = new Node<T> {
+            key: optional.none<T>(),
+            first: 0,
+            words: 0,
+            terminal: false,
+            left: free.Copy.copy(),
+            right: 0,
+            height: 0,
         };
-        trie.free_edges = edge.Copy.copy();
-        let free_node = trie.free_nodes;
-        array.at(trie.nodes, dead) = new Node { first: free_node.Copy.copy(), words: 0, terminal: false };
-        trie.free_nodes = dead + 1;
-        depth -= 1;
+        trie.free = dead.Copy.copy();
     }
     return true;
 }
 
-fn traverse<T: Copy, equal: fn(a: T, b: T) -> bool>(trie: Trie<T>, sequence: array.InternalArray<T>) -> uint64 {
+fn rotate_left<T: Copy>(trie: borrow Trie<T>, node: uint64) -> uint64 {
+    assert(node > 0 && node < len(trie.nodes));
+    let right = array.at(trie.nodes, node).right.Copy.copy();
+    assert(right > 0 && right < len(trie.nodes));
+    let middle = array.at(trie.nodes, right).left;
+    array.at(trie.nodes, node).right = middle.Copy.copy();
+    array.at(trie.nodes, right).left = node.Copy.copy();
+    update<T>(borrow .trie, .node);
+    update<T>(borrow .trie, node: right);
+    return right.Copy.copy();
+}
+
+fn rotate_right<T: Copy>(trie: borrow Trie<T>, node: uint64) -> uint64 {
+    assert(node > 0 && node < len(trie.nodes));
+    let left = array.at(trie.nodes, node).left.Copy.copy();
+    assert(left > 0 && left < len(trie.nodes));
+    let middle = array.at(trie.nodes, left).right;
+    array.at(trie.nodes, node).left = middle.Copy.copy();
+    array.at(trie.nodes, left).right = node.Copy.copy();
+    update<T>(borrow .trie, .node);
+    update<T>(borrow .trie, node: left);
+    return left.Copy.copy();
+}
+
+// len(nodes) denotes a miss. The empty sequence resolves to the root.
+fn traverse<T: Copy, before: fn(a: T, b: T) -> bool>(trie: Trie<T>, sequence: array.InternalArray<T>) -> uint64 {
     var node: uint64 = 0;
     for value in sequence {
-        let next = child<T, equal>(.trie, .node, .value);
-        if next == 0 {
-            return 0;
+        node = child<T, before>(.trie, .node, .value);
+        if node == 0 {
+            return len(trie.nodes);
         }
-        node = next - 1;
     }
-    return node + 1;
+    return node.Copy.copy();
+}
+
+fn update<T: Copy>(trie: borrow Trie<T>, node: uint64) -> void {
+    assert(node > 0 && node < len(trie.nodes));
+    let item = array.at(trie.nodes, node);
+    let lh = height<T>(.trie, node: item.left);
+    let rh = height<T>(.trie, node: item.right);
+    array.at(trie.nodes, node).height = match lh > rh {
+        true => lh + 1,
+        false => rh + 1,
+    };
 }

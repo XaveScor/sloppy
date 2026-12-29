@@ -9,10 +9,31 @@ pub struct Batch {
     eof: bool,
 }
 
+interface Batches {
+    fn create() -> Self;
+    fn read(self: borrow Self, file: borrow fs.File, limit: uint64, stop: byte) -> Result<Batch, fs.FileError>;
+}
+
 #[derive(Copy)]
 pub struct Line {
     data: bytes,
     next: uint64,
+}
+
+// Keep the unfinished suffix private so only new chunks need to be scanned.
+// A previously returned Batch remains a valid snapshot after the next read.
+pub struct Reader {
+    private pending: bytes,
+    impl Batches {
+        fn create() -> Self {
+            return new Self { pending: "" };
+        }
+        fn read(self: borrow Self, file: borrow fs.File, limit: uint64, stop: byte) -> Result<Batch, fs.FileError> {
+            let batch = try read_pending(borrow .file, tail: self.pending, .limit, .stop);
+            self.pending = batch.tail.Copy.copy();
+            return batch.Copy.copy();
+        }
+    }
 }
 
 pub fn complete_prefix(data: bytes) -> answer: uint64
@@ -29,6 +50,10 @@ pub fn complete_prefix(data: bytes) -> answer: uint64
         i -= 1;
     }
     return 0;
+}
+
+pub fn new_reader() -> Reader {
+    return Reader.Batches.create();
 }
 
 // A line consumes its LF or CRLF. A bare CR is part of the data.
@@ -56,42 +81,55 @@ pub fn read_batch(file: borrow fs.File, tail: bytes, limit: uint64) -> Result<Ba
 }
 
 // Also return control on a chunk containing stop, without dropping any bytes.
-// Only newly read chunks can trigger a stop, so passing the tail back is safe.
+// Only new chunks trigger a stop. For repeated stops use read_until to skip
+// revalidation of an unfinished line that may grow across many calls.
 pub fn read_batch_until(file: borrow fs.File, tail: bytes, limit: uint64, stop: byte) -> Result<Batch, fs.FileError> {
     if contains_byte(data: tail, needle: '\n') {
         return err(new fs.FileError { missing: false, message: "unfinished line contains LF" });
     }
-    var rest = b"";
-    var stopped = false;
-    let data: bytes = collect {
-        yield ..tail;
-        while true {
-            let chunk = try fs.read_chunk(borrow .file, .limit);
-            if chunk.eof {
-                break;
+    return try read_pending(borrow .file, .tail, .limit, .stop);
+}
+
+fn read_pending(file: borrow fs.File, tail: bytes, limit: uint64, stop: byte) -> Result<Batch, fs.FileError> {
+    // bytes extends the latest prefix geometrically, preserving snapshots.
+    var pending = tail.Copy.copy();
+    while true {
+        let chunk = try fs.read_chunk(borrow .file, .limit);
+        if chunk.eof {
+            break;
+        }
+        let end = complete_prefix(chunk.data);
+        if end > 0 {
+            let prefix = array.section(chunk.data, .end);
+            if len(pending) == 0 {
+                pending = prefix.Copy.copy();
+            } else {
+                pending += prefix;
             }
-            let end = complete_prefix(chunk.data);
-            if end == 0 {
-                yield ..chunk.data;
-                if stop != '\n' && contains_byte(data: chunk.data, needle: stop) {
-                    stopped = true;
-                    break;
-                }
-                continue;
-            }
-            yield ..array.section(chunk.data, .end);
+            var rest = b"";
             if end < len(chunk.data) {
                 rest = array.section(chunk.data, start: end);
             }
-            break;
+            return new Batch {
+                data: pending.Copy.copy(),
+                tail: rest.Copy.copy(),
+                eof: false,
+            };
         }
-    };
-    if stopped {
-        return new Batch { data: "", tail: data.Copy.copy(), eof: false };
+        pending += chunk.data;
+        if stop != '\n' && contains_byte(data: chunk.data, needle: stop) {
+            return new Batch { data: "", tail: pending.Copy.copy(), eof: false };
+        }
     }
     return new Batch {
-        data: data.Copy.copy(),
-        tail: rest.Copy.copy(),
-        eof: len(data) == 0,
+        data: pending.Copy.copy(),
+        tail: "",
+        eof: len(pending) == 0,
     };
+}
+
+// Resume this reader on the same stream, including after a mid-line stop.
+// On an I/O error discard the reader because the stream may have advanced.
+pub fn read_until(reader: borrow Reader, file: borrow fs.File, limit: uint64, stop: byte) -> Result<Batch, fs.FileError> {
+    return try (borrow reader).Batches.read(borrow .file, .limit, .stop);
 }

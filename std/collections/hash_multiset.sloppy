@@ -1,6 +1,6 @@
 module hash_multiset;
 import internal.array;
-import std.collections.grow;
+import std.optional;
 
 // equal must be an equivalence relation; equal elements must have equal hashes.
 // Every operation on one collection must use the same hash and equality.
@@ -41,21 +41,36 @@ pub fn empty<T: Copy>() -> HashMultiSet<T> {
 }
 
 pub fn entries<T: Copy>(set: HashMultiSet<T>) -> array.InternalArray<Entry<T>> {
-    var result: array.InternalArray<Entry<T>> = array.of();
+    var result = array.allocate<Entry<T>>(set.distinct);
     for slot in set.slots {
         if let .Full(entry) = slot {
-            grow.append(borrow result, entry.Copy.copy());
+            assert(len(result) < array.capacity(result));
+            array.initialize_next(borrow result, entry.Copy.copy());
         }
     }
     return result.Copy.copy();
 }
 
+// Retrieve the stored representative, which need only be equivalent to value.
+pub fn entry_for<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: HashMultiSet<T>, value: T) -> optional.Optional<Entry<T>> {
+    let index = find<T, hash_value, equal>(.set, .value);
+    if index < len(set.slots) {
+        let .Full(entry) = array.at(set.slots, index) else {
+            panic("invalid hash table");
+        }
+        return optional.some<Entry<T>>(entry.Copy.copy());
+    }
+    return optional.none<Entry<T>>();
+}
+
+// Read-only lookups can skip tombstones without tracking the first free slot.
 fn find<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: HashMultiSet<T>, value: T) -> uint64 {
     let capacity = len(set.slots);
     if capacity == 0 {
         return 0;
     }
-    var pos = hash_value(.value) % capacity;
+    let mask = capacity - 1;
+    var pos = hash_value(.value) & mask;
     var visited: uint64 = 0;
     while visited < capacity {
         assert(pos < len(set.slots));
@@ -71,7 +86,7 @@ fn find<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bo
                 }
             },
         }
-        pos = (pos + 1) % capacity;
+        pos = pos + 1 & mask;
         visited += 1;
     }
     return capacity.Copy.copy();
@@ -79,50 +94,37 @@ fn find<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bo
 
 // Adds one occurrence and returns true if the value was previously absent.
 pub fn insert<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: borrow HashMultiSet<T>, value: T) -> bool {
-    let existing = find<T, hash_value, equal>(.set, .value);
-    if existing < len(set.slots) {
-        let .Full(entry) = array.at(set.slots, existing) else {
-            panic("invalid hash table");
+    return insert_one<T, hash_value, equal>(borrow .set, .value, unique: false);
+}
+
+fn insert_one<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: borrow HashMultiSet<T>, value: T, unique: bool) -> bool {
+    let hash = hash_value(.value);
+    if len(set.slots) == 0 {
+        rehash<T, hash_value>(borrow .set, capacity: 8);
+    }
+    let index = probe<T, equal>(.set, .value, .hash);
+    assert(index < len(set.slots));
+    if let .Full(entry) = array.at(set.slots, index) {
+        if !unique {
+            array.at(set.slots, index) = Slot<T>.Full(new Entry<T> {
+                value: entry.value.Copy.copy(),
+                multiplicity: entry.multiplicity + 1,
+            });
+            set.total += 1;
         }
-        array.at(set.slots, existing) = Slot<T>.Full(new Entry<T> {
-            value: entry.value.Copy.copy(),
-            multiplicity: entry.multiplicity + 1,
-        });
-        set.total += 1;
         return false;
     }
-    let old_capacity = len(set.slots);
-    if old_capacity == 0 {
-        rehash<T, hash_value>(borrow .set, capacity: 8);
-    } else if set.used >= old_capacity - old_capacity / 4 {
-        var new_capacity = old_capacity.Copy.copy();
-        if set.distinct >= old_capacity / 2 {
-            new_capacity = old_capacity * 2;
+    var pos = index.Copy.copy();
+    if let .Empty = array.at(set.slots, index) {
+        let capacity = len(set.slots);
+        if set.used >= capacity - capacity / 4 {
+            var target = capacity.Copy.copy();
+            if set.distinct >= capacity / 2 {
+                target = capacity * 2;
+            }
+            rehash<T, hash_value>(borrow .set, capacity: target);
+            pos = probe<T, equal>(.set, .value, .hash);
         }
-        rehash<T, hash_value>(borrow .set, capacity: new_capacity);
-    }
-    let capacity = len(set.slots);
-    var pos = hash_value(.value) % capacity;
-    var deleted = capacity.Copy.copy();
-    while true {
-        assert(pos < len(set.slots));
-        match array.at(set.slots, pos) {
-            .Empty => {
-                break;
-            },
-            .Deleted => {
-                if deleted == capacity {
-                    deleted = pos.Copy.copy();
-                }
-            },
-            .Full(_) => {
-            },
-        }
-        pos = (pos + 1) % capacity;
-    }
-    if deleted < capacity {
-        pos = deleted.Copy.copy();
-    } else {
         set.used += 1;
     }
     assert(pos < len(set.slots));
@@ -132,32 +134,69 @@ pub fn insert<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T)
     return true;
 }
 
+// Insert only if absent. Existing entries and their multiplicities are untouched.
+pub fn insert_unique<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: borrow HashMultiSet<T>, value: T) -> bool {
+    return insert_one<T, hash_value, equal>(borrow .set, .value, unique: true);
+}
+
 pub fn multiplicity<T: Copy, hash_value: fn(value: T) -> uint64, equal: fn(a: T, b: T) -> bool>(set: HashMultiSet<T>, value: T) -> uint64 {
-    let index = find<T, hash_value, equal>(.set, .value);
-    if index >= len(set.slots) {
-        return 0;
+    if let .Some(entry) = entry_for<T, hash_value, equal>(.set, .value) {
+        return entry.multiplicity.Copy.copy();
     }
-    let .Full(entry) = array.at(set.slots, index) else {
-        panic("invalid hash table");
+    return 0;
+}
+
+// A tombstone is a candidate for insertion. Keep probing until an equal
+// value or the first empty slot, so collisions never create duplicates.
+fn probe<T: Copy, equal: fn(a: T, b: T) -> bool>(set: HashMultiSet<T>, value: T, hash: uint64) -> uint64 {
+    let capacity = len(set.slots);
+    let mask = capacity - 1;
+    var pos = hash & mask;
+    var deleted = capacity.Copy.copy();
+    for visited in uint64(0)..capacity {
+        assert(visited < capacity && pos < len(set.slots));
+        match array.at(set.slots, pos) {
+            .Empty => {
+                if deleted < capacity {
+                    return deleted.Copy.copy();
+                }
+                return pos.Copy.copy();
+            },
+            .Deleted => {
+                if deleted == capacity {
+                    deleted = pos.Copy.copy();
+                }
+            },
+            .Full(entry) => {
+                if equal(a: entry.value, b: value) {
+                    return pos.Copy.copy();
+                }
+            },
+        }
+        pos = pos + 1 & mask;
     }
-    return entry.multiplicity.Copy.copy();
+    panic("hash table has no empty slot");
 }
 
 fn rehash<T: Copy, hash_value: fn(value: T) -> uint64>(set: borrow HashMultiSet<T>, capacity: uint64) -> void {
+    // Capacities start at eight and only double. Keep probing branch-free
+    // when wrapping at the end of the table.
+    let mask = capacity - 1;
+    assert(capacity & mask == 0);
     var next: array.InternalArray<Slot<T>> = array.allocate<Slot<T>>(capacity);
     while len(next) < array.capacity(next) {
         array.initialize_next(borrow next, Slot<T>.Empty);
     }
     for slot in set.slots {
         if let .Full(entry) = slot {
-            var pos = hash_value(value: entry.value) % capacity;
+            var pos = hash_value(value: entry.value) & mask;
             while true {
                 assert(pos < len(next));
                 if let .Empty = array.at(next, pos) {
                     array.at(next, pos) = Slot<T>.Full(entry.Copy.copy());
                     break;
                 }
-                pos = (pos + 1) % capacity;
+                pos = pos + 1 & mask;
             }
         }
     }

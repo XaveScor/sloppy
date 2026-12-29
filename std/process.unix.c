@@ -83,7 +83,7 @@ int32_t sl_process_tmp(void) {
     return fd < 0 ? -error : fd;
 }
 
-int32_t sl_process_write(int32_t fd, const uint8_t *p, size_t n) { return write_once(fd, p, n); }
+int32_t sl_process_write_all(int32_t fd, const uint8_t *p, size_t n) { return write_all(fd, p, n); }
 int32_t sl_process_rewind(int32_t fd) { return lseek(fd, 0, SEEK_SET) < 0 ? -errno : 0; }
 void sl_process_close(int32_t fd) { close(fd); }
 

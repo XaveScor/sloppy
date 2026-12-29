@@ -30,6 +30,7 @@ pub struct Local {
 
 #[derive(Copy)]
 pub struct Member {
+    storage: bool,
     name: bytes,
     ty: ir.Type,
     hidden: bool,
@@ -212,13 +213,20 @@ pub fn errors(items: array.InternalArray<ast.ErrorType>) -> Result<array.Interna
     };
 }
 
-pub fn field(table: Table, caller: bytes, at: lexer.Cursor, ty: ir.Type, name: bytes) -> Result<ir.Type, predicate.Problem> {
+pub fn field(
+    table: Table,
+    caller: bytes,
+    trusted: bool,
+    at: lexer.Cursor,
+    ty: ir.Type,
+    name: bytes
+) -> Result<ir.Type, predicate.Problem> {
     if let n: ir.Name = ty {
         if !n.parameter {
             if let .Some(rec) = btree_map.get<bytes, Record, map.bytes_before>(m: table.records, key: n.name) {
                 for member in rec.fields {
                     if member.name == name {
-                        if member.hidden && !properties.accessible(owner: n.name, .caller) {
+                        if member.storage && !trusted || member.hidden && !properties.accessible(owner: n.name, .caller) {
                             return err(
                                 issue(.at, code: "E0601", message: b"private field '" + n.name + "." + name + "'")
                             );
@@ -276,7 +284,12 @@ fn prelude() -> Table {
     let unit = ir.primitive("void");
     let buf = ir.primitive("Buffer");
     let loan = ir.Type(new ir.Loan { target: buf.Copy.copy() });
-    let message = new Member { name: "message", ty: string.Copy.copy(), hidden: false };
+    let message = new Member {
+        storage: false,
+        name: "message",
+        ty: string.Copy.copy(),
+        hidden: false,
+    };
     return build_table(
         records: array.of(
             new Record {
@@ -420,10 +433,12 @@ pub fn prepare(
     for rec in program.records {
         let r = rec.item;
         assert(rec.file < len(paths));
+        let storage = ast.library_storage(r);
         let fields: array.InternalArray<Member> = collect {
             for field_item in r.fields {
                 let ty = resolve(.table, item: field_item.ty, file: array.at(paths, rec.file));
                 yield new Member {
+                    storage: storage.Copy.copy(),
                     name: field_item.name.Copy.copy(),
                     ty: ty.Copy.copy(),
                     hidden: field_item.hidden.Copy.copy(),

@@ -1,0 +1,140 @@
+module json_stream;
+import internal.array;
+import std.collections.grow;
+import std.json;
+
+interface Encoding {
+    fn create() -> Self;
+    fn complete(self: Self) -> bool;
+    fn step(self: borrow Self, event: Event) -> Result<bytes, WriteError>;
+}
+
+// Each successful write returns exactly the next bytes to send to the sink.
+// Split large strings at UTF-8 boundaries with BeginString, Text and EndString.
+// A Value may itself be any complete JSON fragment, including a container.
+pub type Event = | .BeginArray | .EndArray | .BeginObject | .EndObject | .Key(str) | .Value(json.Value) | .BeginString | .Text(str) | .EndString;
+
+type Position = | .Root | .Done | .FirstItem | .NextItem | .FirstKey | .NextKey | .Member | .String;
+
+struct State {
+    position: Position,
+    parents: array.InternalArray<Position>,
+}
+
+pub struct WriteError {
+    message: bytes,
+}
+
+pub struct Writer {
+    private state: State,
+    impl Encoding {
+        fn create() -> Self {
+            return new Self { state: new State { position: .Root, parents: array.of() } };
+        }
+        fn complete(self: Self) -> bool {
+            if let .Done = self.state.position {
+                return true;
+            }
+            return false;
+        }
+        fn step(self: borrow Self, event: Event) -> Result<bytes, WriteError> {
+            return try advance(state: borrow self.state, .event);
+        }
+    }
+}
+
+fn advance(state: borrow State, event: Event) -> Result<bytes, WriteError> {
+    if let .Text(part) = event {
+        if let .String = state.position {
+            let quoted = json.encode(json.string(part));
+            assert(len(quoted) >= 2);
+            return array.section(quoted, start: 1, end: len(quoted) - 1);
+        }
+        return err(new WriteError { message: "text outside JSON string" });
+    }
+    if let .Key(key) = event {
+        if let .FirstKey = state.position {
+            state.position = .Member;
+            return json.encode(json.string(key)) + ":";
+        }
+        if let .NextKey = state.position {
+            state.position = .Member;
+            return b"," + json.encode(json.string(key)) + ":";
+        }
+        return err(new WriteError { message: "unexpected JSON key" });
+    }
+    if let .EndArray = event {
+        if let .FirstItem = state.position {
+            return close(borrow .state, delimiter: "]");
+        }
+        if let .NextItem = state.position {
+            return close(borrow .state, delimiter: "]");
+        }
+        return err(new WriteError { message: "unexpected end of JSON array" });
+    }
+    if let .EndObject = event {
+        if let .FirstKey = state.position {
+            return close(borrow .state, delimiter: "}");
+        }
+        if let .NextKey = state.position {
+            return close(borrow .state, delimiter: "}");
+        }
+        return err(new WriteError { message: "unexpected end of JSON object" });
+    }
+    if let .EndString = event {
+        if let .String = state.position {
+            return close(borrow .state, delimiter: "\"");
+        }
+        return err(new WriteError { message: "unexpected end of JSON string" });
+    }
+    var prefix = b"";
+    if let .Root = state.position {
+        state.position = .Done;
+    } else if let .FirstItem = state.position {
+        state.position = .NextItem;
+    } else if let .NextItem = state.position {
+        prefix = ",";
+    } else if let .Member = state.position {
+        state.position = .NextKey;
+    } else {
+        return err(new WriteError { message: "unexpected JSON value" });
+    }
+    if let .Value(value) = event {
+        if len(prefix) == 0 {
+            return json.encode(value);
+        }
+        return prefix + json.encode(value);
+    }
+    grow.append(borrow state.parents, state.position.Copy.copy());
+    if let .BeginObject = event {
+        state.position = .FirstKey;
+        return prefix + "{";
+    }
+    if let .BeginArray = event {
+        state.position = .FirstItem;
+        return prefix + "[";
+    }
+    state.position = .String;
+    return prefix + "\"";
+}
+
+fn close(state: borrow State, delimiter: bytes) -> bytes {
+    assert(len(state.parents) > 0);
+    state.position = array.take_last(borrow state.parents);
+    return delimiter.Copy.copy();
+}
+
+pub fn finish(writer: Writer) -> Result<void, WriteError> {
+    if !writer.Encoding.complete() {
+        return err(new WriteError { message: "incomplete JSON document" });
+    }
+}
+
+pub fn new_writer() -> Writer {
+    return Writer.Encoding.create();
+}
+
+// Invalid events leave the cursor unchanged. Check finish after the last one.
+pub fn write(writer: borrow Writer, event: Event) -> Result<bytes, WriteError> {
+    return try (borrow writer).Encoding.step(event);
+}

@@ -3,10 +3,16 @@ import internal.array;
 import std.ascii;
 import std.process;
 
+// get() collects at most 16 MiB. Use get_limited or get_stream to choose
+// a different limit. Curl diagnostics are bounded separately.
+pub const DEFAULT_MAX_BYTES: uint64 = 16777216;
+
 #[derive(Copy)]
 pub struct Error {
     message: str,
 }
+
+const MAX_DIAGNOSTICS: uint64 = 65536;
 
 #[derive(Copy)]
 pub struct Response {
@@ -16,13 +22,48 @@ pub struct Response {
 
 pub type StatusCode = n: uint16 satisfies n >= 100 && n <= 599;
 
+fn append(state: borrow Buffer, data: bytes) -> bool {
+    buffer_append(output: borrow state, .data);
+    return true;
+}
+
+async fn collect_response(source: borrow process.Capture) -> Result<Response, Error> {
+    var body = buffer(0);
+    let status = try await transfer<Buffer, append>(borrow .source, state: borrow body);
+    return new Response { status: status.Copy.copy(), body: freeze(move body) };
+}
+
 // One GET, with normal certificate verification, no redirects or URL globbing.
 // HTTP error statuses are responses. Transport failures return an error.
 pub async fn get(url: str) -> Result<Response, Error> {
+    var source = try open(.url, max_bytes: DEFAULT_MAX_BYTES);
+    return try await collect_response(borrow source);
+}
+
+pub async fn get_limited(url: str, max_bytes: uint64) -> Result<Response, Error> {
+    var source = try open(.url, .max_bytes);
+    return try await collect_response(borrow source);
+}
+
+// Emit nonempty binary body chunks in order. A later transport or size error
+// can follow earlier chunks. Return false from receive to cancel curl.
+// The status is available only after a successful transfer.
+pub async fn get_stream<T, receive: fn(state: borrow T, data: bytes) -> bool>(url: str, max_bytes: uint64, state: borrow T) -> Result<StatusCode, Error> {
+    var source = try open(.url, .max_bytes);
+    return try await transfer<T, receive>(borrow .source, borrow .state);
+}
+
+fn open(url: str, max_bytes: uint64) -> Result<process.Capture, Error> {
     if !valid(url) {
         return err(new Error { message: "expected an HTTP or HTTPS URL" });
     }
-    let out = try await process.output_async(
+    // Allow exactly three extra bytes for the status trailer without
+    // overflowing when callers pass the largest possible body limit.
+    var stdout_limit: uint64 = 18446744073709551615;
+    if max_bytes <= stdout_limit - 3 {
+        stdout_limit = max_bytes + 3;
+    }
+    return try process.capture(
         program: "/usr/bin/curl",
         arguments: array.of(
             "--disable",
@@ -37,35 +78,43 @@ pub async fn get(url: str) -> Result<Response, Error> {
             "%{http_code}",
             "--url",
             bytes(url)
-        )
+        ),
+        input: "",
+        environment: array.of(),
+        .stdout_limit,
+        stderr_limit: MAX_DIAGNOSTICS
     ) match {
         (e: process.ProcessError) => {
             return err(new Error { message: e.message.Copy.copy() });
         },
     };
-    if out.status.code != 0 {
-        if len(out.stderr) > 0 {
-            return err(new Error {
-                message: try utf8(out.stderr) match {
-                    (_: Utf8Error) => {
-                        return err(new Error { message: "HTTP request failed" });
-                    },
-                },
-            });
-        }
-        return err(new Error { message: "HTTP request failed" });
-    }
-    return try response(out.stdout);
 }
 
-// curl appends exactly three status digits after the raw response body.
-fn response(data: bytes) -> Result<Response, Error> {
-    if len(data) < 3 {
+// Curl appends three ASCII digits to stdout. Keep the most recent three
+// bytes, emitting older bytes as views without joining whole blocks.
+fn split(tail: bytes, chunk: bytes) -> (bytes, bytes, bytes) {
+    if len(chunk) >= 3 {
+        let end = len(chunk) - 3;
+        return (tail.Copy.copy(), array.section(chunk, .end), array.section(chunk, start: end));
+    }
+    let pending = tail + chunk;
+    if len(pending) <= 3 {
+        return (b"", b"", pending.Copy.copy());
+    }
+    let count = len(pending) - 3;
+    return (
+        array.section(pending, end: count),
+        b"",
+        array.section(pending, start: count)
+    );
+}
+
+fn status_code(data: bytes) -> Result<StatusCode, Error> {
+    if len(data) != 3 {
         return err(new Error { message: "missing HTTP status" });
     }
-    let end = len(data) - 3;
     var status: uint16 = 0;
-    for b in array.section(data, start: end) {
+    for b in data {
         if !ascii.is_digit(b) {
             return err(new Error { message: "invalid HTTP status" });
         }
@@ -74,10 +123,49 @@ fn response(data: bytes) -> Result<Response, Error> {
     if status < 100 || status > 599 {
         return err(new Error { message: "invalid HTTP status" });
     }
-    return new Response {
-        status: status.Copy.copy(),
-        body: array.section(data, .end),
-    };
+    return status.Copy.copy();
+}
+
+async fn transfer<T, receive: fn(state: borrow T, data: bytes) -> bool>(source: borrow process.Capture, state: borrow T) -> Result<StatusCode, Error> {
+    var tail = b"";
+    var diagnostics = buffer(0);
+    while true {
+        let item = try await process.next_async(borrow source) match {
+            (failure: process.ProcessError) => {
+                return err(new Error { message: failure.message.Copy.copy() });
+            },
+        };
+        match item {
+            .Stdout(chunk) => {
+                let (prior, body, trailer) = split(.tail, .chunk);
+                if len(prior) > 0 && !receive(borrow .state, data: prior) || len(body) > 0 && !receive(borrow .state, data: body) {
+                    return err(new Error { message: "HTTP transfer cancelled" });
+                }
+                tail = trailer.Copy.copy();
+            },
+            .Stderr(message) => buffer_append(output: borrow diagnostics, data: message),
+            .Exit(done) => {
+                if done.code != 0 {
+                    return err(transport_error(freeze(move diagnostics)));
+                }
+                break;
+            },
+        }
+    }
+    return try status_code(tail);
+}
+
+fn transport_error(diagnostics: bytes) -> Error {
+    if len(diagnostics) > 0 {
+        return new Error {
+            message: try utf8(diagnostics) match {
+                (_: Utf8Error) => {
+                    return new Error { message: "HTTP request failed" };
+                },
+            },
+        };
+    }
+    return new Error { message: "HTTP request failed" };
 }
 
 fn valid(url: str) -> bool {

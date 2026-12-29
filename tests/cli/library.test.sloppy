@@ -32,13 +32,18 @@ async test async_http_get_preserves_binary_data_and_error_status -> Result<void,
         source: fixture.source(
             array.of(
                 "import internal.array; import std.http;",
+                "fn accept(state:borrow Buffer,data:bytes)->bool{assert(len(data)>0); buffer_append(output:borrow state,.data);return true;}",
                 "async fn main()->uint8 {",
                 "    let argv:array.InternalArray<bytes>=args();",
                 "    assert(len(argv)==1);",
                 "    let url:str=try utf8(array.at(argv, 0)) match {(e:Utf8Error)=>{panic(e.message);}};",
                 "    let res:http.Response=try await http.get(url) match {(http_error:http.Error)=>{panic(http_error.message);}};",
                 "    assert(res.status==404 && res.body==b\"a\\0\\xff200\");",
-                "    return 0;",
+                "    var body=buffer(0);",
+                "    let status=try await http.get_stream<Buffer,accept>(.url,max_bytes:6,state:borrow body) match {(stream_error:http.Error)=>panic(stream_error.message),};",
+                "    assert(status==404);assert(freeze(move body)==b\"a\\0\\xff200\");",
+                "    let limited=try await http.get_limited(.url,max_bytes:5) match {(too_large:http.Error)=>{assert(len(too_large.message)>0);return 0;},};",
+                "    panic(limited.body);",
                 "}"
             )
         )
@@ -53,21 +58,25 @@ async test async_http_get_preserves_binary_data_and_error_status -> Result<void,
             b"http://127.0.0.1:" + bytes(text(port)) + "/items?x=[1-2]"
         )
     );
-    var stream = try await net.accept_timeout(borrow .listener, timeout_ms: 10000);
-    net.close_listener(move listener);
-    var header = b"";
-    while !fixture.has(data: header, part: "\r\n\r\n") {
-        let chunk = try await net.read_chunk_timeout(borrow .stream, limit: 8192, timeout_ms: 5000);
-        assert(!chunk.eof && len(header) < 65536);
-        header += chunk.data;
+    var requests = 3;
+    while requests > 0 {
+        var stream = try await net.accept_timeout(borrow .listener, timeout_ms: 10000);
+        var header = b"";
+        while !fixture.has(data: header, part: "\r\n\r\n") {
+            let chunk = try await net.read_chunk_timeout(borrow .stream, limit: 8192, timeout_ms: 5000);
+            assert(!chunk.eof && len(header) < 65536);
+            header += chunk.data;
+        }
+        assert(fixture.first(header) == "GET /items?x=[1-2] HTTP/1.1");
+        try await net.write_timeout(
+            borrow .stream,
+            data: b"HTTP/1.1 404 Not Found\r\nContent-Length: 6\r\n\r\na\x00\xff200",
+            timeout_ms: 5000
+        );
+        net.close(move stream);
+        requests -= 1;
     }
-    assert(fixture.first(header) == "GET /items?x=[1-2] HTTP/1.1");
-    try await net.write_timeout(
-        borrow .stream,
-        data: b"HTTP/1.1 404 Not Found\r\nContent-Length: 6\r\n\r\na\x00\xff200",
-        timeout_ms: 5000
-    );
-    net.close(move stream);
+    net.close_listener(move listener);
     await fixture.finish(move child);
 }
 

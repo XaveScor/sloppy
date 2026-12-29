@@ -11,6 +11,15 @@ fn encode(file: ast.File) -> bytes {
 }
 
 fn imported(source: bytes, path: bytes, peers: array.InternalArray<cache.Memory>) -> Result<Plan, parser.ParseError | generics.Failure> {
+    return try imported_with_access(.source, .path, .peers, trusted: false);
+}
+
+fn imported_with_access(
+    source: bytes,
+    path: bytes,
+    peers: array.InternalArray<cache.Memory>,
+    trusted: bool
+) -> Result<Plan, parser.ParseError | generics.Failure> {
     let parsed = try parser.parse(.source, tests: false, has_module: false, formatting: false);
     let program = try generics.expand(array.of(parsed.file.Copy.copy()));
     var w = cache.writer(false);
@@ -24,6 +33,7 @@ fn imported(source: bytes, path: bytes, peers: array.InternalArray<cache.Memory>
         .bodies,
         data: "",
         paths: array.of(path.Copy.copy(), "app.sloppy"),
+        trusted: array.of(trusted.Copy.copy(), false),
         paired: "",
         .peers
     );
@@ -189,4 +199,23 @@ test syntax_preserves_cursors_docs_and_binary_literals -> Result<void, parser.Pa
     }
     rejected(data + "\x00");
     rejected(b"\xff");
+}
+
+test trusted_proofs_are_not_reused_for_user_code -> Result<void, parser.ParseError | generics.Failure> {
+    let source = b"fn read()->uint64{return 1;}";
+    let path = b"lib.sloppy";
+    let previous_plan = try imported_with_access(.source, .path, peers: array.of(), trusted: true);
+    var donor = cache.memory();
+    cache.store(
+        m: borrow donor,
+        key: "check",
+        input: "",
+        data: save(state: previous_plan, summaries: array.of("trusted"))
+    );
+    cache.finish(m: borrow donor, success: true);
+    let peers = array.of(donor.Copy.copy());
+    assert(
+        try imported_with_access(.source, .path, .peers, trusted: true).shared == 1
+    );
+    assert(try imported(.source, .path, .peers).shared == 0);
 }

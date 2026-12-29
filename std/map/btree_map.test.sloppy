@@ -4,11 +4,15 @@ fn check_node(
     root: bool,
     depth: uint64
 ) -> uint64 {
+    if len(m.nodes) == 0 {
+        assert(root && index == 0 && count<uint64, uint64>(m) == 0);
+        return 0;
+    }
     assert(index < len(m.nodes));
     let node = array.at(m.nodes, index);
-    assert(len(node.items) <= 7);
+    assert(len(node.items) < FANOUT);
     if !root {
-        assert(len(node.items) >= 3);
+        assert(len(node.items) >= FANOUT / 2 - 1);
     }
     if len(node.children) == 0 {
         return depth.Copy.copy();
@@ -26,6 +30,10 @@ fn check_node(
     return leaf_depth.Copy.copy();
 }
 
+fn decade_before(a: uint64, b: uint64) -> bool {
+    return a / 10 < b / 10;
+}
+
 fn less(a: uint64, b: uint64) -> bool {
     return a < b;
 }
@@ -33,26 +41,26 @@ fn less(a: uint64, b: uint64) -> bool {
 // Force merges at every level and verify freed nodes are reused on regrowth.
 test delete_all_and_reuse {
     var m = empty<uint64, uint64>();
-    for i in uint64(0)..512 {
+    for i in uint64(0)..4096 {
         assert(put<uint64, uint64, less>(borrow .m, key: i, value: i));
     }
     let saved = m.Copy.copy();
     let capacity = len(m.nodes);
-    for j in uint64(0)..512 {
-        let key = j * 137 % 512;
+    for j in uint64(0)..4096 {
+        let key = j * 137 % 4096;
         assert(remove<uint64, uint64, less>(borrow .m, .key));
         if j % 17 == 0 {
             let height = check_node(.m, index: m.root, root: true, depth: 1);
             assert(height > 0);
         }
     }
-    assert(count<uint64, uint64>(m) == 0 && count<uint64, uint64>(saved) == 512);
-    for k in uint64(0)..512 {
+    assert(count<uint64, uint64>(m) == 0 && count<uint64, uint64>(saved) == 4096);
+    for k in uint64(0)..4096 {
         assert(put<uint64, uint64, less>(borrow .m, key: k, value: k));
     }
     assert(len(m.nodes) <= capacity);
     let height_again = check_node(.m, index: m.root, root: true, depth: 1);
-    assert(height_again > 0);
+    assert(height_again >= 3);
 }
 
 test deterministic_churn {
@@ -83,8 +91,47 @@ test deterministic_churn {
                 assert(contains<uint64, uint64, less>(.m, key: n) == array.at(present, n));
             }
             let depth = check_node(.m, index: m.root, root: true, depth: 1);
-            assert(depth > 0);
+            assert(depth > 0 || count<uint64, uint64>(m) == 0);
         }
+    }
+}
+
+test equivalent_keys_in_leaves_and_internal_nodes {
+    var m = empty<uint64, bytes>();
+    assert(
+        len(keys<uint64, bytes>(m)) == 0 && len(entries<uint64, bytes>(m)) == 0
+    );
+    for i in uint64(0)..256 {
+        assert(
+            insert_if_absent<uint64, bytes, decade_before>(borrow .m, key: i * 10, value: "saved")
+        );
+    }
+    let snapshot = m.Copy.copy();
+    for j in uint64(0)..256 {
+        assert(
+            !insert_if_absent<uint64, bytes, decade_before>(borrow .m, key: j * 10 + 1, value: "ignored")
+        );
+        assert(
+            optional.value_or<bytes>(item: get<uint64, bytes, decade_before>(.m, key: j * 10), fallback: "") == "saved"
+        );
+        assert(
+            !put<uint64, bytes, decade_before>(borrow .m, key: j * 10 + 2, value: "new")
+        );
+    }
+    let ordered = keys<uint64, bytes>(m);
+    let pairs = entries<uint64, bytes>(m);
+    assert(len(ordered) == 256 && len(pairs) == len(ordered));
+    for k, entry in pairs {
+        assert(k < len(ordered));
+        assert(
+            entry.key == k * 10 && entry.value == "new" && entry.key == array.at(ordered, k)
+        );
+        assert(remove<uint64, bytes, decade_before>(borrow .m, key: k * 10 + 3));
+        assert(!remove<uint64, bytes, decade_before>(borrow .m, key: k * 10 + 4));
+    }
+    assert(count<uint64, bytes>(m) == 0);
+    for original in entries<uint64, bytes>(snapshot) {
+        assert(original.value == "saved");
     }
 }
 
@@ -99,6 +146,30 @@ test keys_preserve_order_after_mutations {
     let old = keys<uint64, uint64>(saved);
     assert(len(current) == 2 && array.at(current, 0) == 1 && array.at(current, 1) == 5);
     assert(len(old) == 3 && array.at(old, 1) == 3);
+}
+
+test no_root_before_first_insert_or_after_clear {
+    var m = empty<uint64, uint64>();
+    assert(len(m.nodes) == 0);
+    assert(!contains<uint64, uint64, less>(.m, key: 9));
+    assert(!remove<uint64, uint64, less>(borrow .m, key: 9));
+    assert(len(range<uint64, uint64, less>(.m, start: 0, end: 10)) == 0);
+    assert(
+        len(keys<uint64, uint64>(m)) == 0 && len(entries<uint64, uint64>(m)) == 0
+    );
+    if let .Some(_) = lower_bound<uint64, uint64, less>(.m, key: 0) {
+        panic("unexpected lower bound");
+    }
+    if let .Some(_) = upper_bound<uint64, uint64, less>(.m, key: 0) {
+        panic("unexpected upper bound");
+    }
+    assert(len(m.nodes) == 0);
+    assert(put<uint64, uint64, less>(borrow .m, key: 9, value: 1));
+    let prior = m.Copy.copy();
+    clear<uint64, uint64>(borrow m);
+    assert(len(m.nodes) == 0 && count<uint64, uint64>(m) == 0);
+    assert(contains<uint64, uint64, less>(m: prior, key: 9));
+    assert(insert_if_absent<uint64, uint64, less>(borrow .m, key: 9, value: 2));
 }
 
 test splits_replacement_ranges_and_snapshots {

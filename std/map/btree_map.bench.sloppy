@@ -17,6 +17,17 @@ fn bounds(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
     return lower_entry.value + upper_entry.value;
 }
 
+// Include the entire lifecycle on unique storage. Insertions and removals
+// each visit one search path, plus nodes involved in splitting or merging.
+fn build_remove_unique(input: uint64, index: uint64) -> uint64 {
+    var out = make_map(input);
+    for i in uint64(0)..input {
+        assert(btree_map.remove<uint64, uint64, less>(m: borrow out, key: i));
+    }
+    assert(btree_map.count<uint64, uint64>(out) == 0);
+    return input + index % 2;
+}
+
 // With the original input still live, clear drops only this snapshot and
 // constructs an empty map. Cleanup of the last owner can instead cost O(N).
 fn clear_shared(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
@@ -25,6 +36,16 @@ fn clear_shared(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
     btree_map.clear<uint64, uint64>(borrow out);
     assert(btree_map.count<uint64, uint64>(out) == 0);
     return count + index % 2;
+}
+
+fn duplicate(input: map.BtreeMap<uint64, uint64>, index: uint64) -> uint64 {
+    var out = input.Copy.copy();
+    let n = btree_map.count<uint64, uint64>(input);
+    assert(n > 0);
+    assert(
+        !btree_map.insert_if_absent<uint64, uint64, less>(m: borrow out, key: index % n, value: n)
+    );
+    return btree_map.count<uint64, uint64>(out);
 }
 
 // Each optimized empty + observation is O(1); a batch of N is O(N).
@@ -73,12 +94,16 @@ fn less(a: uint64, b: uint64) -> bool {
 }
 
 fn main() -> uint8 {
-    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/64", input: 64);
-    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/512", input: 512);
-    bench.run<uint64, empty_batch>(name: "empty/optimized-batch/4096", input: 4096);
+    bench.run_limited<uint64, empty_batch>(name: "empty/optimized-batch/64", input: 64, max_allocations: 0);
+    bench.run_limited<uint64, empty_batch>(name: "empty/optimized-batch/512", input: 512, max_allocations: 0);
+    bench.run_limited<uint64, empty_batch>(name: "empty/optimized-batch/4096", input: 4096, max_allocations: 0);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/128", input: 128);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/1024", input: 1024);
+    bench.run<uint64, build_remove_unique>(name: "build-remove/unique/8192", input: 8192);
     let small = make_map(128);
     let medium = make_map(1024);
     let large = make_map(8192);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, duplicate>(name: "insert/duplicate-shared/8192", input: large, max_allocations: 0);
     bench.run<map.BtreeMap<uint64, uint64>, hit>(name: "get/hit/128", input: small);
     bench.run<map.BtreeMap<uint64, uint64>, hit>(name: "get/hit/1024", input: medium);
     bench.run<map.BtreeMap<uint64, uint64>, hit>(name: "get/hit/8192", input: large);
@@ -94,21 +119,21 @@ fn main() -> uint8 {
     bench.run<map.BtreeMap<uint64, uint64>, short_range>(name: "range/four/128", input: small);
     bench.run<map.BtreeMap<uint64, uint64>, short_range>(name: "range/four/1024", input: medium);
     bench.run<map.BtreeMap<uint64, uint64>, short_range>(name: "range/four/8192", input: large);
-    bench.run<map.BtreeMap<uint64, uint64>, entries>(name: "entries/128", input: small);
-    bench.run<map.BtreeMap<uint64, uint64>, entries>(name: "entries/1024", input: medium);
-    bench.run<map.BtreeMap<uint64, uint64>, entries>(name: "entries/8192", input: large);
-    bench.run<map.BtreeMap<uint64, uint64>, keys>(name: "keys/128", input: small);
-    bench.run<map.BtreeMap<uint64, uint64>, keys>(name: "keys/1024", input: medium);
-    bench.run<map.BtreeMap<uint64, uint64>, keys>(name: "keys/8192", input: large);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, entries>(name: "entries/128", input: small, max_allocations: 1);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, entries>(name: "entries/1024", input: medium, max_allocations: 1);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, entries>(name: "entries/8192", input: large, max_allocations: 1);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, keys>(name: "keys/128", input: small, max_allocations: 1);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, keys>(name: "keys/1024", input: medium, max_allocations: 1);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, keys>(name: "keys/8192", input: large, max_allocations: 1);
     bench.run<map.BtreeMap<uint64, uint64>, remove_shared>(name: "remove/shared/128", input: small);
     bench.run<map.BtreeMap<uint64, uint64>, remove_shared>(name: "remove/shared/1024", input: medium);
     bench.run<map.BtreeMap<uint64, uint64>, remove_shared>(name: "remove/shared/8192", input: large);
     bench.run_limited<map.BtreeMap<uint64, uint64>, remove_miss>(name: "remove/miss/128", input: small, max_allocations: 0);
     bench.run_limited<map.BtreeMap<uint64, uint64>, remove_miss>(name: "remove/miss/1024", input: medium, max_allocations: 0);
     bench.run_limited<map.BtreeMap<uint64, uint64>, remove_miss>(name: "remove/miss/8192", input: large, max_allocations: 0);
-    bench.run<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small);
-    bench.run<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium);
-    bench.run<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/128", input: small, max_allocations: 0);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/1024", input: medium, max_allocations: 0);
+    bench.run_limited<map.BtreeMap<uint64, uint64>, clear_shared>(name: "clear/shared/8192", input: large, max_allocations: 0);
     return 0;
 }
 

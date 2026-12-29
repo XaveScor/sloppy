@@ -48,6 +48,7 @@ interface Matcher {
 struct Program {
     insensitive: bool,
     literal: bytes,
+    prefix: array.InternalArray<uint64>,
     code: array.InternalArray<Inst>,
     sets: array.InternalArray<Bits>,
 }
@@ -149,12 +150,15 @@ fn category(op: byte, b: byte) -> bool {
 pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, RegexError> {
     if fixed || is_literal(pattern) {
         var value = pattern.Copy.copy();
+        var prefix: array.InternalArray<uint64> = array.of();
         if insensitive {
             value = lower(pattern);
+            prefix = byteops.prefix_lengths(value);
         }
         return Regex.Compiled.create(new Program {
             insensitive: insensitive.Copy.copy(),
             literal: value.Copy.copy(),
+            prefix: move prefix,
             code: array.of(),
             sets: array.of(),
         });
@@ -275,6 +279,7 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, 
     return Regex.Compiled.create(new Program {
         insensitive: insensitive.Copy.copy(),
         literal: "",
+        prefix: array.of(),
         code: code.Copy.copy(),
         sets: sets.Copy.copy(),
     });
@@ -282,10 +287,138 @@ pub fn compile(pattern: bytes, fixed: bool, insensitive: bool) -> Result<Regex, 
 
 // Each instruction is visited at most once per byte, even with nested empty loops.
 fn execute(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
-    if re.insensitive {
-        return search(.re, line: lower(line), borrow .scratch);
+    let code = re.code;
+    if len(code) == 0 {
+        if re.insensitive {
+            return folded_literal(.re, .line);
+        }
+        return byteops.contains(data: line, pattern: re.literal);
     }
-    return search(.re, .line, borrow .scratch);
+    let sets = re.sets;
+    while len(scratch.seen) < len(code) {
+        grow.append(borrow scratch.seen, 0);
+    }
+    // Reserve distinct marks for every byte and EOF before any early return.
+    // Zero means unseen. Only a counter rollover requires clearing old marks.
+    let steps = len(line) + 1;
+    if scratch.generation > MAX_GENERATION - steps {
+        for k in 0..len(scratch.seen) {
+            array.at(scratch.seen, k) = 0;
+        }
+        scratch.generation = 0;
+    }
+    let first = scratch.generation + 1;
+    scratch.generation = scratch.generation + steps;
+    // Reuse queue slots across bytes. The front holds
+    // consuming edges for the next byte, the back grows during this step.
+    var count: uint64 = 0;
+    var i: uint64 = 0;
+    while i <= len(line) {
+        var octet: byte = 0;
+        if i < len(line) {
+            octet = array.at(line, i).Copy.copy();
+            if re.insensitive {
+                octet = ascii.to_lower(octet);
+            }
+        }
+        let mark = first + i;
+        if count < len(scratch.queue) {
+            array.at(scratch.queue, count) = 0;
+            count = count + 1;
+        } else {
+            grow.append(borrow scratch.queue, 0);
+            count = len(scratch.queue);
+        }
+        var next: uint64 = 0;
+        var j: uint64 = 0;
+        while j < count && j < len(scratch.queue) {
+            var pc = array.at(scratch.queue, j).Copy.copy();
+            j = j + 1;
+            // Follow jumps and fall-through edges in place. Only forks
+            // need a second queue entry. Mark before following any cycle.
+            while pc < len(code) && pc < len(scratch.seen) && array.at(scratch.seen, pc) != mark {
+                array.at(scratch.seen, pc) = mark.Copy.copy();
+                let ins = array.at(code, pc);
+                let op = ins.op;
+                if op == '#' {
+                    return true;
+                }
+                if op == '>' {
+                    pc = ins.arg.Copy.copy();
+                    continue;
+                }
+                if op == '|' {
+                    if count < len(scratch.queue) {
+                        array.at(scratch.queue, count) = ins.arg.Copy.copy();
+                        count = count + 1;
+                    } else {
+                        grow.append(borrow scratch.queue, ins.arg.Copy.copy());
+                        count = len(scratch.queue);
+                    }
+                } else if op == '^' || op == '$' {
+                    if op == '^' && i != 0 || op == '$' && i != len(line) {
+                        break;
+                    }
+                } else if op == 'b' || op == 'B' {
+                    let left = i > 0 && word(array.at(line, i - 1));
+                    let right = i < len(line) && word(array.at(line, i));
+                    if left != right != (op == 'b') {
+                        break;
+                    }
+                } else if op != ':' {
+                    if i < len(line) && accepts(.sets, .ins, b: octet) {
+                        // One consuming edge at most per entry already read.
+                        if next < len(scratch.queue) {
+                            array.at(scratch.queue, next) = pc + 1;
+                            next = next + 1;
+                        } else {
+                            grow.append(borrow scratch.queue, pc + 1);
+                            next = len(scratch.queue);
+                        }
+                    }
+                    break;
+                }
+                pc = pc + 1;
+            }
+        }
+        if i >= len(line) {
+            break;
+        }
+        count = next.Copy.copy();
+        i = i + 1;
+    }
+    return false;
+}
+
+// The pattern and KMP links are prepared once. Fold each input byte only
+// when reached, stopping immediately at the first complete match.
+fn folded_literal(re: Program, line: bytes) -> bool {
+    if len(re.literal) == 0 {
+        return true;
+    }
+    if len(re.literal) > len(line) {
+        return false;
+    }
+    var matched: uint64 = 0;
+    for c in line {
+        let b = ascii.to_lower(c);
+        while matched > 0 {
+            assert(matched < len(re.literal));
+            if array.at(re.literal, matched) == b {
+                break;
+            }
+            assert(matched - 1 < len(re.prefix));
+            matched = array.at(re.prefix, matched - 1).Copy.copy();
+        }
+        assert(matched < len(re.literal));
+        if array.at(re.literal, matched) == b {
+            matched += 1;
+            if matched == len(re.literal) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 fn inst(op: byte, arg: uint64) -> Inst {
@@ -362,100 +495,6 @@ fn parse_set(p: bytes, start: uint64, insensitive: bool) -> Result<ByteSet, Rege
         }
     }
     return err(new RegexError { message: "invalid character class" });
-}
-
-fn search(re: Program, line: bytes, scratch: borrow Workspace) -> bool {
-    let code = re.code;
-    if len(code) == 0 {
-        return byteops.contains(data: line, pattern: re.literal);
-    }
-    let sets = re.sets;
-    while len(scratch.seen) < len(code) {
-        grow.append(borrow scratch.seen, 0);
-    }
-    // Reserve distinct marks for every byte and EOF before any early return.
-    // Zero means unseen. Only a counter rollover requires clearing old marks.
-    let steps = len(line) + 1;
-    if scratch.generation > MAX_GENERATION - steps {
-        for k in 0..len(scratch.seen) {
-            array.at(scratch.seen, k) = 0;
-        }
-        scratch.generation = 0;
-    }
-    let first = scratch.generation + 1;
-    scratch.generation = scratch.generation + steps;
-    // Reuse queue slots across bytes. The front holds
-    // consuming edges for the next byte, the back grows during this step.
-    var count: uint64 = 0;
-    var i: uint64 = 0;
-    while i <= len(line) {
-        let mark = first + i;
-        if count < len(scratch.queue) {
-            array.at(scratch.queue, count) = 0;
-            count = count + 1;
-        } else {
-            grow.append(borrow scratch.queue, 0);
-            count = len(scratch.queue);
-        }
-        var next: uint64 = 0;
-        var j: uint64 = 0;
-        while j < count && j < len(scratch.queue) {
-            var pc = array.at(scratch.queue, j).Copy.copy();
-            j = j + 1;
-            // Follow jumps and fall-through edges in place. Only forks
-            // need a second queue entry. Mark before following any cycle.
-            while pc < len(code) && pc < len(scratch.seen) && array.at(scratch.seen, pc) != mark {
-                array.at(scratch.seen, pc) = mark.Copy.copy();
-                let ins = array.at(code, pc);
-                let op = ins.op;
-                if op == '#' {
-                    return true;
-                }
-                if op == '>' {
-                    pc = ins.arg.Copy.copy();
-                    continue;
-                }
-                if op == '|' {
-                    if count < len(scratch.queue) {
-                        array.at(scratch.queue, count) = ins.arg.Copy.copy();
-                        count = count + 1;
-                    } else {
-                        grow.append(borrow scratch.queue, ins.arg.Copy.copy());
-                        count = len(scratch.queue);
-                    }
-                } else if op == '^' || op == '$' {
-                    if op == '^' && i != 0 || op == '$' && i != len(line) {
-                        break;
-                    }
-                } else if op == 'b' || op == 'B' {
-                    let left = i > 0 && word(array.at(line, i - 1));
-                    let right = i < len(line) && word(array.at(line, i));
-                    if left != right != (op == 'b') {
-                        break;
-                    }
-                } else if op != ':' {
-                    if i < len(line) && accepts(.sets, .ins, b: array.at(line, i)) {
-                        // One consuming edge at most per entry already read.
-                        if next < len(scratch.queue) {
-                            array.at(scratch.queue, next) = pc + 1;
-                            next = next + 1;
-                        } else {
-                            grow.append(borrow scratch.queue, pc + 1);
-                            next = len(scratch.queue);
-                        }
-                    }
-                    break;
-                }
-                pc = pc + 1;
-            }
-        }
-        if i >= len(line) {
-            break;
-        }
-        count = next.Copy.copy();
-        i = i + 1;
-    }
-    return false;
 }
 
 fn set_atom(p: bytes, i: uint64) -> Result<Atom, RegexError>

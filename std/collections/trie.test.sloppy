@@ -1,9 +1,27 @@
-fn eq_byte(a: byte, b: byte) -> bool {
-    return a == b;
+fn check_height(t: Trie<uint64>, node: uint64) -> uint64 {
+    if node == 0 {
+        return 0;
+    }
+    assert(node < len(t.nodes));
+    let item = array.at(t.nodes, node);
+    let left = check_height(.t, node: item.left);
+    let right = check_height(.t, node: item.right);
+    assert(left <= right + 1 && right <= left + 1);
+    assert(item.height == left + 1 || item.height == right + 1);
+    assert(item.height > left && item.height > right);
+    return item.height.Copy.copy();
 }
 
-fn equal_uint64(a: uint64, b: uint64) -> bool {
-    return a == b;
+fn decade(a: uint64, b: uint64) -> bool {
+    return a / 10 < b / 10;
+}
+
+fn less_byte(a: byte, b: byte) -> bool {
+    return a < b;
+}
+
+fn less_uint64(a: uint64, b: uint64) -> bool {
+    return a < b;
 }
 
 fn seq(a: byte, b: byte) -> array.InternalArray<byte> {
@@ -11,6 +29,34 @@ fn seq(a: byte, b: byte) -> array.InternalArray<byte> {
     grow.append(borrow result, a.Copy.copy());
     grow.append(borrow result, b.Copy.copy());
     return result.Copy.copy();
+}
+
+test completions_keep_stored_representatives {
+    var t = empty<uint64>();
+    assert(insert<uint64, decade>(trie: borrow t, sequence: array.of(11, 21)));
+    assert(!insert<uint64, decade>(trie: borrow t, sequence: array.of(19, 29)));
+    let results = completions<uint64, decade>(trie: t, prefix: array.of(12));
+    assert(len(results) == 1);
+    let word = array.at(results, 0);
+    assert(len(word) == 2 && array.at(word, 0) == 11 && array.at(word, 1) == 21);
+    assert(remove<uint64, decade>(trie: borrow t, sequence: array.of(10, 20)));
+    assert(count<uint64>(t) == 0);
+}
+
+test deep_completions_and_removal_use_bounded_call_stack {
+    let word: array.InternalArray<uint64> = collect {
+        for i in uint64(0)..32768 {
+            yield i + 1;
+        }
+    };
+    var t = empty<uint64>();
+    assert(insert<uint64, less_uint64>(trie: borrow t, sequence: word));
+    let result = completions<uint64, less_uint64>(trie: t, prefix: array.of());
+    assert(len(result) == 1);
+    let first = array.at(result, 0);
+    assert(len(first) == 32768 && array.at(first, 32767) == 32768);
+    assert(remove<uint64, less_uint64>(trie: borrow t, sequence: word));
+    assert(count<uint64>(t) == 0);
 }
 
 test long_words_duplicate_missing_and_snapshot {
@@ -26,28 +72,65 @@ test long_words_duplicate_missing_and_snapshot {
         }
     };
     var t = empty<uint64>();
-    assert(insert<uint64, equal_uint64>(trie: borrow t, sequence: word));
-    assert(!insert<uint64, equal_uint64>(trie: borrow t, sequence: word));
+    assert(insert<uint64, less_uint64>(trie: borrow t, sequence: word));
+    assert(!insert<uint64, less_uint64>(trie: borrow t, sequence: word));
     let saved = t.Copy.copy();
-    assert(!remove<uint64, equal_uint64>(trie: borrow t, sequence: missing));
-    assert(remove<uint64, equal_uint64>(trie: borrow t, sequence: word));
-    assert(!contains<uint64, equal_uint64>(trie: t, sequence: word));
-    assert(contains<uint64, equal_uint64>(trie: saved, sequence: word));
+    assert(!remove<uint64, less_uint64>(trie: borrow t, sequence: missing));
+    assert(remove<uint64, less_uint64>(trie: borrow t, sequence: word));
+    assert(!contains<uint64, less_uint64>(trie: t, sequence: word));
+    assert(contains<uint64, less_uint64>(trie: saved, sequence: word));
     assert(count<uint64>(t) == 0);
-    assert(insert<uint64, equal_uint64>(trie: borrow t, sequence: word));
-    assert(len(t.nodes) == 1025 && len(t.edges) == 1024);
+    assert(insert<uint64, less_uint64>(trie: borrow t, sequence: word));
+    assert(len(t.nodes) == 1025);
 }
 
 test removed_suffixes_are_reused {
     var t = empty<byte>();
     for i in uint64(0)..100 {
         let key = seq(a: byte(i), b: byte(i + 1));
-        assert(insert<byte, eq_byte>(trie: borrow t, sequence: key));
-        assert(contains<byte, eq_byte>(trie: t, sequence: key));
-        assert(remove<byte, eq_byte>(trie: borrow t, sequence: key));
-        assert(!has_prefix<byte, eq_byte>(trie: t, sequence: key));
+        assert(insert<byte, less_byte>(trie: borrow t, sequence: key));
+        assert(contains<byte, less_byte>(trie: t, sequence: key));
+        assert(remove<byte, less_byte>(trie: borrow t, sequence: key));
+        assert(!has_prefix<byte, less_byte>(trie: t, sequence: key));
     }
-    assert(len(t.nodes) == 3 && len(t.edges) == 2);
+    assert(len(t.nodes) == 3);
+}
+
+test wide_rebalancing_with_descendants_and_slot_reuse {
+    var t = empty<uint64>();
+    for i in uint64(0)..4096 {
+        assert(
+            insert<uint64, less_uint64>(trie: borrow t, sequence: array.of(i.Copy.copy(), i + 1))
+        );
+    }
+    let saved = t.Copy.copy();
+    assert(len(t.nodes) == 8193 && check_height(.t, node: array.at(t.nodes, 0).first) <= 16);
+    for j in uint64(0)..2048 {
+        let id = (j * 1237 + 2047) % 4096;
+        assert(
+            remove<uint64, less_uint64>(trie: borrow t, sequence: array.of(id.Copy.copy(), id + 1))
+        );
+    }
+    assert(len(t.nodes) == 8193 && check_height(.t, node: array.at(t.nodes, 0).first) <= 16);
+    assert(count<uint64>(t) == 2048 && count<uint64>(saved) == 4096);
+    let results = completions<uint64, less_uint64>(trie: t, prefix: array.of());
+    assert(len(results) == 2048);
+    for pair in results {
+        assert(len(pair) == 2 && array.at(pair, 1) == array.at(pair, 0) + 1);
+        assert(contains<uint64, less_uint64>(trie: t, sequence: pair));
+    }
+    for k in uint64(4096)..6144 {
+        assert(
+            insert<uint64, less_uint64>(trie: borrow t, sequence: array.of(k.Copy.copy(), k + 1))
+        );
+    }
+    assert(len(t.nodes) == 8193 && check_height(.t, node: array.at(t.nodes, 0).first) <= 16);
+    assert(
+        contains<uint64, less_uint64>(trie: saved, sequence: array.of(2047, 2048))
+    );
+    assert(
+        !contains<uint64, less_uint64>(trie: t, sequence: array.of(2047, 2048))
+    );
 }
 
 test words_prefixes_removal_and_snapshots {
@@ -55,14 +138,14 @@ test words_prefixes_removal_and_snapshots {
     let ab = seq(a: 1, b: 2);
     let ac = seq(a: 1, b: 3);
     let none: array.InternalArray<byte> = array.of();
-    assert(!has_prefix<byte, eq_byte>(trie: t, sequence: none));
-    assert(insert<byte, eq_byte>(trie: borrow t, sequence: ab));
-    assert(insert<byte, eq_byte>(trie: borrow t, sequence: ac));
-    assert(!insert<byte, eq_byte>(trie: borrow t, sequence: ab));
-    assert(insert<byte, eq_byte>(trie: borrow t, sequence: none));
+    assert(!has_prefix<byte, less_byte>(trie: t, sequence: none));
+    assert(insert<byte, less_byte>(trie: borrow t, sequence: ab));
+    assert(insert<byte, less_byte>(trie: borrow t, sequence: ac));
+    assert(!insert<byte, less_byte>(trie: borrow t, sequence: ab));
+    assert(insert<byte, less_byte>(trie: borrow t, sequence: none));
     let saved = t.Copy.copy();
     let prefix: array.InternalArray<byte> = array.of(1);
-    let matches = completions<byte, eq_byte>(trie: t, .prefix);
+    let matches = completions<byte, less_byte>(trie: t, .prefix);
     assert(len(matches) == 2);
     assert(len(array.at(matches, 0)) == 2 && len(array.at(matches, 1)) == 2);
     assert(
@@ -71,17 +154,17 @@ test words_prefixes_removal_and_snapshots {
     assert(
         array.at(array.at(matches, 0), 1) != array.at(array.at(matches, 1), 1)
     );
-    assert(remove<byte, eq_byte>(trie: borrow t, sequence: ab));
-    assert(!remove<byte, eq_byte>(trie: borrow t, sequence: ab));
-    assert(!contains<byte, eq_byte>(trie: t, sequence: ab));
-    assert(contains<byte, eq_byte>(trie: t, sequence: ac));
-    assert(contains<byte, eq_byte>(trie: saved, sequence: ab));
+    assert(remove<byte, less_byte>(trie: borrow t, sequence: ab));
+    assert(!remove<byte, less_byte>(trie: borrow t, sequence: ab));
+    assert(!contains<byte, less_byte>(trie: t, sequence: ab));
+    assert(contains<byte, less_byte>(trie: t, sequence: ac));
+    assert(contains<byte, less_byte>(trie: saved, sequence: ab));
     assert(count<byte>(t) == 2);
-    assert(remove<byte, eq_byte>(trie: borrow t, sequence: ac));
-    assert(remove<byte, eq_byte>(trie: borrow t, sequence: none));
-    assert(!has_prefix<byte, eq_byte>(trie: t, sequence: none));
-    assert(len(completions<byte, eq_byte>(trie: t, .prefix)) == 0);
-    assert(insert<byte, eq_byte>(trie: borrow t, sequence: ab));
+    assert(remove<byte, less_byte>(trie: borrow t, sequence: ac));
+    assert(remove<byte, less_byte>(trie: borrow t, sequence: none));
+    assert(!has_prefix<byte, less_byte>(trie: t, sequence: none));
+    assert(len(completions<byte, less_byte>(trie: t, .prefix)) == 0);
+    assert(insert<byte, less_byte>(trie: borrow t, sequence: ab));
     clear<byte>(borrow t);
     assert(count<byte>(t) == 0);
 }

@@ -1,7 +1,8 @@
 module set;
 import internal.array;
+import std.collections.grow;
 import std.map;
-import std.map.sorted_array_map;
+import std.map.btree_map;
 
 interface Members {
     fn contains(s: Set, key: bytes) -> bool;
@@ -14,33 +15,68 @@ interface Members {
 
 #[derive(Copy)]
 pub struct Set {
-    private members: map.SortedArrayMap<bytes, bool>,
+    private items: array.InternalArray<bytes>,
+    private tree: map.BtreeMap<bytes, bool>,
     impl Members {
         fn contains(s: Set, key: bytes) -> bool {
-            return sorted_array_map.contains<bytes, bool, map.bytes_before>(m: s.members, .key);
+            if btree_map.count<bytes, bool>(s.tree) > 0 {
+                return btree_map.contains<bytes, bool, map.bytes_before>(m: s.tree, .key);
+            }
+            let i = lower_index(items: s.items, .key);
+            return i < len(s.items) && array.at(s.items, i) == key;
         }
         fn count(s: Set) -> uint64 {
-            return sorted_array_map.count<bytes, bool>(s.members);
+            return len(s.items) + btree_map.count<bytes, bool>(s.tree);
         }
         fn empty() -> Set {
-            return new Set { members: sorted_array_map.empty<bytes, bool>() };
+            return new Set {
+                items: array.of(),
+                tree: btree_map.empty<bytes, bool>(),
+            };
         }
         fn insert(s: borrow Set, key: bytes) -> bool {
-            // A redundant write would detach the whole shared entry list.
-            if contains(.s, .key) {
+            // End the temporary read of the tree before borrowing it for mutation.
+            let large = btree_map.count<bytes, bool>(s.tree) > 0;
+            if large {
+                return btree_map.insert_if_absent<bytes, bool, map.bytes_before>(m: borrow s.tree, .key, value: true);
+            }
+            let i = lower_index(items: s.items, .key);
+            if i < len(s.items) && array.at(s.items, i) == key {
                 return false;
             }
-            return sorted_array_map.put<bytes, bool, map.bytes_before>(m: borrow s.members, .key, value: true);
+            if len(s.items) >= 128 {
+                for item in s.items {
+                    assert(
+                        btree_map.insert_if_absent<bytes, bool, map.bytes_before>(m: borrow s.tree, key: item, value: true)
+                    );
+                }
+                s.items = array.of();
+                return btree_map.insert_if_absent<bytes, bool, map.bytes_before>(m: borrow s.tree, .key, value: true);
+            }
+            assert(i <= len(s.items));
+            grow.append(borrow s.items, key.Copy.copy());
+            grow.move_last_to<bytes>(xs: borrow s.items, index: i);
+            return true;
         }
         fn remove(s: borrow Set, key: bytes) -> bool {
-            return sorted_array_map.remove<bytes, bool, map.bytes_before>(m: borrow s.members, .key);
+            // End the temporary read of the tree before borrowing it for mutation.
+            let large = btree_map.count<bytes, bool>(s.tree) > 0;
+            if large {
+                return btree_map.remove<bytes, bool, map.bytes_before>(m: borrow s.tree, .key);
+            }
+            let i = lower_index(items: s.items, .key);
+            if i >= len(s.items) || array.at(s.items, i) != key {
+                return false;
+            }
+            let (prior, _) = (len(s.items), grow.remove_at<bytes>(xs: borrow s.items, index: i));
+            assert(len(s.items) < prior);
+            return true;
         }
         fn values(s: Set) -> array.InternalArray<bytes> {
-            return collect {
-                for entry in sorted_array_map.entries<bytes, bool>(s.members) {
-                    yield entry.key.Copy.copy();
-                }
-            };
+            if btree_map.count<bytes, bool>(s.tree) > 0 {
+                return btree_map.keys<bytes, bool>(s.tree);
+            }
+            return s.items.Copy.copy();
         }
     }
 }
@@ -57,8 +93,39 @@ pub fn empty() -> Set {
     return Set.Members.empty();
 }
 
+pub fn equal(a: Set, b: Set) -> bool {
+    if count(a) != count(b) {
+        return false;
+    }
+    let right = values(b);
+    for i, item in values(a) {
+        assert(i < len(right));
+        if item != array.at(right, i) {
+            return false;
+        }
+    }
+    return true;
+}
+
 pub fn insert(s: borrow Set, key: bytes) -> bool {
     return Set.Members.insert(borrow .s, .key);
+}
+
+// Small sets use one sorted array. Promote once to bound the cost of
+// shifting a suffix, keeping both representations in the same byte order.
+fn lower_index(items: array.InternalArray<bytes>, key: bytes) -> uint64 {
+    var lo: uint64 = 0;
+    var hi = len(items);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        assert(mid < len(items));
+        if map.bytes_before(a: array.at(items, mid), b: key) {
+            lo = mid + 1;
+        } else {
+            hi = mid.Copy.copy();
+        }
+    }
+    return lo.Copy.copy();
 }
 
 pub fn remove(s: borrow Set, key: bytes) -> bool {

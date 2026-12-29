@@ -28,40 +28,42 @@ pub fn empty<K: Copy, V: Copy>() -> map.HashMultiMap<K, V> {
 }
 
 pub fn entries<K: Copy, V: Copy>(m: map.HashMultiMap<K, V>) -> array.InternalArray<map.HashMultiMapEntry<K, V>> {
-    var result: array.InternalArray<map.HashMultiMapEntry<K, V>> = array.of();
+    var result = array.allocate<map.HashMultiMapEntry<K, V>>(m.distinct);
     for slot in m.slots {
         if let .Full(entry) = slot {
-            grow.append(borrow result, entry.Copy.copy());
+            assert(len(result) < array.capacity(result));
+            array.initialize_next(borrow result, entry.Copy.copy());
         }
     }
     return result.Copy.copy();
 }
 
 fn find<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K, b: K) -> bool>(m: map.HashMultiMap<K, V>, key: K) -> uint64 {
-    let capacity = len(m.slots);
-    if capacity == 0 {
-        return 0;
+    return probe<K, V, hash_value, equal>(.m, .key, inserting: false);
+}
+
+// End the read of the slot before mutation so the scan cannot force COW.
+fn find_value<K: Copy, V: Copy, equal_value: fn(a: V, b: V) -> bool>(slot: map.HashMultiMapSlot<K, V>, value: V) -> (uint64, uint64) {
+    let .Full(entry) = slot else {
+        panic("invalid hash multimap");
     }
-    var pos = hash_value(value: key) % capacity;
-    var visited: uint64 = 0;
-    while visited < capacity {
-        assert(pos < len(m.slots));
-        match array.at(m.slots, pos) {
-            .Empty => {
-                return capacity.Copy.copy();
-            },
-            .Deleted => {
-            },
-            .Full(entry) => {
-                if equal(a: entry.key, b: key) {
-                    return pos.Copy.copy();
-                }
-            },
+    let n = len(entry.values);
+    for i, existing in entry.values {
+        if equal_value(a: existing, b: value) {
+            return (i.Copy.copy(), n.Copy.copy());
         }
-        pos = (pos + 1) % capacity;
-        visited += 1;
     }
-    return capacity.Copy.copy();
+    return (n.Copy.copy(), n.Copy.copy());
+}
+
+// Keep the slot read outside the mutation, otherwise a retained payload
+// would force a fresh copy of the bucket on every append.
+fn full<K: Copy, V: Copy>(m: map.HashMultiMap<K, V>, index: uint64) -> bool {
+    assert(index < len(m.slots));
+    if let .Full(_) = array.at(m.slots, index) {
+        return true;
+    }
+    return false;
 }
 
 // Values retain insertion order. An absent key returns an empty array.
@@ -78,53 +80,37 @@ pub fn get<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K,
 
 // Appends a value; returns true when this is the first value for the key.
 pub fn insert<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K, b: K) -> bool>(m: borrow map.HashMultiMap<K, V>, key: K, value: V) -> bool {
-    let index = find<K, V, hash_value, equal>(.m, .key);
+    let index = probe<K, V, hash_value, equal>(.m, .key, inserting: true);
     if index < len(m.slots) {
-        let slot = array.replace(borrow m.slots, index, map.HashMultiMapSlot<K, V>.Deleted);
-        let .Full(entry) = move slot else {
-            panic("invalid hash multimap");
+        if full<K, V>(.m, .index) {
+            let slot = array.replace(borrow m.slots, index, map.HashMultiMapSlot<K, V>.Deleted);
+            let .Full(entry) = move slot else {
+                panic("invalid hash multimap");
+            }
+            var updated = move entry;
+            grow.append(borrow updated.values, value.Copy.copy());
+            array.at(m.slots, index) = map.HashMultiMapSlot<K, V>.Full(move updated);
+            m.total += 1;
+            return false;
         }
-        var updated = move entry;
-        grow.append(borrow updated.values, value.Copy.copy());
-        array.at(m.slots, index) = map.HashMultiMapSlot<K, V>.Full(move updated);
-        m.total += 1;
-        return false;
     }
-    let old_capacity = len(m.slots);
-    if old_capacity == 0 {
-        rehash<K, V, hash_value>(borrow .m, capacity: 8);
-    } else if m.used >= old_capacity - old_capacity / 4 {
-        var next_capacity = old_capacity.Copy.copy();
-        if m.distinct >= old_capacity / 2 {
-            next_capacity = old_capacity * 2;
+    var pos = index.Copy.copy();
+    let capacity = len(m.slots);
+    if m.used >= capacity - capacity / 4 {
+        var next_capacity = capacity.Copy.copy();
+        if capacity == 0 {
+            next_capacity = 8;
+        } else if m.distinct >= capacity / 2 {
+            assert(capacity <= 9223372036854775807);
+            next_capacity = capacity * 2;
         }
         rehash<K, V, hash_value>(borrow .m, capacity: next_capacity);
-    }
-    let capacity = len(m.slots);
-    var pos = hash_value(value: key) % capacity;
-    var deleted = capacity.Copy.copy();
-    while true {
-        assert(pos < len(m.slots));
-        match array.at(m.slots, pos) {
-            .Empty => {
-                break;
-            },
-            .Deleted => {
-                if deleted == capacity {
-                    deleted = pos.Copy.copy();
-                }
-            },
-            .Full(_) => {
-            },
-        }
-        pos = (pos + 1) % capacity;
-    }
-    if deleted < capacity {
-        pos = deleted.Copy.copy();
-    } else {
-        m.used += 1;
+        pos = probe<K, V, hash_value, equal>(.m, .key, inserting: true);
     }
     assert(pos < len(m.slots));
+    if let .Empty = array.at(m.slots, pos) {
+        m.used += 1;
+    }
     array.at(m.slots, pos) = map.HashMultiMapSlot<K, V>.Full(
         new map.HashMultiMapEntry<K, V> {
             key: key.Copy.copy(),
@@ -136,6 +122,45 @@ pub fn insert<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a:
     return true;
 }
 
+// Remember the first reusable slot while checking the rest of the chain
+// for an equivalent key. Only a rehash invalidates this position.
+fn probe<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K, b: K) -> bool>(m: map.HashMultiMap<K, V>, key: K, inserting: bool) -> uint64 {
+    let capacity = len(m.slots);
+    if capacity == 0 {
+        return 0;
+    }
+    var pos = hash_value(value: key) & capacity - 1;
+    var deleted = capacity.Copy.copy();
+    var visited: uint64 = 0;
+    while visited < capacity {
+        assert(pos < len(m.slots));
+        match array.at(m.slots, pos) {
+            .Empty => {
+                if !inserting {
+                    return capacity.Copy.copy();
+                }
+                if deleted < capacity {
+                    return deleted.Copy.copy();
+                }
+                return pos.Copy.copy();
+            },
+            .Deleted => {
+                if inserting && deleted == capacity {
+                    deleted = pos.Copy.copy();
+                }
+            },
+            .Full(entry) => {
+                if equal(a: entry.key, b: key) {
+                    return pos.Copy.copy();
+                }
+            },
+        }
+        pos = pos + 1 & capacity - 1;
+        visited += 1;
+    }
+    panic("invalid full table");
+}
+
 fn rehash<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64>(m: borrow map.HashMultiMap<K, V>, capacity: uint64) -> void {
     var next: array.InternalArray<map.HashMultiMapSlot<K, V>> = array.allocate<map.HashMultiMapSlot<K, V>>(capacity);
     while len(next) < array.capacity(next) {
@@ -143,14 +168,14 @@ fn rehash<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64>(m: borrow map.Ha
     }
     for slot in m.slots {
         if let .Full(entry) = slot {
-            var pos = hash_value(value: entry.key) % capacity;
+            var pos = hash_value(value: entry.key) & capacity - 1;
             while true {
                 assert(pos < len(next));
                 if let .Empty = array.at(next, pos) {
                     array.at(next, pos) = map.HashMultiMapSlot<K, V>.Full(entry.Copy.copy());
                     break;
                 }
-                pos = (pos + 1) % capacity;
+                pos = pos + 1 & capacity - 1;
             }
         }
     }
@@ -180,36 +205,23 @@ pub fn remove_one<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: f
     if index >= len(m.slots) {
         return false;
     }
-    let .Full(entry) = array.at(m.slots, index) else {
-        panic("invalid hash multimap");
-    }
-    var found = len(entry.values);
-    for i, existing in entry.values {
-        if equal_value(a: existing, b: value) {
-            found = i.Copy.copy();
-            break;
-        }
-    }
-    if found == len(entry.values) {
+    let (found, n) = find_value<K, V, equal_value>(slot: array.at(m.slots, index), .value);
+    if found == n {
         return false;
     }
-    if len(entry.values) == 1 {
+    if n == 1 {
         array.at(m.slots, index) = map.HashMultiMapSlot<K, V>.Deleted;
         m.distinct -= 1;
     } else {
-        let values: array.InternalArray<V> = collect {
-            for j, candidate in entry.values {
-                if j != found {
-                    yield candidate.Copy.copy();
-                }
-            }
-        };
-        array.at(m.slots, index) = map.HashMultiMapSlot<K, V>.Full(
-            new map.HashMultiMapEntry<K, V> {
-                key: entry.key.Copy.copy(),
-                values: values.Copy.copy(),
-            }
-        );
+        let slot = array.replace(borrow m.slots, index, map.HashMultiMapSlot<K, V>.Deleted);
+        let .Full(previous) = move slot else {
+            panic("invalid hash multimap");
+        }
+        var updated = move previous;
+        assert(found < len(updated.values));
+        let (prior, _) = (len(updated.values), grow.remove_at<V>(xs: borrow updated.values, index: found));
+        assert(len(updated.values) < prior);
+        array.at(m.slots, index) = map.HashMultiMapSlot<K, V>.Full(move updated);
     }
     m.total -= 1;
     return true;

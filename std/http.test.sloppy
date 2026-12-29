@@ -1,17 +1,113 @@
+struct Tally {
+    bytes_seen: uint64,
+}
+
+fn count_body(state: borrow Tally, data: bytes) -> bool {
+    assert(len(data) > 0);
+    state.bytes_seen += len(data);
+    return true;
+}
+
+fn reject_body(state: borrow Tally, data: bytes) -> bool {
+    state.bytes_seen += len(data);
+    return false;
+}
+
 test binary_body_and_status -> Result<void, Error> {
-    let empty = try response("204");
-    assert(empty.status == 204 && empty.body == "");
-    let data = try response(b"\x00\xff200404");
-    assert(data.status == 404 && data.body == b"\x00\xff200");
+    let empty = try status_code("204");
+    assert(empty == 204);
+    let (first, body, trailer) = split(tail: "", chunk: b"\x00\xff200404");
+    assert(try status_code(trailer) == 404 && first == "" && body == b"\x00\xff200");
     let invalid: array.InternalArray<bytes> = array.of("", "20", "000", "600", "20X");
     for raw in invalid {
-        panic(try response(raw) match {
+        panic(text(try status_code(raw) match {
             (e: Error) => {
                 assert(len(e.message) > 0);
                 continue;
             },
-        }.body);
+        }));
     }
+}
+
+async test receiver_can_stop_before_exit -> Result<void, process.ProcessError> {
+    var source = try process.capture(
+        program: "/bin/sh",
+        arguments: array.of("-c", "printf body; exec /bin/sleep 30"),
+        input: "",
+        environment: array.of(),
+        stdout_limit: 4,
+        stderr_limit: 0
+    );
+    var total = new Tally { bytes_seen: 0 };
+    panic(
+        text(
+            try await transfer<Tally, reject_body>(borrow .source, state: borrow total) match {
+                (e: Error) => {
+                    assert(total.bytes_seen == 1 && e.message == "HTTP transfer cancelled");
+                    return;
+                },
+            }
+        )
+    );
+}
+
+// Every partition of a binary body ending in digits and a three-byte status.
+test status_trailer_spans_all_chunk_boundaries -> Result<void, Error> {
+    let wire = b"\x00\xff200404";
+    for mask in uint64(0)..128 {
+        var tail = b"";
+        var out = b"";
+        var start: uint64 = 0;
+        for i in uint64(0)..len(wire) {
+            if i + 1 == len(wire) || mask & uint64(1) << i != 0 {
+                assert(start <= i);
+                let chunk = array.section(wire, .start, end: i + 1);
+                let (prior, body, trailer) = split(.tail, .chunk);
+                out += prior;
+                out += body;
+                tail = trailer.Copy.copy();
+                assert(len(tail) <= 3);
+                start = i + 1;
+            }
+        }
+        assert(out == b"\x00\xff200" && try status_code(tail) == 404);
+    }
+}
+
+async test streamed_body_excludes_the_status -> Result<void, Error | process.ProcessError> {
+    var source = try process.capture(
+        program: "/bin/sh",
+        arguments: array.of("-c", "head -c 131073 /dev/zero; printf 404"),
+        input: "",
+        environment: array.of(),
+        stdout_limit: 131076,
+        stderr_limit: 0
+    );
+    var total = new Tally { bytes_seen: 0 };
+    let code = try await transfer<Tally, count_body>(borrow .source, state: borrow total);
+    assert(code == 404 && total.bytes_seen == 131073);
+}
+
+async test transport_error_takes_precedence_over_trailer -> Result<void, process.ProcessError> {
+    var source = try process.capture(
+        program: "/bin/sh",
+        arguments: array.of("-c", "printf 000; printf failed >&2; exit 1"),
+        input: "",
+        environment: array.of(),
+        stdout_limit: 3,
+        stderr_limit: 6
+    );
+    var total = new Tally { bytes_seen: 0 };
+    panic(
+        text(
+            try await transfer<Tally, count_body>(borrow .source, state: borrow total) match {
+                (e: Error) => {
+                    assert(total.bytes_seen == 0 && e.message == "failed");
+                    return;
+                },
+            }
+        )
+    );
 }
 
 async test urls_are_checked_before_launch {

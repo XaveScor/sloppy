@@ -8,6 +8,68 @@ import std.path;
 
 const BLOCK: uint64 = 65536;
 
+// Pull one nonempty chunk at a time. Abandoning a capture drops its Child,
+// killing and reaping the direct child even when a consumer returns early.
+pub struct Capture {
+    private child: Child,
+    private buf: Buffer,
+    private stdout_left: uint64,
+    private stderr_left: uint64,
+    private failed: bool,
+    impl CaptureIO {
+        fn create(child: move Child, stdout_limit: uint64, stderr_limit: uint64) -> Self {
+            return new Self {
+                child: move child,
+                buf: buffer(BLOCK),
+                stdout_left: stdout_limit.Copy.copy(),
+                stderr_left: stderr_limit.Copy.copy(),
+                failed: false,
+            };
+        }
+        fn raw(self: borrow Self) -> Result<int64, ProcessError> {
+            if self.failed {
+                return err(new ProcessError { message: "capture failed" });
+            }
+            return (borrow self.child).Handle.raw();
+        }
+        fn read(self: borrow Self, stream: int32) -> Result<bytes, ProcessError> {
+            self.failed = true;
+            try check(stream);
+            let n = sl_process_read(handle: (borrow self.child).Handle.raw(), .stream, data: borrow self.buf);
+            if n < 0 {
+                return err(new ProcessError { message: errno.message(n) });
+            }
+            let count = uint64(n);
+            if stream == 1 {
+                if count > self.stdout_left {
+                    return err(new ProcessError { message: "stdout limit exceeded" });
+                }
+                self.stdout_left -= count;
+            } else {
+                if count > self.stderr_left {
+                    return err(new ProcessError { message: "stderr limit exceeded" });
+                }
+                self.stderr_left -= count;
+            }
+            self.failed = false;
+            if count == 0 {
+                return "";
+            }
+            return try buffer_prefix(buffer: borrow self.buf, length: count) match {
+                (e: BufferError) => {
+                    return err(new ProcessError { message: e.message.Copy.copy() });
+                },
+            };
+        }
+    }
+}
+
+interface CaptureIO {
+    fn create(child: move Child, stdout_limit: uint64, stderr_limit: uint64) -> Self;
+    fn raw(self: borrow Self) -> Result<int64, ProcessError>;
+    fn read(self: borrow Self, stream: int32) -> Result<bytes, ProcessError>;
+}
+
 pub struct Child {
     private handle: int64,
     impl Handle {
@@ -44,6 +106,8 @@ struct Environment {
     vars: bytes,
     search: bytes,
 }
+
+pub type Event = | .Stdout(bytes) | .Stderr(bytes) | .Exit(Status);
 
 // Normal exit has code 0..255 and signal 0. Death by signal has code -1.
 pub type ExitCode = n: int32 satisfies n >= -1 && n <= 255;
@@ -92,6 +156,22 @@ pub struct Status {
     signal: int32,
 }
 
+const UNLIMITED: uint64 = 18446744073709551615;
+
+// Both limits are inclusive totals in bytes. Zero permits an empty stream.
+// Errors are terminal. Drop the capture to close the pipes and reap the child.
+pub fn capture(
+    program: bytes,
+    arguments: array.InternalArray<bytes>,
+    input: bytes,
+    environment: array.InternalArray<bytes>,
+    stdout_limit: uint64,
+    stderr_limit: uint64
+) -> Result<Capture, ProcessError> {
+    let child = try start_child(.program, .arguments, capturing: 1, .input, .environment);
+    return Capture.CaptureIO.create(move .child, .stdout_limit, .stderr_limit);
+}
+
 fn check(code: int32) -> Result<void, ProcessError> {
     if code < 0 {
         return err(new ProcessError { message: errno.message(int64(code)) });
@@ -100,38 +180,6 @@ fn check(code: int32) -> Result<void, ProcessError> {
 
 pub fn current_pid() -> int32 {
     return sl_process_current_pid();
-}
-
-// Unwinding or a capture failure must not leave a live child or a zombie.
-// Drain both pipes as data arrives. Waiting first or reading one to EOF
-// before the other can block a writer on a full pipe.
-fn drain(
-    child: borrow Child,
-    stream: int32,
-    buf: borrow Buffer,
-    stdout: borrow Buffer,
-    stderr: borrow Buffer
-) -> Result<void, ProcessError> {
-    if stream < 0 {
-        return err(new ProcessError { message: errno.message(int64(stream)) });
-    }
-    let n = sl_process_read(handle: (borrow child).Handle.raw(), .stream, data: borrow buf);
-    if n < 0 {
-        return err(new ProcessError { message: errno.message(n) });
-    }
-    if n == 0 {
-        return;
-    }
-    let part = try buffer_prefix(buffer: borrow buf, length: uint64(n)) match {
-        (e: BufferError) => {
-            return err(new ProcessError { message: e.message.Copy.copy() });
-        },
-    };
-    if stream == 1 {
-        buffer_append(output: borrow stdout, data: part);
-    } else {
-        buffer_append(output: borrow stderr, data: part);
-    }
 }
 
 // An empty value is distinct from an unset variable.
@@ -151,6 +199,13 @@ pub fn env(name: bytes) -> Result<bytes, ProcessError> {
     return freeze(move buf);
 }
 
+fn event(stream: int32, part: bytes) -> Event {
+    if stream == 1 {
+        return .Stdout(part.Copy.copy());
+    }
+    return .Stderr(part.Copy.copy());
+}
+
 // Capture both streams with finite binary stdin and child-only NAME=value overrides.
 pub fn execute(
     program: bytes,
@@ -158,32 +213,49 @@ pub fn execute(
     input: bytes,
     environment: array.InternalArray<bytes>
 ) -> Result<Output, ProcessError> {
-    var child = try start_child(.program, .arguments, capture: 1, .input, .environment);
-    var stdout = buffer(0);
-    var stderr = buffer(0);
-    var buf = buffer(BLOCK);
-    while true {
-        let stream = sl_process_ready((borrow child).Handle.raw());
-        if stream == 0 {
-            break;
-        }
-        try drain(borrow .child, .stream, borrow .buf, borrow .stdout, borrow .stderr);
-    }
-    let done = try wait(move child);
-    return new Output {
-        status: done.Copy.copy(),
-        stdout: freeze(move stdout),
-        stderr: freeze(move stderr),
-    };
+    return try execute_limited(
+        .program,
+        .arguments,
+        .input,
+        .environment,
+        stdout_limit: UNLIMITED,
+        stderr_limit: UNLIMITED
+    );
 }
 
-fn finish(child: move Child, state: int32) -> Result<Status, ProcessError> {
-    var owned = move child;
+pub fn execute_limited(
+    program: bytes,
+    arguments: array.InternalArray<bytes>,
+    input: bytes,
+    environment: array.InternalArray<bytes>,
+    stdout_limit: uint64,
+    stderr_limit: uint64
+) -> Result<Output, ProcessError> {
+    var source = try capture(.program, .arguments, .input, .environment, .stdout_limit, .stderr_limit);
+    var stdout = buffer(0);
+    var stderr = buffer(0);
+    while true {
+        match try next(borrow source) {
+            .Stdout(data) => buffer_append(output: borrow stdout, .data),
+            .Stderr(errors) => buffer_append(output: borrow stderr, data: errors),
+            .Exit(status) => {
+                return new Output {
+                    status: status.Copy.copy(),
+                    stdout: freeze(move stdout),
+                    stderr: freeze(move stderr),
+                };
+            },
+        }
+    }
+    panic("capture loop ended without status");
+}
+
+fn finish(handle: int64, state: int32) -> Result<Status, ProcessError> {
     if state < 0 {
         return err(new ProcessError { message: errno.message(int64(state)) });
     }
-    let code = sl_process_code((borrow owned).Handle.raw());
-    let signal = sl_process_signal((borrow owned).Handle.raw());
+    let code = sl_process_code(handle);
+    let signal = sl_process_signal(handle);
     if code < -1 || code > 255 || code == -1 != signal > 0 {
         return err(new ProcessError { message: "invalid process status" });
     }
@@ -210,9 +282,15 @@ pub fn kill(child: borrow Child) -> Result<void, ProcessError> {
 
 // Resolve bare names by trying posix_spawn directly. No access check or
 // shell fallback. A denied candidate takes precedence over later misses.
-fn launch(program: bytes, argv: bytes, capture: Flag, input: int32, vars: Environment) -> int64 {
+fn launch(
+    program: bytes,
+    argv: bytes,
+    capturing: Flag,
+    input: int32,
+    vars: Environment
+) -> int64 {
     if contains_byte(data: program, needle: '/') {
-        return sl_process_spawn(file: program, .argv, .capture, .input, vars: vars.vars);
+        return sl_process_spawn(file: program, .argv, .capturing, .input, vars: vars.vars);
     }
     let search = vars.search + ":";
     var start: uint64 = 0;
@@ -223,7 +301,7 @@ fn launch(program: bytes, argv: bytes, capture: Flag, input: int32, vars: Enviro
             assert(start <= i);
             let file = path.join(base: array.section(search, .start, end: i), name: program);
             start = i + 1;
-            last = sl_process_spawn(.file, .argv, .capture, .input, vars: vars.vars);
+            last = sl_process_spawn(.file, .argv, .capturing, .input, vars: vars.vars);
             if last >= 0 {
                 return last.Copy.copy();
             }
@@ -242,29 +320,73 @@ fn launch(program: bytes, argv: bytes, capture: Flag, input: int32, vars: Enviro
     return last.Copy.copy();
 }
 
+// Drain both pipes as data arrives. Waiting first or reading one to EOF
+// before the other can block a writer on a full pipe.
+pub fn next(source: borrow Capture) -> Result<Event, ProcessError> {
+    let handle = try (borrow source).CaptureIO.raw();
+    var stream = sl_process_ready(handle);
+    while stream != 0 {
+        let part = try (borrow source).CaptureIO.read(stream);
+        if len(part) > 0 {
+            return event(.stream, .part);
+        }
+        stream = sl_process_ready(handle);
+    }
+    return .Exit(try finish(.handle, state: sl_process_wait(.handle, block: 1)));
+}
+
+pub async fn next_async(source: borrow Capture) -> Result<Event, ProcessError> {
+    let handle = try (borrow source).CaptureIO.raw();
+    var stream = await sl_process_ready_async(handle);
+    while stream != 0 {
+        let part = try (borrow source).CaptureIO.read(stream);
+        if len(part) > 0 {
+            return event(.stream, .part);
+        }
+        stream = await sl_process_ready_async(handle);
+    }
+    return .Exit(try finish(.handle, state: await sl_process_wait_async(handle)));
+}
+
 // Give stdin EOF and collect the complete, separate byte streams in memory.
 pub fn output(program: bytes, arguments: array.InternalArray<bytes>) -> Result<Output, ProcessError> {
     return try execute(.program, .arguments, input: "", environment: array.of());
 }
 
 pub async fn output_async(program: bytes, arguments: array.InternalArray<bytes>) -> Result<Output, ProcessError> {
-    var child = try start_child(.program, .arguments, capture: 1, input: "", environment: array.of());
+    return try await output_async_limited(.program, .arguments, stdout_limit: UNLIMITED, stderr_limit: UNLIMITED);
+}
+
+pub async fn output_async_limited(
+    program: bytes,
+    arguments: array.InternalArray<bytes>,
+    stdout_limit: uint64,
+    stderr_limit: uint64
+) -> Result<Output, ProcessError> {
+    var source = try capture(
+        .program,
+        .arguments,
+        input: "",
+        environment: array.of(),
+        .stdout_limit,
+        .stderr_limit
+    );
     var stdout = buffer(0);
     var stderr = buffer(0);
-    var buf = buffer(BLOCK);
     while true {
-        let stream = await sl_process_ready_async((borrow child).Handle.raw());
-        if stream == 0 {
-            break;
+        match try await next_async(borrow source) {
+            .Stdout(data) => buffer_append(output: borrow stdout, .data),
+            .Stderr(errors) => buffer_append(output: borrow stderr, data: errors),
+            .Exit(status) => {
+                return new Output {
+                    status: status.Copy.copy(),
+                    stdout: freeze(move stdout),
+                    stderr: freeze(move stderr),
+                };
+            },
         }
-        try drain(borrow .child, .stream, borrow .buf, borrow .stdout, borrow .stderr);
     }
-    let done = try await wait_async(move child);
-    return new Output {
-        status: done.Copy.copy(),
-        stdout: freeze(move stdout),
-        stderr: freeze(move stderr),
-    };
+    panic("capture loop ended without status");
 }
 
 pub fn pid(child: borrow Child) -> int32 {
@@ -326,7 +448,7 @@ extern "C" fn sl_process_rewind(fd: int32) -> int32;
 
 extern "C" fn sl_process_signal(handle: int64) -> int32;
 
-extern "C" fn sl_process_spawn(file: bytes, argv: bytes, capture: int32, input: int32, vars: bytes) -> int64;
+extern "C" fn sl_process_spawn(file: bytes, argv: bytes, capturing: int32, input: int32, vars: bytes) -> int64;
 
 extern "C" fn sl_process_stop(handle: int64, force: int32) -> int32;
 
@@ -336,11 +458,11 @@ extern "C" fn sl_process_wait(handle: int64, block: int32) -> int32;
 
 extern "C" async fn sl_process_wait_async(handle: int64) -> int32;
 
-extern "C" fn sl_process_write(fd: int32, data: bytes) -> int32;
+extern "C" fn sl_process_write_all(fd: int32, data: bytes) -> int32;
 
 // Search PATH for a bare program name. Inherit cwd, environment and stdio.
 pub fn spawn(program: bytes, arguments: array.InternalArray<bytes>) -> Result<Child, ProcessError> {
-    return try start_child(.program, .arguments, capture: 0, input: "", environment: array.of());
+    return try start_child(.program, .arguments, capturing: 0, input: "", environment: array.of());
 }
 
 // Only stage once, even when PATH requires several launch attempts.
@@ -351,7 +473,7 @@ fn stage(data: bytes) -> Result<Input, ProcessError> {
     let fd = sl_process_tmp();
     try check(fd);
     let input = Input.Descriptor.create(fd);
-    try check(byteops.write_all<sl_process_write>(.fd, .data));
+    try check(sl_process_write_all(.fd, .data));
     try check(sl_process_rewind(fd));
     return move input;
 }
@@ -359,7 +481,7 @@ fn stage(data: bytes) -> Result<Input, ProcessError> {
 fn start_child(
     program: bytes,
     arguments: array.InternalArray<bytes>,
-    capture: Flag,
+    capturing: Flag,
     input: bytes,
     environment: array.InternalArray<bytes>
 ) -> Result<Child, ProcessError> {
@@ -385,7 +507,7 @@ fn start_child(
     let handle = launch(
         .program,
         .argv,
-        .capture,
+        .capturing,
         input: (borrow staged).Descriptor.raw(),
         .vars
     );
@@ -462,11 +584,11 @@ fn variables(environment: array.InternalArray<bytes>) -> Result<Environment, Pro
 pub fn wait(child: move Child) -> Result<Status, ProcessError> {
     var owned = move child;
     let state = sl_process_wait(handle: (borrow owned).Handle.raw(), block: 1);
-    return try finish(child: move owned, .state);
+    return try finish(handle: (borrow owned).Handle.raw(), .state);
 }
 
 pub async fn wait_async(child: move Child) -> Result<Status, ProcessError> {
     var owned = move child;
     let state = await sl_process_wait_async((borrow owned).Handle.raw());
-    return try finish(child: move owned, .state);
+    return try finish(handle: (borrow owned).Handle.raw(), .state);
 }

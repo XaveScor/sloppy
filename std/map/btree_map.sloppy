@@ -7,6 +7,11 @@ import std.optional;
 // The same strict weak ordering must be used for every operation on a map.
 // Equivalent keys are those for which neither key precedes the other.
 
+// A normal node has at most FANOUT - 1 keys. A split temporarily adds
+// one more key and promotes the middle one. Both sides keep at least
+// FANOUT / 2 - 1 keys, except for the root.
+const FANOUT: uint64 = 32;
+
 #[derive(Copy)]
 struct Split<K, V> {
     middle: map.BtreeMapEntry<K, V>,
@@ -25,8 +30,37 @@ fn allocate<K: Copy, V: Copy>(m: borrow map.BtreeMap<K, V>, node: map.BtreeMapNo
     return index.Copy.copy();
 }
 
+fn child_at<K: Copy, V: Copy>(node: map.BtreeMapNode<K, V>, pos: uint64) -> uint64 {
+    assert(pos < len(node.children));
+    return array.at(node.children, pos).Copy.copy();
+}
+
 pub fn clear<K: Copy, V: Copy>(m: borrow map.BtreeMap<K, V>) -> void {
     m = empty<K, V>();
+}
+
+fn collect_keys<K: Copy, V: Copy>(
+    m: map.BtreeMap<K, V>,
+    index: uint64,
+    out: borrow array.InternalArray<K>
+) -> void {
+    assert(index < len(m.nodes));
+    let node = array.at(m.nodes, index);
+    var i: uint64 = 0;
+    while i < len(node.items) {
+        if len(node.children) > 0 {
+            assert(i < len(node.children));
+            collect_keys<K, V>(.m, index: array.at(node.children, i), borrow .out);
+        }
+        assert(i < len(node.items));
+        assert(len(out) < array.capacity(out));
+        array.initialize_next(borrow out, array.at(node.items, i).key.Copy.copy());
+        i += 1;
+    }
+    if len(node.children) > 0 {
+        assert(i < len(node.children));
+        collect_keys<K, V>(.m, index: array.at(node.children, i), borrow .out);
+    }
 }
 
 fn collect_node<K: Copy, V: Copy>(
@@ -43,7 +77,8 @@ fn collect_node<K: Copy, V: Copy>(
             collect_node<K, V>(.m, index: array.at(node.children, i), borrow .out);
         }
         assert(i < len(node.items));
-        grow.append(borrow out, array.at(node.items, i).Copy.copy());
+        assert(len(out) < array.capacity(out));
+        array.initialize_next(borrow out, array.at(node.items, i).Copy.copy());
         i += 1;
     }
     if len(node.children) > 0 {
@@ -97,51 +132,47 @@ pub fn count<K: Copy, V: Copy>(m: map.BtreeMap<K, V>) -> uint64 {
     return m.size.Copy.copy();
 }
 
-fn delete_node<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMap<K, V>, index: uint64, key: K) -> void {
+fn delete_node<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMap<K, V>, index: uint64, key: K) -> bool {
     assert(index < len(m.nodes));
-    var node = array.at(m.nodes, index).Copy.copy();
-    let pos = position<K, V, before>(items: node.items, .key);
-    if pos < len(node.items) {
-        if !before(a: key, b: array.at(node.items, pos).key) {
-            if len(node.children) == 0 {
-                let removed = remove_item<map.BtreeMapEntry<K, V>>(items: borrow node.items, index: pos);
-                assert(!before(a: removed.key, b: key) && !before(a: key, b: removed.key));
-                array.at(m.nodes, index) = node.Copy.copy();
-                return;
-            }
-            assert(pos < len(node.children));
-            let replacement = remove_max<K, V>(borrow .m, index: array.at(node.children, pos));
-            assert(index < len(m.nodes));
-            node = array.at(m.nodes, index).Copy.copy();
-            assert(pos < len(node.items));
-            array.at(node.items, pos) = replacement.Copy.copy();
-            array.at(m.nodes, index) = node.Copy.copy();
-            repair_child<K, V>(borrow .m, .index, .pos);
-            return;
+    let (pos, found, child) = locate<K, V, before>(node: array.at(m.nodes, index), .key);
+    if found {
+        if child == 0 {
+            let removed = remove_leaf_item<K, V>(node: borrow array.at(m.nodes, index), index: pos);
+            assert(!before(a: removed.key, b: key) && !before(a: key, b: removed.key));
+            return true;
         }
+        let replacement = remove_max<K, V>(borrow .m, index: child - 1);
+        assert(index < len(m.nodes));
+        replace_item<K, V>(node: borrow array.at(m.nodes, index), .pos, item: move replacement);
+        repair_child<K, V>(borrow .m, .index, .pos);
+        return true;
     }
-    assert(pos < len(node.children));
-    delete_node<K, V, before>(borrow .m, index: array.at(node.children, pos), .key);
+    if child == 0 {
+        return false;
+    }
+    if !delete_node<K, V, before>(borrow .m, index: child - 1, .key) {
+        return false;
+    }
     repair_child<K, V>(borrow .m, .index, .pos);
+    return true;
 }
 
 pub fn empty<K: Copy, V: Copy>() -> map.BtreeMap<K, V> {
-    let root = new map.BtreeMapNode<K, V> { items: array.of(), children: array.of() };
-    return new map.BtreeMap<K, V> {
-        nodes: array.of(root.Copy.copy()),
-        root: 0,
-        size: 0,
-        free: array.of(),
-    };
+    return new map.BtreeMap<K, V> { nodes: array.of(), root: 0, size: 0, free: array.of() };
 }
 
 pub fn entries<K: Copy, V: Copy>(m: map.BtreeMap<K, V>) -> array.InternalArray<map.BtreeMapEntry<K, V>> {
-    var out: array.InternalArray<map.BtreeMapEntry<K, V>> = array.of();
-    collect_node<K, V>(.m, index: m.root, borrow .out);
+    var out = array.allocate<map.BtreeMapEntry<K, V>>(m.size);
+    if m.size > 0 {
+        collect_node<K, V>(.m, index: m.root, borrow .out);
+    }
     return out.Copy.copy();
 }
 
 pub fn get<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMap<K, V>, key: K) -> optional.Optional<V> {
+    if m.size == 0 {
+        return optional.none<V>();
+    }
     var index = m.root.Copy.copy();
     while true {
         assert(index < len(m.nodes));
@@ -161,89 +192,115 @@ pub fn get<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMap<K, 
     return optional.none<V>();
 }
 
-fn insert_item<T: Copy>(items: borrow array.InternalArray<T>, index: uint64, value: move T) -> void {
-    assert(index <= len(items));
-    let last = len(items);
-    var carry = move value;
-    for i in index..last {
-        assert(i < len(items));
-        carry = array.replace(borrow items, i, move carry);
+fn insert<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMap<K, V>, key: K, value: V, overwrite: bool) -> bool {
+    if len(m.nodes) == 0 {
+        // Delay the first allocation until a key is actually inserted.
+        m.nodes = array.of(
+            new map.BtreeMapNode<K, V> { items: array.of(), children: array.of() }
+        );
     }
-    grow.append(borrow items, move carry);
+    let old_root = m.root.Copy.copy();
+    let prior = m.size.Copy.copy();
+    let outcome = insert_node<K, V, before>(borrow .m, index: old_root, .key, .value, .overwrite);
+    if let .Some(split) = outcome {
+        let root = allocate<K, V>(
+            borrow .m,
+            node: new map.BtreeMapNode<K, V> {
+                items: array.of(split.middle.Copy.copy()),
+                children: array.of(old_root.Copy.copy(), split.right.Copy.copy()),
+            }
+        );
+        m.root = root.Copy.copy();
+    }
+    return m.size != prior;
 }
 
-// An overfull node has eight keys. Promote one and retain 4 / 3 keys.
+// Preserve both the original key and value when an equivalent key exists.
+// In particular, a duplicate never detaches a shared map.
+pub fn insert_if_absent<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMap<K, V>, key: K, value: V) -> bool {
+    return insert<K, V, before>(borrow .m, .key, .value, overwrite: false);
+}
+
+fn insert_item<T: Copy>(items: borrow array.InternalArray<T>, index: uint64, value: move T) -> void {
+    assert(index <= len(items));
+    grow.append(borrow items, move value);
+    grow.move_last_to<T>(xs: borrow items, .index);
+}
+
 fn insert_node<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(
     m: borrow map.BtreeMap<K, V>,
     index: uint64,
-    item: map.BtreeMapEntry<K, V>
+    key: K,
+    value: V,
+    overwrite: bool
 ) -> optional.Optional<Split<K, V>> {
     assert(index < len(m.nodes));
-    var node = array.at(m.nodes, index).Copy.copy();
-    let pos = position<K, V, before>(items: node.items, key: item.key);
-    if len(node.children) == 0 {
-        insert_item<map.BtreeMapEntry<K, V>>(items: borrow node.items, index: pos, value: item.Copy.copy());
-    } else {
-        assert(pos < len(node.children));
-        let child = array.at(node.children, pos);
-        let outcome = insert_node<K, V, before>(borrow .m, index: child, .item);
-        if let .Some(split) = outcome {
-            insert_item<map.BtreeMapEntry<K, V>>(items: borrow node.items, index: pos, value: split.middle.Copy.copy());
-            insert_item<uint64>(
-                items: borrow node.children,
-                index: pos + 1,
-                value: split.right.Copy.copy()
-            );
+    let (pos, found, child) = locate<K, V, before>(node: array.at(m.nodes, index), .key);
+    if found {
+        if overwrite {
+            replace_value<K, V>(node: borrow array.at(m.nodes, index), .pos, .value);
         }
-    }
-    if len(node.items) <= 7 {
-        assert(index < len(m.nodes));
-        array.at(m.nodes, index) = node.Copy.copy();
         return optional.none<Split<K, V>>();
     }
-    let median: uint64 = 4;
-    assert(median < len(node.items));
-    let middle = array.at(node.items, median).Copy.copy();
-    var right_items: array.InternalArray<map.BtreeMapEntry<K, V>> = array.of();
-    for i in median + 1..len(node.items) {
-        assert(i < len(node.items));
-        grow.append(borrow right_items, array.at(node.items, i).Copy.copy());
-    }
-    node.items = array.section(node.items, end: median);
-    var right_children: array.InternalArray<uint64> = array.of();
-    if len(node.children) > 0 {
-        for j in median + 1..len(node.children) {
-            assert(j < len(node.children));
-            grow.append(borrow right_children, array.at(node.children, j).Copy.copy());
+    if child == 0 {
+        insert_item<map.BtreeMapEntry<K, V>>(
+            items: borrow array.at(m.nodes, index).items,
+            index: pos,
+            value: new map.BtreeMapEntry<K, V> { key: key.Copy.copy(), value: value.Copy.copy() }
+        );
+        m.size += 1;
+    } else {
+        let .Some(split) = insert_node<K, V, before>(borrow .m, index: child - 1, .key, .value, .overwrite) else {
+            return optional.none<Split<K, V>>();
         }
-        assert(median + 1 <= len(node.children));
-        node.children = array.section(node.children, end: median + 1);
+        assert(index < len(m.nodes));
+        insert_item<map.BtreeMapEntry<K, V>>(
+            items: borrow array.at(m.nodes, index).items,
+            index: pos,
+            value: split.middle.Copy.copy()
+        );
+        assert(index < len(m.nodes));
+        insert_item<uint64>(
+            items: borrow array.at(m.nodes, index).children,
+            index: pos + 1,
+            value: split.right.Copy.copy()
+        );
     }
-    let right = allocate<K, V>(
-        borrow .m,
-        node: new map.BtreeMapNode<K, V> {
-            items: right_items.Copy.copy(),
-            children: right_children.Copy.copy(),
-        }
-    );
     assert(index < len(m.nodes));
-    array.at(m.nodes, index) = node.Copy.copy();
-    return optional.some<Split<K, V>>(
-        new Split<K, V> { middle: middle.Copy.copy(), right: right.Copy.copy() }
-    );
+    if len(array.at(m.nodes, index).items) < FANOUT {
+        return optional.none<Split<K, V>>();
+    }
+    let (middle, sibling) = split_node<K, V>(node: borrow array.at(m.nodes, index));
+    let right = allocate<K, V>(borrow .m, node: sibling);
+    return optional.some<Split<K, V>>(new Split<K, V> { middle: move middle, right: right.Copy.copy() });
 }
 
 // Keys are returned in the tree's ascending order.
 pub fn keys<K: Copy, V: Copy>(m: map.BtreeMap<K, V>) -> array.InternalArray<K> {
-    return collect {
-        for entry in entries<K, V>(m) {
-            yield entry.key.Copy.copy();
-        }
-    };
+    var out = array.allocate<K>(m.size);
+    if m.size > 0 {
+        collect_keys<K, V>(.m, index: m.root, borrow .out);
+    }
+    return move out;
+}
+
+// The child link is one-based because node 0 can be a valid child.
+// A zero link denotes a leaf.
+fn locate<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(node: map.BtreeMapNode<K, V>, key: K) -> (uint64, bool, uint64) {
+    let pos = position<K, V, before>(items: node.items, .key);
+    let found = pos < len(node.items) && !before(a: key, b: array.at(node.items, pos).key);
+    if len(node.children) == 0 {
+        return (pos.Copy.copy(), found.Copy.copy(), 0);
+    }
+    assert(pos < len(node.children));
+    return (pos.Copy.copy(), found.Copy.copy(), array.at(node.children, pos) + 1);
 }
 
 // First entry whose key does not precede the query.
 pub fn lower_bound<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMap<K, V>, key: K) -> optional.Optional<map.BtreeMapEntry<K, V>> {
+    if m.size == 0 {
+        return optional.none<map.BtreeMapEntry<K, V>>();
+    }
     var index = m.root.Copy.copy();
     var result = optional.none<map.BtreeMapEntry<K, V>>();
     while true {
@@ -279,44 +336,26 @@ fn position<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(items: array.Inter
 
 // Returns true if a new key was inserted, false if an existing value changed.
 pub fn put<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMap<K, V>, key: K, value: V) -> bool {
-    if replace<K, V, before>(borrow .m, .key, .value) {
-        return false;
-    }
-    let old_root = m.root.Copy.copy();
-    let outcome = insert_node<K, V, before>(
-        borrow .m,
-        index: old_root,
-        item: new map.BtreeMapEntry<K, V> { key: key.Copy.copy(), value: value.Copy.copy() }
-    );
-    if let .Some(split) = outcome {
-        let root = allocate<K, V>(
-            borrow .m,
-            node: new map.BtreeMapNode<K, V> {
-                items: array.of(split.middle.Copy.copy()),
-                children: array.of(old_root.Copy.copy(), split.right.Copy.copy()),
-            }
-        );
-        m.root = root.Copy.copy();
-    }
-    m.size += 1;
-    return true;
+    return insert<K, V, before>(borrow .m, .key, .value, overwrite: true);
 }
 
 // Returns entries in the half-open interval [start, end).
 pub fn range<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMap<K, V>, start: K, end: K) -> array.InternalArray<map.BtreeMapEntry<K, V>> {
     var out: array.InternalArray<map.BtreeMapEntry<K, V>> = array.of();
-    if before(a: start, b: end) {
+    if m.size > 0 && before(a: start, b: end) {
         collect_range<K, V, before>(.m, index: m.root, .start, .end, borrow .out);
     }
     return out.Copy.copy();
 }
 
 pub fn remove<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMap<K, V>, key: K) -> bool {
-    if !contains<K, V, before>(.m, .key) {
+    if m.size == 0 {
         return false;
     }
     let old_root = m.root.Copy.copy();
-    delete_node<K, V, before>(borrow .m, index: old_root, .key);
+    if !delete_node<K, V, before>(borrow .m, index: old_root, .key) {
+        return false;
+    }
     assert(old_root < len(m.nodes));
     let root = array.at(m.nodes, old_root);
     if len(root.items) == 0 && len(root.children) > 0 {
@@ -330,30 +369,19 @@ pub fn remove<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.Bt
     return true;
 }
 
-fn remove_item<T: Copy>(items: borrow array.InternalArray<T>, index: uint64) -> T {
-    assert(index < len(items));
-    var i = len(items) - 1;
-    var carry = array.take_last(borrow items);
-    while i > index {
-        i -= 1;
-        assert(i < len(items));
-        carry = array.replace(borrow items, i, move carry);
-    }
-    return move carry;
+fn remove_leaf_item<K: Copy, V: Copy>(node: borrow map.BtreeMapNode<K, V>, index: uint64) -> map.BtreeMapEntry<K, V> {
+    assert(index < len(node.items));
+    return grow.remove_at<map.BtreeMapEntry<K, V>>(xs: borrow node.items, .index);
 }
 
 fn remove_max<K: Copy, V: Copy>(m: borrow map.BtreeMap<K, V>, index: uint64) -> map.BtreeMapEntry<K, V> {
     assert(index < len(m.nodes));
-    var node = array.at(m.nodes, index).Copy.copy();
-    if len(node.children) == 0 {
-        assert(len(node.items) > 0);
-        let last_item = array.take_last(borrow node.items);
-        array.at(m.nodes, index) = node.Copy.copy();
-        return last_item.Copy.copy();
+    if len(array.at(m.nodes, index).children) == 0 {
+        return take_last<K, V>(node: borrow array.at(m.nodes, index));
     }
-    let pos = len(node.children) - 1;
-    assert(pos < len(node.children));
-    let item = remove_max<K, V>(borrow .m, index: array.at(node.children, pos));
+    let pos = len(array.at(m.nodes, index).children) - 1;
+    let child = child_at<K, V>(node: array.at(m.nodes, index), .pos);
+    let item = remove_max<K, V>(borrow .m, index: child);
     repair_child<K, V>(borrow .m, .index, .pos);
     return item.Copy.copy();
 }
@@ -362,52 +390,58 @@ fn remove_max<K: Copy, V: Copy>(m: borrow map.BtreeMap<K, V>, index: uint64) -> 
 // the separator between each pair of children.
 fn repair_child<K: Copy, V: Copy>(m: borrow map.BtreeMap<K, V>, index: uint64, pos: uint64) -> void {
     assert(index < len(m.nodes));
-    var parent = array.at(m.nodes, index).Copy.copy();
-    assert(pos < len(parent.children));
-    let child_index = array.at(parent.children, pos).Copy.copy();
+    let child_index = child_at<K, V>(node: array.at(m.nodes, index), .pos);
     assert(child_index < len(m.nodes));
-    var child = array.at(m.nodes, child_index).Copy.copy();
-    if len(child.items) >= 3 {
+    if len(array.at(m.nodes, child_index).items) >= FANOUT / 2 - 1 {
         return;
     }
+    var parent = take_node<K, V>(borrow .m, .index);
+    assert(pos < len(parent.children));
     if pos > 0 {
         let left_index = array.at(parent.children, pos - 1).Copy.copy();
         assert(left_index < len(m.nodes));
-        var left = array.at(m.nodes, left_index).Copy.copy();
-        if len(left.items) > 3 {
-            assert(pos - 1 < len(parent.items));
-            let separator = array.at(parent.items, pos - 1);
-            insert_item<map.BtreeMapEntry<K, V>>(items: borrow child.items, index: 0, value: separator.Copy.copy());
-            array.at(parent.items, pos - 1) = array.take_last(borrow left.items);
+        if len(array.at(m.nodes, left_index).items) > FANOUT / 2 - 1 {
+            var left = take_node<K, V>(borrow .m, index: left_index);
+            var child = take_node<K, V>(borrow .m, index: child_index);
+            assert(pos - 1 < len(parent.items) && len(left.items) > FANOUT / 2 - 1);
+            let separator = array.replace(borrow parent.items, pos - 1, array.take_last(borrow left.items));
+            insert_item<map.BtreeMapEntry<K, V>>(items: borrow child.items, index: 0, value: move separator);
             if len(left.children) > 0 {
                 let link = array.take_last(borrow left.children);
                 insert_item<uint64>(items: borrow child.children, index: 0, value: link.Copy.copy());
             }
-            array.at(m.nodes, left_index) = left.Copy.copy();
-            array.at(m.nodes, child_index) = child.Copy.copy();
-            array.at(m.nodes, index) = parent.Copy.copy();
+            assert(left_index < len(m.nodes) && child_index < len(m.nodes) && index < len(m.nodes));
+            array.at(m.nodes, left_index) = move left;
+            array.at(m.nodes, child_index) = move child;
+            array.at(m.nodes, index) = move parent;
             return;
         }
     }
     if pos + 1 < len(parent.children) {
         let right_index = array.at(parent.children, pos + 1).Copy.copy();
         assert(right_index < len(m.nodes));
-        var right = array.at(m.nodes, right_index).Copy.copy();
-        if len(right.items) > 3 {
-            assert(pos < len(parent.items));
-            grow.append(borrow child.items, array.at(parent.items, pos).Copy.copy());
-            array.at(parent.items, pos) = remove_item<map.BtreeMapEntry<K, V>>(items: borrow right.items, index: 0);
+        if len(array.at(m.nodes, right_index).items) > FANOUT / 2 - 1 {
+            var right = take_node<K, V>(borrow .m, index: right_index);
+            var receiver = take_node<K, V>(borrow .m, index: child_index);
+            assert(pos < len(parent.items) && len(right.items) > FANOUT / 2 - 1);
+            let right_separator = array.replace(
+                borrow parent.items,
+                pos,
+                grow.remove_at<map.BtreeMapEntry<K, V>>(xs: borrow right.items, index: 0)
+            );
+            grow.append(borrow receiver.items, move right_separator);
             if len(right.children) > 0 {
-                let right_link = remove_item<uint64>(items: borrow right.children, index: 0);
-                grow.append(borrow child.children, right_link.Copy.copy());
+                let right_link = grow.remove_at<uint64>(xs: borrow right.children, index: 0);
+                grow.append(borrow receiver.children, right_link.Copy.copy());
             }
-            array.at(m.nodes, right_index) = right.Copy.copy();
-            array.at(m.nodes, child_index) = child.Copy.copy();
-            array.at(m.nodes, index) = parent.Copy.copy();
+            assert(right_index < len(m.nodes) && child_index < len(m.nodes) && index < len(m.nodes));
+            array.at(m.nodes, right_index) = move right;
+            array.at(m.nodes, child_index) = move receiver;
+            array.at(m.nodes, index) = move parent;
             return;
         }
     }
-    // Merge into the merge_left node when possible; otherwise merge merge_right into child.
+    // Prefer merging into the left sibling when it exists.
     var left_pos = pos.Copy.copy();
     if pos > 0 {
         left_pos = pos - 1;
@@ -418,10 +452,11 @@ fn repair_child<K: Copy, V: Copy>(m: borrow map.BtreeMap<K, V>, index: uint64, p
     let merge_left_index = array.at(parent.children, left_pos).Copy.copy();
     let merge_right_index = array.at(parent.children, left_pos + 1).Copy.copy();
     assert(merge_left_index < len(m.nodes) && merge_right_index < len(m.nodes));
-    var merge_left = array.at(m.nodes, merge_left_index).Copy.copy();
+    var merge_left = take_node<K, V>(borrow .m, index: merge_left_index);
+    assert(merge_left_index < len(m.nodes) && merge_right_index < len(m.nodes) && index < len(m.nodes));
     let merge_right = array.at(m.nodes, merge_right_index);
-    let merge_separator = remove_item<map.BtreeMapEntry<K, V>>(items: borrow parent.items, index: left_pos);
-    let removed_link = remove_item<uint64>(items: borrow parent.children, index: left_pos + 1);
+    let merge_separator = grow.remove_at<map.BtreeMapEntry<K, V>>(xs: borrow parent.items, index: left_pos);
+    let removed_link = grow.remove_at<uint64>(xs: borrow parent.children, index: left_pos + 1);
     assert(removed_link == merge_right_index);
     grow.append(borrow merge_left.items, merge_separator.Copy.copy());
     for item in merge_right.items {
@@ -430,49 +465,95 @@ fn repair_child<K: Copy, V: Copy>(m: borrow map.BtreeMap<K, V>, index: uint64, p
     for merge_link in merge_right.children {
         grow.append(borrow merge_left.children, merge_link.Copy.copy());
     }
-    array.at(m.nodes, merge_left_index) = merge_left.Copy.copy();
-    array.at(m.nodes, index) = parent.Copy.copy();
+    array.at(m.nodes, merge_left_index) = move merge_left;
+    array.at(m.nodes, index) = move parent;
     array.at(m.nodes, merge_right_index) = new map.BtreeMapNode<K, V> { items: array.of(), children: array.of() };
     grow.append(borrow m.free, merge_right_index.Copy.copy());
 }
 
-fn replace<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: borrow map.BtreeMap<K, V>, key: K, value: V) -> bool {
-    var index = m.root.Copy.copy();
-    while true {
-        assert(index < len(m.nodes));
-        let node = array.at(m.nodes, index);
-        let pos = position<K, V, before>(items: node.items, .key);
-        if pos < len(node.items) {
-            if !before(a: key, b: array.at(node.items, pos).key) {
-                var updated = node.Copy.copy();
-                assert(pos < len(updated.items));
-                array.at(updated.items, pos).value = value.Copy.copy();
-                array.at(m.nodes, index) = updated.Copy.copy();
-                return true;
-            }
-        }
-        if len(node.children) == 0 {
-            return false;
-        }
-        assert(pos < len(node.children));
-        index = array.at(node.children, pos).Copy.copy();
+fn replace_item<K: Copy, V: Copy>(
+    node: borrow map.BtreeMapNode<K, V>,
+    pos: uint64,
+    item: move map.BtreeMapEntry<K, V>
+) -> void {
+    assert(pos < len(node.items));
+    array.at(node.items, pos) = move item;
+}
+
+fn replace_value<K: Copy, V: Copy>(node: borrow map.BtreeMapNode<K, V>, pos: uint64, value: V) -> void {
+    assert(pos < len(node.items));
+    array.at(node.items, pos).value = value.Copy.copy();
+}
+
+// The left half retains the old storage. Reserve one overflow slot on the right.
+fn split_node<K: Copy, V: Copy>(node: borrow map.BtreeMapNode<K, V>) -> (map.BtreeMapEntry<K, V>, map.BtreeMapNode<K, V>) {
+    var items = array.allocate<map.BtreeMapEntry<K, V>>(FANOUT);
+    assert(len(node.items) == FANOUT);
+    for i in FANOUT / 2 + 1..FANOUT {
+        assert(i < len(node.items) && len(items) < array.capacity(items));
+        array.initialize_next(borrow items, array.at(node.items, i).Copy.copy());
     }
-    return false;
+    trim_tail<map.BtreeMapEntry<K, V>>(borrow node.items);
+    let middle = take_last<K, V>(borrow node);
+    var children: array.InternalArray<uint64> = array.of();
+    if len(node.children) > 0 {
+        children = array.allocate<uint64>(FANOUT + 1);
+        assert(len(node.children) == FANOUT + 1);
+        for j in FANOUT / 2 + 1..FANOUT + 1 {
+            assert(j < len(node.children) && len(children) < array.capacity(children));
+            array.initialize_next(borrow children, array.at(node.children, j).Copy.copy());
+        }
+        trim_tail<uint64>(borrow node.children);
+    }
+    return (
+        move middle,
+        new map.BtreeMapNode<K, V> { items: move items, children: move children }
+    );
+}
+
+fn take_last<K: Copy, V: Copy>(node: borrow map.BtreeMapNode<K, V>) -> map.BtreeMapEntry<K, V> {
+    assert(len(node.items) > 0);
+    return array.take_last(borrow node.items);
+}
+
+// Move out the nodes being repaired so their arrays stay unique. The
+// caller restores each node to its original slot before leaving repair.
+fn take_node<K: Copy, V: Copy>(m: borrow map.BtreeMap<K, V>, index: uint64) -> map.BtreeMapNode<K, V> {
+    assert(index < len(m.nodes));
+    return array.replace(
+        borrow m.nodes,
+        index,
+        new map.BtreeMapNode<K, V> { items: array.of(), children: array.of() }
+    );
+}
+
+fn trim_tail<T: Copy>(items: borrow array.InternalArray<T>) -> void {
+    while len(items) > FANOUT / 2 + 1 {
+        let (prior, _) = (len(items), array.take_last(borrow items));
+        assert(len(items) < prior);
+    }
 }
 
 // First entry whose key follows the query.
 pub fn upper_bound<K: Copy, V: Copy, before: fn(a: K, b: K) -> bool>(m: map.BtreeMap<K, V>, key: K) -> optional.Optional<map.BtreeMapEntry<K, V>> {
+    if m.size == 0 {
+        return optional.none<map.BtreeMapEntry<K, V>>();
+    }
     var index = m.root.Copy.copy();
     var result = optional.none<map.BtreeMapEntry<K, V>>();
     while true {
         assert(index < len(m.nodes));
         let node = array.at(m.nodes, index);
         var pos: uint64 = 0;
-        while pos < len(node.items) {
-            if before(a: key, b: array.at(node.items, pos).key) {
-                break;
+        var upper = len(node.items);
+        while pos < upper {
+            let middle = pos + (upper - pos) / 2;
+            assert(middle < len(node.items));
+            if before(a: key, b: array.at(node.items, middle).key) {
+                upper = middle.Copy.copy();
+            } else {
+                pos = middle + 1;
             }
-            pos += 1;
         }
         if pos < len(node.items) {
             result = optional.some<map.BtreeMapEntry<K, V>>(array.at(node.items, pos).Copy.copy());

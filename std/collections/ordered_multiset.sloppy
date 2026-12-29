@@ -29,22 +29,34 @@ pub struct OrderedMultiSet<T> {
     total: uint64,
 }
 
-fn add_node<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, node: uint64, value: T) -> uint64 {
+fn add_node<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, node: uint64, value: T, unique: bool) -> uint64 {
     if node == 0 {
+        set.distinct += 1;
+        set.total += 1;
         return allocate<T>(borrow .set, .value);
     }
+    let prior = set.distinct.Copy.copy();
     assert(node - 1 < len(set.nodes));
     let item = array.at(set.nodes, node - 1);
     if before(a: value, b: node_value<T>(item)) {
-        let child = add_node<T, before>(borrow .set, node: item.left, .value);
+        let child = add_node<T, before>(borrow .set, node: item.left, .value, .unique);
+        if prior == set.distinct {
+            return node.Copy.copy();
+        }
         assert(node - 1 < len(set.nodes));
         array.at(set.nodes, node - 1).left = child.Copy.copy();
     } else if before(a: node_value<T>(item), b: value) {
-        let child_right = add_node<T, before>(borrow .set, node: item.right, .value);
+        let child_right = add_node<T, before>(borrow .set, node: item.right, .value, .unique);
+        if prior == set.distinct {
+            return node.Copy.copy();
+        }
         assert(node - 1 < len(set.nodes));
         array.at(set.nodes, node - 1).right = child_right.Copy.copy();
     } else {
-        array.at(set.nodes, node - 1).multiplicity = item.multiplicity + 1;
+        if !unique {
+            array.at(set.nodes, node - 1).multiplicity = item.multiplicity + 1;
+            set.total += 1;
+        }
         return node.Copy.copy();
     }
     return balance<T>(borrow .set, .node);
@@ -195,7 +207,7 @@ pub fn empty<T: Copy>() -> OrderedMultiSet<T> {
 }
 
 pub fn entries<T: Copy>(set: OrderedMultiSet<T>) -> array.InternalArray<Entry<T>> {
-    var result: array.InternalArray<Entry<T>> = array.of();
+    var result = array.allocate<Entry<T>>(set.distinct);
     collect_entries<T>(.set, node: set.root, out: borrow result);
     return result.Copy.copy();
 }
@@ -210,14 +222,18 @@ fn height<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> uint64 {
 
 // Returns true for a newly inserted distinct value.
 pub fn insert<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, value: T) -> bool {
-    let fresh = lookup<T, before>(.set, .value) == 0;
+    let prior = set.distinct.Copy.copy();
     let root = set.root;
-    set.root = add_node<T, before>(borrow .set, node: root, .value);
-    if fresh {
-        set.distinct += 1;
-    }
-    set.total += 1;
-    return fresh.Copy.copy();
+    set.root = add_node<T, before>(borrow .set, node: root, .value, unique: false);
+    return set.distinct > prior;
+}
+
+// Insert only if absent. A duplicate leaves the whole tree untouched.
+pub fn insert_unique<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, value: T) -> bool {
+    let prior = set.distinct.Copy.copy();
+    let root = set.root;
+    set.root = add_node<T, before>(borrow .set, node: root, .value, unique: true);
+    return set.distinct > prior;
 }
 
 fn lookup<T: Copy, before: fn(a: T, b: T) -> bool>(set: OrderedMultiSet<T>, value: T) -> uint64 {
@@ -284,34 +300,40 @@ fn release<T: Copy>(set: borrow OrderedMultiSet<T>, node: uint64) -> void {
     array.at(set.nodes, node - 1).left = free.Copy.copy();
     array.at(set.nodes, node - 1).multiplicity = 0;
     set.free = node.Copy.copy();
+    set.distinct -= 1;
+    set.total -= 1;
 }
 
 pub fn remove<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, value: T) -> bool {
-    let occurrences = multiplicity<T, before>(.set, .value);
-    if occurrences == 0 {
-        return false;
-    }
+    let prior = set.total.Copy.copy();
     let root = set.root;
     set.root = remove_node<T, before>(borrow .set, node: root, .value);
-    if occurrences == 1 {
-        set.distinct -= 1;
-    }
-    set.total -= 1;
-    return true;
+    return set.total < prior;
 }
 
 fn remove_node<T: Copy, before: fn(a: T, b: T) -> bool>(set: borrow OrderedMultiSet<T>, node: uint64, value: T) -> uint64 {
-    assert(node > 0 && node - 1 < len(set.nodes));
+    if node == 0 {
+        return 0;
+    }
+    let prior = set.distinct.Copy.copy();
+    assert(node - 1 < len(set.nodes));
     let item = array.at(set.nodes, node - 1).Copy.copy();
     if before(a: value, b: node_value<T>(item)) {
         let child = remove_node<T, before>(borrow .set, node: item.left, .value);
+        if prior == set.distinct {
+            return node.Copy.copy();
+        }
         assert(node - 1 < len(set.nodes));
         array.at(set.nodes, node - 1).left = child.Copy.copy();
     } else if before(a: node_value<T>(item), b: value) {
         let child_right = remove_node<T, before>(borrow .set, node: item.right, .value);
+        if prior == set.distinct {
+            return node.Copy.copy();
+        }
         assert(node - 1 < len(set.nodes));
         array.at(set.nodes, node - 1).right = child_right.Copy.copy();
     } else if item.multiplicity > 1 {
+        set.total -= 1;
         array.at(set.nodes, node - 1).multiplicity = item.multiplicity - 1;
         return node.Copy.copy();
     } else if item.left == 0 {

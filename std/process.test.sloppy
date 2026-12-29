@@ -43,6 +43,36 @@ test both_streams_can_exceed_pipe_capacity -> Result<void, ProcessError> {
     assert(slice(data: out.stderr, start: 262145, end: 262148) == "end");
 }
 
+test capture_streams_bound_memory_and_distinguish_exit -> Result<void, ProcessError> {
+    var source = try capture(
+        program: "/bin/sh",
+        arguments: array.of("-c", "head -c 262145 /dev/zero >&2 && head -c 262147 /dev/zero; exit 9"),
+        input: "",
+        environment: array.of(),
+        stdout_limit: 262147,
+        stderr_limit: 262145
+    );
+    var out: uint64 = 0;
+    var errors: uint64 = 0;
+    while true {
+        match try next(borrow source) {
+            .Stdout(data) => {
+                assert(len(data) > 0 && len(data) <= BLOCK);
+                out += len(data);
+            },
+            .Stderr(message) => {
+                assert(len(message) > 0 && len(message) <= BLOCK);
+                errors += len(message);
+            },
+            .Exit(done) => {
+                assert(done.code == 9 && done.signal == 0);
+                break;
+            },
+        }
+    }
+    assert(out == 262147 && errors == 262145);
+}
+
 test child_path_and_input_survive_search -> Result<void, ProcessError> {
     let dir = try env("SLOPPY_TEST_DIR");
     let out = try execute(
@@ -169,6 +199,30 @@ test execute_binary_input_and_child_environment -> Result<void, ProcessError> {
     }
 }
 
+test failed_capture_never_resumes -> Result<void, ProcessError> {
+    var source = try capture(
+        program: "/bin/sh",
+        arguments: array.of("-c", "printf two"),
+        input: "",
+        environment: array.of(),
+        stdout_limit: 0,
+        stderr_limit: 0
+    );
+    for expected in array.of("stdout limit exceeded", "capture failed") {
+        let item = try next(borrow source) match {
+            (e: ProcessError) => {
+                assert(e.message == expected);
+                continue;
+            },
+        };
+        match item {
+            .Stdout(data) => panic(data),
+            .Stderr(message) => panic(message),
+            .Exit(done) => panic(text(done.code)),
+        }
+    }
+}
+
 test failed_launch_differs_from_nonzero_exit -> Result<void, ProcessError> {
     while true {
         panic(
@@ -264,6 +318,49 @@ test polling_keeps_status_and_disallows_signals_after_exit -> Result<void, Proce
     }
     let done = try wait(move started);
     assert(done.code == -1 && done.signal == 9);
+}
+
+async test stderr_limit_is_independent_and_zero_rejects_output {
+    panic(
+        try await output_async_limited(
+            program: "/bin/sh",
+            arguments: array.of("-c", "printf x >&2"),
+            stdout_limit: 100,
+            stderr_limit: 0
+        ) match {
+            (e: ProcessError) => {
+                assert(e.message == "stderr limit exceeded");
+                return;
+            },
+        }.stderr
+    );
+}
+
+test stdout_limit_applies_across_chunks_and_reaps_on_error -> Result<void, ProcessError> {
+    let exact = try execute_limited(
+        program: "/bin/cat",
+        arguments: array.of(),
+        input: b"a\x00b",
+        environment: array.of(),
+        stdout_limit: 3,
+        stderr_limit: 0
+    );
+    assert(exact.stdout == b"a\x00b" && exact.stderr == "" && exact.status.code == 0);
+    panic(
+        try execute_limited(
+            program: "/bin/sh",
+            arguments: array.of("-c", "head -c 65537 /dev/zero; exec /bin/sleep 30"),
+            input: "",
+            environment: array.of(),
+            stdout_limit: 65536,
+            stderr_limit: 0
+        ) match {
+            (e: ProcessError) => {
+                assert(e.message == "stdout limit exceeded");
+                return;
+            },
+        }.stdout
+    );
 }
 
 test terminate_preserves_the_child_until_wait -> Result<void, ProcessError> {

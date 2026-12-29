@@ -4,6 +4,38 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <unistd.h>
+#include "write_all.h"
+
+// The benchmark child is single threaded. Check every suffix at the ABI
+// boundary and simulate one interruption followed by short writes.
+static const uint8_t *cursor;
+static size_t remaining;
+static int interrupted;
+
+static ssize_t short_write(int fd, const void *data, size_t n) {
+    if (fd != 1 || data != cursor || n != remaining) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!interrupted) {
+        interrupted = 1;
+        errno = EINTR;
+        return -1;
+    }
+    size_t written = n > 16 ? 16 : n;
+    cursor += written;
+    remaining -= written;
+    return (ssize_t)written;
+}
+
+int32_t sl_io_bench_short_writes(const uint8_t *data, size_t length) {
+    cursor = data;
+    remaining = length;
+    interrupted = 0;
+    int32_t code = write_all_with(1, data, length, short_write);
+    cursor = NULL;
+    return code || remaining || !interrupted ? -1 : 0;
+}
 
 // The benchmark child owns its descriptors. Keep the protocol's original
 // descriptor so it can be restored before std.bench writes a result.

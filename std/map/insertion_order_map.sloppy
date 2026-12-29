@@ -34,10 +34,11 @@ pub fn empty<K: Copy, V: Copy>() -> map.InsertionOrderMap<K, V> {
 
 // Entries are returned in insertion order. Replacing a value preserves its place.
 pub fn entries<K: Copy, V: Copy>(m: map.InsertionOrderMap<K, V>) -> array.InternalArray<map.InsertionOrderMapEntry<K, V>> {
-    var result: array.InternalArray<map.InsertionOrderMapEntry<K, V>> = array.of();
+    var result = array.allocate<map.InsertionOrderMapEntry<K, V>>(m.count);
     var index = m.head.Copy.copy();
     while index != 0 {
-        grow.append(borrow result, entry_at<K, V>(.m, .index));
+        assert(len(result) < array.capacity(result));
+        array.initialize_next(borrow result, entry_at<K, V>(.m, .index));
         assert(index > 0 && index - 1 < len(m.nodes));
         index = array.at(m.nodes, index - 1).next.Copy.copy();
     }
@@ -53,30 +54,7 @@ fn entry_at<K: Copy, V: Copy>(m: map.InsertionOrderMap<K, V>, index: uint64) -> 
 }
 
 fn find<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K, b: K) -> bool>(m: map.InsertionOrderMap<K, V>, key: K) -> uint64 {
-    let capacity = len(m.slots);
-    if capacity == 0 {
-        return 0;
-    }
-    var pos = hash_value(value: key) % capacity;
-    var visited: uint64 = 0;
-    while visited < capacity {
-        assert(pos < len(m.slots));
-        match array.at(m.slots, pos) {
-            .Empty => {
-                return capacity.Copy.copy();
-            },
-            .Deleted => {
-            },
-            .Full(index) => {
-                if equal(a: entry_at<K, V>(.m, .index).key, b: key) {
-                    return pos.Copy.copy();
-                }
-            },
-        }
-        pos = (pos + 1) % capacity;
-        visited += 1;
-    }
-    return capacity.Copy.copy();
+    return probe<K, V, hash_value, equal>(.m, .key, inserting: false);
 }
 
 pub fn get<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K, b: K) -> bool>(m: map.InsertionOrderMap<K, V>, key: K) -> optional.Optional<V> {
@@ -90,52 +68,73 @@ pub fn get<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K,
     return optional.none<V>();
 }
 
-// Returns true for a new key; an equivalent existing key retains its identity.
-pub fn put<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K, b: K) -> bool>(m: borrow map.InsertionOrderMap<K, V>, key: K, value: V) -> bool {
-    let existing = find<K, V, hash_value, equal>(.m, .key);
-    if existing < len(m.slots) {
-        let .Full(existing_node) = array.at(m.slots, existing).Copy.copy() else {
-            panic("invalid ordered map slot");
-        }
-        let old = entry_at<K, V>(.m, index: existing_node);
-        assert(existing_node > 0 && existing_node - 1 < len(m.nodes));
-        array.at(m.nodes, existing_node - 1).entry = optional.some<map.InsertionOrderMapEntry<K, V>>(
-            new map.InsertionOrderMapEntry<K, V> { key: old.key.Copy.copy(), value: value.Copy.copy() }
-        );
-        return false;
-    }
-    let old_capacity = len(m.slots);
-    if old_capacity == 0 {
-        rehash<K, V, hash_value>(borrow .m, capacity: 8);
-    } else if m.used >= old_capacity - old_capacity / 4 {
-        var new_capacity = old_capacity.Copy.copy();
-        if m.count >= old_capacity / 2 {
-            new_capacity = old_capacity * 2;
-        }
-        rehash<K, V, hash_value>(borrow .m, capacity: new_capacity);
-    }
+// Remember the first reusable slot while checking the rest of the chain
+// for an equivalent key. Only a rehash invalidates this position.
+fn probe<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K, b: K) -> bool>(m: map.InsertionOrderMap<K, V>, key: K, inserting: bool) -> uint64 {
     let capacity = len(m.slots);
-    var pos = hash_value(value: key) % capacity;
+    if capacity == 0 {
+        return 0;
+    }
+    var pos = hash_value(value: key) & capacity - 1;
     var deleted = capacity.Copy.copy();
-    while true {
+    var visited: uint64 = 0;
+    while visited < capacity {
         assert(pos < len(m.slots));
         match array.at(m.slots, pos) {
             .Empty => {
-                break;
+                if !inserting {
+                    return capacity.Copy.copy();
+                }
+                if deleted < capacity {
+                    return deleted.Copy.copy();
+                }
+                return pos.Copy.copy();
             },
             .Deleted => {
-                if deleted == capacity {
+                if inserting && deleted == capacity {
                     deleted = pos.Copy.copy();
                 }
             },
-            .Full(_) => {
+            .Full(index) => {
+                if equal(a: entry_at<K, V>(.m, .index).key, b: key) {
+                    return pos.Copy.copy();
+                }
             },
         }
-        pos = (pos + 1) % capacity;
+        pos = pos + 1 & capacity - 1;
+        visited += 1;
     }
-    if deleted < capacity {
-        pos = deleted.Copy.copy();
-    } else {
+    panic("invalid full table");
+}
+
+// Returns true for a new key; an equivalent existing key retains its identity.
+pub fn put<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64, equal: fn(a: K, b: K) -> bool>(m: borrow map.InsertionOrderMap<K, V>, key: K, value: V) -> bool {
+    let existing = probe<K, V, hash_value, equal>(.m, .key, inserting: true);
+    if existing < len(m.slots) {
+        if let .Full(existing_node) = array.at(m.slots, existing).Copy.copy() {
+            let old = entry_at<K, V>(.m, index: existing_node);
+            assert(existing_node > 0 && existing_node - 1 < len(m.nodes));
+            array.at(m.nodes, existing_node - 1).entry = optional.some<map.InsertionOrderMapEntry<K, V>>(
+                new map.InsertionOrderMapEntry<K, V> { key: old.key.Copy.copy(), value: value.Copy.copy() }
+            );
+            return false;
+        }
+    }
+    var pos = existing.Copy.copy();
+    let capacity = len(m.slots);
+    if m.used >= capacity - capacity / 4 {
+        var next_capacity = capacity.Copy.copy();
+        if capacity == 0 {
+            next_capacity = 8;
+        } else if m.count >= capacity / 2 {
+            assert(capacity <= 9223372036854775807);
+            next_capacity = capacity * 2;
+        }
+        rehash<K, V, hash_value>(borrow .m, capacity: next_capacity);
+        pos = probe<K, V, hash_value, equal>(.m, .key, inserting: true);
+    }
+    assert(pos < len(m.slots));
+    if let .Empty = array.at(m.slots, pos) {
         m.used += 1;
     }
     let node = new map.InsertionOrderMapNode<K, V> {
@@ -175,14 +174,14 @@ fn rehash<K: Copy, V: Copy, hash_value: fn(value: K) -> uint64>(m: borrow map.In
     var index = m.head.Copy.copy();
     while index != 0 {
         let entry = entry_at<K, V>(.m, .index);
-        var pos = hash_value(value: entry.key) % capacity;
+        var pos = hash_value(value: entry.key) & capacity - 1;
         while true {
             assert(pos < len(next));
             if let .Empty = array.at(next, pos) {
                 array.at(next, pos) = map.InsertionOrderMapSlot.Full(index.Copy.copy());
                 break;
             }
-            pos = (pos + 1) % capacity;
+            pos = pos + 1 & capacity - 1;
         }
         assert(index > 0 && index - 1 < len(m.nodes));
         index = array.at(m.nodes, index - 1).next.Copy.copy();

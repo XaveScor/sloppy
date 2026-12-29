@@ -2,37 +2,55 @@ module glob;
 import internal.array;
 import std.ascii;
 import std.collections.bit_set;
+import std.collections.grow;
 
-#[derive(Copy)]
-struct Cell {
-    b: byte,
-    matched: bool,
+interface Compiled {
+    fn create(tokens: array.InternalArray<Token>) -> Self;
+    fn run(self: Self, path: bytes) -> bool;
 }
 
-fn bracket(
-    pattern: bytes,
-    start: uint64,
-    row: borrow array.InternalArray<Cell>,
-    empty: bool
-) -> uint64 {
-    var i = start.Copy.copy();
-    let negate = i < len(pattern) && (array.at(pattern, i) == '!' || array.at(pattern, i) == '^');
-    if negate {
-        i += 1;
+pub struct InvalidPattern {
+    offset: uint64,
+}
+
+#[derive(Copy)]
+pub struct Pattern {
+    private tokens: array.InternalArray<Token>,
+    impl Compiled {
+        fn create(tokens: array.InternalArray<Token>) -> Self {
+            return new Self { tokens: tokens.Copy.copy() };
+        }
+        fn run(self: Self, path: bytes) -> bool {
+            return evaluate(tokens: self.tokens, .path);
+        }
     }
-    var members = bit_set.empty();
+}
+
+type Token = | .Literal(byte) | .One | .Star | .Recursive | .Directories | .Class(bit_set.BitSet) | .Negated(bit_set.BitSet);
+
+fn accepts(token: Token, b: byte) -> bool {
+    if let .Literal(c) = token {
+        return c == b;
+    }
+    if b == '/' {
+        return false;
+    }
+    if let .Class(members) = token {
+        return bit_set.contains(s: members, index: uint64(b));
+    }
+    if let .Negated(excluded) = token {
+        return !bit_set.contains(s: excluded, index: uint64(b));
+    }
+    return true;
+}
+
+fn bracket(pattern: bytes, start: uint64, members: borrow bit_set.BitSet) -> uint64 {
+    var i = start.Copy.copy();
     var first = true;
     while i < len(pattern) {
         var low = array.at(pattern, i).Copy.copy();
         i += 1;
         if !first && low == ']' {
-            var previous = empty.Copy.copy();
-            for j in 0..len(row) {
-                let old = array.at(row, j).matched.Copy.copy();
-                let b = array.at(row, j).b;
-                array.at(row, j).matched = previous && b != '/' && bit_set.contains(s: members, index: uint64(b)) != negate;
-                previous = old.Copy.copy();
-            }
             return i.Copy.copy();
         }
         first = false;
@@ -83,8 +101,154 @@ fn bracket(
     return 0;
 }
 
+// Parse once when the same rule will be applied to many paths. Extended
+// mode uses the same bracket, escape and component rules as wildmatch.
+pub fn compile(pattern: bytes, extended: bool) -> Result<Pattern, InvalidPattern> {
+    var tokens: array.InternalArray<Token> = array.of();
+    var i: uint64 = 0;
+    while i < len(pattern) {
+        let start = i.Copy.copy();
+        let c = array.at(pattern, i);
+        i += 1;
+        var token: Token = .Literal(c.Copy.copy());
+        if extended && c == '[' {
+            let negate = i < len(pattern) && (array.at(pattern, i) == '!' || array.at(pattern, i) == '^');
+            if negate {
+                i += 1;
+            }
+            var members = bit_set.empty();
+            i = bracket(.pattern, start: i, borrow .members);
+            if i == 0 {
+                return err(new InvalidPattern { offset: start.Copy.copy() });
+            }
+            if negate {
+                token = .Negated(move members);
+            } else {
+                token = .Class(move members);
+            }
+        } else if c == '*' {
+            var recursive = false;
+            if i < len(pattern) && array.at(pattern, i) == '*' {
+                i += 1;
+                if extended {
+                    while i < len(pattern) && array.at(pattern, i) == '*' {
+                        i += 1;
+                    }
+                    assert(start < len(pattern));
+                    recursive = (start == 0 || array.at(pattern, start - 1) == '/') && (i == len(pattern) || i < len(pattern) && array.at(pattern, i) == '/');
+                } else {
+                    recursive = true;
+                }
+            }
+            if recursive && i < len(pattern) && array.at(pattern, i) == '/' {
+                i += 1;
+                token = .Directories;
+            } else if recursive {
+                token = .Recursive;
+            } else {
+                token = .Star;
+            }
+        } else if c == '?' {
+            token = .One;
+        } else if extended && c == '\\' {
+            if i >= len(pattern) {
+                return err(new InvalidPattern { offset: start.Copy.copy() });
+            }
+            token = .Literal(array.at(pattern, i).Copy.copy());
+            i += 1;
+        }
+        grow.append(borrow tokens, move token);
+    }
+    return Pattern.Compiled.create(tokens);
+}
+
+// A row entry denotes a reachable nonempty path prefix. The empty prefix
+// stays separate so there is no index one past the last byte.
+fn dynamic(tokens: array.InternalArray<Token>, path: bytes) -> bool {
+    var empty = true;
+    var row = array.allocate<bool>(len(path));
+    while len(row) < array.capacity(row) {
+        array.initialize_next(borrow row, false);
+    }
+    for token in tokens {
+        var previous = empty.Copy.copy();
+        if let .Directories = token {
+            for j, b in path {
+                assert(j < len(row));
+                previous = previous || array.at(row, j);
+                array.at(row, j) = array.at(row, j) || previous && b == '/';
+            }
+        } else if variable(token) {
+            var recursive = false;
+            if let .Recursive = token {
+                recursive = true;
+            }
+            for k, octet in path {
+                assert(k < len(row));
+                previous = array.at(row, k) || previous && (recursive || octet != '/');
+                array.at(row, k) = previous.Copy.copy();
+            }
+        } else {
+            empty = false;
+            for n, value in path {
+                assert(n < len(row));
+                let old = array.at(row, n).Copy.copy();
+                array.at(row, n) = previous && accepts(.token, b: value);
+                previous = old.Copy.copy();
+            }
+        }
+    }
+    if len(row) == 0 {
+        return empty.Copy.copy();
+    }
+    return array.at(row, len(row) - 1).Copy.copy();
+}
+
+// Consume fixed-width ends first. Only the region between two or more
+// variable-width tokens needs dynamic programming.
+fn evaluate(tokens: array.InternalArray<Token>, path: bytes) -> bool {
+    var start: uint64 = 0;
+    while start < len(tokens) && !variable(array.at(tokens, start)) {
+        if start >= len(path) || !accepts(token: array.at(tokens, start), b: array.at(path, start)) {
+            return false;
+        }
+        start += 1;
+    }
+    if start == len(tokens) {
+        return start == len(path);
+    }
+    var end = len(tokens);
+    var limit = len(path);
+    while end > start && !variable(array.at(tokens, end - 1)) {
+        if limit <= start || !accepts(token: array.at(tokens, end - 1), b: array.at(path, limit - 1)) {
+            return false;
+        }
+        end -= 1;
+        limit -= 1;
+    }
+    assert(start <= limit && limit <= len(path));
+    let middle = array.section(path, .start, end: limit);
+    if end == start + 1 {
+        assert(start < len(tokens));
+        let only = array.at(tokens, start);
+        if let .Star = only {
+            return !contains_byte(data: middle, needle: '/');
+        }
+        if let .Directories = only {
+            return len(middle) == 0 || array.at(middle, len(middle) - 1) == '/';
+        }
+        return true;
+    }
+    assert(start <= end && end <= len(tokens));
+    return dynamic(tokens: array.section(tokens, .start, .end), path: middle);
+}
+
 pub fn matches(pattern: bytes, path: bytes) -> bool {
     return run(.pattern, .path, extended: false);
+}
+
+pub fn matches_compiled(pattern: Pattern, path: bytes) -> bool {
+    return pattern.Compiled.run(path);
 }
 
 fn named_class(name: bytes, b: byte) -> bool {
@@ -124,86 +288,44 @@ fn named_class(name: bytes, b: byte) -> bool {
     return name == "xdigit" && (ascii.is_digit(b) || ascii.to_lower(b) >= 'a' && ascii.to_lower(b) <= 'f');
 }
 
-// Each cell tracks the prefix ending at its byte. Keep the empty prefix
-// separate so even the longest path needs no extra index past its end.
 fn run(pattern: bytes, path: bytes, extended: bool) -> bool {
-    if !contains_byte(data: pattern, needle: '*') && !contains_byte(data: pattern, needle: '?') && (
+    if !contains_byte(data: pattern, needle: '*') && (
         !extended || !contains_byte(data: pattern, needle: '\\') && !contains_byte(data: pattern, needle: '[')
     ) {
-        return path == pattern;
-    }
-    var empty = true;
-    var row: array.InternalArray<Cell> = collect {
-        for path_byte in path {
-            yield new Cell { b: path_byte.Copy.copy(), matched: false };
+        if len(pattern) != len(path) {
+            return false;
         }
-    };
-    var i: uint64 = 0;
-    while i < len(pattern) {
-        var c = array.at(pattern, i).Copy.copy();
-        let start = i.Copy.copy();
-        i = i + 1;
-        if extended && c == '[' {
-            i = bracket(.pattern, start: i, borrow .row, .empty);
-            if i == 0 {
+        if !contains_byte(data: pattern, needle: '?') {
+            return path == pattern;
+        }
+        for i, c in pattern {
+            assert(i < len(path));
+            let b = array.at(path, i);
+            if c != b && (c != '?' || b == '/') {
                 return false;
             }
-            empty = false;
-            continue;
         }
-        if c == '*' {
-            var recursive = false;
-            if i < len(pattern) && array.at(pattern, i) == '*' {
-                i += 1;
-                if extended {
-                    while i < len(pattern) && array.at(pattern, i) == '*' {
-                        i += 1;
-                    }
-                    assert(start < len(pattern));
-                    recursive = (start == 0 || array.at(pattern, start - 1) == '/') && (i == len(pattern) || i < len(pattern) && array.at(pattern, i) == '/');
-                } else {
-                    recursive = true;
-                }
-            }
-            if recursive && i < len(pattern) && array.at(pattern, i) == '/' {
-                // **/ can skip zero directories or stop after any separator.
-                i = i + 1;
-                var prefix = empty.Copy.copy();
-                for prefix_index in 0..len(row) {
-                    prefix = prefix || array.at(row, prefix_index).matched;
-                    array.at(row, prefix_index).matched = array.at(row, prefix_index).matched || prefix && array.at(row, prefix_index).b == '/';
-                }
-            } else {
-                var left = empty.Copy.copy();
-                for star_index in 0..len(row) {
-                    left = array.at(row, star_index).matched || left && (recursive || array.at(row, star_index).b != '/');
-                    array.at(row, star_index).matched = left.Copy.copy();
-                }
-            }
-        } else {
-            let wildcard = c == '?';
-            if extended && c == '\\' {
-                if i >= len(pattern) {
-                    return false;
-                }
-                c = array.at(pattern, i).Copy.copy();
-                i += 1;
-            }
-            var previous = empty.Copy.copy();
-            empty = false;
-            for j in 0..len(row) {
-                let old = array.at(row, j).matched.Copy.copy();
-                let b = array.at(row, j).b;
-                array.at(row, j).matched = previous && (c == b || wildcard && b != '/');
-                previous = old.Copy.copy();
-            }
-        }
+        return true;
     }
-    if len(row) == 0 {
-        return empty.Copy.copy();
+    let compiled = try compile(.pattern, .extended) match {
+        (_: InvalidPattern) => {
+            return false;
+        },
+    };
+    return matches_compiled(pattern: compiled, .path);
+}
+
+fn variable(token: Token) -> bool {
+    if let .Star = token {
+        return true;
     }
-    let last: uint64 satisfies len(row) > 0 && last == len(row) - 1 = len(row) - 1;
-    return array.at(row, last).matched.Copy.copy();
+    if let .Recursive = token {
+        return true;
+    }
+    if let .Directories = token {
+        return true;
+    }
+    return false;
 }
 
 // Git-style escaping, bracket expressions and component-boundary **.

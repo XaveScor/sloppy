@@ -20,7 +20,18 @@ cp compiler/*.sloppy bootstrap/*.sloppy tools/cache_schema.sloppy tools/daemon.s
 {
     echo 'module embedded;'
     # Namespace disk entries and live daemons by all compiler inputs.
-    fingerprint=$(cksum compiler/*.sloppy bootstrap/*.sloppy bootstrap/*.c tools/*.sloppy \
+    # Tests and benchmarks are separate programs, never compiler inputs.
+    compiler_checksums() {
+        for input in "$@"; do
+            shift
+            case "$input" in
+                *.bench.sloppy|*.test.sloppy|*.bench.*.c|*.test.*.c) continue ;;
+            esac
+            set -- "$@" "$input"
+        done
+        cksum "$@"
+    }
+    fingerprint=$(compiler_checksums compiler/*.sloppy bootstrap/*.sloppy bootstrap/*.c tools/*.sloppy \
         std/*.sloppy std/map/*.sloppy std/collections/*.sloppy std/*.c std/*.h src/*.ll spec/*.ebnf spec/guide.md libs/ebnf-generator/*.sloppy \
         libs/ebnf-generator/runtime/*.in VERSION bootstrap/llvm.sh | cksum)
     printf 'pub fn identity()->bytes{return b"%s";}\n' "$fingerprint"

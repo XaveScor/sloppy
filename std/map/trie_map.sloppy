@@ -4,6 +4,14 @@ import std.collections.grow;
 import std.map;
 import std.optional;
 
+// Save a continuation only at a branch. A single long key consumes
+// constant stack space, with no auxiliary allocation for its ancestors.
+#[derive(Copy)]
+struct Branch {
+    edge: uint64,
+    depth: uint64,
+}
+
 fn allocate<V: Copy>(m: borrow map.TrieMap<V>, key: byte, next: uint64) -> uint64 {
     let node = new map.TrieMapNode<V> {
         key: key.Copy.copy(),
@@ -59,16 +67,35 @@ fn collect_entries<V: Copy>(
             new map.TrieMapEntry<V> { key: path.Copy.copy(), value: value.Copy.copy() }
         );
     }
+    var pending: array.InternalArray<Branch> = array.of();
     var edge = item.child.Copy.copy();
-    while edge != 0 {
-        assert(edge - 1 < len(m.nodes));
+    while edge != 0 || len(pending) != 0 {
+        if edge == 0 {
+            assert(len(pending) > 0);
+            let branch = array.take_last(borrow pending);
+            while len(path) > branch.depth {
+                assert(len(path) > 0);
+                let (prior, _) = (len(path), array.take_last(borrow path));
+                assert(len(path) < prior);
+            }
+            edge = branch.edge.Copy.copy();
+        }
+        assert(edge > 0 && edge - 1 < len(m.nodes));
         let next = array.at(m.nodes, edge - 1);
+        if next.next != 0 {
+            grow.append(
+                borrow pending,
+                new Branch { edge: next.next.Copy.copy(), depth: len(path) }
+            );
+        }
         grow.append(borrow path, next.key.Copy.copy());
-        collect_entries<V>(.m, node: edge - 1, borrow .path, borrow .result);
-        assert(len(path) > 0);
-        let (prior, _) = (len(path), array.take_last(borrow path));
-        assert(len(path) < prior);
-        edge = next.next.Copy.copy();
+        if let .Some(entry_value) = next.value {
+            grow.append(
+                borrow result,
+                new map.TrieMapEntry<V> { key: path.Copy.copy(), value: entry_value.Copy.copy() }
+            );
+        }
+        edge = next.child.Copy.copy();
     }
 }
 

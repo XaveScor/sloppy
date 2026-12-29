@@ -27,32 +27,18 @@ pub fn entries<V: Copy>(m: map.SparseIntMap<V>) -> array.InternalArray<map.Spars
     return m.dense.Copy.copy();
 }
 
+// Small IDs start at their own slot, but a large key may also live there.
+// Verify the dense entry before taking the direct lookup path.
 fn find<V: Copy>(m: map.SparseIntMap<V>, key: uint64) -> uint64 {
-    let capacity = len(m.slots);
-    if capacity == 0 {
-        return 0;
-    }
-    var pos = hash(.key) % capacity;
-    var visited: uint64 = 0;
-    while visited < capacity {
-        assert(pos < len(m.slots));
-        match array.at(m.slots, pos) {
-            .Empty => {
-                return capacity.Copy.copy();
-            },
-            .Deleted => {
-            },
-            .Full(index) => {
-                assert(index < len(m.dense));
-                if array.at(m.dense, index).key == key {
-                    return pos.Copy.copy();
-                }
-            },
+    if key < len(m.slots) {
+        if let .Full(index) = array.at(m.slots, key) {
+            assert(index < len(m.dense));
+            if array.at(m.dense, index).key == key {
+                return key.Copy.copy();
+            }
         }
-        pos = (pos + 1) % capacity;
-        visited += 1;
     }
-    return capacity.Copy.copy();
+    return probe<V>(.m, .key, inserting: false);
 }
 
 pub fn get<V: Copy>(m: map.SparseIntMap<V>, key: uint64) -> optional.Optional<V> {
@@ -67,54 +53,81 @@ pub fn get<V: Copy>(m: map.SparseIntMap<V>, key: uint64) -> optional.Optional<V>
     return optional.none<V>();
 }
 
-fn hash(key: uint64) -> uint64 {
-    return key ^ key >> 16 ^ key >> 32 ^ key >> 48;
+// Only a genuinely empty slot rules out an existing key farther along.
+fn insertion_slot<V: Copy>(m: map.SparseIntMap<V>, key: uint64) -> uint64 {
+    if key < len(m.slots) {
+        if let .Empty = array.at(m.slots, key) {
+            return key.Copy.copy();
+        }
+    }
+    return probe<V>(.m, .key, inserting: true);
+}
+
+// Remember the first reusable slot while checking the rest of the chain
+// for an equivalent key. Only a rehash invalidates this position.
+fn probe<V: Copy>(m: map.SparseIntMap<V>, key: uint64, inserting: bool) -> uint64 {
+    let capacity = len(m.slots);
+    if capacity == 0 {
+        return 0;
+    }
+    var pos = start_slot(.key, .capacity);
+    var deleted = capacity.Copy.copy();
+    var visited: uint64 = 0;
+    while visited < capacity {
+        assert(pos < len(m.slots));
+        match array.at(m.slots, pos) {
+            .Empty => {
+                if !inserting {
+                    return capacity.Copy.copy();
+                }
+                if deleted < capacity {
+                    return deleted.Copy.copy();
+                }
+                return pos.Copy.copy();
+            },
+            .Deleted => {
+                if inserting && deleted == capacity {
+                    deleted = pos.Copy.copy();
+                }
+            },
+            .Full(index) => {
+                assert(index < len(m.dense));
+                if array.at(m.dense, index).key == key {
+                    return pos.Copy.copy();
+                }
+            },
+        }
+        pos = pos + 1 & capacity - 1;
+        visited += 1;
+    }
+    panic("invalid full table");
 }
 
 // Returns true on insertion and false on replacement.
 pub fn put<V: Copy>(m: borrow map.SparseIntMap<V>, key: uint64, value: V) -> bool {
-    let found = find<V>(.m, .key);
+    let found = insertion_slot<V>(.m, .key);
     if found < len(m.slots) {
-        let .Full(existing_index) = array.at(m.slots, found) else {
-            panic("invalid sparse map");
+        if let .Full(existing_index) = array.at(m.slots, found) {
+            assert(existing_index < len(m.dense));
+            array.at(m.dense, existing_index) = new map.SparseIntMapEntry<V> { key: key.Copy.copy(), value: value.Copy.copy() };
+            return false;
         }
-        assert(existing_index < len(m.dense));
-        array.at(m.dense, existing_index) = new map.SparseIntMapEntry<V> { key: key.Copy.copy(), value: value.Copy.copy() };
-        return false;
     }
-    let old_capacity = len(m.slots);
-    if old_capacity == 0 {
-        rehash<V>(borrow .m, capacity: 8);
-    } else if m.used >= old_capacity - old_capacity / 4 {
-        var new_capacity = old_capacity.Copy.copy();
-        if len(m.dense) >= old_capacity / 2 {
-            assert(old_capacity <= 9223372036854775807);
-            new_capacity = old_capacity * 2;
-        }
-        rehash<V>(borrow .m, capacity: new_capacity);
-    }
+    var pos = found.Copy.copy();
     let capacity = len(m.slots);
-    var pos = hash(.key) % capacity;
-    var deleted = capacity.Copy.copy();
-    while true {
-        assert(pos < len(m.slots));
-        match array.at(m.slots, pos) {
-            .Empty => {
-                break;
-            },
-            .Deleted => {
-                if deleted == capacity {
-                    deleted = pos.Copy.copy();
-                }
-            },
-            .Full(_) => {
-            },
+    if m.used >= capacity - capacity / 4 {
+        var next_capacity = capacity.Copy.copy();
+        if capacity == 0 {
+            next_capacity = 8;
+        } else if len(m.dense) >= capacity / 2 {
+            assert(capacity <= 9223372036854775807);
+            next_capacity = capacity * 2;
         }
-        pos = (pos + 1) % capacity;
+        rehash<V>(borrow .m, capacity: next_capacity);
+        pos = probe<V>(.m, .key, inserting: true);
     }
-    if deleted < capacity {
-        pos = deleted.Copy.copy();
-    } else {
+    assert(pos < len(m.slots));
+    if let .Empty = array.at(m.slots, pos) {
         m.used += 1;
     }
     let index = len(m.dense).Copy.copy();
@@ -133,14 +146,14 @@ fn rehash<V: Copy>(m: borrow map.SparseIntMap<V>, capacity: uint64) -> void {
         array.initialize_next(borrow slots, map.SparseIntMapSlot.Empty);
     }
     for index, item in m.dense {
-        var pos = hash(key: item.key) % capacity;
+        var pos = start_slot(key: item.key, .capacity);
         while true {
             assert(pos < len(slots));
             if let .Empty = array.at(slots, pos) {
                 array.at(slots, pos) = map.SparseIntMapSlot.Full(index.Copy.copy());
                 break;
             }
-            pos = (pos + 1) % capacity;
+            pos = pos + 1 & capacity - 1;
         }
     }
     m.slots = slots.Copy.copy();
@@ -168,4 +181,16 @@ pub fn remove<V: Copy>(m: borrow map.SparseIntMap<V>, key: uint64) -> bool {
     let (prior, _) = (len(m.dense), array.take_last(borrow m.dense));
     assert(len(m.dense) < prior);
     return true;
+}
+
+fn start_slot(key: uint64, capacity: uint64) -> uint64 {
+    // Keep small, sequential IDs collision-free up to the table size.
+    if key < capacity {
+        return key.Copy.copy();
+    }
+    // The table uses low bits of the hash. Mix across word boundaries
+    // before masking so repeated 16-bit chunks do not cancel each other.
+    let a = number_overflow((key ^ key >> 30) * 13787848793156543929);
+    let b = number_overflow((a ^ a >> 27) * 10723151780598845931);
+    return (b ^ b >> 31) & capacity - 1;
 }

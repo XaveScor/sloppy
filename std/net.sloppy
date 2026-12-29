@@ -122,7 +122,8 @@ pub async fn accept(listener: borrow TcpListener) -> Result<TcpStream, Error> {
 // All *_timeout calls take a single budget in milliseconds. Zero only probes
 // for immediate progress. A timeout leaves the borrowed resource usable.
 pub async fn accept_timeout(listener: borrow TcpListener, timeout_ms: uint64) -> Result<TcpStream, Error> {
-    return try tcp_stream(await sl_net_accept(fd: (borrow listener).Descriptor.raw(), until: deadline(timeout_ms)));
+    let until = try deadline(timeout_ms);
+    return try tcp_stream(await sl_net_accept(fd: (borrow listener).Descriptor.raw(), .until));
 }
 
 fn address(host: str) -> Result<bytes, Error> {
@@ -158,16 +159,21 @@ pub async fn connect(host: str, port: uint16) -> Result<TcpStream, Error>
 pub async fn connect_timeout(host: str, port: uint16, timeout_ms: uint64) -> Result<TcpStream, Error>
     satisfies port > 0
 {
-    let fd = await sl_net_connect(host: try address(host), .port, until: deadline(timeout_ms));
+    let until = try deadline(timeout_ms);
+    let fd = await sl_net_connect(host: try address(host), .port, .until);
     return try tcp_stream(fd);
 }
 
 // Reserve FOREVER for untimed calls, even if the requested interval overflows.
-fn deadline(timeout_ms: uint64) -> uint64 {
+fn deadline(timeout_ms: uint64) -> Result<uint64, Error> {
     if timeout_ms == 0 {
         return 0;
     }
-    let now = time.monotonic_ms();
+    let now = try time.try_monotonic_ms() match {
+        (e: time.TimerError) => {
+            return err(new Error { timed_out: false, message: errno.message(int64(e.code)) });
+        },
+    };
     if timeout_ms >= FOREVER - now {
         return FOREVER - 1;
     }
@@ -204,7 +210,8 @@ pub async fn read_chunk(stream: borrow TcpStream, limit: uint64) -> Result<ReadC
 }
 
 pub async fn read_chunk_timeout(stream: borrow TcpStream, limit: uint64, timeout_ms: uint64) -> Result<ReadChunk, Error> {
-    return try await read_from(fd: (borrow stream).Descriptor.raw(), .limit, until: deadline(timeout_ms));
+    let until = try deadline(timeout_ms);
+    return try await read_from(fd: (borrow stream).Descriptor.raw(), .limit, .until);
 }
 
 // Keep the borrowed buffer out of the event loop. Retry spurious readiness
@@ -267,7 +274,7 @@ extern "C" fn sl_pool_get(handle: int64, slot: uint64) -> int32;
 
 extern "C" fn sl_pool_new(fd: int32) -> int64;
 
-extern "C" fn sl_pool_poll(handle: int64, timeout_ms: int32, ready: borrow Buffer) -> int32;
+extern "C" fn sl_pool_poll(handle: int64, until: uint64, ready: borrow Buffer) -> int32;
 
 extern "C" fn sl_pool_remove(handle: int64, slot: uint64) -> int32;
 
@@ -281,7 +288,8 @@ pub async fn unix_accept(listener: borrow UnixListener) -> Result<UnixStream, Er
 }
 
 pub async fn unix_accept_timeout(listener: borrow UnixListener, timeout_ms: uint64) -> Result<UnixStream, Error> {
-    return try unix_stream(await sl_net_accept(fd: (borrow listener).Descriptor.raw(), until: deadline(timeout_ms)));
+    let until = try deadline(timeout_ms);
+    return try unix_stream(await sl_net_accept(fd: (borrow listener).Descriptor.raw(), .until));
 }
 
 pub fn unix_add(pool: borrow UnixPool) -> Result<uint64, Error> {
@@ -304,7 +312,8 @@ pub async fn unix_connect(path: bytes) -> Result<UnixStream, Error> {
 }
 
 pub async fn unix_connect_timeout(path: bytes, timeout_ms: uint64) -> Result<UnixStream, Error> {
-    return try unix_stream(await sl_net_unix_connect(.path, until: deadline(timeout_ms)));
+    let until = try deadline(timeout_ms);
+    return try unix_stream(await sl_net_unix_connect(.path, .until));
 }
 
 // Filesystem paths only. Binding never replaces an existing entry. Closing
@@ -320,7 +329,8 @@ pub fn unix_poll(pool: borrow UnixPool, timeout_ms: int32) -> Result<bytes, Erro
     satisfies timeout_ms >= 0
 {
     var buf = buffer(64);
-    try check(sl_pool_poll(handle: (borrow pool).Handle.raw(), .timeout_ms, ready: borrow buf));
+    let until = try deadline(uint64(timeout_ms));
+    try check(sl_pool_poll(handle: (borrow pool).Handle.raw(), .until, ready: borrow buf));
     return freeze(move buf);
 }
 
@@ -340,7 +350,8 @@ pub async fn unix_read_chunk(stream: borrow UnixStream, limit: uint64) -> Result
 }
 
 pub async fn unix_read_chunk_timeout(stream: borrow UnixStream, limit: uint64, timeout_ms: uint64) -> Result<ReadChunk, Error> {
-    return try await read_from(fd: (borrow stream).Descriptor.raw(), .limit, until: deadline(timeout_ms));
+    let until = try deadline(timeout_ms);
+    return try await read_from(fd: (borrow stream).Descriptor.raw(), .limit, .until);
 }
 
 pub async fn unix_receive(pool: borrow UnixPool, slot: uint64, limit: uint64) -> Result<ReadChunk, Error> {
@@ -354,7 +365,8 @@ pub fn unix_remove(pool: borrow UnixPool, slot: uint64) -> Result<void, Error> {
 
 pub async fn unix_send(pool: borrow UnixPool, slot: uint64, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
     let fd = try descriptor(borrow .pool, .slot);
-    try check(await sl_net_write(.fd, .data, until: deadline(timeout_ms)));
+    let until = try deadline(timeout_ms);
+    try check(await sl_net_write(.fd, .data, .until));
 }
 
 fn unix_stream(fd: int32) -> Result<UnixStream, Error> {
@@ -368,7 +380,8 @@ pub async fn unix_write(stream: borrow UnixStream, data: bytes) -> Result<void, 
 
 // An error, including a timeout, can follow a partial write.
 pub async fn unix_write_timeout(stream: borrow UnixStream, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
-    try check(await sl_net_write(fd: (borrow stream).Descriptor.raw(), .data, until: deadline(timeout_ms)));
+    let until = try deadline(timeout_ms);
+    try check(await sl_net_write(fd: (borrow stream).Descriptor.raw(), .data, .until));
 }
 
 pub async fn write(stream: borrow TcpStream, data: bytes) -> Result<void, Error> {
@@ -377,5 +390,6 @@ pub async fn write(stream: borrow TcpStream, data: bytes) -> Result<void, Error>
 
 // An error, including a timeout, can follow a partial write.
 pub async fn write_timeout(stream: borrow TcpStream, data: bytes, timeout_ms: uint64) -> Result<void, Error> {
-    try check(await sl_net_write(fd: (borrow stream).Descriptor.raw(), .data, until: deadline(timeout_ms)));
+    let until = try deadline(timeout_ms);
+    try check(await sl_net_write(fd: (borrow stream).Descriptor.raw(), .data, .until));
 }

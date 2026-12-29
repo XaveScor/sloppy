@@ -30,9 +30,10 @@ int32_t sl_create(const char *p, size_t n) {
     return fd < 0 ? -errno : fd;
 }
 
-int64_t sl_read(int32_t fd, uint8_t *data, size_t length) {
+int64_t sl_read(int32_t fd, uint8_t *data, size_t length, uint64_t offset) {
+    if (offset >= length) return -EINVAL;
     ssize_t n;
-    do { n = read(fd, data, length); } while (n < 0 && errno == EINTR);
+    do { n = read(fd, data + offset, length - offset); } while (n < 0 && errno == EINTR);
     return n < 0 ? -errno : n;
 }
 
@@ -111,7 +112,7 @@ int32_t sl_fchmod(int32_t fd, int32_t mode) {
     return fchmod(fd, mode) ? -errno : 0;
 }
 
-int32_t sl_fs_write_once(int32_t fd, const uint8_t *p, size_t n) { return write_once(fd, p, n); }
+int32_t sl_fs_write_all(int32_t fd, const uint8_t *p, size_t n) { return write_all(fd, p, n); }
 int32_t sl_sync(int32_t fd) { return fsync(fd) ? -errno : 0; }
 int64_t sl_size(int32_t fd) {
     struct stat s;
