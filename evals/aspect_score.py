@@ -6,8 +6,8 @@ import re
 import subprocess
 import tempfile
 
-from score import ROOT, parse, run, record_failure, source_code
-from suite import BASE, names, cases, load_answers
+from score import parse, run, record_failure, source_code
+from suite import COMPILER, cases, load_answers, names, read_guide
 
 
 def syntax_error(compiler, topic, case, answer):
@@ -74,8 +74,8 @@ def grade(compiler, topic, case, answer):
         return ""
 
 
-def score(compiler, folder, topics, failures=None, base_path=BASE, behavior=False):
-    base = base_path.read_text(encoding="utf-8")
+def score(compiler, folder, topics, failures=None, behavior=False):
+    guide = read_guide(compiler) if folder else None
     if not topics or len(set(topics)) != len(topics):
         raise ValueError("expected a non-empty list of distinct topics")
     threshold = 8 if folder else 10
@@ -87,7 +87,7 @@ def score(compiler, folder, topics, failures=None, base_path=BASE, behavior=Fals
         samples = {}
         if folder:
             path = folder / f"{topic}.jsonl"
-            samples = load_answers(path, tasks, base)
+            samples = load_answers(path, tasks, guide)
             for row in samples.values():
                 if row.get("round") or row.get("history"):
                     raise ValueError(f"{path}: expected first attempts")
@@ -135,9 +135,8 @@ if __name__ == "__main__":
     parser.add_argument("--answers", type=Path)
     parser.add_argument("--behavior", action="store_true",
                         help="also run native tests in a sandbox, without changing the syntax gate")
-    parser.add_argument("--prompt", type=Path, default=BASE)
     parser.add_argument("--failures", type=argparse.FileType("x", encoding="utf-8"))
-    parser.add_argument("--sloppy", type=Path, default=ROOT / "target/llvm/sloppy")
+    parser.add_argument("--sloppy", type=Path, default=COMPILER)
     args = parser.parse_args()
     raise SystemExit(score(args.sloppy.resolve(), args.answers, args.topics or names(),
-                           args.failures, args.prompt, args.behavior))
+                           args.failures, args.behavior))

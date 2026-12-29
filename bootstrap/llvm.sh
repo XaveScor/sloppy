@@ -21,7 +21,7 @@ cp compiler/*.sloppy bootstrap/*.sloppy tools/cache_schema.sloppy tools/daemon.s
     echo 'module embedded;'
     # Namespace disk entries and live daemons by all compiler inputs.
     fingerprint=$(cksum compiler/*.sloppy bootstrap/*.sloppy bootstrap/*.c tools/*.sloppy \
-        std/*.sloppy std/map/*.sloppy std/collections/*.sloppy std/*.c std/*.h src/*.ll spec/*.ebnf libs/ebnf-generator/*.sloppy \
+        std/*.sloppy std/map/*.sloppy std/collections/*.sloppy std/*.c std/*.h src/*.ll spec/*.ebnf spec/guide.md libs/ebnf-generator/*.sloppy \
         libs/ebnf-generator/runtime/*.in VERSION bootstrap/llvm.sh | cksum)
     printf 'pub fn identity()->bytes{return b"%s";}\n' "$fingerprint"
     for name in runtime async_runtime; do

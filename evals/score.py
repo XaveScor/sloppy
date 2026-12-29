@@ -1,6 +1,5 @@
 """Measure pilot syntax. Optional --behavior runs native code and needs a sandbox."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,8 +8,7 @@ import signal
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
-TASKS = Path(__file__).with_name("tasks")
+from suite import COMPILER, load_answers, pilot_cases, read_guide
 
 
 def source_code(answer):
@@ -23,7 +21,7 @@ def record_failure(stream, topic, row, error):
     """Keep the original output for review, including syntax beyond the first error."""
     if stream:
         failure = {key: row[key] for key in ("model", "task", "answer")}
-        for key in ("base_sha256", "prompt_sha256", "mode"):
+        for key in ("guide_sha256", "prompt_sha256"):
             if key in row:
                 failure[key] = row[key]
         failure.update(topic=topic, diagnostic=error.strip())
@@ -86,33 +84,21 @@ def grade(compiler, test, answer, behavior):
 
 
 def score(compiler, path, failures=None, behavior=False):
-    tests = {p.name.removesuffix(".test.sloppy"): p for p in TASKS.glob("*.test.sloppy")}
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    samples = {(row["task"], row["mode"]): row for row in rows}
-    modes = list(dict.fromkeys(row["mode"] for row in rows))
-    if (not tests or not modes or len(rows) != len(samples)
-            or samples.keys() != {(t, m) for t in tests for m in modes}):
-        raise ValueError(f"{path}: expected one answer per task and mode")
-    guide = subprocess.check_output([compiler, "guide"])
-    if {r["guide_sha256"] for r in rows} != {hashlib.sha256(guide).hexdigest()}:
-        raise ValueError(f"{path}: compiler guide changed")
-    model, = {r["model"] for r in rows}
+    tasks = pilot_cases()
+    samples = load_answers(path, tasks, read_guide(compiler))
+    model, = {row["model"] for row in samples.values()}
     print(model, "0 = rejected, 1 = parsed" + (", 2 = checked, 3 = passed" if behavior else ""))
-    print(f"{'task':14}", *modes)
-    scores = {m: [] for m in modes}
-    for task in sorted(tests):
-        errors = []
-        for mode in modes:
-            stage, error = grade(compiler, tests[task], samples[task, mode]["answer"], behavior)
-            scores[mode].append(stage)
-            if error:
-                if stage == 0:
-                    record_failure(failures, "pilot", samples[task, mode], error)
-                errors.append(f"{mode}: {error.splitlines()[0]}")
-        print(f"{task:14}", *(f"{scores[m][-1]:{len(m)}}" for m in modes), "  ".join(errors))
+    scores = []
+    for task, case in tasks.items():
+        row = samples[task]
+        stage, error = grade(compiler, case["test"], row["answer"], behavior)
+        scores.append(stage)
+        if stage == 0:
+            record_failure(failures, "pilot", row, error)
+        print(f"{task:14}", stage, error.splitlines()[0] if error else "")
     stages = ("parsed", "checked", "passed") if behavior else ("parsed",)
     for threshold, name in enumerate(stages, 1):
-        print(f"{name:14}", *(f"{sum(s >= threshold for s in scores[m]):{len(m)}}" for m in modes))
+        print(f"{name:14}", sum(s >= threshold for s in scores))
 
 
 if __name__ == "__main__":
@@ -120,7 +106,7 @@ if __name__ == "__main__":
     parser.add_argument("files", nargs="+", type=Path)
     parser.add_argument("--behavior", action="store_true")
     parser.add_argument("--failures", type=argparse.FileType("x", encoding="utf-8"))
-    parser.add_argument("--sloppy", type=Path, default=ROOT / "target/llvm/sloppy")
+    parser.add_argument("--sloppy", type=Path, default=COMPILER)
     args = parser.parse_args()
     for file in args.files:
         score(args.sloppy.resolve(), file, args.failures, args.behavior)
